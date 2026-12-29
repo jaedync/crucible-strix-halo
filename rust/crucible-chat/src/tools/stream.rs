@@ -2,8 +2,8 @@
 //! writes them. For a valid call, the joined argument deltas are byte-equal to the arguments that
 //! ToolOutput.finish returns. Once the stream finds a problem it sends nothing more.
 use super::frame::{
-    raw_string, value_close, Definitions, Scan, END, FUNCTION_CLOSE, FUNCTION_OPEN, PARAMETER_CLOSE, PARAMETER_OPEN,
-    START,
+    find_counted, raw_string, Definitions, JsonValueCursor, Scan, END, FUNCTION_CLOSE, FUNCTION_OPEN, PARAMETER_CLOSE,
+    PARAMETER_OPEN, START,
 };
 use super::output::{argument_value, parse_function, tool_calls_delta, Flavor, SentCall, ToolRequest, CHECKPOINT};
 use super::schema::{resolve, WorkBudget};
@@ -65,7 +65,7 @@ pub struct ToolCallStream {
     value_start: usize,
     value_sent: usize,
     raw: Option<bool>,
-    scan: usize,
+    cursor: StreamCursor,
     dsml: crate::deepseekv41::dsml::DsmlStreamState,
 }
 
@@ -74,7 +74,7 @@ fn dumps(value: &Value) -> ToolResult<String> {
 }
 
 fn dumps_str(text: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len() + 2);
     pyjson::write_string(&mut out, text, false);
     out
 }
@@ -101,7 +101,7 @@ impl ToolCallStream {
             value_start: 0,
             value_sent: 0,
             raw: None,
-            scan: 0,
+            cursor: StreamCursor::default(),
             dsml: crate::deepseekv41::dsml::DsmlStreamState::default(),
         }
     }
@@ -316,6 +316,7 @@ impl ToolCallStream {
         self.key = key.to_string();
         self.pos += skip + close + 1;
         self.value_start = self.pos;
+        self.cursor.reset();
         if repeat {
             self.raw = None;
             self.state = State::Repeat;
@@ -326,12 +327,11 @@ impl ToolCallStream {
         let definitions = self.definitions.clone();
         let schema = dict_get(&definitions[self.name.as_str()], "parameters", &EMPTY_DICT)?;
         let properties = Self::properties(&definitions, &self.name)?;
-        // A strict value in the grammar's form: raw is its reader's mode; scan is where the next end tag search starts.
+        // A strict value in the grammar's form: raw is its reader's mode; cursor tracks incremental scans.
         self.raw = match properties.get(key) {
             Some(property) if self.strict => Some(raw_string(property, schema, &mut self.budget)?),
             _ => None,
         };
-        self.scan = 0;
         self.state = if self.streams_as_string(properties, schema, key)? { State::Str } else { State::Val };
         if self.state == State::Str {
             let head = if self.keys.len() == 1 { "{" } else { "," };
@@ -356,38 +356,36 @@ impl ToolCallStream {
         }
     }
 
-    /// Only a suffix can start a tag that crosses the next token boundary.
-    fn has_new_tag(&mut self, raw: &str, tag: &str) -> bool {
-        if let Some(offset) = raw[self.scan..].find(tag) {
-            self.scan += offset + tag.len();
-            return true;
-        }
-        let suffix = raw.len().saturating_sub(tag.len() - 1);
-        self.scan = self.scan.max(raw.floor_char_boundary(suffix));
-        false
-    }
-
     /// Where the value ends, or None while open.
     fn value_end(&mut self, raw: &str) -> ToolResult<Option<usize>> {
-        if let Some(raw_mode) = self.raw {
-            // The value can close only at a "</parameter>": read it again only when a new one arrives.
-            if !self.has_new_tag(raw, PARAMETER_CLOSE) {
-                return Ok(None);
+        match self.raw {
+            Some(true) => {
+                let start = raw.floor_char_boundary(self.cursor.scan.saturating_sub(PARAMETER_CLOSE.len() - 1));
+                let found = find_counted(&raw[start..], PARAMETER_CLOSE).map(|rel| start + rel);
+                if found.is_none() {
+                    self.cursor.scan = raw.len();
+                }
+                return Ok(found);
             }
-            match value_close(raw, 0, raw_mode) {
+            Some(false) => match self.cursor.json.advance(raw, PARAMETER_CLOSE) {
                 Scan::At(close) => return Ok(Some(close)),
                 Scan::Open => return Ok(None),
-                // A raw value always has a close here (find found the tag above).
-                Scan::Off if raw_mode => return Ok(None),
-                _ => {}
-            }
+                Scan::Off | Scan::Broken => {
+                    self.raw = None;
+                    self.cursor.scan = 0;
+                }
+            },
+            None => {}
         }
-        let close = raw.find(PARAMETER_CLOSE);
-        let end = raw.find(END);
-        if let Some(end) = end {
-            if close.is_none_or(|close| end < close) {
-                return Err(ToolError::Stopped);
-            }
+        const MAX_CLOSE: usize = if PARAMETER_CLOSE.len() > END.len() { PARAMETER_CLOSE.len() } else { END.len() };
+        let start = raw.floor_char_boundary(self.cursor.scan.saturating_sub(MAX_CLOSE - 1));
+        let close = find_counted(&raw[start..], PARAMETER_CLOSE).map(|rel| start + rel);
+        let end = find_counted(&raw[start..close.unwrap_or(raw.len())], END).map(|rel| start + rel);
+        if end.is_some() {
+            return Err(ToolError::Stopped);
+        }
+        if close.is_none() {
+            self.cursor.scan = raw.len();
         }
         Ok(close)
     }
@@ -395,42 +393,52 @@ impl ToolCallStream {
     fn string(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
         let raw = &text[self.value_start..];
         let close = self.value_end(raw)?;
-        let value: String = match close {
+        let slice = match close {
             None => {
-                let mut ready = &raw[..raw.len() - held_suffix(raw, &[PARAMETER_CLOSE, END])];
+                let ready = &raw[..raw.len() - held_suffix(raw, &[PARAMETER_CLOSE, END])];
                 match self.flavor {
+                    Flavor::Qwen4 => ready
+                        .strip_suffix("\r\n")
+                        .or_else(|| ready.strip_suffix(['\n', '\r']))
+                        .unwrap_or(ready),
                     Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
-                        ready = ready.strip_suffix('\n').unwrap_or(ready)
-                    }
-                    Flavor::Qwen4 => {
-                        ready = match ready.strip_suffix("\r\n") {
-                            Some(cut) => cut,
-                            None => ready.strip_suffix(['\n', '\r']).unwrap_or(ready),
-                        }
+                        ready.strip_suffix('\n').unwrap_or(ready)
                     }
                 }
-                if ready.is_empty() {
-                    return Ok(false);
-                }
-                let ready = match self.flavor {
-                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => ready.to_string(),
-                    Flavor::Qwen4 => ready.replace("\r\n", "\n"),
-                };
-                ready.strip_prefix('\n').map(str::to_string).unwrap_or(ready)
             }
-            Some(close) => match self.flavor {
-                Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
-                    let value = &raw[..close];
-                    let value = value.strip_prefix('\n').unwrap_or(value);
-                    value.strip_suffix('\n').unwrap_or(value).to_string()
+            Some(c) => {
+                let full = &raw[..c];
+                match self.flavor {
+                    Flavor::Qwen4 => {
+                        full.strip_suffix("\r\n").or_else(|| full.strip_suffix('\n')).unwrap_or(full)
+                    }
+                    Flavor::Checkpoint | Flavor::Hy4 | Flavor::Glm5Next | Flavor::DeepseekV41 => {
+                        full.strip_suffix('\n').unwrap_or(full)
+                    }
                 }
-                Flavor::Qwen4 => super::qwen4::strip_param_newlines(&raw[..close]),
-            },
+            }
         };
-        if value.len() > self.value_sent {
-            let piece = dumps_str(&value[self.value_sent..]);
+        if self.value_sent == 0 {
+            if slice.is_empty() && close.is_none() {
+                return Ok(false);
+            }
+            self.value_sent = match self.flavor {
+                Flavor::Qwen4 if slice.starts_with("\r\n") => 2,
+                Flavor::Qwen4 if slice.starts_with('\n') => 1,
+                _ if slice.starts_with('\n') => 1,
+                _ => 0,
+            };
+        }
+        if slice.len() > self.value_sent {
+            let delta = &slice[self.value_sent..];
+            let normalized = if self.flavor == Flavor::Qwen4 && delta.contains("\r\n") {
+                std::borrow::Cow::Owned(delta.replace("\r\n", "\n"))
+            } else {
+                std::borrow::Cow::Borrowed(delta)
+            };
+            let piece = dumps_str(&normalized);
             self.send(deltas, &piece[1..piece.len() - 1]);
-            self.value_sent = value.len();
+            self.value_sent = slice.len();
         }
         let Some(close) = close else { return Ok(false) };
         self.send(deltas, "\"");
@@ -537,6 +545,7 @@ impl ToolCallStream {
                 if rest.starts_with(START) {
                     self.pos += START.len();
                     self.call_start = self.pos;
+                    self.cursor.reset();
                     self.state = State::Function;
                     return Ok(true);
                 }
@@ -546,48 +555,72 @@ impl ToolCallStream {
                 Err(ToolError::Stopped)
             }
             State::Function => {
+                if self.cursor.scan == 0 {
+                    let rest = &text[self.pos..];
+                    let stripped = pystr::lstrip(rest);
+                    self.pos += rest.len() - stripped.len();
+                }
                 let rest = &text[self.pos..];
-                let key_pos = rest.find(crate::glm5next::ARG_KEY_START);
-                let end_pos = rest.find(END);
+                const MAX_BOUND: usize = if crate::glm5next::ARG_KEY_START.len() > END.len() {
+                    crate::glm5next::ARG_KEY_START.len()
+                } else {
+                    END.len()
+                };
+                let start = rest.floor_char_boundary(self.cursor.scan.saturating_sub(MAX_BOUND - 1));
+                let key_pos = find_counted(&rest[start..], crate::glm5next::ARG_KEY_START).map(|i| start + i);
+                let end_pos = find_counted(&rest[start..], END).map(|i| start + i);
                 let boundary = match (key_pos, end_pos) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
-                let Some(rel) = boundary else { return Ok(false) };
+                let Some(rel) = boundary else {
+                    self.cursor.scan = rest.len();
+                    let longest = self.definitions.keys().map(String::len).max().unwrap_or(0);
+                    let mut prefix = 0usize;
+                    for ch in rest.chars() {
+                        if ch.is_whitespace() || ch == '<' {
+                            break;
+                        }
+                        prefix += ch.len_utf8();
+                        if prefix > longest {
+                            return Err(ToolError::Stopped);
+                        }
+                    }
+                    return Ok(false);
+                };
                 let name = pystr::strip(&rest[..rel]);
                 if name.is_empty() {
                     return Err(ToolError::Stopped);
                 }
                 self.check_policy(name)?;
+                let name_end = (self.pos - self.call_start) + rel;
+                let cursor = crate::glm5next::Glm5NextCallCursor::new(
+                    name,
+                    &self.definitions,
+                    &mut self.budget,
+                    name_end,
+                )?;
                 let id = new_call_id();
                 self.name = name.to_string();
                 let call = SentCall { id, name: name.to_string(), sent: String::new() };
                 deltas.push(call.delta(self.calls.len()));
                 self.calls.push(call);
+                self.cursor.glm5 = Some(cursor);
                 self.pos += rel;
                 self.state = State::CallEnd;
                 Ok(true)
             }
             State::CallEnd => {
                 let rest = &text[self.call_start..];
-                // Skip rescanning until a new `</tool_call>` arrives past the previous scan watermark
-                // so multi-argument or long streamed calls stay O(1) per chunk and never exhaust WorkBudget.
-                let mut search_from = self.pos.saturating_sub(self.call_start).saturating_sub(END.len() - 1);
-                while search_from > 0 && !rest.is_char_boundary(search_from) {
-                    search_from -= 1;
-                }
-                if !rest[search_from..].contains(END) {
-                    self.pos = text.len();
-                    return Ok(false);
-                }
-                let Scan::At(rel) =
-                    crate::glm5next::tool_call_end(rest, &self.definitions, &mut WorkBudget::new(), false)?
-                else {
-                    self.pos = text.len();
+                let Some(cursor) = self.cursor.glm5.as_mut() else {
+                    return Err(ToolError::Stopped);
+                };
+                let Scan::At(rel) = cursor.advance(rest, &self.definitions, &mut self.budget)? else {
                     return Ok(false);
                 };
+                self.cursor.glm5 = None;
                 let block = &rest[..rel];
                 let definitions = self.definitions.clone();
                 let mut soft = Vec::new();
@@ -619,11 +652,25 @@ impl ToolCallStream {
         let index = self.calls.len() as i64 - 1;
         let call = self.calls.last_mut().expect("a call is open");
         call.sent.push_str(piece);
-        let mut function = Dict::new();
+        let mut function = Dict::with_capacity(1);
         function.insert("arguments".into(), Value::str(piece));
-        let mut item = Dict::new();
+        let mut item = Dict::with_capacity(2);
         item.insert("index".into(), Value::Int(index));
         item.insert("function".into(), Value::Dict(function));
         deltas.push(tool_calls_delta(item));
+    }
+}
+
+/// Incremental scan cursors for `ToolCallStream` (defined after `buffer_step` to preserve line citations).
+#[derive(Default)]
+struct StreamCursor {
+    scan: usize,
+    json: JsonValueCursor,
+    glm5: Option<crate::glm5next::Glm5NextCallCursor>,
+}
+
+impl StreamCursor {
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }

@@ -154,7 +154,7 @@ fn glm_strict_nullable_untyped_and_typed_parameters_close_open_call() {
         tools: vec![tool],
         tool_choice: crate::Value::str("auto"),
         parallel_tool_calls: true,
-        constraint: false,
+        constraint: true,
     };
     // Valid raw string values starting with quotes/braces on nullable or untyped strict parameters.
     for (key, raw) in [("opt", "\"hello"), ("opt", "\""), ("opt", "{unclosed"), ("any", "\"hello"), ("any", "[item")] {
@@ -237,7 +237,7 @@ fn glm_long_multi_parameter_stream_keeps_streaming_without_budget_exhaustion() {
         tools: vec![tool],
         tool_choice: crate::Value::str("auto"),
         parallel_tool_calls: true,
-        constraint: false,
+        constraint: true,
     };
     let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req, true, false).unwrap();
     let mut deltas = Vec::new();
@@ -376,6 +376,196 @@ fn glm_stop_limits_the_json_scan() {
         assert!(parser.stopped());
         assert_eq!(functions(&parser.finish("stop").tool_calls), [("f".into(), json!({"x":"\""}))]);
     }
+}
+
+#[test]
+fn glm5next_stream_and_call_stream_stay_linear_on_open_json_and_literal_close_tags() {
+    use crate::tools::frame::scan_meter;
+
+    // (a) Glm5NextStreamParser fed 2,000 chunks inside an open JSON array plus 1,000 literal `</tool_call>`
+    // inside a JSON string must scan linearly in input length.
+    let mut chunks: Vec<String> = Vec::new();
+    chunks.push("<tool_call>f<arg_key>x</arg_key><arg_value>[\"".into());
+    for _ in 0..1_000 {
+        chunks.push("</tool_call>".into());
+    }
+    chunks.push("\"".into());
+    for i in 0..1_000 {
+        chunks.push(format!(",{i}"));
+    }
+    chunks.push("]</arg_value></tool_call>".into());
+    let input: String = chunks.concat();
+
+    scan_meter::reset();
+    let mut parser = Glm5NextStreamParser::new(false);
+    for chunk in &chunks {
+        let _ = parser.feed(chunk);
+    }
+    let done = parser.finish("stop");
+    let scanned_stream = scan_meter::get();
+    assert!(done.malformed.is_empty(), "{:?}", done.malformed);
+    assert_eq!(done.tool_calls.len(), 1);
+    assert!(
+        scanned_stream <= 4 * input.len(),
+        "Glm5NextStreamParser scanned {scanned_stream} bytes for {} input bytes (limit {})",
+        input.len(),
+        4 * input.len()
+    );
+
+    // (b) ToolCallStream(Flavor::Glm5Next) strict tool with 20 properties and 2,000 literal `</tool_call>`
+    // inside a JSON string value must scan linearly without resetting WorkBudget.
+    let mut props = serde_json::Map::new();
+    for i in 0..20 {
+        props.insert(format!("a{i}"), json!({"type": "string"}));
+    }
+    props.insert("obj".into(), json!({"type": "object"}));
+    let tool = super::value(json!({"type":"function","function":{
+        "name":"f", "strict":true,
+        "parameters":{"type":"object","additionalProperties":false,"properties":props}
+    }}));
+    let req = crate::tools::output::ToolRequest {
+        tools: vec![tool],
+        tool_choice: crate::Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: true,
+    };
+    let mut call_chunks: Vec<String> = vec!["<tool_call>f".into()];
+    for i in 0..20 {
+        call_chunks.push(format!("<arg_key>a{i}</arg_key><arg_value>v{i}</arg_value>"));
+    }
+    call_chunks.push("<arg_key>obj</arg_key><arg_value>{\"s\":\"".into());
+    for _ in 0..2_000 {
+        call_chunks.push("</tool_call>".into());
+    }
+    call_chunks.push("\"}</arg_value></tool_call>".into());
+    let call_input: String = call_chunks.concat();
+
+    scan_meter::reset();
+    let mut out = crate::tools::output::ToolOutput::new(Flavor::Glm5Next, req.clone(), true, false).unwrap();
+    for chunk in &call_chunks {
+        let _ = out.feed(chunk).unwrap();
+        let _ = out.take_deltas();
+    }
+    let scanned_call = scan_meter::get();
+    assert!(!out.open_call().unwrap());
+    let (msg, tail, reason) = out.finish("stop").unwrap();
+    assert!(tail.is_empty(), "all deltas should stream before finish");
+    assert_eq!(reason, "tool_calls");
+    let calls = msg.get("tool_calls").and_then(crate::Value::as_list).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        scanned_call <= 4 * call_input.len(),
+        "ToolCallStream(Glm5Next) scanned {scanned_call} bytes for {} input bytes (limit {})",
+        call_input.len(),
+        4 * call_input.len()
+    );
+}
+
+#[test]
+fn qwen4_tool_parser_open_param_and_many_calls_scan_linearly() {
+    use crate::tools::frame::scan_meter;
+
+    let tools = output::request(false).tools;
+    let one_call = "<tool_call>\n<function=f>\n<parameter=x>\nabc\n</parameter>\n</function>\n</tool_call>";
+    let big_body = "0123456789abcdef".repeat(4_000);
+    let big_call = format!(
+        "<tool_call>\n<function=f>\n<parameter=x>\n{big_body}\n</parameter>\n</function>\n</tool_call>"
+    );
+    let total_len = one_call.len() * 1_000 + big_call.len();
+
+    scan_meter::reset();
+    let mut parser = Qwen4ToolParser::new();
+    let mut count = 0usize;
+    for _ in 0..1_000 {
+        let r = parser.parse_streaming_increment(one_call, &tools).unwrap();
+        count += r.calls.len();
+    }
+    for bytes in big_call.as_bytes().chunks(16) {
+        let piece = std::str::from_utf8(bytes).unwrap();
+        let r = parser.parse_streaming_increment(piece, &tools).unwrap();
+        count += r.calls.len();
+    }
+    count += parser.finish(&tools).unwrap().calls.len();
+    let scanned = scan_meter::get();
+    assert_eq!(count, 1_001);
+    assert!(
+        scanned <= 4 * total_len,
+        "Qwen4ToolParser scanned {scanned} bytes for {total_len} input bytes (limit {})",
+        4 * total_len
+    );
+}
+
+#[test]
+fn hy4_call_stream_scan_counter_stays_linear() {
+    use crate::tools::frame::scan_meter;
+    use crate::tools::hy4::{ARG_KEY, ARG_KEY_END, ARG_VALUE, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END};
+
+    // (a) 32 KiB key fed in 16-byte chunks into hy4_key.
+    let free_tool = super::value(json!({"type":"function","function":{
+        "name":"free", "parameters":{"type":"object"}
+    }}));
+    let req_free = crate::tools::output::ToolRequest {
+        tools: vec![free_tool],
+        tool_choice: crate::Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: true,
+    };
+    let long_key = "k".repeat(32_768);
+    let key_input = format!(
+        "{CALLS}{CALL}free{ARG_KEY}{long_key}{ARG_KEY_END}{ARG_VALUE}1{ARG_VALUE_END}{CALL_END}{CALLS_END}"
+    );
+    scan_meter::reset();
+    let mut out = crate::tools::output::ToolOutput::new(Flavor::Hy4, req_free, true, false).unwrap();
+    for bytes in key_input.as_bytes().chunks(16) {
+        let piece = std::str::from_utf8(bytes).unwrap();
+        let _ = out.feed(piece).unwrap();
+        let _ = out.take_deltas();
+    }
+    let (_, _, reason) = out.finish("stop").unwrap();
+    let scanned_key = scan_meter::get();
+    assert_eq!(reason, "tool_calls");
+    assert!(
+        scanned_key <= 4 * key_input.len(),
+        "Hy4 hy4_key scanned {scanned_key} bytes for {} input bytes (limit {})",
+        key_input.len(),
+        4 * key_input.len()
+    );
+
+    // (b) Strict JSON object containing 2,000 literal `</arg_value:opensource>` tokens into hy4_value_end.
+    let strict_tool = super::value(json!({"type":"function","function":{
+        "name":"put", "strict":true,
+        "parameters":{"type":"object","additionalProperties":false,"properties":{"obj":{"type":"object"}}}
+    }}));
+    let req_strict = crate::tools::output::ToolRequest {
+        tools: vec![strict_tool],
+        tool_choice: crate::Value::str("auto"),
+        parallel_tool_calls: true,
+        constraint: true,
+    };
+    let mut chunks: Vec<String> = vec![format!("{CALLS}{CALL}put{ARG_KEY}obj{ARG_KEY_END}{ARG_VALUE}{{\"s\":\"")];
+    for _ in 0..2_000 {
+        chunks.push(ARG_VALUE_END.into());
+    }
+    chunks.push(format!("\"}}{ARG_VALUE_END}{CALL_END}{CALLS_END}"));
+    let obj_input: String = chunks.concat();
+
+    scan_meter::reset();
+    let mut out = crate::tools::output::ToolOutput::new(Flavor::Hy4, req_strict, true, false).unwrap();
+    for chunk in &chunks {
+        let _ = out.feed(chunk).unwrap();
+        let _ = out.take_deltas();
+    }
+    let (msg, _, reason) = out.finish("stop").unwrap();
+    let scanned_obj = scan_meter::get();
+    assert_eq!(reason, "tool_calls");
+    let calls = msg.get("tool_calls").and_then(crate::Value::as_list).unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        scanned_obj <= 4 * obj_input.len(),
+        "Hy4 hy4_value_end scanned {scanned_obj} bytes for {} input bytes (limit {})",
+        obj_input.len(),
+        4 * obj_input.len()
+    );
 }
 
 fn qwen_call(arg: &str) -> String {

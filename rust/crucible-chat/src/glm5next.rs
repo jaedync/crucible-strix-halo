@@ -12,7 +12,7 @@
 //!   `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value>...</tool_call>`.
 use crate::pyjson::{self, DumpOptions, Duplicates, LoadOptions};
 use crate::pystr;
-use crate::tools::frame::{delimited_end, skip, strict_parameters, Definitions, Scan};
+use crate::tools::frame::{count_scan, delimited_end, find_counted, skip, strict_parameters, Definitions, Scan};
 use crate::tools::output::{argument_value, call_value, pass_name, tool_calls_delta, unchecked, Soft};
 use crate::tools::schema::{matches, resolve, types, TypeSet, WorkBudget};
 use crate::tools::{dict_get, held_suffix, malformed, new_call_id, ToolResult, EMPTY_DICT};
@@ -75,344 +75,585 @@ pub(crate) enum JsonScan {
     Invalid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CallWait {
-    Ready,
-    Tag,
-    StringOrTag,
-}
-
-enum ValueScan {
-    At(usize, bool),
-    Cut,
-    Wait(CallWait),
-}
-
-enum CallScan {
-    At(usize),
-    Wait(CallWait),
-}
-
 fn lstrip_pos(text: &str, pos: usize) -> usize {
     pos + (text[pos..].len() - pystr::lstrip(&text[pos..]).len())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeState {
+    None,
+    Slash,
+    Unicode(u8),
+}
+
+/// Incremental RFC 8259 structural scanner matching `json_end_strict` in O(1) amortized work per byte.
+#[derive(Clone, Debug)]
+struct StrictJsonCursor {
+    pos: usize,
+    stack: Vec<u8>,
+    in_string: bool,
+    escape: EscapeState,
+    status: Option<JsonScan>,
+}
+
+impl StrictJsonCursor {
+    fn new(start: usize) -> Self {
+        Self { pos: start, stack: Vec::new(), in_string: false, escape: EscapeState::None, status: None }
+    }
+
+    fn advance_string_byte(&mut self, c: u8) -> Option<JsonScan> {
+        match self.escape {
+            EscapeState::Slash => {
+                if c == b'u' {
+                    self.escape = EscapeState::Unicode(4);
+                } else if matches!(c, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    self.escape = EscapeState::None;
+                } else {
+                    return Some(JsonScan::Invalid);
+                }
+            }
+            EscapeState::Unicode(rem) => {
+                if !c.is_ascii_hexdigit() {
+                    return Some(JsonScan::Invalid);
+                }
+                self.escape = if rem == 1 { EscapeState::None } else { EscapeState::Unicode(rem - 1) };
+            }
+            EscapeState::None => {
+                if c == b'\\' {
+                    self.escape = EscapeState::Slash;
+                } else if c < 0x20 {
+                    return Some(JsonScan::Invalid);
+                } else if c == b'"' {
+                    self.in_string = false;
+                    if self.stack.is_empty() {
+                        return Some(JsonScan::At(self.pos));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn advance(&mut self, text: &str) -> JsonScan {
+        if let Some(done) = self.status {
+            return done;
+        }
+        let bytes = text.as_bytes();
+        let start = self.pos;
+        while self.pos < bytes.len() {
+            let c = bytes[self.pos];
+            self.pos += 1;
+            let done = if self.in_string {
+                self.advance_string_byte(c)
+            } else {
+                match c {
+                    b'"' => { self.in_string = true; None }
+                    b'{' => { self.stack.push(b'}'); None }
+                    b'[' => { self.stack.push(b']'); None }
+                    b'}' | b']' if self.stack.pop() != Some(c) => Some(JsonScan::Invalid),
+                    b'}' | b']' if self.stack.is_empty() => Some(JsonScan::At(self.pos)),
+                    b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'0'..=b'9' | b'-' | b'+' | b'.'
+                    | b'e' | b'E' | b't' | b'r' | b'u' | b'f' | b'a' | b'l' | b's' | b'n' => None,
+                    _ => Some(JsonScan::Invalid),
+                }
+            };
+            if let Some(res) = done {
+                count_scan(self.pos - start);
+                self.status = Some(res);
+                return res;
+            }
+        }
+        count_scan(self.pos - start);
+        if self.in_string && self.escape == EscapeState::None { JsonScan::OpenInString } else { JsonScan::OpenOutside }
+    }
 }
 
 /// Strict RFC 8259 structural scan for an object, array, or string starting at `text[pos]`.
 /// Rejecting invalid escapes, control bytes inside strings, mismatched delimiters, and non-JSON
 /// bytes outside strings prevents unclosed raw values from scanning linearly across later arguments.
 pub(crate) fn json_end_strict(text: &str, pos: usize) -> JsonScan {
-    let bytes = text.as_bytes();
-    let mut stack: Vec<u8> = Vec::new();
-    let mut string = false;
-    let mut index = pos;
-    while index < bytes.len() {
-        let c = bytes[index];
-        if string {
-            if c == b'\\' {
-                let Some(&esc) = bytes.get(index + 1) else { return JsonScan::OpenOutside };
-                if esc == b'u' {
-                    for k in 0..4 {
-                        let Some(&h) = bytes.get(index + 2 + k) else { return JsonScan::OpenOutside };
-                        if !h.is_ascii_hexdigit() {
-                            return JsonScan::Invalid;
-                        }
-                    }
-                    index += 6;
-                    continue;
-                }
-                if !matches!(esc, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
-                    return JsonScan::Invalid;
-                }
-                index += 2;
-                continue;
-            }
-            if c < 0x20 {
-                return JsonScan::Invalid;
-            }
-            if c == b'"' {
-                string = false;
-                if stack.is_empty() {
-                    return JsonScan::At(index + 1);
-                }
-            }
-        } else {
-            match c {
-                b'"' => string = true,
-                b'{' => stack.push(b'}'),
-                b'[' => stack.push(b']'),
-                b'}' | b']' => {
-                    if stack.pop() != Some(c) {
-                        return JsonScan::Invalid;
-                    }
-                    if stack.is_empty() {
-                        return JsonScan::At(index + 1);
+    StrictJsonCursor::new(pos).advance(text)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextArgPhase {
+    SeekKeyOpen,
+    SeekKeyClose,
+    SeekValOpen,
+    Found,
+}
+
+/// 3-state incremental cursor matching `has_next_argument` in O(1) amortized work per byte.
+#[derive(Clone, Copy, Debug)]
+struct NextArgCursor {
+    pos: usize,
+    phase: NextArgPhase,
+}
+
+impl NextArgCursor {
+    fn new(start: usize) -> Self {
+        Self { pos: start, phase: NextArgPhase::SeekKeyOpen }
+    }
+
+    fn advance(&mut self, text: &str, limit: usize) -> bool {
+        let slice = &text[..limit];
+        loop {
+            match self.phase {
+                NextArgPhase::Found => return true,
+                NextArgPhase::SeekKeyOpen => {
+                    if let Some(rel) = find_counted(&slice[self.pos..], ARG_KEY_START) {
+                        self.pos += rel + ARG_KEY_START.len();
+                        self.phase = NextArgPhase::SeekKeyClose;
+                    } else {
+                        let keep = held_suffix(slice, &[ARG_KEY_START]);
+                        self.pos = self.pos.max(slice.len() - keep);
+                        return false;
                     }
                 }
-                b' ' | b'\t' | b'\n' | b'\r' | b':' | b',' | b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E' | b't'
-                | b'r' | b'u' | b'f' | b'a' | b'l' | b's' | b'n' => {}
-                _ => return JsonScan::Invalid,
+                NextArgPhase::SeekKeyClose => {
+                    if let Some(rel) = find_counted(&slice[self.pos..], ARG_KEY_END) {
+                        self.pos += rel + ARG_KEY_END.len();
+                        self.phase = NextArgPhase::SeekValOpen;
+                    } else {
+                        let keep = held_suffix(slice, &[ARG_KEY_END]);
+                        self.pos = self.pos.max(slice.len() - keep);
+                        return false;
+                    }
+                }
+                NextArgPhase::SeekValOpen => {
+                    let next = lstrip_pos(slice, self.pos);
+                    count_scan(next - self.pos);
+                    self.pos = next;
+                    let tail = &slice[self.pos..];
+                    if tail.starts_with(ARG_VALUE_START) {
+                        self.phase = NextArgPhase::Found;
+                        return true;
+                    }
+                    if ARG_VALUE_START.starts_with(tail) {
+                        return false;
+                    }
+                    self.phase = NextArgPhase::SeekKeyOpen;
+                }
             }
         }
-        index += 1;
     }
-    if string { JsonScan::OpenInString } else { JsonScan::OpenOutside }
 }
 
 fn has_next_argument(slice: &str) -> bool {
-    slice.split(ARG_KEY_START).skip(1).any(|arg| {
-        arg.split_once(ARG_KEY_END).is_some_and(|(_, tail)| pystr::lstrip(tail).starts_with(ARG_VALUE_START))
-    })
+    NextArgCursor::new(0).advance(slice, slice.len())
 }
 
-/// GLM emits both raw text and JSON. A tag in a JSON string is data. If the
-/// apparent JSON never closes, EOF disambiguates raw text such as an unmatched quote.
-fn value_end(raw: &str, eof: bool, need_call_end: bool) -> ValueScan {
-    let plain_scan = if need_call_end {
-        find_bounded_close(raw, 0)
-    } else {
-        raw.find(ARG_VALUE_END).map_or(Scan::Open, Scan::At)
-    };
-    let plain = match plain_scan {
-        Scan::At(first) => ValueScan::At(first, false),
-        Scan::Off => ValueScan::Cut,
-        Scan::Open | Scan::Broken => ValueScan::Wait(CallWait::Tag),
-    };
+const MAX_BOUND_TAG: usize = if TOOL_CALL_END.len() > ARG_VALUE_END.len() {
+    TOOL_CALL_END.len()
+} else {
+    ARG_VALUE_END.len()
+};
+
+/// Incremental bounded value-close scanner matching `find_bounded_close` in O(1) amortized work per byte.
+#[derive(Clone, Copy, Debug)]
+struct BoundedCloseCursor {
+    floor: usize,
+    scan: usize,
+    call_end: Option<usize>,
+}
+
+fn scan_before(text: &str, floor: usize, scan: usize, primary: &str, blocker: &str) -> (Option<usize>, Option<usize>) {
+    let from = text.floor_char_boundary(scan.saturating_sub(MAX_BOUND_TAG - 1)).max(floor);
+    let hit = find_counted(&text[from..], primary).map(|r| from + r);
+    let limit = hit.unwrap_or(text.len());
+    let block = find_counted(&text[from..limit], blocker).map(|r| from + r);
+    (hit, block)
+}
+
+impl BoundedCloseCursor {
+    fn new(start: usize) -> Self {
+        Self { floor: start, scan: start, call_end: None }
+    }
+
+    fn after_call_end(ce: usize) -> Self {
+        Self { floor: ce, scan: ce, call_end: Some(ce) }
+    }
+
+    fn advance(&mut self, text: &str) -> Scan {
+        if self.call_end.is_none() {
+            let (val_end, ce) = scan_before(text, self.floor, self.scan, ARG_VALUE_END, TOOL_CALL_END);
+            if let Some(c) = ce {
+                (self.call_end, self.floor, self.scan) = (Some(c), c, c);
+            } else if let Some(ve) = val_end {
+                return Scan::At(ve);
+            } else {
+                self.scan = text.len();
+                return Scan::Open;
+            }
+        }
+        let (val_end, next_call) = scan_before(text, self.floor, self.scan, ARG_VALUE_END, TOOL_CALL_START);
+        if next_call.is_some() {
+            return Scan::Off;
+        }
+        if let Some(ve) = val_end {
+            return Scan::At(ve);
+        }
+        self.scan = text.len();
+        Scan::Open
+    }
+}
+
+/// Single-pass scanner for `STOP_TAGS` (all three start with `"<|"`).
+fn find_stop_tag(haystack: &str) -> Option<(usize, &'static str)> {
+    let mut from = 0usize;
+    while let Some(rel) = find_counted(&haystack[from..], "<|") {
+        let pos = from + rel;
+        let tail = &haystack[pos..];
+        for &tag in &STOP_TAGS {
+            if tail.starts_with(tag) {
+                return Some((pos, tag));
+            }
+        }
+        from = pos + 2;
+    }
+    None
+}
+
+/// Batch value-end finder for an already delimited `<tool_call>` body (`eof = true, need_call_end = false`).
+fn batch_value_end(raw: &str) -> Option<usize> {
+    let first = raw.find(ARG_VALUE_END)?;
+    if !raw[first + ARG_VALUE_END.len()..].contains(ARG_VALUE_END) {
+        return Some(first);
+    }
     let start = skip(raw, 0);
     if !matches!(raw.as_bytes().get(start), Some(b'{' | b'[' | b'"')) {
-        return plain;
+        return Some(first);
     }
-    let boundary = match plain_scan {
-        Scan::At(first) => raw[..first].find(TOOL_CALL_END).unwrap_or(first),
-        Scan::Off | Scan::Open | Scan::Broken => raw.find(TOOL_CALL_END).unwrap_or(raw.len()),
-    };
-    let end = match json_end_strict(raw, start) {
-        JsonScan::At(end) => end,
-        JsonScan::Invalid => return plain,
-        JsonScan::OpenInString => {
-            return if eof || has_next_argument(&raw[boundary..]) {
-                plain
-            } else {
-                ValueScan::Wait(CallWait::StringOrTag)
-            };
-        }
-        JsonScan::OpenOutside => {
-            return if eof || has_next_argument(&raw[boundary..]) {
-                plain
-            } else {
-                ValueScan::Wait(CallWait::Ready)
-            };
-        }
-    };
+    let JsonScan::At(end) = json_end_strict(raw, start) else { return Some(first) };
     let close = skip(raw, end);
-    if !raw[close..].starts_with(ARG_VALUE_END) {
-        return if !eof && ARG_VALUE_END.starts_with(&raw[close..]) {
-            ValueScan::Wait(CallWait::Ready)
-        } else {
-            plain
-        };
+    if close <= first || !raw[close..].starts_with(ARG_VALUE_END) {
+        return Some(first);
     }
-    // Two raw fragments can look like one JSON value. Do not read past a
-    // new argument after either delimiter, even if the first value was cut.
-    let bound = match plain_scan {
-        Scan::At(first) => {
-            let b = raw[..close].find(TOOL_CALL_END).map_or(first, |end| first.min(end));
-            if close <= b {
-                return plain;
-            }
-            b
-        }
-        Scan::Off | Scan::Open | Scan::Broken => raw[..close].find(TOOL_CALL_END).unwrap_or(close),
-    };
+    let bound = raw[..close].find(TOOL_CALL_END).map_or(first, |e| first.min(e));
     if has_next_argument(&raw[bound..close]) {
-        return plain;
+        return Some(first);
     }
-    // Extending past an inner delimiter requires a valid outer call tag right after `</arg_value>`
-    // so an unclosed raw quote cannot absorb trailing prose into a synthetic JSON string.
-    let after = lstrip_pos(raw, close + ARG_VALUE_END.len());
-    let tail = &raw[after..];
-    if need_call_end {
-        if tail.starts_with(TOOL_CALL_END) {
-            // Immediate call terminator after this value.
-        } else if tail.starts_with(ARG_KEY_START) {
-            // Another argument can only close the call if a later `</tool_call>` exists.
-            if !tail.contains(TOOL_CALL_END) {
-                return if eof { plain } else { ValueScan::Wait(CallWait::Tag) };
-            }
-        } else if !eof && (ARG_KEY_START.starts_with(tail) || TOOL_CALL_END.starts_with(tail)) {
-            return ValueScan::Wait(CallWait::Ready);
-        } else {
-            return plain;
-        }
-    } else if !(tail.is_empty() || tail.starts_with(ARG_KEY_START) || tail.starts_with(TOOL_CALL_END)) {
-        return plain;
+    let tail = pystr::lstrip(&raw[close + ARG_VALUE_END.len()..]);
+    if !(tail.is_empty() || tail.starts_with(ARG_KEY_START) || tail.starts_with(TOOL_CALL_END)) {
+        return Some(first);
     }
     if pyjson::loads_with(&raw[start..end], strict_json_options()).is_ok() {
-        ValueScan::At(close, true)
+        Some(close)
     } else {
-        plain
+        Some(first)
     }
-}
-
-fn call_end(body: &str, eof: bool) -> CallScan {
-    let mut cursor = 0;
-    let Some(mut end) = body.find(TOOL_CALL_END) else { return CallScan::Wait(CallWait::Tag) };
-    while let Some(open) = body[cursor..end].find(ARG_VALUE_START) {
-        let start = cursor + open + ARG_VALUE_START.len();
-        let (len, json) = match value_end(&body[start..], eof, true) {
-            ValueScan::At(len, json) => (len, json),
-            ValueScan::Cut => return CallScan::At(end),
-            ValueScan::Wait(wait) => return CallScan::Wait(wait),
-        };
-        let close = start + len;
-        // A missing raw terminator must not consume the next call's value.
-        if !json && close > end && body[end..close].contains(TOOL_CALL_START) {
-            return CallScan::At(end);
-        }
-        cursor = close + ARG_VALUE_END.len();
-        if cursor > end {
-            let Some(next) = body[cursor..].find(TOOL_CALL_END) else { return CallScan::Wait(CallWait::Tag) };
-            end = cursor + next;
-        }
-    }
-    CallScan::At(end)
-}
-
-/// Find the closing `</arg_value>` of a raw value without scanning past a later `<tool_call>`
-/// after `</tool_call>`, keeping repeated cut calls strictly O(N).
-fn find_bounded_close(text: &str, pos: usize) -> Scan {
-    let slice = &text[pos..];
-    let Some(ce) = slice.find(TOOL_CALL_END) else {
-        return slice.find(ARG_VALUE_END).map_or(Scan::Open, |rel| Scan::At(pos + rel));
-    };
-    if let Some(rel) = slice[..ce].find(ARG_VALUE_END) {
-        return Scan::At(pos + rel);
-    }
-    let next_call = slice[ce..].find(TOOL_CALL_START).map(|i| ce + i);
-    let limit = next_call.unwrap_or(slice.len());
-    if let Some(rel) = slice[ce..limit].find(ARG_VALUE_END) {
-        return Scan::At(pos + ce + rel);
-    }
-    if next_call.is_some() { Scan::Off } else { Scan::Open }
 }
 
 fn strict_value_close(text: &str, pos: usize, declared: TypeSet, eof: bool) -> Scan {
-    if declared == TypeSet::STRING {
-        return find_bounded_close(text, pos);
-    }
-    let start = skip(text, pos);
-    if start == text.len() {
-        return Scan::Open;
-    }
-    let raw_allowed = declared.is_empty() || declared.has("string");
-    let bytes = text.as_bytes();
-    let end = match bytes[start] {
-        b'{' if declared.is_empty() || declared.has("object") => match json_end_strict(text, start) {
-            JsonScan::At(end) => end,
-            JsonScan::OpenInString | JsonScan::OpenOutside => {
-                return if raw_allowed && eof { find_bounded_close(text, pos) } else { Scan::Open };
-            }
-            JsonScan::Invalid => return if raw_allowed { find_bounded_close(text, pos) } else { Scan::Off },
-        },
-        b'[' if declared.is_empty() || declared.has("array") => match json_end_strict(text, start) {
-            JsonScan::At(end) => end,
-            JsonScan::OpenInString | JsonScan::OpenOutside => {
-                return if raw_allowed && eof { find_bounded_close(text, pos) } else { Scan::Open };
-            }
-            JsonScan::Invalid => return if raw_allowed { find_bounded_close(text, pos) } else { Scan::Off },
-        },
-        b'"' if raw_allowed => match json_end_strict(text, start) {
-            JsonScan::At(end) => end,
-            JsonScan::OpenInString | JsonScan::OpenOutside => {
-                return if eof { find_bounded_close(text, pos) } else { Scan::Open };
-            }
-            JsonScan::Invalid => return find_bounded_close(text, pos),
-        },
-        b'{' | b'[' | b'"' => return if raw_allowed { find_bounded_close(text, pos) } else { Scan::Off },
-        _ => {
-            let mut end = start;
-            while end < bytes.len() && b"0123456789+-.eEtruefalsn".contains(&bytes[end]) {
-                end += 1;
-            }
-            if end == start {
-                return if raw_allowed { find_bounded_close(text, pos) } else { Scan::Off };
-            }
-            end
-        }
-    };
-    let close = skip(text, end);
-    if text[close..].starts_with(ARG_VALUE_END) {
-        if raw_allowed {
-            let first = text[pos..].find(ARG_VALUE_END).map_or(close, |r| pos + r);
-            let bound = text[pos..close].find(TOOL_CALL_END).map_or(first, |r| first.min(pos + r));
-            if close > bound && has_next_argument(&text[bound..close]) {
-                return find_bounded_close(text, pos);
-            }
-        }
-        return Scan::At(close);
-    }
-    if ARG_VALUE_END.starts_with(&text[close..]) {
-        if raw_allowed && eof { find_bounded_close(text, pos) } else { Scan::Open }
-    } else if raw_allowed {
-        find_bounded_close(text, pos)
+    let mut phase = if declared == TypeSet::STRING {
+        StrictValPhase::Raw(BoundedCloseCursor::new(pos))
     } else {
-        Scan::Off
-    }
+        StrictValPhase::LeadSpace { pos }
+    };
+    advance_strict_val(text, pos, declared, eof, &mut phase)
 }
 
 fn strict_name_end(body: &str) -> Option<(usize, &'static str)> {
     [ARG_KEY_START, TOOL_CALL_END].iter().filter_map(|tag| body.find(tag).map(|i| (i, *tag))).min()
 }
 
-fn strict_call_end(body: &str, definitions: &Definitions, b: &mut WorkBudget, eof: bool) -> ToolResult<Scan> {
-    let Some((mut index, _)) = strict_name_end(body) else { return Ok(Scan::Off) };
-    let name = pystr::strip(&body[..index]);
-    let Some((properties, root)) = strict_parameters(name, definitions, b)? else {
-        return Ok(Scan::Off);
+/// Schema-aware end of one `<tool_call>` body (starting right after `<tool_call>`).
+/// Mirrors `tools::frame::call_end` and `tools::hy4_frame::call_end`.
+pub(crate) fn tool_call_end(body: &str, definitions: &Definitions, b: &mut WorkBudget, eof: bool) -> ToolResult<Scan> {
+    let Some((name_end, _)) = strict_name_end(body) else {
+        return Ok(delimited_end(body, ARG_VALUE_START, ARG_VALUE_END).map_or(Scan::Open, Scan::At));
     };
-    loop {
-        index = lstrip_pos(body, index);
-        if body[index..].starts_with(TOOL_CALL_END) {
-            return Ok(Scan::At(index));
-        }
-        if !body[index..].starts_with(ARG_KEY_START) {
-            let rest = &body[index..];
-            return Ok(if ARG_KEY_START.starts_with(rest) || TOOL_CALL_END.starts_with(rest) {
-                Scan::Open
-            } else {
-                Scan::Off
-            });
-        }
-        let key_start = index + ARG_KEY_START.len();
-        let Some(key_end) = body[key_start..].find(ARG_KEY_END).map(|i| key_start + i) else {
-            // Match against declared property keys directly so keys containing `<` stay Open until `</arg_key>`.
-            let rem = &body[key_start..];
-            let partial = properties.as_dict().is_some_and(|p| {
-                p.keys().any(|k| {
-                    k.starts_with(rem) || rem.strip_prefix(k.as_str()).is_some_and(|tail| ARG_KEY_END.starts_with(tail))
-                })
-            });
-            return Ok(if partial { Scan::Open } else { Scan::Off });
+    let name = pystr::strip(&body[..name_end]);
+    let mut cursor = Glm5NextCallCursor::new(name, definitions, b, name_end)?;
+    cursor.advance_with_eof(body, definitions, b, eof)
+}
+
+#[derive(Clone, Debug)]
+enum StrictValPhase {
+    LeadSpace { pos: usize },
+    Json(StrictJsonCursor),
+    Primitive { start: usize, pos: usize },
+    TailSpace { pos: usize },
+    Raw(BoundedCloseCursor),
+}
+
+#[derive(Clone, Debug)]
+enum StrictStep {
+    ExpectKeyOrEnd { index: usize },
+    InKey { key_start: usize, scan: usize },
+    ExpectValueOpen { key_start: usize, key_end: usize, pos: usize },
+    InStrictValue { val_start: usize, declared: TypeSet, phase: StrictValPhase },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DelimitedStep {
+    OutsideValue { floor: usize, scan: usize },
+    InsideValue { floor: usize, scan: usize, seen_end: Option<usize> },
+}
+
+#[derive(Clone, Debug)]
+enum CallCursorMode {
+    Strict { name: String, keys: Vec<String>, max_key_len: usize, step: StrictStep },
+    Delimited(DelimitedStep),
+}
+
+/// Incremental O(N) cursor matching `tool_call_end(body, definitions, b, false)` without resetting `WorkBudget`.
+#[derive(Clone, Debug)]
+pub(crate) struct Glm5NextCallCursor {
+    mode: CallCursorMode,
+}
+
+impl Glm5NextCallCursor {
+    pub(crate) fn new(name: &str, definitions: &Definitions, b: &mut WorkBudget, name_end: usize) -> ToolResult<Self> {
+        let mode = match strict_parameters(name, definitions, b)? {
+            Some((properties, _)) => {
+                let keys: Vec<String> = properties
+                    .as_dict()
+                    .map(|p| p.keys().cloned().collect())
+                    .unwrap_or_default();
+                let max_key_len = keys.iter().map(String::len).max().unwrap_or(0);
+                CallCursorMode::Strict {
+                    name: name.to_string(),
+                    keys,
+                    max_key_len,
+                    step: StrictStep::ExpectKeyOrEnd { index: name_end },
+                }
+            }
+            None => CallCursorMode::Delimited(DelimitedStep::OutsideValue { floor: 0, scan: 0 }),
         };
-        let key = &body[key_start..key_end];
-        let value = lstrip_pos(body, key_end + ARG_KEY_END.len());
-        if !body[value..].starts_with(ARG_VALUE_START) {
-            return Ok(if ARG_VALUE_START.starts_with(&body[value..]) { Scan::Open } else { Scan::Off });
+        Ok(Self { mode })
+    }
+
+    pub(crate) fn advance(&mut self, body: &str, definitions: &Definitions, b: &mut WorkBudget) -> ToolResult<Scan> {
+        self.advance_with_eof(body, definitions, b, false)
+    }
+
+    fn advance_with_eof(
+        &mut self,
+        body: &str,
+        definitions: &Definitions,
+        b: &mut WorkBudget,
+        eof: bool,
+    ) -> ToolResult<Scan> {
+        loop {
+            match &mut self.mode {
+                CallCursorMode::Strict { .. } => match self.step_strict(body, definitions, b, eof)? {
+                    Scan::Off => {
+                        self.mode = CallCursorMode::Delimited(DelimitedStep::OutsideValue { floor: 0, scan: 0 });
+                    }
+                    other => return Ok(other),
+                },
+                CallCursorMode::Delimited(step) => return Ok(step_delimited(body, step)),
+            }
         }
-        let Some(schema) = properties.get(key) else { return Ok(Scan::Off) };
-        let declared = types(schema, root, 0, b)?;
-        match strict_value_close(body, value + ARG_VALUE_START.len(), declared, eof) {
-            Scan::At(close) => index = close + ARG_VALUE_END.len(),
-            other => return Ok(other),
+    }
+
+    fn step_strict(
+        &mut self,
+        body: &str,
+        definitions: &Definitions,
+        b: &mut WorkBudget,
+        eof: bool,
+    ) -> ToolResult<Scan> {
+        let CallCursorMode::Strict { name, keys, max_key_len, step } = &mut self.mode else { unreachable!() };
+        loop {
+            match step {
+                StrictStep::ExpectKeyOrEnd { index } => {
+                    *index = lstrip_pos(body, *index);
+                    let rest = &body[*index..];
+                    if rest.starts_with(TOOL_CALL_END) {
+                        return Ok(Scan::At(*index));
+                    }
+                    if rest.starts_with(ARG_KEY_START) {
+                        let key_start = *index + ARG_KEY_START.len();
+                        *step = StrictStep::InKey { key_start, scan: key_start };
+                    } else if ARG_KEY_START.starts_with(rest) || TOOL_CALL_END.starts_with(rest) {
+                        return Ok(Scan::Open);
+                    } else {
+                        return Ok(Scan::Off);
+                    }
+                }
+                StrictStep::InKey { key_start, scan } => {
+                    let from = body.floor_char_boundary(scan.saturating_sub(ARG_KEY_END.len() - 1)).max(*key_start);
+                    if let Some(rel) = find_counted(&body[from..], ARG_KEY_END) {
+                        let key_end = from + rel;
+                        *step = StrictStep::ExpectValueOpen {
+                            key_start: *key_start,
+                            key_end,
+                            pos: key_end + ARG_KEY_END.len(),
+                        };
+                    } else {
+                        *scan = body.len();
+                        let rem = &body[*key_start..];
+                        if rem.len() > *max_key_len + ARG_KEY_END.len() {
+                            return Ok(Scan::Off);
+                        }
+                        let partial = keys.iter().any(|k| {
+                            k.starts_with(rem)
+                                || rem.strip_prefix(k.as_str()).is_some_and(|tail| ARG_KEY_END.starts_with(tail))
+                        });
+                        return Ok(if partial { Scan::Open } else { Scan::Off });
+                    }
+                }
+                StrictStep::ExpectValueOpen { key_start, key_end, pos } => {
+                    *pos = lstrip_pos(body, *pos);
+                    let rest = &body[*pos..];
+                    if !rest.starts_with(ARG_VALUE_START) {
+                        return Ok(if ARG_VALUE_START.starts_with(rest) { Scan::Open } else { Scan::Off });
+                    }
+                    let key = &body[*key_start..*key_end];
+                    let Some((properties, root)) = strict_parameters(name, definitions, b)? else {
+                        return Ok(Scan::Off);
+                    };
+                    let Some(schema) = properties.get(key) else { return Ok(Scan::Off) };
+                    let declared = types(schema, root, 0, b)?;
+                    let val_start = *pos + ARG_VALUE_START.len();
+                    let phase = if declared == TypeSet::STRING {
+                        StrictValPhase::Raw(BoundedCloseCursor::new(val_start))
+                    } else {
+                        StrictValPhase::LeadSpace { pos: val_start }
+                    };
+                    *step = StrictStep::InStrictValue { val_start, declared, phase };
+                }
+                StrictStep::InStrictValue { val_start, declared, phase } => {
+                    match advance_strict_val(body, *val_start, *declared, eof, phase) {
+                        Scan::At(close) => *step = StrictStep::ExpectKeyOrEnd { index: close + ARG_VALUE_END.len() },
+                        other => return Ok(other),
+                    }
+                }
+            }
         }
     }
 }
 
-/// Schema-aware end of one `<tool_call>` body (starting right after `<tool_call>`).
-/// Mirrors `tools::frame::call_end` and `tools::hy4_frame::call_end`.
-pub(crate) fn tool_call_end(body: &str, definitions: &Definitions, b: &mut WorkBudget, eof: bool) -> ToolResult<Scan> {
-    match strict_call_end(body, definitions, b, eof)? {
-        Scan::Off => Ok(delimited_end(body, ARG_VALUE_START, ARG_VALUE_END).map_or(Scan::Open, Scan::At)),
-        other => Ok(other),
+fn raw_or_off(phase: &mut StrictValPhase, val_start: usize, raw_allowed: bool) -> Option<Scan> {
+    if raw_allowed {
+        *phase = StrictValPhase::Raw(BoundedCloseCursor::new(val_start));
+        None
+    } else {
+        Some(Scan::Off)
+    }
+}
+
+fn advance_strict_val(
+    body: &str,
+    val_start: usize,
+    declared: TypeSet,
+    eof: bool,
+    phase: &mut StrictValPhase,
+) -> Scan {
+    let raw_allowed = declared.is_empty() || declared.has("string");
+    let bytes = body.as_bytes();
+    loop {
+        match phase {
+            StrictValPhase::Raw(bounded) => return bounded.advance(body),
+            StrictValPhase::LeadSpace { pos } => {
+                let next = skip(body, *pos);
+                count_scan(next - *pos);
+                *pos = next;
+                if *pos == body.len() {
+                    return Scan::Open;
+                }
+                match bytes[*pos] {
+                    b'{' if declared.is_empty() || declared.has("object") => *phase = StrictValPhase::Json(StrictJsonCursor::new(*pos)),
+                    b'[' if declared.is_empty() || declared.has("array") => *phase = StrictValPhase::Json(StrictJsonCursor::new(*pos)),
+                    b'"' if raw_allowed => *phase = StrictValPhase::Json(StrictJsonCursor::new(*pos)),
+                    b'{' | b'[' | b'"' => if let Some(s) = raw_or_off(phase, val_start, raw_allowed) { return s; },
+                    _ => *phase = StrictValPhase::Primitive { start: *pos, pos: *pos },
+                }
+            }
+            StrictValPhase::Json(cursor) => match cursor.advance(body) {
+                JsonScan::At(end) => *phase = StrictValPhase::TailSpace { pos: end },
+                JsonScan::OpenInString | JsonScan::OpenOutside if raw_allowed && eof => {
+                    *phase = StrictValPhase::Raw(BoundedCloseCursor::new(val_start));
+                }
+                JsonScan::OpenInString | JsonScan::OpenOutside => return Scan::Open,
+                JsonScan::Invalid => if let Some(s) = raw_or_off(phase, val_start, raw_allowed) { return s; },
+            },
+            StrictValPhase::Primitive { start, pos } => {
+                let before = *pos;
+                while *pos < bytes.len() && b"0123456789+-.eEtruefalsn".contains(&bytes[*pos]) {
+                    *pos += 1;
+                }
+                count_scan(*pos - before);
+                if *pos == body.len() {
+                    return Scan::Open;
+                }
+                if *pos == *start {
+                    if let Some(s) = raw_or_off(phase, val_start, raw_allowed) { return s; }
+                } else {
+                    *phase = StrictValPhase::TailSpace { pos: *pos };
+                }
+            }
+            StrictValPhase::TailSpace { pos } => {
+                let next = skip(body, *pos);
+                count_scan(next - *pos);
+                *pos = next;
+                if body[*pos..].starts_with(ARG_VALUE_END) {
+                    let close = *pos;
+                    if raw_allowed {
+                        let first = find_counted(&body[val_start..close], ARG_VALUE_END).map_or(close, |r| val_start + r);
+                        let bound = find_counted(&body[val_start..first], TOOL_CALL_END).map_or(first, |r| val_start + r);
+                        if close > bound && has_next_argument(&body[bound..close]) {
+                            *phase = StrictValPhase::Raw(BoundedCloseCursor::new(val_start));
+                            continue;
+                        }
+                    }
+                    return Scan::At(close);
+                }
+                if ARG_VALUE_END.starts_with(&body[*pos..]) {
+                    if !(raw_allowed && eof) {
+                        return Scan::Open;
+                    }
+                    *phase = StrictValPhase::Raw(BoundedCloseCursor::new(val_start));
+                } else if let Some(s) = raw_or_off(phase, val_start, raw_allowed) {
+                    return s;
+                }
+            }
+        }
+    }
+}
+
+fn step_delimited(body: &str, step: &mut DelimitedStep) -> Scan {
+    loop {
+        match *step {
+            DelimitedStep::OutsideValue { floor, scan } => {
+                let (open, end) = scan_before(body, floor, scan, ARG_VALUE_START, TOOL_CALL_END);
+                if let Some(e) = end {
+                    return Scan::At(e);
+                } else if let Some(op) = open {
+                    let v = op + ARG_VALUE_START.len();
+                    *step = DelimitedStep::InsideValue { floor: v, scan: v, seen_end: None };
+                } else {
+                    *step = DelimitedStep::OutsideValue { floor, scan: body.len() };
+                    return Scan::Open;
+                }
+            }
+            DelimitedStep::InsideValue { floor, scan, seen_end: None } => {
+                let (close, end) = scan_before(body, floor, scan, ARG_VALUE_END, TOOL_CALL_END);
+                if let Some(e) = end {
+                    *step = DelimitedStep::InsideValue { floor: e, scan: e, seen_end: Some(e) };
+                } else if let Some(cl) = close {
+                    let next = cl + ARG_VALUE_END.len();
+                    *step = DelimitedStep::OutsideValue { floor: next, scan: next };
+                } else {
+                    *step = DelimitedStep::InsideValue { floor, scan: body.len(), seen_end: None };
+                    return Scan::Open;
+                }
+            }
+            DelimitedStep::InsideValue { floor, scan, seen_end: Some(e) } => {
+                let (close, next_call) = scan_before(body, floor, scan, ARG_VALUE_END, TOOL_CALL_START);
+                if next_call.is_some() {
+                    return Scan::At(e);
+                } else if let Some(cl) = close {
+                    let next = cl + ARG_VALUE_END.len();
+                    *step = DelimitedStep::OutsideValue { floor: next, scan: next };
+                } else {
+                    *step = DelimitedStep::InsideValue { floor, scan: body.len(), seen_end: Some(e) };
+                    return Scan::Open;
+                }
+            }
+        }
     }
 }
 
@@ -606,7 +847,7 @@ pub fn split_tool_call_body(body: &str) -> std::result::Result<RawToolCall<'_>, 
             return Err("missing <arg_value> after </arg_key> inside <tool_call>".into());
         }
         let after_val_open = &after_key[ARG_VALUE_START.len()..];
-        let ValueScan::At(val_end, _) = value_end(after_val_open, true, false) else {
+        let Some(val_end) = batch_value_end(after_val_open) else {
             return Err("missing </arg_value> inside <tool_call>".into());
         };
         let raw_val = &after_val_open[..val_end];
@@ -650,32 +891,21 @@ fn split_tool_call_body_for<'a>(
             return Err(malformed("missing <arg_value> after </arg_key> inside <tool_call>", "parameter_tag"));
         }
         let after_val_open = &after_key[ARG_VALUE_START.len()..];
+        let missing = || malformed("missing </arg_value> inside <tool_call>", "parameter_tag");
         let val_end = if let Some((properties, root)) = strict_props {
             if let Some(schema) = properties.get(key) {
                 let declared = types(schema, root, 0, b)?;
                 match strict_value_close(after_val_open, 0, declared, true) {
                     Scan::At(end) => end,
-                    Scan::Open => return Err(malformed("missing </arg_value> inside <tool_call>", "parameter_tag")),
-                    Scan::Off => after_val_open
-                        .find(ARG_VALUE_END)
-                        .ok_or_else(|| malformed("missing </arg_value> inside <tool_call>", "parameter_tag"))?,
+                    Scan::Open => return Err(missing()),
+                    Scan::Off => after_val_open.find(ARG_VALUE_END).ok_or_else(missing)?,
                     Scan::Broken => unreachable!("strict_value_close does not return Broken"),
                 }
             } else {
-                match value_end(after_val_open, true, false) {
-                    ValueScan::At(end, _) => end,
-                    ValueScan::Cut | ValueScan::Wait(_) => {
-                        return Err(malformed("missing </arg_value> inside <tool_call>", "parameter_tag"))
-                    }
-                }
+                batch_value_end(after_val_open).ok_or_else(missing)?
             }
         } else {
-            match value_end(after_val_open, true, false) {
-                ValueScan::At(end, _) => end,
-                ValueScan::Cut | ValueScan::Wait(_) => {
-                    return Err(malformed("missing </arg_value> inside <tool_call>", "parameter_tag"))
-                }
-            }
+            batch_value_end(after_val_open).ok_or_else(missing)?
         };
         pairs.push((key, &after_val_open[..val_end]));
         rest = &after_val_open[val_end + ARG_VALUE_END.len()..];
@@ -784,6 +1014,176 @@ enum ParserState {
     Stopped,
 }
 
+#[derive(Clone, Debug)]
+struct ActiveJsonArg {
+    end: usize,
+    json_start: usize,
+    plain_end: Option<usize>,
+    json: StrictJsonCursor,
+    next_arg: NextArgCursor,
+    outer_end_scan: usize,
+}
+
+#[derive(Clone, Debug)]
+enum CallScanState {
+    WaitCallEnd { cursor: usize, end_scan: usize },
+    ActiveJson(ActiveJsonArg),
+    WaitPlainClose { end: usize, bounded: BoundedCloseCursor },
+}
+
+impl Default for CallScanState {
+    fn default() -> Self {
+        Self::WaitCallEnd { cursor: 0, end_scan: 0 }
+    }
+}
+
+enum StepResult {
+    Wait,
+    FallbackPlain(usize),
+    Advance(usize, usize),
+}
+
+impl CallScanState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn advance(&mut self, body: &str, eof: bool) -> Option<usize> {
+        loop {
+            match self {
+                CallScanState::WaitCallEnd { cursor, end_scan } => {
+                    let cur = *cursor;
+                    let from = body.floor_char_boundary(end_scan.saturating_sub(TOOL_CALL_END.len() - 1)).max(cur);
+                    let Some(rel) = find_counted(&body[from..], TOOL_CALL_END) else {
+                        *end_scan = body.len();
+                        return None;
+                    };
+                    let end = from + rel;
+                    if let Some(at) = self.scan_args_to_end(body, cur, end, eof) {
+                        return Some(at);
+                    }
+                    if matches!(self, CallScanState::ActiveJson(_)) {
+                        return None;
+                    }
+                }
+                CallScanState::ActiveJson(arg) => match Self::step_active_json(arg, body, eof) {
+                    StepResult::Wait => return None,
+                    StepResult::FallbackPlain(end) => {
+                        *self = CallScanState::WaitPlainClose { end, bounded: BoundedCloseCursor::after_call_end(end) };
+                    }
+                    StepResult::Advance(end, next) if next > end => {
+                        *self = CallScanState::WaitCallEnd { cursor: next, end_scan: next };
+                    }
+                    StepResult::Advance(end, next) => {
+                        if let Some(at) = self.scan_args_to_end(body, next, end, eof) {
+                            return Some(at);
+                        }
+                        if matches!(self, CallScanState::ActiveJson(_)) {
+                            return None;
+                        }
+                    }
+                },
+                CallScanState::WaitPlainClose { end, bounded } => {
+                    let end = *end;
+                    match bounded.advance(body) {
+                        Scan::At(close) => {
+                            let next = close + ARG_VALUE_END.len();
+                            *self = CallScanState::WaitCallEnd { cursor: next, end_scan: next };
+                        }
+                        Scan::Off => return Some(end),
+                        Scan::Open | Scan::Broken => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_args_to_end(&mut self, body: &str, mut cursor: usize, end: usize, eof: bool) -> Option<usize> {
+        while let Some(rel) = find_counted(&body[cursor..end], ARG_VALUE_START) {
+            let val_start = cursor + rel + ARG_VALUE_START.len();
+            let plain_before = find_counted(&body[val_start..end], ARG_VALUE_END).map(|r| val_start + r);
+            let json_start = skip(body, val_start);
+            if !matches!(body.as_bytes().get(json_start), Some(b'{' | b'[' | b'"')) {
+                if let Some(first) = plain_before {
+                    cursor = first + ARG_VALUE_END.len();
+                    continue;
+                }
+                *self = CallScanState::WaitPlainClose { end, bounded: BoundedCloseCursor::after_call_end(end) };
+                return None;
+            }
+            let boundary = plain_before.unwrap_or(end);
+            let mut active = ActiveJsonArg {
+                end,
+                json_start,
+                plain_end: plain_before,
+                json: StrictJsonCursor::new(json_start),
+                next_arg: NextArgCursor::new(boundary),
+                outer_end_scan: 0,
+            };
+            match Self::step_active_json(&mut active, body, eof) {
+                StepResult::Wait => {
+                    *self = CallScanState::ActiveJson(active);
+                    return None;
+                }
+                StepResult::FallbackPlain(e) => {
+                    *self = CallScanState::WaitPlainClose { end: e, bounded: BoundedCloseCursor::after_call_end(e) };
+                    return None;
+                }
+                StepResult::Advance(_, next) if next > end => {
+                    *self = CallScanState::WaitCallEnd { cursor: next, end_scan: next };
+                    return None;
+                }
+                StepResult::Advance(_, next) => cursor = next,
+            }
+        }
+        Some(end)
+    }
+
+    fn step_active_json(arg: &mut ActiveJsonArg, body: &str, eof: bool) -> StepResult {
+        let fallback = |arg: &ActiveJsonArg| match arg.plain_end {
+            Some(first) => StepResult::Advance(arg.end, first + ARG_VALUE_END.len()),
+            None => StepResult::FallbackPlain(arg.end),
+        };
+        let jend = match arg.json.advance(body) {
+            JsonScan::At(end) => end,
+            JsonScan::Invalid => return fallback(arg),
+            JsonScan::OpenInString | JsonScan::OpenOutside => {
+                return if eof || arg.next_arg.advance(body, body.len()) { fallback(arg) } else { StepResult::Wait };
+            }
+        };
+        let close = skip(body, jend);
+        if !body[close..].starts_with(ARG_VALUE_END) {
+            return if !eof && ARG_VALUE_END.starts_with(&body[close..]) { StepResult::Wait } else { fallback(arg) };
+        }
+        if arg.plain_end.is_some_and(|first| close <= first) {
+            return StepResult::Advance(arg.end, close + ARG_VALUE_END.len());
+        }
+        if arg.next_arg.advance(body, close) {
+            return fallback(arg);
+        }
+        let after = lstrip_pos(body, close + ARG_VALUE_END.len());
+        let tail = &body[after..];
+        if tail.starts_with(TOOL_CALL_END) {
+            // Immediate call terminator after this value.
+        } else if tail.starts_with(ARG_KEY_START) {
+            let scan_from = body.floor_char_boundary(arg.outer_end_scan.saturating_sub(TOOL_CALL_END.len() - 1)).max(after);
+            if find_counted(&body[scan_from..], TOOL_CALL_END).is_none() {
+                arg.outer_end_scan = body.len();
+                return if eof { fallback(arg) } else { StepResult::Wait };
+            }
+        } else if !eof && (ARG_KEY_START.starts_with(tail) || TOOL_CALL_END.starts_with(tail)) {
+            return StepResult::Wait;
+        } else {
+            return fallback(arg);
+        }
+        if pyjson::loads_with(&body[arg.json_start..jend], strict_json_options()).is_ok() {
+            StepResult::Advance(arg.end, close + ARG_VALUE_END.len())
+        } else {
+            fallback(arg)
+        }
+    }
+}
+
 /// Incremental, chunk-split invariant streaming parser for GLM-5.3-Flash assistant outputs
 /// (`<think>...</think>` reasoning + `<tool_call>{name}<arg_key>{k}</arg_key><arg_value>{v}</arg_value></tool_call>`).
 #[derive(Clone, Debug)]
@@ -793,8 +1193,8 @@ pub struct Glm5NextStreamParser {
     eos_seen: bool,
     finish_reason: Option<String>,
     buf: String,
-    call_wait: CallWait,
-    call_checked_len: usize,
+    stop_scan_from: usize,
+    call_scan: CallScanState,
     reasoning_content: String,
     content: String,
     tool_calls: Vec<Value>,
@@ -817,8 +1217,8 @@ impl Glm5NextStreamParser {
             eos_seen: false,
             finish_reason: None,
             buf: String::new(),
-            call_wait: CallWait::Ready,
-            call_checked_len: 0,
+            stop_scan_from: 0,
+            call_scan: CallScanState::default(),
             reasoning_content: String::new(),
             content: String::new(),
             tool_calls: Vec::new(),
@@ -903,7 +1303,7 @@ impl Glm5NextStreamParser {
     fn earliest_tag<'a>(haystack: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
         let mut best: Option<(usize, &'a str)> = None;
         for &tag in tags {
-            if let Some(pos) = haystack.find(tag) {
+            if let Some(pos) = crate::tools::frame::find_counted(haystack, tag) {
                 if best.is_none_or(|(bpos, _)| pos < bpos) {
                     best = Some((pos, tag));
                 }
@@ -956,8 +1356,8 @@ impl Glm5NextStreamParser {
                         self.buf.drain(..pos + tag.len());
                         if tag == TOOL_CALL_START {
                             self.state = ParserState::ToolCall;
-                            self.call_wait = CallWait::Ready;
-                            self.call_checked_len = 0;
+                            self.stop_scan_from = 0;
+                            self.call_scan.reset();
                             continue;
                         }
                         if tag == THINK_START {
@@ -980,51 +1380,54 @@ impl Glm5NextStreamParser {
                     return;
                 }
                 ParserState::ToolCall => {
-                    let stop = (!self.ignore_eos).then(|| Self::earliest_tag(&self.buf, &STOP_TAGS)).flatten();
-                    let body = stop.map_or(self.buf.as_str(), |(pos, _)| &self.buf[..pos]);
-                    let at_eof = eof || stop.is_some();
-                    if !at_eof && self.call_wait != CallWait::Ready && body.len() >= self.call_checked_len {
-                        let added = &body.as_bytes()[self.call_checked_len..];
-                        let wake = match self.call_wait {
-                            CallWait::Ready => true,
-                            CallWait::Tag => added.iter().any(|&b| b == b'<' || b == b'>'),
-                            CallWait::StringOrTag => {
-                                added.iter().any(|&b| matches!(b, b'"' | b'\\' | b'<' | b'>' | 0..0x20))
-                            }
-                        };
-                        if !wake {
-                            self.call_checked_len = body.len();
-                            return;
-                        }
-                    }
-                    let end = match call_end(body, at_eof) {
-                        CallScan::At(i) => Some((i, TOOL_CALL_END)),
-                        CallScan::Wait(wait) => {
-                            self.call_wait = wait;
-                            self.call_checked_len = body.len();
-                            None
-                        }
-                    };
-                    if let Some((pos, tag)) = stop.into_iter().chain(end).min_by_key(|(i, _)| *i) {
-                        let body = self.buf[..pos].to_string();
-                        self.buf.drain(..pos + tag.len());
-                        self.call_wait = CallWait::Ready;
-                        self.call_checked_len = 0;
-                        if tag == TOOL_CALL_END {
-                            self.record_tool_call(&body, delta);
-                            self.state = ParserState::Content;
-                            continue;
-                        }
-                        self.malformed.push("unterminated <tool_call> before end-of-turn token".into());
-                        self.eos_seen = true;
-                        self.buf.clear();
-                        self.state = ParserState::Stopped;
+                    if !self.step_tool_call(delta, eof) {
                         return;
                     }
-                    return;
                 }
             }
         }
+    }
+
+    fn step_tool_call(&mut self, delta: &mut Glm5NextDelta, eof: bool) -> bool {
+        let stop = if self.ignore_eos {
+            None
+        } else {
+            let scan_from = self.stop_scan_from.min(self.buf.len());
+            let found = find_stop_tag(&self.buf[scan_from..]).map(|(rel, tag)| (scan_from + rel, tag));
+            if found.is_none() {
+                let keep = held_suffix(&self.buf, &STOP_TAGS);
+                self.stop_scan_from = self.buf.len() - keep;
+            }
+            found
+        };
+        let body = if let Some((pos, _)) = stop {
+            &self.buf[..pos]
+        } else if eof || self.ignore_eos {
+            self.buf.as_str()
+        } else {
+            // Hold a partial STOP_TAGS prefix out of `body` so `body.len()` stays monotonic if a stop tag completes.
+            let keep = held_suffix(&self.buf, &STOP_TAGS);
+            &self.buf[..self.buf.len() - keep]
+        };
+        let at_eof = eof || stop.is_some();
+        let end = self.call_scan.advance(body, at_eof).map(|i| (i, TOOL_CALL_END));
+        let Some((pos, tag)) = stop.into_iter().chain(end).min_by_key(|(i, _)| *i) else {
+            return false;
+        };
+        let body = self.buf[..pos].to_string();
+        self.buf.drain(..pos + tag.len());
+        self.stop_scan_from = 0;
+        self.call_scan.reset();
+        if tag == TOOL_CALL_END {
+            self.record_tool_call(&body, delta);
+            self.state = ParserState::Content;
+            return true;
+        }
+        self.malformed.push("unterminated <tool_call> before end-of-turn token".into());
+        self.eos_seen = true;
+        self.buf.clear();
+        self.state = ParserState::Stopped;
+        false
     }
 
     fn record_tool_call(&mut self, body: &str, delta: &mut Glm5NextDelta) {
@@ -1139,5 +1542,37 @@ mod tests {
             done.tool_calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str),
             Some(r#"{"path":"foo.txt"}"#)
         );
+    }
+
+    #[test]
+    fn step_tool_call_ignores_stop_tags_when_ignore_eos_is_true() {
+        for tag in STOP_TAGS {
+            let input = format!("<tool_call>read<arg_key>path</arg_key><arg_value>a{tag}b</arg_value></tool_call>");
+
+            // With ignore_eos == false, STOP_TAGS inside an open <tool_call> terminate the call as malformed.
+            let mut strict_eos = Glm5NextStreamParser::new(false);
+            for ch in input.chars() {
+                let _ = strict_eos.feed(&ch.to_string());
+            }
+            assert!(strict_eos.stopped(), "tag={tag}");
+            let strict_done = strict_eos.finish("stop");
+            assert!(strict_done.tool_calls.is_empty(), "tag={tag}");
+            assert!(!strict_done.malformed.is_empty(), "tag={tag}");
+
+            // With ignore_eos == true, step_tool_call skips STOP_TAGS scanning and preserves the tag verbatim.
+            let mut ignored = Glm5NextStreamParser::new(false).with_ignore_eos(true);
+            for ch in input.chars() {
+                let _ = ignored.feed(&ch.to_string());
+            }
+            assert!(!ignored.stopped(), "tag={tag}");
+            let done = ignored.finish("length");
+            assert!(done.malformed.is_empty(), "tag={tag}: {:?}", done.malformed);
+            assert_eq!(done.tool_calls.len(), 1, "tag={tag}");
+            assert_eq!(
+                done.tool_calls[0].get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str),
+                Some(format!(r#"{{"path":"a{tag}b"}}"#).as_str()),
+                "tag={tag}"
+            );
+        }
     }
 }

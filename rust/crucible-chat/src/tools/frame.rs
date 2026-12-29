@@ -99,21 +99,193 @@ pub fn raw_string(schema: &Value, root: &Value, b: &mut WorkBudget) -> ToolResul
     Ok(types(schema, root, 0, b)? == TypeSet::STRING)
 }
 
+#[cfg(test)]
+pub(crate) mod scan_meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        BYTES.with(|b| b.set(0));
+    }
+
+    pub(crate) fn get() -> usize {
+        BYTES.with(Cell::get)
+    }
+
+    pub(crate) fn record(n: usize) {
+        BYTES.with(|b| b.set(b.get().saturating_add(n)));
+    }
+}
+
+#[inline]
+pub(crate) fn count_scan(_n: usize) {
+    #[cfg(test)]
+    scan_meter::record(_n);
+}
+
+#[inline]
+pub(crate) fn find_counted(haystack: &str, needle: &str) -> Option<usize> {
+    let hit = haystack.find(needle);
+    count_scan(hit.map_or(haystack.len(), |i| i + needle.len()));
+    hit
+}
+
+/// Incremental strict-JSON value scanner matching `value_close(raw, 0, false)` in O(1) amortized work per byte.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum JsonCursorPhase {
+    #[default]
+    LeadSpace,
+    Json {
+        depth: i64,
+        in_string: bool,
+        escaped: bool,
+    },
+    Primitive,
+    TailSpace,
+    Done(usize),
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct JsonValueCursor {
+    pos: usize,
+    phase: JsonCursorPhase,
+}
+
+impl JsonValueCursor {
+    fn advance_json(&mut self, bytes: &[u8], mut depth: i64, mut in_string: bool, mut escaped: bool) -> bool {
+        let start = self.pos;
+        let mut closed = false;
+        while self.pos < bytes.len() {
+            let c = bytes[self.pos];
+            self.pos += 1;
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    in_string = false;
+                    if depth == 0 {
+                        closed = true;
+                        break;
+                    }
+                }
+            } else if c == b'"' {
+                in_string = true;
+            } else if c == b'[' || c == b'{' {
+                depth += 1;
+            } else if c == b']' || c == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        count_scan(self.pos - start);
+        self.phase = if closed {
+            JsonCursorPhase::TailSpace
+        } else {
+            JsonCursorPhase::Json { depth, in_string, escaped }
+        };
+        closed
+    }
+
+    pub(crate) fn advance(&mut self, raw: &str, close_tag: &str) -> Scan {
+        let bytes = raw.as_bytes();
+        loop {
+            match self.phase {
+                JsonCursorPhase::Done(at) => return Scan::At(at),
+                JsonCursorPhase::Off => return Scan::Off,
+                JsonCursorPhase::LeadSpace => {
+                    let start = self.pos;
+                    while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+                        self.pos += 1;
+                    }
+                    count_scan(self.pos - start);
+                    if self.pos == bytes.len() {
+                        return Scan::Open;
+                    }
+                    self.phase = match bytes[self.pos] {
+                        b'"' => {
+                            self.pos += 1;
+                            count_scan(1);
+                            JsonCursorPhase::Json { depth: 0, in_string: true, escaped: false }
+                        }
+                        b'[' | b'{' => {
+                            self.pos += 1;
+                            count_scan(1);
+                            JsonCursorPhase::Json { depth: 1, in_string: false, escaped: false }
+                        }
+                        _ => JsonCursorPhase::Primitive,
+                    };
+                }
+                JsonCursorPhase::Json { depth, in_string, escaped } => {
+                    if !self.advance_json(bytes, depth, in_string, escaped) {
+                        return Scan::Open;
+                    }
+                }
+                JsonCursorPhase::Primitive => {
+                    let start = self.pos;
+                    while self.pos < bytes.len() && b"0123456789+-.eEtruefalsn".contains(&bytes[self.pos]) {
+                        self.pos += 1;
+                    }
+                    count_scan(self.pos - start);
+                    if self.pos == bytes.len() {
+                        return Scan::Open;
+                    }
+                    self.phase = JsonCursorPhase::TailSpace;
+                }
+                JsonCursorPhase::TailSpace => {
+                    let start = self.pos;
+                    while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+                        self.pos += 1;
+                    }
+                    count_scan(self.pos - start);
+                    let tail = &raw[self.pos..];
+                    count_scan(tail.len().min(close_tag.len()));
+                    if tail.starts_with(close_tag) {
+                        let at = self.pos;
+                        self.phase = JsonCursorPhase::Done(at);
+                        return Scan::At(at);
+                    }
+                    if close_tag.starts_with(tail) {
+                        return Scan::Open;
+                    }
+                    self.phase = JsonCursorPhase::Off;
+                    return Scan::Off;
+                }
+            }
+        }
+    }
+}
+
 /// tool_frame.value_close. A raw value with no end tag gives Off here (Python: find gives -1, which callers read
 /// as OPEN); strict_value_close maps it.
 pub fn value_close(text: &str, pos: usize, raw: bool) -> Scan {
     if raw {
-        return text[pos..].find(PARAMETER_CLOSE).map_or(Scan::Off, |i| Scan::At(pos + i));
+        return find_counted(&text[pos..], PARAMETER_CLOSE).map_or(Scan::Off, |i| Scan::At(pos + i));
     }
     let start = skip(text, pos);
     if start == text.len() {
+        count_scan(start - pos);
         return Scan::Open;
     }
     let bytes = text.as_bytes();
     let end = if matches!(bytes[start], b'"' | b'[' | b'{') {
         match json_end(text, start) {
-            Some(end) => end,
-            None => return Scan::Open,
+            Some(end) => {
+                count_scan(end - pos);
+                end
+            }
+            None => {
+                count_scan(text.len() - pos);
+                return Scan::Open;
+            }
         }
     } else {
         // A number, true, false or null: it holds no tag.
@@ -121,6 +293,7 @@ pub fn value_close(text: &str, pos: usize, raw: bool) -> Scan {
         while end < bytes.len() && b"0123456789+-.eEtruefalsn".contains(&bytes[end]) {
             end += 1;
         }
+        count_scan(end - pos);
         end
     };
     let close = skip(text, end);
@@ -300,6 +473,34 @@ mod tests {
         assert_eq!(value_close("\n12\n</para", 0, false), Scan::Open);
         assert_eq!(value_close("\n12 x</parameter>", 0, false), Scan::Off);
         assert_eq!(value_close("a</parameter>", 0, true), Scan::At(1));
+    }
+
+    #[test]
+    fn json_value_cursor_matches_value_close_across_splits() {
+        for sample in [
+            "\n\"a</parameter>\\\"b\"\n</parameter>",
+            "\n[1, {\"k\": \"</parameter>\"}]\n</parameter>",
+            "\n123.45e-6 </parameter>",
+            "true</parameter>",
+            "\n[1, 2",
+            "\n12\n</para",
+            "\n12 x</parameter>",
+            "</parameter>",
+            "   ",
+            "\"esc\\雪\"</parameter>",
+        ] {
+            let expected = value_close(sample, 0, false);
+            let mut whole = JsonValueCursor::default();
+            assert_eq!(whole.advance(sample, PARAMETER_CLOSE), expected, "whole {sample:?}");
+            let mut stepped = JsonValueCursor::default();
+            let mut last = Scan::Open;
+            for (i, ch) in sample.char_indices() {
+                let end = i + ch.len_utf8();
+                last = stepped.advance(&sample[..end], PARAMETER_CLOSE);
+                assert_eq!(last, value_close(&sample[..end], 0, false), "prefix {:?} of {sample:?}", &sample[..end]);
+            }
+            assert_eq!(last, expected, "stepped {sample:?}");
+        }
     }
 
     #[test]
