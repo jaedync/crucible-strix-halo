@@ -1,7 +1,9 @@
 //! Crash-safe atomic directory activation, stale stage cleanup, and `openat`/`O_NOFOLLOW` sidecar helpers.
-use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
+use crucible_chat::pyjson::{self, Duplicates, LoadLimits, LoadOptions};
 use crucible_chat::Value;
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -10,6 +12,12 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+pub(super) const EXTERNAL_ENGRAM_JSON_LIMITS: LoadLimits = LoadLimits::bounded(8_192, 1 << 20);
+pub(super) const MANIFEST_JSON_LIMITS: LoadLimits = LoadLimits::bounded(32_768, 8 << 20);
+pub(super) const HF_API_JSON_LIMITS: LoadLimits = LoadLimits::bounded(250_000, 32 << 20);
+pub(super) const WEIGHT_INDEX_JSON_LIMITS: LoadLimits = LoadLimits::bounded(1_000_000, 128 << 20);
+pub(super) const SAFETENSORS_HEADER_JSON_LIMITS: LoadLimits = LoadLimits::bounded(2_000_000, 256 << 20);
 
 pub(super) fn my_euid() -> u32 {
     // SAFETY: geteuid has no preconditions.
@@ -92,7 +100,10 @@ pub(super) fn sync_dir(dir: &Path) {
     {
         let _ = f.sync_all();
         #[cfg(test)]
-        tests::LAST_SYNCED_DIR.set(Some(target.to_owned()));
+        {
+            tests::LAST_SYNCED_DIR.set(Some(target.to_owned()));
+            tests::record_synced_dir(target);
+        }
     }
 }
 
@@ -314,7 +325,7 @@ pub(super) fn collect_external_engram_shards(
     }
     let Ok(text) = std::str::from_utf8(&buf) else { return HashSet::new() };
     let opts = LoadOptions { duplicates: Duplicates::Refuse, finite_only: true, replace_surrogates: false };
-    let Ok(doc) = pyjson::loads_with(text, opts) else { return HashSet::new() };
+    let Ok(doc) = pyjson::loads_with_limits(text, opts, EXTERNAL_ENGRAM_JSON_LIMITS) else { return HashSet::new() };
     let Some(map) = doc.get("weight_map").and_then(Value::as_dict) else { return HashSet::new() };
     map.values()
         .filter_map(Value::as_str)
@@ -350,7 +361,405 @@ fn try_rename_exchange(_stage: &Path, _dest: &Path) -> Result<bool, String> {
 
 pub(super) fn sync_parent_dir(path: &Path) -> Result<(), String> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("sync {} failed: {e}", dir.display()))
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("sync {} failed: {e}", dir.display()))?;
+    #[cfg(test)]
+    tests::record_synced_dir(dir);
+    Ok(())
+}
+
+pub(super) fn sync_owned_file(path: &Path) -> Result<(), String> {
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let file = match OpenOptions::new().read(true).write(true).custom_flags(flags).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            OpenOptions::new().read(true).custom_flags(flags).open(path)
+                .map_err(|err| format!("open {} for sync failed: {err}", path.display()))?
+        }
+        Err(e) => return Err(format!("open {} for sync failed: {e}", path.display())),
+    };
+    let meta = file.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() || meta.uid() != my_euid() {
+        return Err(format!("refusing untrusted file {}", path.display()));
+    }
+    file.sync_all().map_err(|e| format!("sync {} failed: {e}", path.display()))
+}
+
+pub(super) fn is_hex_suffix(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Remove stale regular non-symlink `euid`-owned files in `parent` whose name matches `matches`.
+pub(super) fn cleanup_stale_files(parent: &Path, matches: impl Fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    let euid = my_euid();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else { continue };
+        if !matches(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.uid() == euid {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub(super) fn verify_trusted_dir(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {label} {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked {label} {}", path.display()));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(format!("{label} {} is not a directory", path.display()));
+    }
+    let (euid, egid) = super::rocm_setup::effective_ids();
+    if !super::rocm_setup::trusted_runtime_meta(meta.uid(), meta.gid(), meta.mode(), euid, egid) {
+        return Err(format!(
+            "refusing untrusted {label} {} (owner uid {} mode {:04o})",
+            path.display(),
+            meta.uid(),
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_trusted_file(path: &Path, label: &str) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("cannot inspect {label} {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!("refusing symlink or non-file {label} {}", path.display()));
+    }
+    let (euid, egid) = super::rocm_setup::effective_ids();
+    if !super::rocm_setup::trusted_runtime_meta(meta.uid(), meta.gid(), meta.mode(), euid, egid) {
+        return Err(format!(
+            "refusing untrusted {label} {} (owner uid {} mode {:04o})",
+            path.display(),
+            meta.uid(),
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure `path` is a trusted non-symlink directory; when absent, create it with explicit `0o755` permissions
+/// independent of the process umask.
+pub(super) fn ensure_trusted_dir_0755(path: &Path, label: &str) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_ok() {
+        return verify_trusted_dir(path, label);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        verify_trusted_dir(parent, "parent directory")?;
+    }
+    match DirBuilder::new().mode(0o755).create(path) {
+        Ok(()) => {
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(|e| format!("open created {label} {} failed: {e}", path.display()))?;
+            dir.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("chmod {label} {} failed: {e}", path.display()))?;
+            sync_parent_dir(path)?;
+            verify_trusted_dir(path, label)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => verify_trusted_dir(path, label),
+        Err(e) => Err(format!("cannot create {label} {}: {e}", path.display())),
+    }
+}
+
+fn fstat_fd(fd: &OwnedFd) -> io::Result<libc::stat> {
+    // SAFETY: `libc::stat` is a plain C struct where an all-zero value is valid before `fstat` writes it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fd is a valid open descriptor owned by `fd` and `st` is valid writable storage.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+fn open_owned_dir_fd(path: &Path) -> io::Result<OwnedFd> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: c_path is a valid NUL-terminated path.
+    let fd = unsafe {
+        libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd >= 0 was just returned by open and is uniquely owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat_fd(&owned)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != my_euid() {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(owned)
+}
+
+/// Walk `rel_path` strictly below `root` with `openat`/`O_NOFOLLOW`, requiring every directory component
+/// and the final regular file to be owned by `euid`, and requiring `nlink == 1` on the leaf file so
+/// externally hard-linked inodes are never promoted into the blob cache.
+pub(super) fn open_owned_rel_file(root: &Path, rel_path: &str) -> io::Result<(OwnedFd, String, File, fs::Metadata)> {
+    let comps: Vec<&str> = rel_path.split('/').collect();
+    if comps.is_empty() || comps.iter().any(|c| c.is_empty() || *c == "." || *c == "..") {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let euid = my_euid();
+    let mut dir_fd = open_owned_dir_fd(root)?;
+    for comp in &comps[..comps.len() - 1] {
+        let c_comp = CString::new(*comp).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: dir_fd is a valid open directory fd and c_comp is NUL-terminated.
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_comp.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: next >= 0 was just returned by openat and is uniquely owned here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        let st = fstat_fd(&next_fd)?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != euid {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        dir_fd = next_fd;
+    }
+    let leaf = comps[comps.len() - 1];
+    let c_leaf = CString::new(leaf).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: dir_fd is a valid open directory fd and c_leaf is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd >= 0 was just returned by openat and is uniquely owned here.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != euid || meta.nlink() != 1 {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok((dir_fd, leaf.to_string(), file, meta))
+}
+
+pub(super) fn is_reusable_snapshot_file(root: &Path, rel_path: &str, expected_size: u64) -> bool {
+    open_owned_rel_file(root, rel_path).is_ok_and(|(_, _, _, meta)| meta.len() == expected_size)
+}
+
+/// Hard-link a verified snapshot leaf (`nlink == 1`, owned by `euid`) into `blobs_dir/<oid>` via `linkat`
+/// without following symlinks, confirm the linked inode identity (`dev`, `ino`, `nlink == 2`), and fsync.
+/// Result of trying to reuse a verified unshared local file from an existing snapshot into `blobs/<oid>`.
+pub(super) enum LocalBlobReuse {
+    /// No reusable local candidate existed (or it was rejected as symlink/shared/inaccessible); not counted in estimate.
+    NotCandidate,
+    /// Verified and hard-linked safely into `blobs/<oid>` (synced).
+    Reused,
+    /// Candidate existed with matching size (counted by `estimate_remaining_bytes`), but digest or link failed.
+    FailedCandidate,
+}
+
+pub(super) fn sha256_reader(mut f: impl Read, label: &str, expected_len: Option<u64>) -> Result<String, String> {
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {label} failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if expected_len.is_some_and(|want| total > want) {
+            return Err(format!("{label} grew past expected length while hashing"));
+        }
+        h.update(&buf[..n]);
+    }
+    if expected_len.is_some_and(|want| total != want) {
+        return Err(format!("{label} length changed while hashing"));
+    }
+    Ok(super::http_fetch::hex_digest(&h.finalize()))
+}
+
+pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    sha256_reader(f, &path.display().to_string(), None)
+}
+
+pub(super) fn git_blob_sha1_file(path: &Path, expected_len: u64) -> Result<String, String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("stat {} failed: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", path.display()));
+    }
+    if meta.len() != expected_len {
+        return Err(format!("{} size changed ({} != {expected_len})", path.display(), meta.len()));
+    }
+    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+    ctx.update(format!("blob {expected_len}\0").as_bytes());
+    let mut buf = vec![0u8; 1 << 20];
+    let mut read_bytes = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {} failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_bytes = read_bytes.saturating_add(n as u64);
+        if read_bytes > expected_len {
+            return Err(format!("{} grew past {expected_len} bytes while hashing", path.display()));
+        }
+        ctx.update(&buf[..n]);
+    }
+    if read_bytes != expected_len {
+        return Err(format!("{} truncated ({read_bytes} != {expected_len})", path.display()));
+    }
+    Ok(super::http_fetch::hex_digest(ctx.finish().as_ref()))
+}
+
+/// Safely reuse a local regular snapshot file (`openat`/`O_NOFOLLOW`, `uid == euid`, `nlink == 1`) into `blobs_dir/<oid>`.
+pub(super) fn try_reuse_snapshot_blob(
+    snapshot: &Path,
+    rel_path: &str,
+    blobs_dir: &Path,
+    oid: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> LocalBlobReuse {
+    let Ok((parent_fd, leaf, f, meta)) = open_owned_rel_file(snapshot, rel_path) else {
+        return LocalBlobReuse::NotCandidate;
+    };
+    if meta.len() != expected_size {
+        return LocalBlobReuse::NotCandidate;
+    }
+    if sha256_reader(&f, rel_path, Some(expected_size)).is_ok_and(|got| got == expected_sha256)
+        && linkat_verified_blob(&parent_fd, &leaf, &f, &meta, blobs_dir, oid).is_ok()
+    {
+        LocalBlobReuse::Reused
+    } else {
+        LocalBlobReuse::FailedCandidate
+    }
+}
+
+pub(super) fn verify_update_targets(
+    bin_path: &Path,
+    plugin_dir: &Path,
+    release_record: Option<&Path>,
+    plugin_dir_must_exist: bool,
+) -> Result<(), String> {
+    let bin_dir = bin_path.parent().ok_or_else(|| "binary has no parent directory".to_string())?;
+    verify_trusted_dir(bin_dir, "binary directory")?;
+    verify_trusted_file(bin_path, "binary")?;
+    if bin_dir.parent().map(|p| p.join("lib/crucible")).as_deref() == Some(plugin_dir) {
+        if let Some(parent_lib) = plugin_dir.parent() {
+            verify_trusted_dir(parent_lib, "library directory")?;
+        }
+    }
+    if plugin_dir_must_exist || fs::symlink_metadata(plugin_dir).is_ok() {
+        verify_trusted_dir(plugin_dir, "plugin directory")?;
+    }
+    let engine_dir = bin_dir.join("engine");
+    if release_record.is_some() || fs::symlink_metadata(&engine_dir).is_ok() {
+        verify_trusted_dir(&engine_dir, "engine directory")?;
+    }
+    if let Some(rec) = release_record.filter(|p| fs::symlink_metadata(p).is_ok()) {
+        verify_trusted_file(rec, "release record")?;
+    }
+    Ok(())
+}
+
+pub(super) fn sweep_update_temp_files(
+    bin_dir: &Path,
+    plugin_dir: &Path,
+    release_record: Option<&Path>,
+    is_valid_member: impl Fn(&str) -> bool,
+) {
+    let is_copy_tmp = |name: &str| {
+        let Some((base, hex)) = name.strip_prefix('.').and_then(|rest| rest.rsplit_once(".tmp.")) else {
+            return false;
+        };
+        if !is_hex_suffix(hex) {
+            return false;
+        }
+        let target = base.strip_suffix(".prev").unwrap_or(base);
+        target == "release.json" || (target != "manifest.json" && is_valid_member(target))
+    };
+    cleanup_stale_files(bin_dir, |name| {
+        is_copy_tmp(name)
+            || name
+                .strip_prefix(".crucible-update-created.")
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .is_some_and(is_hex_suffix)
+    });
+    if plugin_dir != bin_dir {
+        cleanup_stale_files(plugin_dir, is_copy_tmp);
+    }
+    let engine_dir = release_record.and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| bin_dir.join("engine"));
+    if engine_dir != bin_dir && engine_dir != plugin_dir {
+        cleanup_stale_files(&engine_dir, is_copy_tmp);
+    }
+}
+
+pub(super) fn linkat_verified_blob(
+    parent_fd: &OwnedFd,
+    leaf: &str,
+    src_file: &File,
+    src_meta: &fs::Metadata,
+    blobs_dir: &Path,
+    oid: &str,
+) -> Result<(), String> {
+    let blobs_fd = open_owned_dir_fd(blobs_dir).map_err(|e| format!("open {} failed: {e}", blobs_dir.display()))?;
+    let c_leaf = CString::new(leaf).map_err(|_| "invalid leaf name".to_string())?;
+    let c_oid = CString::new(oid).map_err(|_| "invalid blob oid".to_string())?;
+    // SAFETY: parent_fd and blobs_fd are valid open directory fds and c_leaf/c_oid are NUL-terminated.
+    if unsafe { libc::linkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), blobs_fd.as_raw_fd(), c_oid.as_ptr(), 0) } != 0 {
+        return Err(format!("linkat failed: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `libc::stat` is a plain C struct where an all-zero value is valid before `fstatat` writes it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: blobs_fd is a valid open directory fd, c_oid is NUL-terminated, and st is valid writable storage.
+    let stat_ok = unsafe { libc::fstatat(blobs_fd.as_raw_fd(), c_oid.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+        == 0
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_dev as u64 == src_meta.dev()
+        && st.st_ino as u64 == src_meta.ino()
+        && st.st_uid == my_euid()
+        && st.st_nlink as u64 == 2
+        && st.st_size >= 0
+        && st.st_size as u64 == src_meta.len();
+    if !stat_ok {
+        // SAFETY: blobs_fd is a valid open directory fd and c_oid is NUL-terminated.
+        unsafe {
+            libc::unlinkat(blobs_fd.as_raw_fd(), c_oid.as_ptr(), 0);
+        }
+        return Err("reused blob inode changed during linkat".into());
+    }
+    src_file.sync_all().map_err(|e| format!("sync reused blob {oid} failed: {e}"))?;
+    sync_dir(blobs_dir);
+    Ok(())
 }
 
 pub(super) fn copy_file_atomic(src: &Path, dst: &Path, mode: u32) -> Result<(), String> {
@@ -662,7 +1071,7 @@ impl SidecarRoot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -750,6 +1159,19 @@ mod tests {
     thread_local! {
         pub(super) static LAST_SYNCED_DIR: std::cell::RefCell<Option<PathBuf>> =
             const { std::cell::RefCell::new(None) };
+        static SYNCED_DIRS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record_synced_dir(dir: &Path) {
+        SYNCED_DIRS.with(|dirs| dirs.borrow_mut().push(dir.to_owned()));
+    }
+
+    pub(crate) fn clear_synced_dirs() {
+        SYNCED_DIRS.with(|dirs| dirs.borrow_mut().clear());
+    }
+
+    pub(crate) fn take_synced_dirs() -> Vec<PathBuf> {
+        SYNCED_DIRS.with(|dirs| std::mem::take(&mut *dirs.borrow_mut()))
     }
 
     #[test]
