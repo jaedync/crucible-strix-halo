@@ -17,15 +17,21 @@
 // fails, until the test sets it back. A thread with allocations_spared set (the test's own) never sees a failure.
 std::atomic<long> allocations_left = -1, allocations_failed = 0;
 thread_local bool allocations_spared = false;
+thread_local long local_allocations_left = -1;
 struct SpareAllocations {
   const bool before = std::exchange(allocations_spared, true);
   ~SpareAllocations() { allocations_spared = before; }
 };
 [[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
   if (!allocations_spared) {
-    long left = allocations_left;
-    while (left > 0 && !allocations_left.compare_exchange_weak(left, left - 1)) continue;
-    if (left == 0) { ++allocations_failed; return nullptr; }
+    if (local_allocations_left >= 0) {
+      if (local_allocations_left == 0) { ++allocations_failed; return nullptr; }
+      --local_allocations_left;
+    } else {
+      long left = allocations_left;
+      while (left > 0 && !allocations_left.compare_exchange_weak(left, left - 1)) continue;
+      if (left == 0) { ++allocations_failed; return nullptr; }
+    }
   }
   return std::malloc(bytes ? bytes : 1);
 }
@@ -3106,8 +3112,12 @@ void CruH9WriteCommitOomSafety() {
 
     allocations_failed = 0;
     arm_after = after;
-    Spill(disk, cand);
-    const bool drained = disk.Drain(kDrainS);
+    bool drained = false;
+    {
+      const SpareAllocations spare;
+      Spill(disk, cand);
+      drained = disk.Drain(kDrainS);
+    }
     allocations_left = -1;
     assert(drained && disk.QueuedBytes() == 0);
 
@@ -3178,8 +3188,13 @@ void CruH9WriteCommitOomSafety() {
     for (long after = 0; after < 200; ++after) {
       allocations_failed = 0;
       arm2 = after;
-      Spill(disk2, b2);
-      assert(disk2.Drain(kDrainS));
+      bool drained2 = false;
+      {
+        const SpareAllocations spare;
+        Spill(disk2, b2);
+        drained2 = disk2.Drain(kDrainS);
+      }
+      assert(drained2);
       allocations_left = -1;
       assert(disk2.Bytes() == DiskFileBytes(disk2.Directory()));
       if (disk2.Present(b2->hist, Policy(), false)) break;
@@ -3217,13 +3232,13 @@ void CruH10StageQueueDropLostOomSafety() {
     for (long after = 0;; ++after) {
       bool threw = false;
       allocations_failed = 0;
-      allocations_left = after;
+      local_allocations_left = after;
       try {
         (void)disk.Stage(meta, UINT64_MAX);
       } catch (const std::bad_alloc&) {
         threw = true;
       }
-      allocations_left = -1;
+      local_allocations_left = -1;
       if (threw) {
         ++stage_ooms;
         assert(disk.StagedBytes() == 0);
@@ -3278,13 +3293,13 @@ void CruH10StageQueueDropLostOomSafety() {
       bool threw = false;
       std::string res;
       allocations_failed = 0;
-      allocations_left = after;
+      local_allocations_left = after;
       try {
         res = disk.Spill(s12->hist, Policy(), false, false, false, s12, *s12);
       } catch (const std::bad_alloc&) {
         threw = true;
       }
-      allocations_left = -1;
+      local_allocations_left = -1;
       if (threw) {
         ++queue_ooms;
         assert(disk.QueuedBytes() == qbytes_before);
@@ -3309,13 +3324,13 @@ void CruH10StageQueueDropLostOomSafety() {
       bool threw = false;
       std::string res;
       allocations_failed = 0;
-      allocations_left = after;
+      local_allocations_left = after;
       try {
         res = disk.Spill(s30->hist, Policy(), false, false, false, s30, *s30);
       } catch (const std::bad_alloc&) {
         threw = true;
       }
-      allocations_left = -1;
+      local_allocations_left = -1;
       if (threw) {
         ++super_ooms;
         assert(disk.QueuedBytes() == qbytes_before);
@@ -3398,13 +3413,13 @@ void CruH10StageQueueDropLostOomSafety() {
       bool threw = false;
       size_t dropped = 0;
       allocations_failed = 0;
-      allocations_left = after;
+      local_allocations_left = after;
       try {
         dropped = disk.DropLost();
       } catch (const std::bad_alloc&) {
         threw = true;
       }
-      allocations_left = -1;
+      local_allocations_left = -1;
       if (threw) {
         ++droplost_ooms;
         assert(disk.QueuedBytes() == qbytes_before);
