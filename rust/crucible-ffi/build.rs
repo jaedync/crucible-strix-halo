@@ -60,6 +60,7 @@ fn main() {
         "ROCM_PATH",
         "CRUCIBLE_FFI_SANITIZE",
         "CRUCIBLE_CXX_LAUNCHER",
+        "CRUCIBLE_DISABLE_LLD",
         "CXX",
         "CC",
         "AR",
@@ -86,9 +87,30 @@ struct CompileCtx<'a> {
     ar: &'a str,
     launcher: Option<&'a str>,
     sanitize: bool,
+    use_lld: bool,
+}
+
+fn detect_lld(cxx: &str) -> bool {
+    if env::var("CRUCIBLE_DISABLE_LLD").is_ok_and(|v| v == "1") {
+        return false;
+    }
+    // The compiler driver can select a different linker from the one on PATH.
+    Command::new("ld.lld").arg("--version").output().is_ok_and(|o| o.status.success())
+        && Command::new(cxx)
+            .args(["-shared", "-fuse-ld=lld", "-Wl,--version"])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("LLD"))
 }
 
 impl CompileCtx<'_> {
+    fn link_cmd(&self) -> Command {
+        let mut cmd = Command::new(self.cxx);
+        if self.use_lld {
+            cmd.arg("-fuse-ld=lld");
+        }
+        cmd
+    }
+
     fn compile_cmd(&self, tool: &str) -> Command {
         let mut cmd = if let Some(wrap) = self.launcher {
             let mut c = Command::new(wrap);
@@ -120,19 +142,44 @@ fn rel_to_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 fn build_jobs() -> usize {
-    env::var("CARGO_BUILD_JOBS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n >= 1).unwrap_or(4).min(8)
+    env::var("CARGO_BUILD_JOBS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(4)
+        .min(8)
 }
 
-fn run_parallel<T: Sync>(jobs: usize, items: &[T], work: impl Fn(&T) + Sync) {
-    if items.is_empty() {
-        return;
+struct CompileTask {
+    priority: u8,
+    command: Command,
+}
+
+impl CompileTask {
+    fn new(mut command: Command, src: &Path, obj: &Path) -> Self {
+        // Start the longest compiles first, across both plugin and grammar sources.
+        let priority = match src.file_name().and_then(|name| name.to_str()) {
+            Some("deepseekv41_backend.cc") => 0,
+            Some("constraint_xgr.cc") => 1,
+            Some("glm5next_backend.cc") => 2,
+            Some("hy4flash_backend.cc") => 3,
+            Some("grammar_compiler.cc") => 4,
+            Some("json_schema_converter.cc") => 5,
+            _ => 6,
+        };
+        command.arg("-c").arg(src).arg("-o").arg(obj);
+        Self { priority, command }
     }
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+}
+
+fn run_parallel<T: Send>(jobs: usize, items: &mut [T], work: impl Fn(&mut T) + Sync) {
+    let workers = jobs.min(items.len());
+    let queue = std::sync::Mutex::new(items.iter_mut());
     std::thread::scope(|scope| {
-        for _ in 0..jobs.min(items.len()) {
+        for _ in 0..workers {
             scope.spawn(|| loop {
-                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(item) = items.get(i) else { break };
+                let Some(item) = queue.lock().expect("build queue").next() else { break };
                 work(item);
             });
         }
@@ -146,17 +193,23 @@ fn is_newer(dst: &Path, srcs: &[&Path]) -> bool {
     srcs.iter().all(|s| s.metadata().and_then(|m| m.modified()).is_ok_and(|sm| dm >= sm))
 }
 
-/// Builds vendored xgrammar + embedded crucible-grammar-helper into OUT_DIR for libcrucible_deepseekv41_host.so.
-///
-/// The host static archives (`libcrucible_constraint.a`, `libcrucible_xgr_core.a`) match `sanitize` so STL types
-/// passed across `deepseekv41_backend.cc` <-> `constraint_xgr.cc` share one ABI. The embedded
-/// `crucible-grammar-helper` executable runs in its own isolated child process via `fexecve`, so it is built cleanly
-/// without ASan runtime coupling in a separate object directory.
-fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCtx<'_>) -> (PathBuf, PathBuf) {
-    let root = ctx.root;
+struct XgrArchive {
+    path: PathBuf,
+    objects: Vec<PathBuf>,
+    constraint_obj: PathBuf,
+}
+
+struct ConstraintPlan {
+    compile_tasks: Vec<CompileTask>,
+    plain: XgrArchive,
+    asan: Option<XgrArchive>,
+    helper_main: PathBuf,
+    helper_image: PathBuf,
+    constraint_a: PathBuf,
+}
+
+fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, PathBuf) {
     let xgr = root.join("third_party/xgrammar");
-    let runtime = root.join("engine/runtime");
-    let build_rs = manifest.join("build.rs");
     for rel in [
         "third_party/xgrammar/cpp",
         "third_party/xgrammar/include",
@@ -180,7 +233,7 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
     if let Some(parent) = patched_out.parent() {
         std::fs::create_dir_all(parent).expect("create patched xgrammar dir");
     }
-    if !is_newer(&patched_out, &[&patch_src, &patch_file, &patch_tool, &build_rs]) {
+    if !is_newer(&patched_out, &[&patch_src, &patch_file, &patch_tool, build_rs]) {
         run(Command::new("python3")
             .arg("-I")
             .arg(&patch_tool)
@@ -197,8 +250,7 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
         let dir = xgr.join(rel);
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .flatten()
-            .map(|e| e.path())
+            .map(|e| e.expect("read xgrammar directory entry").path())
             .collect();
         entries.sort();
         for p in entries {
@@ -210,190 +262,192 @@ fn build_constraint_for_host_plugin(manifest: &Path, out: &Path, ctx: &CompileCt
         }
     }
     xgr_srcs.push(patched_out.clone());
+    (xgr_srcs, xgr_hdrs, patched_out)
+}
+
+const SANITIZE_FLAGS: [&str; 3] =
+    ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"];
+
+fn xgr_compile_cmd(ctx: &CompileCtx<'_>, sanitize: bool, constraint: bool) -> Command {
+    let mut cmd = ctx.compile_cmd(ctx.cxx);
+    cmd.args([
+        if constraint { "-std=c++20" } else { "-std=c++17" },
+        if sanitize { "-O1" } else { "-O2" },
+        "-fPIC",
+        "-DXGRAMMAR_ENABLE_CPPTRACE=0",
+        "-DXGRAMMAR_LOG_CUSTOMIZE=1",
+    ]);
+    if constraint || sanitize {
+        cmd.arg("-g1");
+    }
+    if sanitize {
+        cmd.args(SANITIZE_FLAGS);
+    }
+    cmd.args([
+        "-I",
+        "third_party/xgrammar/include",
+        if constraint { "-isystem" } else { "-I" },
+        "third_party/xgrammar/cpp",
+        "-isystem",
+        "third_party/xgrammar/3rdparty/picojson",
+        "-isystem",
+        "third_party/xgrammar/3rdparty/dlpack/include",
+    ]);
+    cmd
+}
+
+// The host archives must match the plugin ABI. The embedded helper runs in a separate
+// process via fexecve and must stay independent of the sanitizer runtime.
+fn prepare_constraint_tasks(manifest: &Path, out: &Path, ctx: &CompileCtx<'_>) -> ConstraintPlan {
+    let root = ctx.root;
+    let runtime = root.join("engine/runtime");
+    let build_rs = manifest.join("build.rs");
+    let (xgr_srcs, xgr_hdrs, patched_out) = xgr_sources(root, out, &build_rs);
     let mut common_deps: Vec<&Path> = vec![&build_rs];
     common_deps.extend(xgr_hdrs.iter().map(PathBuf::as_path));
-
-    let inc_include = Path::new("third_party/xgrammar/include");
-    let inc_cpp = Path::new("third_party/xgrammar/cpp");
-    let inc_picojson = Path::new("third_party/xgrammar/3rdparty/picojson");
-    let inc_dlpack = Path::new("third_party/xgrammar/3rdparty/dlpack/include");
     let patched_root = rel_to_root(root, &out.join("patched"));
-    let patched_macro_prefix = format!("-fmacro-prefix-map={}/=", patched_root.display());
-    let jobs = build_jobs();
-
-    let compile_xgr_archive = |dir: &Path, san: bool| -> (PathBuf, PathBuf) {
+    let mut compile_tasks = Vec::new();
+    let mut prepare_archive = |dir: &Path, sanitize: bool| {
         let obj_dir = dir.join("xgr_objs");
         std::fs::create_dir_all(&obj_dir).expect("create xgr_objs dir");
-        let mut xgr_objs = Vec::with_capacity(xgr_srcs.len());
-        let mut to_compile = Vec::new();
+        let mut objects = Vec::with_capacity(xgr_srcs.len());
         for (idx, src) in xgr_srcs.iter().enumerate() {
             let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("xgr");
             let obj = obj_dir.join(format!("{idx:02}_{stem}.o"));
             let mut deps = common_deps.clone();
-            deps.push(src.as_path());
+            deps.push(src);
             if !is_newer(&obj, &deps) {
-                to_compile.push((src.clone(), obj.clone(), *src == patched_out));
+                let mut cmd = xgr_compile_cmd(ctx, sanitize, false);
+                if *src == patched_out {
+                    cmd.arg(format!("-fmacro-prefix-map={}/=", patched_root.display()));
+                }
+                compile_tasks.push(CompileTask::new(cmd, &rel_to_root(root, src), &obj));
             }
-            xgr_objs.push(obj);
-        }
-        run_parallel(jobs, &to_compile, |(src, obj, is_patched)| {
-            let mut cmd = ctx.compile_cmd(ctx.cxx);
-            cmd.args([
-                "-std=c++17",
-                if san { "-O1" } else { "-O2" },
-                "-fPIC",
-                "-DXGRAMMAR_ENABLE_CPPTRACE=0",
-                "-DXGRAMMAR_LOG_CUSTOMIZE=1",
-            ]);
-            if san {
-                cmd.args([
-                    "-g",
-                    "-fsanitize=address,undefined",
-                    "-fno-sanitize-recover=undefined",
-                    "-fno-omit-frame-pointer",
-                ]);
-            }
-            cmd.arg("-I")
-                .arg(inc_include)
-                .arg("-I")
-                .arg(inc_cpp)
-                .arg("-isystem")
-                .arg(inc_picojson)
-                .arg("-isystem")
-                .arg(inc_dlpack);
-            if *is_patched {
-                cmd.arg(&patched_macro_prefix);
-            }
-            cmd.arg("-c").arg(rel_to_root(root, src)).arg("-o").arg(obj);
-            run(&mut cmd);
-        });
-        let xgr_core_a = dir.join("libcrucible_xgr_core.a");
-        let obj_refs: Vec<&Path> = xgr_objs.iter().map(PathBuf::as_path).collect();
-        if !is_newer(&xgr_core_a, &obj_refs) {
-            let _ = std::fs::remove_file(&xgr_core_a);
-            run(Command::new(ctx.ar).arg("crs").arg(&xgr_core_a).args(&xgr_objs));
+            objects.push(obj);
         }
 
-        let constraint_xgr_cc = runtime.join("constraint_xgr.cc");
-        let constraint_xgr_o = dir.join("constraint_xgr.o");
-        let c_h = runtime.join("constraint.h");
-        let cv_h = runtime.join("constraint_vocab.h");
-        let ch_h = runtime.join("constraint_helper.h");
-        let mut cx_deps = common_deps.clone();
-        cx_deps.extend([constraint_xgr_cc.as_path(), c_h.as_path(), cv_h.as_path(), ch_h.as_path()]);
-        if !is_newer(&constraint_xgr_o, &cx_deps) {
-            let mut cmd = ctx.compile_cmd(ctx.cxx);
-            cmd.args([
-                "-std=c++20",
-                if san { "-O1" } else { "-O2" },
-                "-g",
-                "-fPIC",
-                "-DXGRAMMAR_ENABLE_CPPTRACE=0",
-                "-DXGRAMMAR_LOG_CUSTOMIZE=1",
-            ]);
-            if san {
-                cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]);
-            }
-            cmd.arg("-I")
-                .arg(inc_include)
-                .arg("-isystem")
-                .arg(inc_cpp)
-                .arg("-isystem")
-                .arg(inc_picojson)
-                .arg("-isystem")
-                .arg(inc_dlpack)
-                .arg("-c")
-                .arg("engine/runtime/constraint_xgr.cc")
-                .arg("-o")
-                .arg(&constraint_xgr_o);
-            run(&mut cmd);
+        let constraint_obj = dir.join("constraint_xgr.o");
+        let constraint_deps =
+            ["constraint_xgr.cc", "constraint.h", "constraint_vocab.h", "constraint_helper.h"].map(|s| runtime.join(s));
+        let mut deps = common_deps.clone();
+        deps.extend(constraint_deps.iter().map(PathBuf::as_path));
+        if !is_newer(&constraint_obj, &deps) {
+            let cmd = xgr_compile_cmd(ctx, sanitize, true);
+            compile_tasks.push(CompileTask::new(cmd, Path::new("engine/runtime/constraint_xgr.cc"), &constraint_obj));
         }
-        (xgr_core_a, constraint_xgr_o)
+        XgrArchive { path: dir.join("libcrucible_xgr_core.a"), objects, constraint_obj }
     };
 
-    // Always build the standalone helper executable without ASan in `constraint/` so `fexecve` runs cleanly.
     let plain_dir = out.join("constraint");
-    let (plain_xgr_a, plain_cx_o) = compile_xgr_archive(&plain_dir, false);
-    let helper_main_cc = runtime.join("constraint_helper_main.cc");
-    let helper_main_o = plain_dir.join("constraint_helper_main.o");
-    if !is_newer(&helper_main_o, &[&helper_main_cc, &runtime.join("constraint_helper.h"), &build_rs]) {
-        run(ctx
-            .compile_cmd(ctx.cxx)
-            .args(["-std=c++20", "-O2", "-c", "engine/runtime/constraint_helper_main.cc", "-o"])
-            .arg(&helper_main_o));
-    }
-    let helper_bin = plain_dir.join("crucible-grammar-helper");
-    if !is_newer(&helper_bin, &[&helper_main_o, &plain_cx_o, &plain_xgr_a, &build_rs]) {
-        run(Command::new(ctx.cxx)
-            .args(["-std=c++20", "-O2"])
-            .arg(&helper_main_o)
-            .arg(&plain_cx_o)
-            .arg(&plain_xgr_a)
-            .arg("-pthread")
-            .arg("-o")
-            .arg(&helper_bin));
-    }
-
-    let helper_s = runtime.join("constraint_helper_image.S");
-    let helper_data_o = plain_dir.join("constraint_helper_image_data.o");
-    if !is_newer(&helper_data_o, &[&helper_s, &helper_bin, &build_rs]) {
-        run(Command::new(ctx.cxx)
-            .arg("-c")
-            .arg(format!("-DGRAMMAR_HELPER_PATH=\"{}\"", helper_bin.display()))
-            .arg(&helper_s)
-            .arg("-o")
-            .arg(&helper_data_o));
-    }
-
     let host_dir = if ctx.sanitize { out.join("constraint_asan") } else { plain_dir.clone() };
-    let (xgr_core_a, constraint_xgr_o) = if ctx.sanitize {
-        compile_xgr_archive(&host_dir, true)
-    } else {
-        (plain_xgr_a, plain_cx_o)
-    };
-
-    let helper_img_cc = runtime.join("constraint_helper_image.cc");
-    let helper_img_o = host_dir.join("constraint_helper_image.o");
-    if !is_newer(&helper_img_o, &[&helper_img_cc, &runtime.join("constraint_helper.h"), &build_rs]) {
+    let plain = prepare_archive(&plain_dir, false);
+    let asan = ctx.sanitize.then(|| prepare_archive(&host_dir, true));
+    let helper_header = runtime.join("constraint_helper.h");
+    let helper_main = plain_dir.join("constraint_helper_main.o");
+    if !is_newer(&helper_main, &[&runtime.join("constraint_helper_main.cc"), &helper_header, &build_rs]) {
+        let mut cmd = ctx.compile_cmd(ctx.cxx);
+        cmd.args(["-std=c++20", "-O2"]);
+        compile_tasks.push(CompileTask::new(cmd, Path::new("engine/runtime/constraint_helper_main.cc"), &helper_main));
+    }
+    let helper_image = host_dir.join("constraint_helper_image.o");
+    if !is_newer(&helper_image, &[&runtime.join("constraint_helper_image.cc"), &helper_header, &build_rs]) {
         let mut cmd = ctx.compile_cmd(ctx.cxx);
         cmd.args(["-std=c++20", if ctx.sanitize { "-O1" } else { "-O2" }, "-fPIC"]);
         if ctx.sanitize {
-            cmd.args(["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]);
+            cmd.arg("-g1").args(SANITIZE_FLAGS);
         }
-        cmd.arg("-c").arg("engine/runtime/constraint_helper_image.cc").arg("-o").arg(&helper_img_o);
-        run(&mut cmd);
+        compile_tasks.push(CompileTask::new(
+            cmd,
+            Path::new("engine/runtime/constraint_helper_image.cc"),
+            &helper_image,
+        ));
     }
-
     let constraint_a = host_dir.join("libcrucible_constraint.a");
-    if !is_newer(&constraint_a, &[&constraint_xgr_o, &helper_img_o, &helper_data_o, &build_rs]) {
-        let _ = std::fs::remove_file(&constraint_a);
-        run(Command::new(ctx.ar).arg("crs").arg(&constraint_a).args([&constraint_xgr_o, &helper_img_o, &helper_data_o]));
+    ConstraintPlan { compile_tasks, plain, asan, helper_main, helper_image, constraint_a }
+}
+
+fn archive_cmd(ar: &str, path: &Path, objects: &[&Path]) -> Command {
+    // ar replaces named members but keeps objects that no longer belong in the archive.
+    if path.exists() {
+        std::fs::remove_file(path).unwrap_or_else(|e| panic!("replace {}: {e}", path.display()));
     }
-    (constraint_a, xgr_core_a)
+    let mut cmd = Command::new(ar);
+    cmd.arg("crs").arg(path).args(objects);
+    cmd
+}
+
+fn finish_constraint_archives(plan: &ConstraintPlan, ctx: &CompileCtx<'_>) -> (PathBuf, PathBuf) {
+    let archive = |xgr: &XgrArchive| {
+        let objects: Vec<&Path> = xgr.objects.iter().map(PathBuf::as_path).collect();
+        if !is_newer(&xgr.path, &objects) {
+            run(&mut archive_cmd(ctx.ar, &xgr.path, &objects));
+        }
+    };
+    let host = plan.asan.as_ref().unwrap_or(&plan.plain);
+    std::thread::scope(|scope| {
+        if let Some(asan) = &plan.asan {
+            scope.spawn(|| archive(asan));
+        }
+        archive(&plan.plain);
+        let helper_bin = plan.helper_main.with_file_name("crucible-grammar-helper");
+        let inputs: [&Path; 3] = [&plan.helper_main, &plan.plain.constraint_obj, &plan.plain.path];
+        if !is_newer(&helper_bin, &inputs) {
+            run(ctx.link_cmd().args(["-std=c++20", "-O2"]).args(inputs).arg("-pthread").arg("-o").arg(&helper_bin));
+        }
+        let helper_s = ctx.root.join("engine/runtime/constraint_helper_image.S");
+        let helper_data = plan.helper_main.with_file_name("constraint_helper_image_data.o");
+        if !is_newer(&helper_data, &[&helper_s, &helper_bin]) {
+            run(Command::new(ctx.cxx)
+                .arg("-c")
+                .arg(format!("-DGRAMMAR_HELPER_PATH=\"{}\"", helper_bin.display()))
+                .arg(&helper_s)
+                .arg("-o")
+                .arg(&helper_data));
+        }
+        let objects: [&Path; 3] = [&host.constraint_obj, &plan.helper_image, &helper_data];
+        if !is_newer(&plan.constraint_a, &objects) {
+            run(&mut archive_cmd(ctx.ar, &plan.constraint_a, &objects));
+        }
+    });
+    (plan.constraint_a.clone(), host.path.clone())
 }
 
 fn link_host_plugin(
-    cxx: &str,
+    ctx: &CompileCtx<'_>,
     version_script: &Path,
     objects: &[&Path],
     archives: &[&Path],
     output: &Path,
-    sanitize: bool,
-) {
-    let _ = std::fs::remove_file(output);
-    let mut cmd = Command::new(cxx);
-    cmd.arg("-shared")
-        .arg("-fPIC")
-        .arg(format!("-Wl,--version-script={}", version_script.display()))
-        .args(objects);
+) -> Command {
+    if output.exists() {
+        std::fs::remove_file(output).unwrap_or_else(|e| panic!("replace {}: {e}", output.display()));
+    }
+    let mut cmd = ctx.link_cmd();
+    cmd.arg("-shared").arg("-fPIC").arg(format!("-Wl,--version-script={}", version_script.display())).args(objects);
     if !archives.is_empty() {
         cmd.arg("-Wl,--start-group").args(archives).arg("-Wl,--end-group");
     }
     cmd.arg("-pthread").arg("-o").arg(output);
-    if sanitize {
+    if ctx.sanitize {
         cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]);
     }
-    run(&mut cmd);
+    cmd
+}
+
+fn ffi_compile_cmd(ctx: &CompileCtx<'_>, cc: &str, src: &str) -> Command {
+    let is_c = src.ends_with(".c");
+    let mut cmd = ctx.compile_cmd(if is_c { cc } else { ctx.cxx });
+    cmd.arg(if is_c { "-std=c99" } else { "-std=c++20" });
+    // -O2 as the Makefile and CMake builds. GCC 16.2.1 at -O1 -fPIC (its x86_cse pass) puts a TLS local-dynamic call
+    // (last_error) at the start of a catch landing pad, before the exception pointer (rax) and selector (rdx) are read:
+    // __cxa_begin_catch gets the TLS base and std::current_exception() returns NULL (a SIGSEGV in
+    // std::rethrow_exception, fake_abi.rs info_and_one_session_per_engine). The -O2 code has no such landing pad. The
+    // sanitizer build keeps -O1: its instrumented code has none either.
+    cmd.args([if ctx.sanitize { "-O1" } else { "-O2" }, "-g1", "-fPIC", "-Wall", "-Wextra", "-Werror", "-UNDEBUG"]);
+    if ctx.sanitize {
+        cmd.args(SANITIZE_FLAGS);
+    }
+    cmd
 }
 
 fn build_fake(ffi: &Path, manifest: &Path) {
@@ -402,149 +456,87 @@ fn build_fake(ffi: &Path, manifest: &Path) {
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".into());
     let cc = env::var("CC").unwrap_or_else(|_| "cc".into());
     let ar = env::var("AR").unwrap_or_else(|_| "ar".into());
-    let launcher = env::var("CRUCIBLE_CXX_LAUNCHER")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let launcher = env::var("CRUCIBLE_CXX_LAUNCHER").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let sanitize = env::var("CRUCIBLE_FFI_SANITIZE").is_ok_and(|value| value == "1");
     let jobs = build_jobs();
-    // -O2 as the Makefile and CMake builds. GCC 16.2.1 at -O1 -fPIC (its x86_cse pass) puts a TLS local-dynamic call
-    // (last_error) at the start of a catch landing pad, before the exception pointer (rax) and selector (rdx) are read:
-    // __cxa_begin_catch gets the TLS base and std::current_exception() returns NULL (a SIGSEGV in
-    // std::rethrow_exception, fake_abi.rs info_and_one_session_per_engine). The -O2 code has no such landing pad. The
-    // sanitizer build keeps -O1: its instrumented code has none either.
-    let mut flags =
-        vec![if sanitize { "-O1" } else { "-O2" }, "-g", "-fPIC", "-Wall", "-Wextra", "-Werror", "-UNDEBUG"];
-    if sanitize {
-        flags.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]);
-    }
-
-    let fixture = manifest.join("tests/glm5next_fixture.cc");
-    println!("cargo:rerun-if-changed={}", fixture.display());
-
-    let c_api_o = out.join("crucible_c_api.o");
-    let fake_o = out.join("fake_backend.o");
-    let relay_o = out.join("serve_relay.o");
-    let probe_o = out.join("layout_probe.o");
-    let plugin_fake_o = out.join("plugin_v1_fake.o");
-    let plugin_inkling_o = out.join("plugin_v1_inkling2.o");
-    let inkling_o = out.join("inkling2_backend.o");
-    let plugin_glm5_o = out.join("plugin_v1_glm5next.o");
-    let glm5_o = out.join("glm5next_backend.o");
-    let glm5_fixture_o = out.join("glm5next_fixture.o");
-    let plugin_dsv41_o = out.join("plugin_v1_deepseekv41.o");
-    let dsv41_o = out.join("deepseekv41_backend.o");
-
-    // Compile every C/C++ TU from repo root with relative paths and -fno-working-directory so ccache/sccache
-    // share identical preprocessed cache keys across concurrent git worktrees.
-    struct Unit {
-        is_c: bool,
-        src: &'static str,
-        obj: PathBuf,
-        extra: Vec<String>,
-    }
-    let hidden = || vec!["-fvisibility=hidden".to_string()];
-    let plugin_extra = |fam: &str| vec!["-fvisibility=hidden".to_string(), format!("-DCRUCIBLE_PLUGIN_FAMILY=\"{fam}\"")];
-    let mut units = vec![
-        Unit { is_c: false, src: "engine/ffi/deepseekv41_backend.cc", obj: dsv41_o.clone(), extra: hidden() },
-        Unit { is_c: false, src: "engine/ffi/glm5next_backend.cc", obj: glm5_o.clone(), extra: hidden() },
-        Unit { is_c: false, src: "rust/crucible-ffi/tests/glm5next_fixture.cc", obj: glm5_fixture_o.clone(), extra: hidden() },
-        Unit { is_c: false, src: "engine/ffi/inkling2_backend.cc", obj: inkling_o.clone(), extra: hidden() },
-        Unit { is_c: false, src: "engine/ffi/fake_backend.cc", obj: fake_o.clone(), extra: vec![] },
-        Unit { is_c: false, src: "engine/ffi/serve_relay.cc", obj: relay_o.clone(), extra: vec![] },
-        Unit { is_c: false, src: "engine/ffi/crucible_c_api.cc", obj: c_api_o.clone(), extra: vec![] },
-        Unit {
-            is_c: true,
-            src: "rust/crucible-ffi/tests/layout_probe.c",
-            obj: probe_o.clone(),
-            extra: vec!["-I".to_string(), "engine/ffi".to_string()],
-        },
-        Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_fake_o.clone(), extra: plugin_extra("fake") },
-        Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_inkling_o.clone(), extra: plugin_extra("inkling2") },
-        Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_glm5_o.clone(), extra: plugin_extra("glm5next") },
-        Unit { is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_dsv41_o.clone(), extra: plugin_extra("deepseekv41") },
-    ];
-    const HY4FLASH: &str = "engine/ffi/hy4flash_backend.cc";
-    let hy4flash = root.join(HY4FLASH).is_file();
-    let hy4flash_o = out.join("hy4flash_backend.o");
-    let plugin_hy4flash_o = out.join("plugin_v1_hy4flash.o");
-    if hy4flash {
-        units.push(Unit { is_c: false, src: HY4FLASH, obj: hy4flash_o.clone(), extra: hidden() });
-        units.push(Unit {
-            is_c: false, src: "engine/ffi/plugin_v1.cc", obj: plugin_hy4flash_o.clone(), extra: plugin_extra("hy4flash"),
-        });
-    }
     let ctx = CompileCtx {
         root: &root,
         cxx: &cxx,
         ar: &ar,
         launcher: launcher.as_deref(),
         sanitize,
+        use_lld: detect_lld(&cxx),
     };
-    run_parallel(jobs, &units, |u| {
-        let mut cmd = if u.is_c {
-            let mut c = ctx.compile_cmd(&cc);
-            c.arg("-std=c99");
-            c
-        } else {
-            let mut c = ctx.compile_cmd(&cxx);
-            c.arg("-std=c++20");
-            c
-        };
-        cmd.args(&flags).args(&u.extra).arg("-c").arg(u.src).arg("-o").arg(&u.obj);
-        run(&mut cmd);
-    });
-
-    let archive = out.join("libcrucible_engine_fake.a");
-    let _ = std::fs::remove_file(&archive);
-    run(Command::new(&ar).arg("crs").arg(&archive).args([&c_api_o, &fake_o, &relay_o, &probe_o]));
+    println!("cargo:rerun-if-changed={}", manifest.join("tests/glm5next_fixture.cc").display());
+    let mut constraint_plan = prepare_constraint_tasks(manifest, &out, &ctx);
+    let mut all_tasks = std::mem::take(&mut constraint_plan.compile_tasks);
+    let mut compile = |src: &str, object: &str, extra: &[&str]| {
+        let obj = out.join(object);
+        let mut command = ffi_compile_cmd(&ctx, &cc, src);
+        command.args(extra);
+        all_tasks.push(CompileTask::new(command, Path::new(src), &obj));
+        obj
+    };
+    let hidden = &["-fvisibility=hidden"];
+    let c_api = compile("engine/ffi/crucible_c_api.cc", "crucible_c_api.o", &[]);
+    let fake = compile("engine/ffi/fake_backend.cc", "fake_backend.o", &[]);
+    let relay = compile("engine/ffi/serve_relay.cc", "serve_relay.o", &[]);
+    let probe = compile("rust/crucible-ffi/tests/layout_probe.c", "layout_probe.o", &["-I", "engine/ffi"]);
+    let inkling = compile("engine/ffi/inkling2_backend.cc", "inkling2_backend.o", hidden);
+    let glm5 = compile("engine/ffi/glm5next_backend.cc", "glm5next_backend.o", hidden);
+    let glm5_fixture = compile("rust/crucible-ffi/tests/glm5next_fixture.cc", "glm5next_fixture.o", hidden);
+    let dsv41 = compile("engine/ffi/deepseekv41_backend.cc", "deepseekv41_backend.o", hidden);
+    const HY4FLASH: &str = "engine/ffi/hy4flash_backend.cc";
+    let hy4flash = root.join(HY4FLASH).is_file().then(|| compile(HY4FLASH, "hy4flash_backend.o", hidden));
+    let mut plugin = |family: &str| {
+        compile(
+            "engine/ffi/plugin_v1.cc",
+            &format!("plugin_v1_{family}.o"),
+            &["-fvisibility=hidden", &format!("-DCRUCIBLE_PLUGIN_FAMILY=\"{family}\"")],
+        )
+    };
+    let plugin_fake = plugin("fake");
+    let plugin_inkling = plugin("inkling2");
+    let plugin_glm5 = plugin("glm5next");
+    let plugin_dsv41 = plugin("deepseekv41");
+    let hy4_objects = hy4flash.map(|backend| (backend, plugin("hy4flash")));
+    all_tasks.sort_by_key(|task| task.priority);
+    run_parallel(jobs, &mut all_tasks, |task| run(&mut task.command));
 
     let version_script = ffi.join("plugin_v1.map");
-    let (constraint_a, xgr_core_a) = build_constraint_for_host_plugin(manifest, &out, &ctx);
-
+    let link = |output: &Path, objects: &[&Path], archives: &[&Path]| {
+        link_host_plugin(&ctx, &version_script, objects, archives, output)
+    };
     let plugin_so = out.join("libcrucible_fake.so");
-    link_host_plugin(&cxx, &version_script, &[&c_api_o, &fake_o, &relay_o, &plugin_fake_o], &[], &plugin_so, sanitize);
-    println!("cargo:rustc-env=CRUCIBLE_FAKE_PLUGIN_SO={}", plugin_so.display());
-
     let inkling_so = out.join("libcrucible_inkling2_host.so");
-    link_host_plugin(&cxx, &version_script, &[&c_api_o, &inkling_o, &plugin_inkling_o], &[], &inkling_so, sanitize);
-    println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
-
     let glm5_so = out.join("libcrucible_glm5next_host.so");
-    link_host_plugin(&cxx, &version_script, &[&c_api_o, &glm5_o, &plugin_glm5_o], &[], &glm5_so, sanitize);
     let glm5_fixture_so = out.join("libcrucible_glm5next_fixture.so");
-    link_host_plugin(
-        &cxx,
-        &version_script,
-        &[&c_api_o, &glm5_fixture_o, &plugin_glm5_o],
-        &[],
-        &glm5_fixture_so,
-        sanitize,
-    );
-    println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
-
-    if hy4flash {
-        let so = out.join("libcrucible_hy4flash_host.so");
-        link_host_plugin(
-            &cxx,
-            &version_script,
-            &[&c_api_o, &hy4flash_o, &plugin_hy4flash_o],
-            &[&constraint_a, &xgr_core_a],
-            &so,
-            sanitize,
-        );
-        println!("cargo:rustc-env=CRUCIBLE_HY4FLASH_HOST_SO={}", so.display());
-    }
-
     let dsv41_so = out.join("libcrucible_deepseekv41_host.so");
-    link_host_plugin(
-        &cxx,
-        &version_script,
-        &[&c_api_o, &dsv41_o, &plugin_dsv41_o],
-        &[&constraint_a, &xgr_core_a],
-        &dsv41_so,
-        sanitize,
-    );
+    let hy4_so = out.join("libcrucible_hy4flash_host.so");
+    let mut non_constraint_outputs = [
+        archive_cmd(ctx.ar, &out.join("libcrucible_engine_fake.a"), &[&c_api, &fake, &relay, &probe]),
+        link(&plugin_so, &[&c_api, &fake, &relay, &plugin_fake], &[]),
+        link(&inkling_so, &[&c_api, &inkling, &plugin_inkling], &[]),
+        link(&glm5_so, &[&c_api, &glm5, &plugin_glm5], &[]),
+        link(&glm5_fixture_so, &[&c_api, &glm5_fixture, &plugin_glm5], &[]),
+    ];
+    std::thread::scope(|scope| {
+        scope.spawn(|| run_parallel(jobs.min(4), &mut non_constraint_outputs, run));
+        let (constraint_a, xgr_core_a) = finish_constraint_archives(&constraint_plan, &ctx);
+        let archives: [&Path; 2] = [&constraint_a, &xgr_core_a];
+        let mut hosts = vec![link(&dsv41_so, &[&c_api, &dsv41, &plugin_dsv41], &archives)];
+        if let Some((backend, entry)) = &hy4_objects {
+            hosts.push(link(&hy4_so, &[&c_api, backend, entry], &archives));
+        }
+        run_parallel(jobs.min(2), &mut hosts, run);
+    });
+
+    println!("cargo:rustc-env=CRUCIBLE_FAKE_PLUGIN_SO={}", plugin_so.display());
+    println!("cargo:rustc-env=CRUCIBLE_INKLING2_HOST_SO={}", inkling_so.display());
+    println!("cargo:rustc-env=CRUCIBLE_GLM5NEXT_HOST_SO={}", glm5_so.display());
+    if hy4_objects.is_some() {
+        println!("cargo:rustc-env=CRUCIBLE_HY4FLASH_HOST_SO={}", hy4_so.display());
+    }
     println!("cargo:rustc-env=CRUCIBLE_DEEPSEEKV41_HOST_SO={}", dsv41_so.display());
 
     println!("cargo:rustc-link-search=native={}", out.display());

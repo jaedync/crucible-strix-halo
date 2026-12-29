@@ -111,6 +111,7 @@ jobs:
             ccache-constraint-v4-g++14-${{ hashFiles('Makefile', 'third_party/xgrammar/**', 'engine/runtime/constraint_*') }}-
             ccache-constraint-v4-g++14-
       - name: Build and run constraint C++ tests
+        id: build
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
           CCACHE_COMPILERCHECK: content
@@ -149,8 +150,19 @@ jobs:
           make -j"$(nproc)" CXX="ccache g++-14" CXXFLAGS="-O2 -g1" PYTHON=python SANITIZERS="$SANITIZERS" "${ordered_build[@]}"
           bash .ci/run_cpp_shard.sh "$(nproc)" "${ordered_run[@]}"
           ccache -s
+          ccache_misses=$(ccache --print-stats | awk '
+            $1 == "cache_miss" { misses = $2 }
+            $1 == "preprocessed_cache_miss" { fallback = $2 }
+            END { print (misses != "" ? misses : fallback) + 0 }')
+          echo "ccache misses: $ccache_misses"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            has_misses=false
+            if [ "$ccache_misses" -gt 0 ]; then has_misses=true; fi
+            echo "ccache_misses=$ccache_misses" >> "$GITHUB_OUTPUT"
+            echo "ccache_has_misses=$has_misses" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save ccache
-        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && steps.build.outputs.ccache_has_misses == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
@@ -183,6 +195,7 @@ jobs:
           restore-keys: |
             ccache-cpp-s${{ matrix.shard }}-v4-g++14-
       - name: Build and run C++ shard ${{ matrix.shard }}/${{ matrix.of }}
+        id: build
         env:
           CCACHE_DIR: ${{ runner.temp }}/ccache
           CCACHE_COMPILERCHECK: content
@@ -229,8 +242,19 @@ jobs:
             build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
           fi
           ccache -s
+          ccache_misses=$(ccache --print-stats | awk '
+            $1 == "cache_miss" { misses = $2 }
+            $1 == "preprocessed_cache_miss" { fallback = $2 }
+            END { print (misses != "" ? misses : fallback) + 0 }')
+          echo "ccache misses: $ccache_misses"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            has_misses=false
+            if [ "$ccache_misses" -gt 0 ]; then has_misses=true; fi
+            echo "ccache_misses=$ccache_misses" >> "$GITHUB_OUTPUT"
+            echo "ccache_has_misses=$has_misses" >> "$GITHUB_OUTPUT"
+          fi
       - name: Save ccache
-        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && steps.build.outputs.ccache_has_misses == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
@@ -246,21 +270,36 @@ jobs:
         with:
           persist-credentials: false
       - name: Install image codec dev headers
-        run: bash .ci/apt_install.sh libjpeg-turbo8-dev zlib1g-dev libwebp-dev
-      - name: Restore Cargo registry and build cache
-        id: cargo-cache
+        run: bash .ci/apt_install.sh libjpeg-turbo8-dev zlib1g-dev libwebp-dev lld
+      - name: Compute rustc and linker cache key
+        id: rustc
+        run: |
+          hash=$( { rustc -vV; ld.lld --version 2>/dev/null || echo "lld=0"; } | sha256sum | cut -c1-16 )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+            cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Cargo build target cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target
+          key: cargo-target-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-target-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-
       - name: Build unified crucible binary
         run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+          fi
           cargo fetch --manifest-path rust/Cargo.toml --locked
           cargo build --manifest-path rust/Cargo.toml --locked -p crucible-server --bin crucible
           mkdir -p build
@@ -271,19 +310,24 @@ jobs:
           name: crucible-bin
           path: build/crucible
           retention-days: 1
-      - name: Prune workspace artifacts before cache save
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
-      - name: Save Cargo registry and build cache
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+      - name: Save shared Cargo registry cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-registry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-build-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Prune workspace artifacts before cache save
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
+      - name: Save Cargo build target cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target
+          key: cargo-target-build-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
 
   rust-clippy:
     needs: plan
@@ -298,19 +342,31 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install C++ compiler, ccache, and image codec dev headers
-        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
-      - name: Restore Cargo registry and clippy cache
-        id: cargo-cache
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev lld
+      - name: Compute rustc and linker cache key
+        id: rustc
+        run: |
+          hash=$( { rustc -vV; ld.lld --version 2>/dev/null || echo "lld=0"; } | sha256sum | cut -c1-16 )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+            cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Cargo clippy target cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target
+          key: cargo-target-clippy-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-target-clippy-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -339,22 +395,21 @@ jobs:
           export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
           ccache -z
           rustup component add clippy || true
+          if command -v ld.lld >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+          fi
           cargo fetch --manifest-path rust/Cargo.toml --locked
           cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
           ccache -s
       - name: Prune workspace artifacts before cache save
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
-      - name: Save Cargo registry and clippy cache
+      - name: Save Cargo clippy target cache
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            rust/target
-          key: cargo-clippy-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          path: rust/target
+          key: cargo-target-clippy-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
 
   rust-test:
     needs: plan
@@ -369,19 +424,31 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install C++ compiler, ccache, and image codec dev headers
-        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
-      - name: Restore Cargo registry and test cache
-        id: cargo-cache
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev lld
+      - name: Compute rustc and linker cache key
+        id: rustc
+        run: |
+          hash=$( { rustc -vV; ld.lld --version 2>/dev/null || echo "lld=0"; } | sha256sum | cut -c1-16 )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+            cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Cargo test target cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target
+          key: cargo-target-test-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-target-test-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -391,6 +458,7 @@ jobs:
           restore-keys: |
             ccache-rust-v2-g++14-
       - name: Run Rust unit and integration tests
+        id: build
         env:
           CXX: g++-14
           CC: gcc
@@ -409,24 +477,34 @@ jobs:
           ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/cc"
           export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
           ccache -z
+          if command -v ld.lld >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+          fi
           cargo fetch --manifest-path rust/Cargo.toml --locked
           cargo test --manifest-path rust/Cargo.toml --locked
           ccache -s
+          ccache_misses=$(ccache --print-stats | awk '
+            $1 == "cache_miss" { misses = $2 }
+            $1 == "preprocessed_cache_miss" { fallback = $2 }
+            END { print (misses != "" ? misses : fallback) + 0 }')
+          echo "ccache misses: $ccache_misses"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            has_misses=false
+            if [ "$ccache_misses" -gt 0 ]; then has_misses=true; fi
+            echo "ccache_misses=$ccache_misses" >> "$GITHUB_OUTPUT"
+            echo "ccache_has_misses=$has_misses" >> "$GITHUB_OUTPUT"
+          fi
       - name: Prune workspace artifacts before cache save
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         run: cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
-      - name: Save Cargo registry and test cache
+      - name: Save Cargo test target cache
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            rust/target
-          key: cargo-test-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          path: rust/target
+          key: cargo-target-test-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
       - name: Save ccache
-        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && steps.build.outputs.ccache_has_misses == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache
@@ -445,19 +523,31 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install C++ compiler, ccache, and image codec dev headers
-        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev
-      - name: Restore Cargo registry and ASan cache
-        id: cargo-cache
+        run: bash .ci/apt_install.sh g++-14 ccache libjpeg-turbo8-dev zlib1g-dev libwebp-dev lld
+      - name: Compute rustc and linker cache key
+        id: rustc
+        run: |
+          hash=$( { rustc -vV; ld.lld --version 2>/dev/null || echo "lld=0"; } | sha256sum | cut -c1-16 )
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      - name: Restore shared Cargo registry cache
+        id: cargo-registry
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target-asan
-          key: cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          key: cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-
+            cargo-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore Cargo ASan target cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target-asan
+          key: cargo-target-asan-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-target-asan-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -467,6 +557,7 @@ jobs:
           restore-keys: |
             ccache-rust-asan-v2-g++14-
       - name: Run Rust ASan/UBSan suite
+        id: build
         env:
           CXX: g++-14
           CC: gcc
@@ -485,24 +576,34 @@ jobs:
           ln -sf "$(command -v ccache)" "$RUNNER_TEMP/ccache-bin/cc"
           export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
           ccache -z
+          if command -v ld.lld >/dev/null 2>&1; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+          fi
           cargo fetch --manifest-path rust/Cargo.toml --locked
           CARGO_TARGET_DIR="$PWD/rust/target-asan" bash rust/test_sanitized.sh
           ccache -s
+          ccache_misses=$(ccache --print-stats | awk '
+            $1 == "cache_miss" { misses = $2 }
+            $1 == "preprocessed_cache_miss" { fallback = $2 }
+            END { print (misses != "" ? misses : fallback) + 0 }')
+          echo "ccache misses: $ccache_misses"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            has_misses=false
+            if [ "$ccache_misses" -gt 0 ]; then has_misses=true; fi
+            echo "ccache_misses=$ccache_misses" >> "$GITHUB_OUTPUT"
+            echo "ccache_has_misses=$has_misses" >> "$GITHUB_OUTPUT"
+          fi
       - name: Prune workspace artifacts before cache save
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         run: CARGO_TARGET_DIR="$PWD/rust/target-asan" cargo clean --manifest-path rust/Cargo.toml -p crucible-ffi -p crucible-chat -p crucible-server
-      - name: Save Cargo registry and ASan cache
+      - name: Save Cargo ASan target cache
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            rust/target-asan
-          key: cargo-asan-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock') }}-${{ github.sha }}
+          path: rust/target-asan
+          key: cargo-target-asan-v4-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
       - name: Save ccache
-        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' && steps.build.outputs.ccache_has_misses == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ccache

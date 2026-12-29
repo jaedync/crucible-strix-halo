@@ -187,6 +187,98 @@ class BuildTests(unittest.TestCase):
         missing = sorted(s for s in stems if not any(fnmatch.fnmatch(f"{s}-deadbeef", pat) for pat in patterns))
         self.assertEqual(missing, [], f"dlopen Rust tests missing from rust/test_sanitized.sh --test-threads=1: {missing}")
 
+    def test_sanitized_script_runs_dlopen_binaries_concurrently_and_checks_all_failures(self):
+        import json
+        import sys
+        import tempfile
+        import textwrap
+
+        names = ["deepseekv41_plugin-a", "nemochonk_plugin-b", "e3_faults-c", "plugin_v1-d", "regular-e"]
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+
+            def executable(name, body):
+                path = root / name
+                path.write_text(body)
+                path.chmod(0o755)
+
+            # Preload libc so the shims run without a real sanitizer runtime.
+            executable("cxx", "#!/bin/sh\nexec gcc -print-file-name=libc.so.6\n")
+            artifacts = [json.dumps({"reason": "compiler-artifact", "profile": {"test": True},
+                                     "executable": str(root / name)}) for name in reversed(names)]
+            (root / "artifacts").write_text("\n".join(artifacts))
+            executable("cargo", '#!/bin/sh\ncat "$SHIMS/artifacts"\n')
+            for name in names:
+                executable(name, f"#!{sys.executable}\n" + textwrap.dedent('''\
+                    import os, sys
+                    from pathlib import Path
+                    name = Path(sys.argv[0]).name
+                    markers = Path(os.environ["MARKERS"])
+                    if name.startswith("regular-"):
+                        sys.exit(0 if len(sys.argv) == 1 else 1)
+                    if sys.argv[1:] != ["--test-threads=1"]:
+                        sys.exit("wrong thread count")
+                    tmp = Path(os.environ["TMPDIR"])
+                    if not tmp.is_dir():
+                        sys.exit("missing temporary directory")
+                    (markers / name).write_text(f"{os.getpid()}:{tmp}")
+                    # Bound the poll count, not the execution time of the workers.
+                    for _ in range(250_000):
+                        if os.environ["FAILURE"] or len(os.listdir(markers)) == 4:
+                            break
+                        os.sched_yield()
+                    else:
+                        sys.exit("four workers did not rendezvous")
+                    failure = os.environ["FAILURE"]
+                    if name.startswith("nemochonk_") and failure:
+                        print(failure)
+                        if failure == "exit":
+                            sys.exit(7)
+                '''))
+            failures = ("", "ERROR: AddressSanitizer", "ERROR: LeakSanitizer", "runtime error:", "exit")
+            for idx, failure in enumerate(failures):
+                with self.subTest(failure=failure):
+                    markers = root / f"markers-{idx}"
+                    markers.mkdir()
+                    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", SHIMS=td, CXX=str(root / "cxx"),
+                               TMPDIR=td, MARKERS=str(markers), FAILURE=failure, CRUCIBLE_SANITIZED_JOBS="4")
+                    result = subprocess.run(["bash", "rust/test_sanitized.sh"], cwd=ROOT, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, int(bool(failure)), result.stdout + result.stderr)
+                    self.assertIn("SANITIZED TESTS FAIL" if failure else "SANITIZED TESTS PASS", result.stdout)
+                    self.assertEqual(re.findall(r"^== (.*)$", result.stdout, re.M), names)
+                    if failure:
+                        self.assertIn(failure, result.stdout)
+                    workers = [p.read_text().split(":", 1) for p in markers.iterdir()]
+                    self.assertEqual(len({pid for pid, _ in workers}), 4)
+                    self.assertEqual(len({tmp for _, tmp in workers}), 4)
+
+    def test_rust_dev_dependency_profile_and_ffi_build_settings(self):
+        import tomllib
+        dev = tomllib.loads((ROOT / "rust/Cargo.toml").read_text())["profile"]["dev"]
+        with self.subTest(setting="dependencies"):
+            self.assertEqual(dev.get("package", {}).get("*", {}).get("opt-level"), 2)
+        build = (ROOT / "rust/crucible-ffi/build.rs").read_text()
+        with self.subTest(setting="debug info"):
+            self.assertNotIn('"-g"', re.findall(r'"-g\d*"', build))
+            self.assertIn('"-g1"', build)
+        with self.subTest(setting="linker"):
+            for token in ('fn detect_lld(', '"CRUCIBLE_DISABLE_LLD"', 'Command::new("ld.lld")',
+                          '"-fuse-ld=lld"', '"-Wl,--version"'):
+                self.assertIn(token, build)
+        with self.subTest(setting="parallel work"):
+            self.assertIn('env::var("CARGO_BUILD_JOBS")', build)
+            self.assertIn("available_parallelism()", build)
+            self.assertIn("prepare_constraint_tasks(", build)
+            self.assertIn("all_tasks.sort_by_key(", build)
+            self.assertEqual(build.count("run_parallel(jobs,"), 1)
+            self.assertRegex(build, r"run_parallel\(jobs, (?:&(?:mut )?)?all_tasks,")
+            links = build.partition("fn build_fake(")[2].partition("std::thread::scope(")[2]
+            self.assertIn("scope.spawn(", links)
+            self.assertIn("run_parallel(jobs.min(4), &mut non_constraint_outputs", links)
+            self.assertIn("finish_constraint_archives(", links)
+            self.assertIn("run_parallel(jobs.min(2), &mut hosts", links)
+
 
 if __name__ == "__main__":
     unittest.main()
