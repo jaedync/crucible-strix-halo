@@ -10,6 +10,7 @@ const LIMIT: i64 = 64;
 struct Bridge {
     batch: Started,
     profile: Fake,
+    close_first: bool,
 }
 
 impl Backend for Bridge {
@@ -109,6 +110,7 @@ impl Tokenizer for Bridge {
             .iter()
             .map(|&id| match id {
                 END => "</think>".to_string(),
+                43 if self.close_first => "</think>".to_string(),
                 _ => format!("w{id} "),
             })
             .collect())
@@ -141,7 +143,7 @@ fn trial(append: &str, high: &str, exact: &str, status: u16) -> Vec<Value> {
     options.streams = 4;
     options.output_timeout = 30.0;
     let state = Arc::new(State::default());
-    let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()) });
+    let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()), close_first: false });
     let body = format!(
         r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"crucible_metrics":true}}"#
     );
@@ -191,7 +193,7 @@ fn an_api_cancel_ends_every_branch() {
         options.streams = 4;
         options.output_timeout = 30.0;
         let state = Arc::new(State::default());
-        let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()) });
+        let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()), close_first: false });
         let body =
             format!(r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"stream":{stream}}}"#);
         exchange_while(state.clone(), engine.clone(), CHAT, body, false, |service| {
@@ -281,7 +283,7 @@ fn real_worker_forks_the_common_prompt_then_appends_the_private_cues() {
         assert_eq!(request_ids(child), request_ids(&opened[0]));
         let initial = child.get("request").unwrap();
         assert_eq!(crate::pyval::as_int(initial.get("pause_at")), Some(OPENING as i64));
-        assert_eq!(crate::pyval::as_int(initial.get("max_tokens")), Some(LIMIT));
+        assert_eq!(crate::pyval::as_int(initial.get("max_tokens")), Some(LIMIT + 16));
     }
     let appends = commands(&lines, "append");
     let mut cues = std::collections::BTreeSet::new();
@@ -307,5 +309,78 @@ fn refused_append_reopens_without_holding_the_other_scout_slots() {
     assert_eq!(opened.len(), 5 + appends.len());
     for command in appends {
         assert!(opened.iter().any(|open| request_ids(open) == request_ids(&command)));
+    }
+}
+
+#[test]
+fn heterogeneous_slot_boundary_reserves_large_slots_without_cold_reprefill() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands");
+    let mut options = fake_options(&[
+        ("FAKE_FORK", "1"),
+        ("FAKE_QWEN4_PRO", "1"),
+        ("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", "4.0"),
+        ("CRUCIBLE_EXACT", "0"),
+        ("FAKE_APPEND", "1"),
+        ("FAKE_SLOT_CONTEXTS", "128,128,128,128,80,80,80,80"),
+        ("FAKE_COMMAND_LOG", &log),
+    ]);
+    options.streams = 8;
+    options.short_streams = 4;
+    options.short_ctx = 80;
+    options.output_timeout = 30.0;
+    let state = Arc::new(State::default());
+    let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()), close_first: false });
+    let body = format!(
+        r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"crucible_metrics":true}}"#
+    );
+    exchange(state.clone(), engine.clone(), CHAT, body, false);
+    assert_eq!(*state.status.lock().unwrap(), [200], "{}", state.replies.lock().unwrap());
+    wait_for("pro wave to drain", || engine.batch.counts().0 == 0);
+    assert_eq!(engine.batch.pending_tokens(), 0);
+    let lines: Vec<Value> = scratch.read("commands").lines().map(v).collect();
+    let opened = commands(&lines, "open");
+    let appends = commands(&lines, "append");
+    assert_eq!(opened.len(), 5, "all 4 scouts must open directly in 128-token slots with zero cold re-prefills");
+    assert_eq!(appends.len(), 9, "all 4 cue appends and think-close appends must succeed in-place");
+    for open in &opened[..4] {
+        assert_eq!(crate::pyval::as_int(open.get("request").unwrap().get("max_tokens")), Some(LIMIT + 16));
+    }
+}
+
+#[test]
+fn direct_answer_without_cue_enforces_exact_budget_cap() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands");
+    let mut options = fake_options(&[
+        ("FAKE_FORK", "1"),
+        ("FAKE_QWEN4_PRO", "1"),
+        ("CRUCIBLE_EXPERIMENTAL_PRO_HIGH_CONF", "4.0"),
+        ("CRUCIBLE_EXACT", "0"),
+        ("FAKE_APPEND", "1"),
+        ("FAKE_SLOT_CONTEXTS", "128,128,128,128"),
+        ("FAKE_COMMAND_LOG", &log),
+    ]);
+    options.streams = 4;
+    options.output_timeout = 30.0;
+    let state = Arc::new(State::default());
+    let engine = Arc::new(Bridge { batch: start(options), profile: Fake(state.clone()), close_first: true });
+    let body = format!(
+        r#"{{"model":"crucible-pro-n4",{QUESTION},"max_tokens":{LIMIT},"seed":7,"crucible_metrics":true}}"#
+    );
+    exchange(state.clone(), engine.clone(), CHAT, body, false);
+    let raw = state.replies.lock().unwrap();
+    assert_eq!(*state.status.lock().unwrap(), [200], "{raw}");
+    let output = v(&raw);
+    let usage = output.get("usage").unwrap();
+    assert_eq!(crate::pyval::as_int(usage.get("completion_tokens")), Some(5 * LIMIT));
+    let choices = output.get("choices").unwrap().as_list().unwrap();
+    assert_eq!(choices[0].get("finish_reason").and_then(Value::as_str), Some("length"));
+    wait_for("pro wave to drain", || engine.batch.counts().0 == 0);
+    assert_eq!(engine.batch.pending_tokens(), 0);
+    let lines: Vec<Value> = scratch.read("commands").lines().map(v).collect();
+    let opened = commands(&lines, "open");
+    for open in &opened[..4] {
+        assert_eq!(crate::pyval::as_int(open.get("request").unwrap().get("max_tokens")), Some(LIMIT + 16));
     }
 }
