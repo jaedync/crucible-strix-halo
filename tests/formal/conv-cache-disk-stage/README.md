@@ -98,15 +98,16 @@ The C++ conformance harness reproduces all three defects live against the unmodi
 
 ## Bounds and assumptions
 
-- **Finite bounds:** The model uses 9 canonical keys across 3 tenants (two Plain tenants and one YaRN2 tenant), 1 GiB scaled memory units, `kStageKeepFree = 10`, `kStageCap = 16`, `kSpillSlack = 2`, and `ROWS = 8`. It partitions behaviors into five bounded families (`budget`, `retention`, `compat`, `stage`, `handoff`) with up to 5 operations per run.
+- **Finite bounds:** The model uses 9 canonical keys across 3 tenants (two Plain tenants and one YaRN2 tenant) with 1 GiB scaled memory units. It sets `kStageKeepFree = 10`, `kStageCap = 16`, `kSpillSlack = 2`, and `ROWS = 8`. It partitions behaviors into five bounded families (`budget`, `retention`, `compat`, `stage`, `handoff`) with up to 5 operations per run.
 - **Excluded scope:** Multi-GB real tensor payloads, disk corruption CRC faults, OS page-cache reclamation delays, concurrent lock-free writer races across processes, and temporal liveness properties.
-- **Replay harness scope:** [replay_driver.cpp](replay_driver.cpp) links directly against the unmodified C++ headers in `engine/serve/` and `engine/runtime/` on Linux x86_64. It uses real `StateDisk` background threads on a private temporary folder for `handoff` direct-spill and stage flows, and deterministic RAM tracking for `budget`, `retention`, `compat`, and `stage`.
+- **Replay harness scope:** [replay_driver.cpp](replay_driver.cpp) links directly against the unmodified C++ headers in `engine/serve/` and `engine/runtime/` on Linux x86_64. For `handoff` direct-spill and stage flows, it runs real `StateDisk` background threads on a private temporary folder. For `budget`, `retention`, `compat`, and `stage`, it uses deterministic RAM tracking.
 
 ## Conformance replay and code mutants
 
 [traces.itf.jsonl.gz](traces.itf.jsonl.gz) stores 242 traces of `at-sync` (210 random walks and 32 named witnesses, 2,958 states, 2,716 steps, up to 12 steps, seed `0xcafe`).
 [replay.py](replay.py) compiles [replay_driver.cpp](replay_driver.cpp) against the unmodified production headers with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
-At every step, the driver verifies return status, integer outputs, cached keys, entry flags, shared chunk lifetimes, `SnapshotMemoryLedger` totals, `MemAvailable`, writer queue bytes, staged and unallocated bytes, `BatchReadQueue` tags, compatibility verdicts, and frontier lists.
+At every step, the driver verifies return status, integer outputs, cached keys, entry flags, shared chunk lifetimes, and `SnapshotMemoryLedger` totals.
+It also verifies `MemAvailable`, writer queue bytes, staged and unallocated bytes, `BatchReadQueue` tags, compatibility verdicts, and frontier lists.
 
 At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 
