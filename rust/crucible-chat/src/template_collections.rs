@@ -980,5 +980,7 @@ fn namespace_function(state: &State, defaults: Option<ValueOrKwargs>) -> Result<
             }
         }
     }
-    minijinja::functions::namespace(defaults)
+    let ns = minijinja::functions::namespace(defaults)?;
+    crate::template_guards::track_render_namespace(&ns);
+    Ok(ns)
 }

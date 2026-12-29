@@ -990,6 +990,7 @@ impl ChatTemplate {
         if self.muse_glimmer && !context.contains_key("bos_token") {
             context.insert("bos_token".into(), Value::str(muse_glimmer::BOS_TOKEN));
         }
+        let _ns_guard = crate::template_guards::NamespaceCleanupGuard::enter();
         let template = self.env.get_template("chat").map_err(|e| Error::Template(e.to_string()))?;
         template.render(to_jinja(&Value::Dict(context))).map_err(map_error)
     }
@@ -1016,6 +1017,7 @@ mod tests {
     fn render(source: &str, context: Value) -> String {
         let t = ChatTemplate::from_source(source, false, Dict::new()).unwrap();
         let ctx = to_jinja(&context);
+        let _ns_guard = crate::template_guards::NamespaceCleanupGuard::enter();
         t.env.get_template("chat").unwrap().render(ctx).unwrap()
     }
 

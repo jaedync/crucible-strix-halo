@@ -1352,3 +1352,28 @@ fn r4_l2_selectattr_rejects_unknown_test_before_building_pairs() {
         other => panic!("expected Error::Template, got: {other:?}"),
     }
 }
+
+#[test]
+fn namespace_cycles_are_broken_after_render_without_leaking() {
+    let opts = RenderOptions::default();
+    let mutual = ChatTemplate::from_source(
+        concat!(
+            "{% set a = namespace() %}",
+            "{% set b = namespace({'bad-key': a}) %}",
+            "{% set a.x = [b] %}",
+            "{{ a is sameas a }}|{{ a is sameas b }}"
+        ),
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(mutual.render(&[], &opts).expect("mutual cycle cleanup"), "True|False");
+
+    let normal = ChatTemplate::from_source(
+        "{% set ns = namespace(found=false) %}{% set ns.found = true %}{{ ns.found }}",
+        false,
+        Dict::new(),
+    )
+    .expect("compile");
+    assert_eq!(normal.render(&[], &opts).expect("non-cyclic namespace"), "True");
+}

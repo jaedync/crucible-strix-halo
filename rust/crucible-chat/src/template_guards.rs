@@ -11,6 +11,7 @@ use crate::template_collections::{self, bounded_jvalue_eq, charge_key_lookup, re
 use crate::template_format::{printf_format_filter, str_format_fueled, MAX_FORMAT_WIDTH};
 use minijinja::value::{from_args, Kwargs, Rest, StringInput, Value as JValue, ValueKind, ValueOrKwargs};
 use minijinja::{AutoEscape, Environment, ErrorKind, State};
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 /// Maximum pieces/elements returned by a single `split`, `splitlines`, `lines`, `chain`, `zip`, or list `sum`.
@@ -646,4 +647,121 @@ fn split_filter(
 fn lines_filter(state: &State, value: JValue) -> Result<JValue, minijinja::Error> {
     let preserve_safety = value.kind() == ValueKind::String && value.is_safe();
     bounded_splitlines(state, &py_text(state, &value)?, false, preserve_safety)
+}
+
+thread_local! {
+    static RENDER_NAMESPACES: RefCell<Vec<Vec<JValue>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Breaks any `minijinja::Namespace` reference cycles created during a single render when dropped.
+pub(crate) struct NamespaceCleanupGuard;
+
+impl NamespaceCleanupGuard {
+    pub(crate) fn enter() -> Self {
+        RENDER_NAMESPACES.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self
+    }
+}
+
+impl Drop for NamespaceCleanupGuard {
+    fn drop(&mut self) {
+        let tracked = RENDER_NAMESPACES.with(|stack| stack.borrow_mut().pop()).unwrap_or_default();
+        if !tracked.is_empty() {
+            break_namespace_cycles(&tracked);
+        }
+    }
+}
+
+/// Record a freshly created `Namespace` for end-of-render cycle cleanup.
+pub(crate) fn track_render_namespace(ns: &JValue) {
+    RENDER_NAMESPACES.with(|stack| {
+        if let Some(frame) = stack.borrow_mut().last_mut() {
+            frame.push(ns.clone());
+        }
+    });
+}
+
+fn is_valid_attr_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn value_reaches_namespace(val: &JValue, tracked: &[JValue], depth: usize, steps: &mut usize) -> bool {
+    if depth == 0 || *steps == 0 {
+        return true;
+    }
+    *steps -= 1;
+    if val.as_object().is_some() && tracked.iter().any(|t| minijinja::tests::is_sameas(val, t)) {
+        return true;
+    }
+    match val.kind() {
+        ValueKind::Seq | ValueKind::Iterable => val
+            .try_iter()
+            .map(|it| it.into_iter().any(|item| value_reaches_namespace(&item, tracked, depth - 1, steps)))
+            .unwrap_or(true),
+        ValueKind::Map => val
+            .try_iter()
+            .map(|it| {
+                it.into_iter().any(|k| {
+                    value_reaches_namespace(&k, tracked, depth - 1, steps)
+                        || val
+                            .get_item(&k)
+                            .map(|v| value_reaches_namespace(&v, tracked, depth - 1, steps))
+                            .unwrap_or(true)
+                })
+            })
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+fn clear_namespace_keys(ns: &JValue, keys: &[String]) {
+    let mut src = String::new();
+    for key in keys {
+        src.push_str("{% set __ns.");
+        src.push_str(key);
+        src.push_str(" = none %}");
+    }
+    let ctx = JValue::from_pairs([("__ns", ns.clone())]);
+    let mut env = Environment::new();
+    if env.add_template("clear", &src).is_ok() {
+        if let Ok(tpl) = env.get_template("clear") {
+            let _ = tpl.render(ctx);
+            return;
+        }
+    }
+    for key in keys {
+        let one = format!("{{% set __ns.{key} = none %}}");
+        let mut single_env = Environment::new();
+        if single_env.add_template("clear", &one).is_ok() {
+            if let Ok(tpl) = single_env.get_template("clear") {
+                let _ = tpl.render(ctx.clone());
+            }
+        }
+    }
+}
+
+fn break_namespace_cycles(tracked: &[JValue]) {
+    for ns in tracked {
+        let Ok(iter) = ns.try_iter() else { continue };
+        let mut keys_to_clear = Vec::new();
+        for key in iter {
+            let Some(name) = key.as_str() else { continue };
+            if !is_valid_attr_ident(name) {
+                continue;
+            }
+            let mut steps = 1024usize;
+            let reaches = ns
+                .get_item(&key)
+                .map(|v| value_reaches_namespace(&v, tracked, 64, &mut steps))
+                .unwrap_or(true);
+            if reaches {
+                keys_to_clear.push(name.to_owned());
+            }
+        }
+        if !keys_to_clear.is_empty() {
+            clear_namespace_keys(ns, &keys_to_clear);
+        }
+    }
 }
