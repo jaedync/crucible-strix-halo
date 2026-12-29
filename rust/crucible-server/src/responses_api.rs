@@ -304,10 +304,17 @@ fn text_parts(content: Option<&Value>, place: &str, kinds: &[&str]) -> Result<Va
 
 /// responses_api.joined: the text of chat content (text parts only).
 fn joined(content: &Value) -> String {
+    let mut text = String::new();
+    append_joined(&mut text, content);
+    text
+}
+
+/// Add the text of chat content to the end of text, in place.
+fn append_joined(text: &mut String, content: &Value) {
     match content {
-        Value::Str(s) => s.clone(),
-        Value::List(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect(),
-        _ => String::new(),
+        Value::Str(s) => text.push_str(s),
+        Value::List(parts) => text.extend(parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str))),
+        _ => {}
     }
 }
 
@@ -408,10 +415,13 @@ impl History {
                     let calls = self.reasoning.is_empty()
                         && self.messages.last().is_some_and(|m| m.contains_key("tool_calls"));
                     if calls {
+                        // Append in place: a copy of the text for each item would take quadratic time.
                         let last = self.messages.len() - 1;
-                        let before = self.messages[last].get("content").and_then(Value::as_str).unwrap_or("");
-                        let text = format!("{before}{}", joined(&content));
-                        self.messages[last].insert("content".into(), Value::Str(text));
+                        if let Some(Value::Str(before)) = self.messages[last].get_mut("content") {
+                            append_joined(before, &content);
+                        } else {
+                            self.messages[last].insert("content".into(), Value::Str(joined(&content)));
+                        }
                     } else {
                         let mut message = dict! {"role" => "assistant", "content" => joined(&content)};
                         self.take_reasoning(&mut message);
@@ -2412,5 +2422,49 @@ mod tests {
             r#"{{"tools":[{direct_100},{{"type":"namespace","name":"ns","tools":[{members_29}]}}]}}"#
         ));
         assert_eq!((err.status, err.param.as_deref()), (400, Some("tools")));
+    }
+
+    #[test]
+    fn history_add_many_assistant_messages_after_function_call_stays_linear_and_exact() {
+        const COUNT: usize = 20_000;
+        let texts: Vec<String> = (0..COUNT).map(|i| format!("{i:064}")).collect();
+        let call = json(r#"{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}"#);
+        let assistant = |content: Value| Value::Dict(dict! {"role" => "assistant", "content" => content});
+        let part = |text: &str| Value::Dict(dict! {"type" => "output_text", "text" => text});
+        for parts in [false, true] {
+            for before in ["", "Before."] {
+                let mut items = vec![call.clone()];
+                if !before.is_empty() {
+                    items.insert(0, assistant(Value::str(before)));
+                }
+                items.extend(texts.iter().map(|text| {
+                    let (left, right) = text.split_at(40);
+                    assistant(if parts { Value::List(vec![part(left), part(right)]) } else { Value::str(text) })
+                }));
+                let expected = format!("{before}{}", texts.concat());
+                assert_eq!(expected.len(), before.len() + 1_280_000);
+
+                let (mut history, mut system, mut names) = (History::default(), vec![], ToolNames::default());
+                let (mut buffer, mut moves) = (None, 0);
+                for (i, item) in items.iter().enumerate() {
+                    history.add(item, i, &mut system, &mut names).expect("a valid item");
+                    if let Some(Value::Str(text)) = history.messages[0].get("content") {
+                        let now = Some((text.as_ptr(), text.capacity()));
+                        moves += usize::from(std::mem::replace(&mut buffer, now) != now);
+                    }
+                    // Each move copies the whole text. Doubling needs about 20 moves for this length.
+                    assert!(moves <= 32, "item {i} moved the text again");
+                }
+                assert_eq!(history.messages.len(), 1);
+                let content = history.messages[0].get("content").and_then(Value::as_str);
+                assert!(content == Some(expected.as_str()), "parts {parts}, before {before:?}");
+
+                let request = Value::Dict(dict! {"model" => "m", "input" => items});
+                let chat = chat_body(&request).expect("a chat body");
+                let message = &chat.get("messages").and_then(Value::as_list).expect("messages")[0];
+                assert!(message.get("content").and_then(Value::as_str) == Some(expected.as_str()));
+                assert_eq!(message.get("tool_calls").and_then(Value::as_list).map(<[Value]>::len), Some(1));
+            }
+        }
     }
 }
