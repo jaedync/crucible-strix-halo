@@ -28,7 +28,7 @@ fn turn(tok: &NativeTokenizer, generated: &str, content: &str) -> (Vec<i64>, Req
     let Kind::Hf { tokenizer, .. } = &tok.kind else { unreachable!() };
     let ids = to_i64(tokenizer.encode(generated, false).unwrap().get_ids().to_vec());
     let reply = Value::Dict(crate::dict! {"role" => "assistant", "content" => content});
-    tok.remember_output(&ids, &reply).unwrap();
+    tok.remember_output(&ids, &reply, false).unwrap();
     state.extend(&ids[..ids.len() - 1]);
     request.messages.extend([reply, user("Continue.")]);
     (state, request)

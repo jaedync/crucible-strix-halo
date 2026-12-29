@@ -211,7 +211,7 @@ impl Tokenizer for Fake {
     fn decode(&self, ids: &[i64]) -> Res<String> {
         Ok(ids.iter().map(|&id| if id == STOP { "HALT" } else { "word " }).collect())
     }
-    fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+    fn remember_output(&self, _: &[i64], _: &Value, _: bool) -> Res<()> {
         match stop_at(Gate::Deliver) {
             Go::Fail(error) => Err(error.into()),
             _ => Ok(()),

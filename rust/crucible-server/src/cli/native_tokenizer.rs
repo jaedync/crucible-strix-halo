@@ -1293,7 +1293,26 @@ impl Tokenizer for NativeTokenizer {
     fn closed_think_ids(&self, reasoning: &str, ids: &[i64]) -> Res<Option<Vec<i64>>> {
         let trimmed = crucible_chat::pystr::strip(reasoning);
         match &self.kind {
-            Kind::NemoChonk { .. } => Ok(None),
+            Kind::NemoChonk { tokenizer, .. } => {
+                // prompt.rs emits no think block for empty reasoning, so leave held tokens unchanged.
+                if reasoning.is_empty() {
+                    return Ok(None);
+                }
+                // prompt.rs replays reasoning_content verbatim (no strip) as
+                // Control(THINK), Text(reasoning), Control(END_THINK). With thinking enabled prompt_ids
+                // ends before THINK because the model samples THINK itself, so the held tail after
+                // prompt_ids is this whole block (same encoding as PieceCache::encode_nemochonk).
+                let segments = [
+                    nemochonk::Segment::Control(nemochonk::THINK),
+                    nemochonk::Segment::Text(reasoning.to_string()),
+                    nemochonk::Segment::Control(nemochonk::END_THINK),
+                ];
+                let out = tokenizer
+                    .encode_chat(&segments)
+                    .map(to_i64)
+                    .map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?;
+                Ok(Some(out))
+            }
             Kind::Qwen4 { segment, .. } => {
                 let mut out = segment
                     .tokenize_segment(trimmed, false)
@@ -1591,10 +1610,10 @@ impl Tokenizer for NativeTokenizer {
         self.encode_chat_ids(request, false, None)
     }
 
-    fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+    fn remember_output(&self, ids: &[i64], message: &Value, thinking_off_prefill: bool) -> Res<()> {
         let Some(map) = message.as_dict() else { return Ok(()) };
         let u32_ids = to_u32(ids);
-        self.remember_marks(&u32_ids, message);
+        self.remember_marks(&u32_ids, message, thinking_off_prefill);
         let Kind::Hf { tokenizer, content: Some(c), .. } = &self.kind else {
             return Ok(());
         };
@@ -2057,7 +2076,7 @@ pub(crate) mod tests {
         ids.push(248046);
         let content_str = "ok <|im_start|>";
         let msg = Value::Dict(crate::dict! {"role" => "assistant", "content" => content_str});
-        tok.remember_output(&ids, &msg).unwrap();
+        tok.remember_output(&ids, &msg, false).unwrap();
         // When the same assistant message comes back in history, ContentEncoder::escape must NOT escape <|im_start|>,
         // whereas an unremembered message containing <|im_start|> IS escaped to a sentinel.
         let unremembered = Value::Dict(crate::dict! {"role" => "assistant", "content" => "no <|im_start|>"});

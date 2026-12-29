@@ -958,7 +958,8 @@ impl CompletionResponse {
         // A bypass leaves no state that a later prompt can match.
         let reusable = self.request.kind == "chat" && self.request.cache_control != "bypass";
         if reusable && service.tokenizer.has("remember_output") {
-            service.tokenizer.remember_output(&self.ids, &message)?;
+            let thinking_off_prefill = service.tokenizer.flag("nemochonk") && !self.request.enable_thinking;
+            service.tokenizer.remember_output(&self.ids, &message, thinking_off_prefill)?;
         }
         let n = self.ids.len() as i64;
         let mut usage = dict! {"prompt_tokens" => self.prompt_count, "completion_tokens" => n, "total_tokens" => self.prompt_count + n};
@@ -1207,7 +1208,7 @@ mod tests {
         fn has(&self, name: &str) -> bool {
             name == "remember_output"
         }
-        fn remember_output(&self, _: &[i64], _: &Value) -> Res<()> {
+        fn remember_output(&self, _: &[i64], _: &Value, _: bool) -> Res<()> {
             self.remembered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }

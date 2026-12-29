@@ -378,7 +378,7 @@ impl Tokenizer for RpcTokenizer {
     fn next_prompt_ids(&self, request: &Request) -> Res<Vec<i64>> {
         ids_of(&helper("next_prompt_ids", self.0, vec![request_arg(request)])?)
     }
-    fn remember_output(&self, ids: &[i64], message: &Value) -> Res<()> {
+    fn remember_output(&self, ids: &[i64], message: &Value, _thinking_off_prefill: bool) -> Res<()> {
         helper("remember_output", self.0, vec![ints(ids), message.clone()]).map(|_| ())
     }
 }

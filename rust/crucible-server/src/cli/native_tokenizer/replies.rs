@@ -12,12 +12,13 @@ pub(super) fn memory<T: Copy + PartialEq>() -> ReplyMemory<T> {
     ReplyMemory::new(BREAKPOINT_SENTINEL)
 }
 
-/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. The raw output IDs are its
-/// history, so there is no closed_think_ids.
+/// The optional calls of the NemoChonk tokenizer. v15 generates its own channel markers. History replays reasoning
+/// verbatim in [THINK]...[/THINK], so a forced close re-encodes reasoning for next-turn replay via closed_think_ids.
 pub(super) fn nemochonk_has(name: &str) -> bool {
     matches!(
         name,
         "render_prompt"
+            | "closed_think_ids"
             | "think_close_ids"
             | "encode_images"
             | "cache_prefix_tokens"
@@ -124,14 +125,22 @@ impl NativeTokenizer {
     }
 
     /// Remember what the content string of a reply does not show, for the next prompt with this reply.
-    pub(super) fn remember_marks(&self, ids: &[u32], message: &Value) {
+    pub(super) fn remember_marks(&self, ids: &[u32], message: &Value, thinking_off_prefill: bool) {
         let Some(content) = reply_text(message).filter(|text| !text.is_empty()) else { return };
         match &self.kind {
             Kind::NemoChonk { tokenizer, replies } => {
-                let marks = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content);
+                let mut marks = nemochonk::dropped_controls(ids, |run| tokenizer.decode(run).ok(), &content)
+                    .unwrap_or_default();
+                // Thinking-off prompts prefill [THINK][/THINK] into prompt_ids, which history omits for empty
+                // reasoning. Remember that pair before the reply so next-turn history matches held KV (prefix
+                // caching alone cuts off the last 2 prompt tokens).
+                if thinking_off_prefill {
+                    marks.insert(0, (0, nemochonk::END_THINK));
+                    marks.insert(0, (0, nemochonk::THINK));
+                }
                 // A stop can leave the same visible reply as an earlier call. Without an exact match we cannot
                 // distinguish the two histories, so invalidate any earlier control positions for this text.
-                replies.remember(&content, marks.unwrap_or_default());
+                replies.remember(&content, marks);
             }
             Kind::Hf { tokenizer, template, muse_replies, .. } if template.muse_glimmer => {
                 let marks = tokenizer.decode(ids, false).ok().and_then(|raw| muse_glimmer::reply_marks(&raw, &content));
