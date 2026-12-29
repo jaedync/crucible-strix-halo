@@ -359,6 +359,64 @@ fn parse_atem_open_tag(text: &str, pos: usize, tag: &str) -> std::result::Result
     }
 }
 
+fn is_atem_param_open(s: &str) -> bool {
+    s.starts_with("<atem:parameter")
+        && s.as_bytes().get("<atem:parameter".len()).is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+}
+
+/// True when `close_pos` (at `ATEM_PARAM_CLOSE`) is followed by optional whitespace and a sibling
+/// ATEM parameter, invoke close, or calls close tag.
+fn is_atem_sibling_boundary(text: &str, close_pos: usize) -> bool {
+    let after = skip_xml_ws(text, close_pos + ATEM_PARAM_CLOSE.len());
+    let tail = &text[after..];
+    is_atem_param_open(tail) || tail.starts_with(ATEM_INVOKE_CLOSE) || tail.starts_with(ATEM_CALLS_CLOSE)
+}
+
+fn spans_atem_boundary(text: &str, start: usize, end: usize) -> bool {
+    let mut scan = start;
+    while scan < end {
+        let Some(rel) = text[scan..end].find(ATEM_PARAM_CLOSE) else {
+            return false;
+        };
+        let pos = scan + rel;
+        if is_atem_sibling_boundary(text, pos) {
+            return true;
+        }
+        scan = pos + ATEM_PARAM_CLOSE.len();
+    }
+    false
+}
+
+/// Accept a strict JSON span past `first_close` only when the full slice parses as finite strict
+/// JSON and does not cross a sibling `</atem:parameter>` boundary.
+fn atem_json_value_close(text: &str, val_start: usize, first_close: usize) -> Option<(usize, Value)> {
+    if !text[val_start..].starts_with(['{', '[', '"']) || is_atem_sibling_boundary(text, first_close) {
+        return None;
+    }
+    let crate::glm5next::JsonScan::At(jend) = crate::glm5next::json_end_strict(text, val_start) else {
+        return None;
+    };
+    if jend <= first_close || !text[jend..].starts_with(ATEM_PARAM_CLOSE) {
+        return None;
+    }
+    if spans_atem_boundary(text, first_close, jend) {
+        return None;
+    }
+    let after = skip_xml_ws(text, jend + ATEM_PARAM_CLOSE.len());
+    let tail = &text[after..];
+    let tail_ok = tail.is_empty()
+        || is_atem_param_open(tail)
+        || tail.starts_with(ATEM_INVOKE_CLOSE)
+        || "<atem:parameter".starts_with(tail)
+        || ATEM_INVOKE_CLOSE.starts_with(tail);
+    if !tail_ok {
+        return None;
+    }
+    let val = pyjson::loads_with(&text[val_start..jend], strict_json_options()).ok()?;
+    check_finite_json(&val).ok()?;
+    Some((jend, val))
+}
+
 fn parse_atem_param(
     text: &str,
     pos: usize,
@@ -378,26 +436,23 @@ fn parse_atem_param(
         (Some(root), Some(schema)) => raw_string(schema, root, budget).map_err(|e| e.to_string())?,
         _ => false,
     };
-    let json_close = if !is_string && text[val_start..].starts_with(['{', '[', '"']) {
-        match crate::glm5next::json_end_strict(text, val_start) {
-            crate::glm5next::JsonScan::At(jend) if text[jend..].starts_with(ATEM_PARAM_CLOSE) => Some(jend),
-            _ => None,
+    let Some(first_close) = text[val_start..].find(ATEM_PARAM_CLOSE).map(|r| val_start + r) else {
+        let rem = &text[val_start..];
+        if rem.contains(ATEM_INVOKE_CLOSE) || rem.contains(ATEM_CALLS_CLOSE) {
+            return Err("malformed or unterminated <atem:parameter> block".into());
+        }
+        return Err(UNTERMINATED_CALL.into());
+    };
+    let (close, value) = if !is_string {
+        if let Some((jend, val)) = atem_json_value_close(text, val_start, first_close) {
+            (jend, val)
+        } else {
+            (first_close, decode_atem_value(&text[val_start..first_close]))
         }
     } else {
-        None
+        (first_close, Value::str(&text[val_start..first_close]))
     };
-    let close = match json_close.or_else(|| text[val_start..].find(ATEM_PARAM_CLOSE).map(|r| val_start + r)) {
-        Some(c) => c,
-        None => {
-            let rem = &text[val_start..];
-            if rem.contains(ATEM_INVOKE_CLOSE) || rem.contains(ATEM_CALLS_CLOSE) {
-                return Err("malformed or unterminated <atem:parameter> block".into());
-            }
-            return Err(UNTERMINATED_CALL.into());
-        }
-    };
-    let raw_val = &text[val_start..close];
-    args.insert(key, if is_string { Value::str(raw_val) } else { decode_atem_value(raw_val) });
+    args.insert(key, value);
     Ok(close + ATEM_PARAM_CLOSE.len())
 }
 
@@ -429,9 +484,7 @@ fn parse_atem_invoke(
                 pyjson::dumps_compact(&Value::Dict(args)).map_err(|e| format!("tool call args dump failed: {e}"))?;
             return Ok((i + ATEM_INVOKE_CLOSE.len(), (name, args_json)));
         }
-        if rest.starts_with("<atem:parameter")
-            && rest.as_bytes().get("<atem:parameter".len()).is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
-        {
+        if is_atem_param_open(rest) {
             i = parse_atem_param(text, i, root, props, budget, &mut args)?;
         } else if "<atem:parameter".starts_with(rest) || ATEM_INVOKE_CLOSE.starts_with(rest) {
             return Err(UNTERMINATED_CALL.into());
@@ -480,7 +533,7 @@ fn parse_atem_with_schema(
             i = next;
         } else if "<atem:invoke".starts_with(rest) || (wrapped && ATEM_CALLS_CLOSE.starts_with(rest)) {
             return Err(UNTERMINATED_CALL.into());
-        } else if wrapped {
+        } else if wrapped && calls.is_empty() {
             let Some(rel) = rest.find("<atem:invoke") else {
                 let err = if rest.contains(ATEM_CALLS_CLOSE) {
                     "malformed or incomplete <atem:invoke> block"

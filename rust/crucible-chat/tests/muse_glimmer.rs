@@ -290,6 +290,9 @@ fn atem_rejects_duplicate_parameters_and_preserves_literal_atem_tags_in_values()
     assert!(muse_glimmer::parse_atem_invokes(stray).is_err(), "stray junk between tags must fail");
     let stray_outer = "<atem:function_calls><atem:invoke name=\"f\"></atem:invoke>junk</atem:function_calls>";
     assert!(muse_glimmer::parse_atem_invokes(stray_outer).is_err(), "stray outer junk must fail");
+    let inter_invoke_junk =
+        "<atem:function_calls><atem:invoke name=\"f\"></atem:invoke>junk<atem:invoke name=\"g\"></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(inter_invoke_junk).is_err(), "inter-invoke junk must fail");
     let orphan_param = "<atem:function_calls><atem:parameter name=\"x\">1</atem:parameter><atem:invoke name=\"f\"></atem:invoke></atem:function_calls>";
     assert!(muse_glimmer::parse_atem_invokes(orphan_param).is_err(), "orphan parameter before invoke must fail");
     let stray_start = "<atem:function_calls>\n<|start|>OK<atem:invoke name=\"weather\"><atem:parameter name=\"city\">Bern</atem:parameter></atem:invoke>\n</atem:function_calls>";
@@ -311,6 +314,47 @@ fn atem_rejects_duplicate_parameters_and_preserves_literal_atem_tags_in_values()
     let wide_args = json_val(&wide_parsed[0].1);
     assert_eq!(wide_args.as_dict().unwrap().len(), 10_000);
     assert!(matches!(wide_args.get("p9999"), Some(Value::Int(9999))));
+}
+
+#[test]
+fn atem_does_not_merge_parameters_across_sibling_boundaries() {
+    // Repro 1: unclosed JSON object/string in parameter x must not merge sibling parameter user.
+    let repro_obj = "<atem:function_calls><atem:invoke name=\"edit\"><atem:parameter name=\"x\">{\"k\":\"v</atem:parameter><atem:parameter name=\"user\">\":1}</atem:parameter></atem:invoke></atem:function_calls>";
+    let parsed_obj = muse_glimmer::parse_atem_invokes(repro_obj).unwrap();
+    assert_eq!(parsed_obj.len(), 1);
+    assert_eq!(parsed_obj[0].0, "edit");
+    let args_obj = json_val(&parsed_obj[0].1);
+    assert_eq!(args_obj.get("x").and_then(Value::as_str), Some("{\"k\":\"v"));
+    assert_eq!(args_obj.get("user").and_then(Value::as_str), Some("\":1}"));
+
+    // Repro 2: unclosed JSON string in single-quoted parameter a must not merge sibling parameter b.
+    let repro_str = "<atem:function_calls><atem:invoke name='edit'><atem:parameter name='a'>\"hello</atem:parameter><atem:parameter name='b'>world\"</atem:parameter></atem:invoke></atem:function_calls>";
+    let parsed_str = muse_glimmer::parse_atem_invokes(repro_str).unwrap();
+    assert_eq!(parsed_str.len(), 1);
+    assert_eq!(parsed_str[0].0, "edit");
+    let args_str = json_val(&parsed_str[0].1);
+    assert_eq!(args_str.get("a").and_then(Value::as_str), Some("\"hello"));
+    assert_eq!(args_str.get("b").and_then(Value::as_str), Some("world\""));
+
+    // Cross-invoke variant: unclosed string in invoke 1 must not merge across </atem:invoke> into invoke 2.
+    let repro_two_invokes = "<atem:function_calls><atem:invoke name='first'><atem:parameter name='a'>\"hello</atem:parameter></atem:invoke><atem:invoke name='second'><atem:parameter name='b'>world\"</atem:parameter></atem:invoke></atem:function_calls>";
+    let parsed_two = muse_glimmer::parse_atem_invokes(repro_two_invokes).unwrap();
+    assert_eq!(parsed_two.len(), 2);
+    assert_eq!(parsed_two[0].0, "first");
+    assert_eq!(json_val(&parsed_two[0].1).get("a").and_then(Value::as_str), Some("\"hello"));
+    assert_eq!(parsed_two[1].0, "second");
+    assert_eq!(json_val(&parsed_two[1].1).get("b").and_then(Value::as_str), Some("world\""));
+
+    // Embedded </atem:parameter> followed by text and a later sibling boundary must fail closed, not merge b.
+    let nested_cross = "<atem:function_calls><atem:invoke name='edit'><atem:parameter name='a'>\"hi</atem:parameter> more</atem:parameter><atem:parameter name='b'>end\"</atem:parameter></atem:invoke></atem:function_calls>";
+    assert!(muse_glimmer::parse_atem_invokes(nested_cross).is_err());
+
+    // Literal </atem:parameter> inside a real single JSON string or object still parses verbatim.
+    let literal_json_str = "<atem:function_calls><atem:invoke name=\"edit\"><atem:parameter name=\"s\">\"keep </atem:parameter> inside\"</atem:parameter><atem:parameter name=\"n\">2</atem:parameter></atem:invoke></atem:function_calls>";
+    let parsed_lit = muse_glimmer::parse_atem_invokes(literal_json_str).unwrap();
+    let args_lit = json_val(&parsed_lit[0].1);
+    assert_eq!(args_lit.get("s").and_then(Value::as_str), Some("keep </atem:parameter> inside"));
+    assert!(matches!(args_lit.get("n"), Some(Value::Int(2))));
 }
 
 #[test]

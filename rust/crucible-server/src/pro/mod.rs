@@ -65,8 +65,8 @@ impl Batch {
         if self.extra == 0 {
             return self.requests.clone();
         }
-        let extra = self.extra as i64;
-        self.requests.iter().map(|r| Request { max_tokens: r.max_tokens + extra, ..r.clone() }).collect()
+        let extra = i64::try_from(self.extra).unwrap_or(i64::MAX);
+        self.requests.iter().map(|r| Request { max_tokens: r.max_tokens.saturating_add(extra), ..r.clone() }).collect()
     }
 }
 
