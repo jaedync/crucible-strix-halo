@@ -1427,7 +1427,7 @@ class DFlash2Drafter {
   void EnsureAuxCapacity(int R) {
     EnsureDFlashAuxCapacity(aux_concat_, aux_cap_, R,
                             [](float** out, size_t n) { HIP_OK(hipMalloc(out, n)); },
-                            [](float* p) { HIP_OK(hipFree(p)); });
+                            [](float* p) noexcept { HIP_OK_CLEANUP(hipFree(p)); });
   }
 
   void Load(const std::string& dir) {
