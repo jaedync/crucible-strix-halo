@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -27,11 +28,20 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../runtime/fatal.h"
 
 namespace st {
+
+// Limits of the index and of a shard header. They stop a damaged or hostile file before a large allocation.
+inline constexpr size_t kMaxIndexBytes = size_t(64) << 20;
+inline constexpr size_t kMaxHeaderBytes = size_t(100) << 20;
+inline constexpr size_t kMaxNameBytes = 4096;
+inline constexpr size_t kMaxDtypeBytes = 64;
+inline constexpr size_t kMaxRank = 32;
+inline constexpr size_t kMaxShardTensors = 1000000;
 
 // The file name without its folder. A message never prints a folder: the file may be a draft sidecar in a
 // private folder (leak guard, review item M5).
@@ -43,6 +53,76 @@ inline std::string BaseName(const std::string& path) { return path.substr(path.f
   crucible::LoadFatal("checkpoint error: " + BaseName(file) + ", tensor " + (tensor.empty() ? "<header>" : tensor) +
                       ": " + reason + "; check or replace the checkpoint");
 }
+
+// Owns one file descriptor.
+class FdGuard {
+ public:
+  explicit FdGuard(int fd = -1) noexcept : fd_(fd) {}
+  ~FdGuard() { if (fd_ >= 0) close(fd_); }
+  FdGuard(FdGuard&& other) noexcept : fd_(other.Release()) {}
+  FdGuard& operator=(FdGuard&& other) noexcept {
+    FdGuard old(std::exchange(fd_, other.Release()));
+    return *this;
+  }
+  int Get() const noexcept { return fd_; }
+  int Release() noexcept { return std::exchange(fd_, -1); }
+
+ private:
+  int fd_;
+};
+
+// The content of a regular file of at most `limit` bytes, or nullopt with the cause in *reason (it never names the
+// path). O_NONBLOCK: the open of a FIFO returns at once, and the type check refuses it. A link is followed, because a
+// Hugging Face snapshot holds links.
+inline std::optional<std::string> ReadRegularFileBounded(const std::string& path, size_t limit,
+                                                         std::string* reason = nullptr) {
+  const auto fail = [&](const std::string& why) -> std::optional<std::string> {
+    if (reason) *reason = why;
+    return std::nullopt;
+  };
+  const FdGuard fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  struct stat sb{};
+  if (fd.Get() < 0 || fstat(fd.Get(), &sb) != 0) return fail(std::strerror(errno));
+  if (!S_ISREG(sb.st_mode)) return fail("not a regular file");
+  const std::string too_large = "larger than " + std::to_string(limit) + " bytes";
+  if (sb.st_size < 0 || uint64_t(sb.st_size) > limit) return fail(too_large);
+  std::string text(size_t(sb.st_size) + 1, '\0');  // the extra byte shows a file that grows during the read
+  size_t at = 0;
+  for (;;) {
+    if (at > limit) return fail(too_large);
+    if (at == text.size()) text.resize(std::min(limit + 1, 2 * text.size()));
+    const ssize_t got = read(fd.Get(), text.data() + at, text.size() - at);
+    if (got < 0 && errno == EINTR) continue;
+    if (got < 0) return fail(std::strerror(errno));
+    if (got == 0) break;
+    at += size_t(got);
+  }
+  text.resize(at);
+  return text;
+}
+
+// One shard: a private read-only mapping, and a descriptor without readahead for the small reads. Both name one file.
+class MappedShard {
+ public:
+  MappedShard(const uint8_t* base, size_t size, FdGuard read_fd) noexcept
+      : base_(base), size_(size), read_fd_(std::move(read_fd)) {}
+  MappedShard(MappedShard&& other) noexcept
+      : base_(std::exchange(other.base_, nullptr)), size_(other.size_), read_fd_(std::move(other.read_fd_)) {}
+  MappedShard& operator=(MappedShard&&) = delete;
+  ~MappedShard() { if (base_) munmap(const_cast<uint8_t*>(base_), size_); }
+  const uint8_t* base() const noexcept { return base_; }
+  size_t size() const noexcept { return size_; }
+  int read_fd() const noexcept { return read_fd_.Get(); }
+  void DropPages() const noexcept {
+    (void)madvise(const_cast<uint8_t*>(base_), size_, MADV_DONTNEED);
+    (void)posix_fadvise(read_fd(), 0, 0, POSIX_FADV_DONTNEED);
+  }
+
+ private:
+  const uint8_t* base_;
+  size_t size_;
+  FdGuard read_fd_;
+};
 
 struct TensorInfo {
   std::string dtype;
@@ -72,29 +152,16 @@ class Scanner {
     if (Peek(close)) Error("trailing comma");
   }
   void Finish() { Ws(); if (i_ != s_.size()) Error("trailing JSON data"); }
-  std::string Str() {
-    Expect('"');
+  std::string Str(size_t max_bytes = std::numeric_limits<size_t>::max()) {
     std::string out;
-    while (i_ < s_.size()) {
-      const unsigned char c = s_[i_++];
-      if (c == '"') return out;
-      if (c < 32) Error("control character in string");
-      if (c != '\\') { out += c; continue; }
-      if (i_ == s_.size()) Error("unterminated string escape");
-      const char escape = s_[i_++];
-      switch (escape) {
-        case '"': case '\\': case '/': out += escape; break;
-        case 'b': out += '\b'; break;
-        case 'f': out += '\f'; break;
-        case 'n': out += '\n'; break;
-        case 'r': out += '\r'; break;
-        case 't': out += '\t'; break;
-        case 'u': AppendUnicode(out); break;
-        default: Error("invalid string escape");
-      }
-    }
-    Error("unterminated string");
+    ScanStr([&](std::string_view part) {
+      if (part.size() > max_bytes - out.size()) Error("string exceeds " + std::to_string(max_bytes) + " bytes");
+      out += part;
+    });
+    return out;
   }
+  // Checks a string as Str does and allocates nothing.
+  void SkipStr() { ScanStr([](std::string_view) {}); }
   int64_t Int() {
     Ws();
     const size_t start = i_;
@@ -122,10 +189,14 @@ class Scanner {
     if (result.ec != std::errc{}) Error("number overflow or invalid number");
     return value;
   }
-  std::vector<int64_t> IntArray() {
+  std::vector<int64_t> IntArray(size_t max_values = std::numeric_limits<size_t>::max()) {
     std::vector<int64_t> values;
     Expect('[');
-    while (!Peek(']')) { values.push_back(Int()); Separator(']'); }
+    while (!Peek(']')) {
+      if (values.size() == max_values) Error("array exceeds " + std::to_string(max_values) + " values");
+      values.push_back(Int());
+      Separator(']');
+    }
     Expect(']');
     return values;
   }
@@ -134,12 +205,12 @@ class Scanner {
     Ws();
     if (i_ == s_.size()) Error("missing JSON value");
     const char c = s_[i_];
-    if (c == '"') { Str(); return; }
+    if (c == '"') { SkipStr(); return; }
     if (c == '{' || c == '[') {
       const char close = c == '{' ? '}' : ']';
       ++i_;
       while (!Peek(close)) {
-        if (c == '{') { Str(); Expect(':'); }
+        if (c == '{') { SkipStr(); Expect(':'); }
         Skip(depth + 1);
         Separator(close);
       }
@@ -173,6 +244,37 @@ class Scanner {
       Digits();
     }
   }
+  // Gives the decoded text of a string to sink(std::string_view) in parts.
+  template <class Sink>
+  void ScanStr(Sink sink) {
+    Expect('"');
+    while (i_ < s_.size()) {
+      const size_t plain = i_;
+      while (i_ < s_.size() && uint8_t(s_[i_]) >= 32 && s_[i_] != '"' && s_[i_] != '\\') ++i_;
+      if (i_ > plain) sink(s_.substr(plain, i_ - plain));
+      if (i_ == s_.size()) break;
+      const char c = s_[i_++];
+      if (c == '"') return;
+      if (c != '\\') Error("control character in string");
+      if (i_ == s_.size()) Error("unterminated string escape");
+      const char escape = s_[i_++];
+      switch (escape) {
+        case '"': case '\\': case '/': sink(std::string_view(&escape, 1)); break;
+        case 'b': sink("\b"); break;
+        case 'f': sink("\f"); break;
+        case 'n': sink("\n"); break;
+        case 'r': sink("\r"); break;
+        case 't': sink("\t"); break;
+        case 'u': {
+          char bytes[4];
+          sink(std::string_view(bytes, Unicode(bytes)));
+          break;
+        }
+        default: Error("invalid string escape");
+      }
+    }
+    Error("unterminated string");
+  }
   uint32_t Hex4() {
     uint32_t value = 0;
     for (int n = 0; n < 4; ++n) {
@@ -185,7 +287,8 @@ class Scanner {
     }
     return value;
   }
-  void AppendUnicode(std::string& out) {
+  // Writes the UTF-8 bytes of the \u escape and returns their count.
+  size_t Unicode(char (&out)[4]) {
     uint32_t u = Hex4();
     if (u >= 0xd800 && u <= 0xdbff) {
       if (s_.substr(i_, 2) != "\\u") Error("missing low surrogate");
@@ -194,12 +297,14 @@ class Scanner {
       if (low < 0xdc00 || low > 0xdfff) Error("invalid low surrogate");
       u = 0x10000 + (u - 0xd800) * 1024 + low - 0xdc00;
     } else if (u >= 0xdc00 && u <= 0xdfff) Error("unpaired low surrogate");
-    if (u < 128) out += char(u);
-    else {
-      const int n = u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
-      out += char((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | (u >> (6 * (n - 1))));
-      for (int k = n - 2; k >= 0; --k) out += char(0x80 | ((u >> (6 * k)) & 63));
+    if (u < 128) {
+      out[0] = char(u);
+      return 1;
     }
+    const int n = u < 0x800 ? 2 : u < 0x10000 ? 3 : 4;
+    out[0] = char((n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | (u >> (6 * (n - 1))));
+    for (int k = 1; k < n; ++k) out[k] = char(0x80 | ((u >> (6 * (n - 1 - k))) & 63));
+    return size_t(n);
   }
   std::string_view s_;
   std::string file_, tensor_;
@@ -226,27 +331,26 @@ class Checkpoint {
       : dir_(dir), index_(index) {
     CheckFile(index);
     const std::string path = dir + "/" + index;
-    std::ifstream f(path);
-    if (!f) Fail(path, "", "cannot open index: " + std::string(std::strerror(errno)));
-    std::stringstream ss;
-    ss << f.rdbuf();
-    if (f.bad()) Fail(path, "", "cannot read index");
-    const std::string s = ss.str();
-    Scanner sc(s, path);
+    std::string reason;
+    const std::optional<std::string> text = ReadRegularFileBounded(path, kMaxIndexBytes, &reason);
+    if (!text) Fail(path, "", "cannot read index: " + reason);
+    Scanner sc(*text, path);
     sc.Expect('{');
     bool have_map = false;
     while (!sc.Peek('}')) {
-      const std::string k = sc.Str();
+      const std::string k = sc.Str(kMaxNameBytes);
       sc.Expect(':');
       if (k == "weight_map") {
         if (have_map) Fail(path, "", "duplicate weight_map");
         have_map = true;
         sc.Expect('{');
         while (!sc.Peek('}')) {
-          const std::string name = sc.Str();
+          const std::string name = sc.Str(kMaxNameBytes);
           sc.Tensor(name);
           sc.Expect(':');
-          const std::string file = sc.Str();
+          if (shard_of_.size() == kMaxShardTensors)
+            Fail(path, name, "index holds more than " + std::to_string(kMaxShardTensors) + " tensors");
+          const std::string file = sc.Str(kMaxNameBytes);
           CheckFile(file);
           if (!shard_of_.emplace(name, file).second) Fail(path, name, "duplicate index tensor");
           sc.Separator('}');
@@ -266,27 +370,25 @@ class Checkpoint {
   }
   Checkpoint(const Checkpoint&) = delete;
   Checkpoint& operator=(const Checkpoint&) = delete;
-  ~Checkpoint() {
-    for (const auto& [file, m] : maps_) {
-      munmap(const_cast<uint8_t*>(m.base), m.size);
-      close(m.read_fd);
-    }
-  }
-
   // Maps the tensors of an extra file over the index. wins: the file owns its names, so a shard that the index lists
   // and that repeats them (a third-party checkpoint with an HF vision tower, plus vision_k6.safetensors) is not an
   // error when its header loads later; the file's tensor is the one that Info returns. Call before any other header loads.
-  void AddFile(const std::string& file, bool wins = false) {
+  // allowed_prefix: every tensor name starts with it, or equals it with exact_name. A file with another name stops the
+  // load before the checkpoint changes.
+  void AddFile(const std::string& file, bool wins = false, std::string_view allowed_prefix = {},
+               bool exact_name = false) {
     CheckFile(file);
-    LoadHeader(file, /*index_shard=*/false);
+    LoadHeader(file, /*index_shard=*/false, allowed_prefix, exact_name);
     if (wins) wins_.insert(file);
-    for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
+    TakeNames(file);
   }
   // Replaces every index entry under `prefix` with the tensors of `file` (for example, mtp4.safetensors
   // replacing stale EXL3 or BF16 mtp.* index entries). Call before any indexed shard header loads.
+  // The file holds only names under `prefix`.
   void ReplacePrefixWithFile(const std::string& file, std::string_view prefix) {
     CheckFile(file);
-    LoadHeader(file, /*index_shard=*/false);
+    if (prefix.empty()) Fail(dir_ + "/" + file, "", "the prefix to replace is empty");
+    LoadHeader(file, /*index_shard=*/false, prefix);
     wins_.insert(file);
     replaced_prefixes_.emplace_back(prefix);
     for (auto it = shard_of_.begin(); it != shard_of_.end();) {
@@ -297,7 +399,8 @@ class Checkpoint {
       if (it->second.file != file && it->first.starts_with(prefix)) it = tensors_.erase(it);
       else ++it;
     }
-    for (const auto& [n, t] : tensors_) if (t.file == file) shard_of_[n] = file;
+    std::erase_if(small_, [&](const auto& held) { return held.first.starts_with(prefix); });
+    TakeNames(file);
   }
   bool Has(const std::string& name) const { return shard_of_.count(name) != 0; }
   const std::unordered_map<std::string, std::string>& IndexMap() const { return shard_of_; }
@@ -321,13 +424,29 @@ class Checkpoint {
   }
   // Replaces the data of existing tensors named prefix* with the tensors of an
   // external safetensors file (the MTP draft sidecar). Every tensor in the file
-  // must replace one of the same dtype and shape (SameOverrideShape). Returns the replaced count.
-  // A file with no tensors stops here, unless allow_empty: the caller then sees the count 0 and decides.
-  size_t Override(const std::string& path, const std::string& prefix, bool allow_empty = false) {
+  // must replace one of the same dtype and shape (SameOverrideShape). Returns the replaced count, and the replaced
+  // names in *replaced_names. A file with no tensors stops here, unless allow_empty: the caller then sees the count 0
+  // and decides. The path comes from a switch, so it names the file itself: a link is refused.
+  size_t Override(const std::string& path, const std::string& prefix, bool allow_empty = false,
+                  std::vector<std::string>* replaced_names = nullptr) {
     // A key with a slash cannot collide with an index shard name (CheckFile).
     const std::string key = path.find('/') == std::string::npos ? "./" + path : path;
     if (maps_.count(key)) Fail(path, "", "override file is already loaded");
-    const auto found = ParseHeader(key, path);
+    const FdGuard fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+    if (fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
+    return OverrideFd(fd.Get(), path, prefix, allow_empty, replaced_names);
+  }
+  // Same as Override, bound to an already-open descriptor so callers inspect, hash, and map one file with zero path
+  // reopens. The caller keeps ownership of fd.
+  size_t OverrideFd(int fd, const std::string& path, const std::string& prefix, bool allow_empty = false,
+                    std::vector<std::string>* replaced_names = nullptr, size_t* mapped_bytes = nullptr) {
+    const std::string key = path.find('/') == std::string::npos ? "./" + path : path;
+    if (maps_.count(key)) Fail(path, "", "override file is already loaded");
+    ParsedShard parsed = ParseShardFd(key, path, fd);
+    auto& found = parsed.tensors;
     if (found.empty() && !allow_empty) Fail(path, "", "override file has no tensors");
     for (const auto& [name, ti] : found) {
       if (name.rfind(prefix, 0) != 0) Fail(path, name, "override tensor is outside " + prefix);
@@ -336,11 +455,29 @@ class Checkpoint {
       if (old.dtype != ti.dtype || !SameOverrideShape(name, old.shape, ti.shape))
         Fail(path, name, "override dtype or shape differs");
     }
-    for (const auto& [name, ti] : found) {
-      tensors_[name] = ti;
-      shard_of_[name] = key;
+    std::vector<std::string> names;
+    for (const auto& [name, ti] : found) names.push_back(name);
+    std::vector<std::string> owners(found.size(), key);
+    const size_t shard_size = parsed.shard.size();
+    maps_.emplace(key, std::move(parsed.shard));
+    // Every name exists (Has and Info above), so the swaps cannot fail and the file replaces all names or none.
+    for (size_t i = 0; i < names.size(); ++i) {
+      std::swap(tensors_.find(names[i])->second, found[i].second);
+      shard_of_.find(names[i])->second.swap(owners[i]);
+      small_.erase(names[i]);
     }
+    if (replaced_names) replaced_names->swap(names);
+    if (mapped_bytes) *mapped_bytes = shard_size;
     return found.size();
+  }
+  // A new descriptor of the loaded shard `file` (TensorInfo::file): the file that the header check read, also when
+  // another file has its path now. The caller closes it.
+  int DupShardFd(const std::string& file) const {
+    const auto it = maps_.find(file);
+    if (it == maps_.end()) Fail(PathOf(file), "", "shard mapping was released");
+    const int fd = fcntl(it->second.read_fd(), F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) Fail(PathOf(file), "", "cannot share the shard descriptor: " + std::string(std::strerror(errno)));
+    return fd;
   }
   [[noreturn]] void Error(const std::string& name, const std::string& reason) const {
     const auto it = shard_of_.find(name);
@@ -359,12 +496,7 @@ class Checkpoint {
   // Evicts page cache, unmaps every shard mapping, and closes every shard read_fd while retaining parsed
   // TensorInfo metadata. Lets streaming loaders (e.g. glm5_next) release all shard fds/mmaps before GPU pin.
   void EvictAndReleaseAll() noexcept {
-    for (const auto& [file, m] : maps_) {
-      (void)madvise(const_cast<uint8_t*>(m.base), m.size, MADV_DONTNEED);
-      munmap(const_cast<uint8_t*>(m.base), m.size);
-      (void)posix_fadvise(m.read_fd, 0, 0, POSIX_FADV_DONTNEED);
-      close(m.read_fd);
-    }
+    for (const auto& [file, shard] : maps_) shard.DropPages();
     maps_.clear();
     small_.clear();
   }
@@ -386,7 +518,7 @@ class Checkpoint {
     if (bytes) *bytes = t.end - t.begin;
     const auto mit = maps_.find(t.file);
     if (mit == maps_.end()) Error(name, "shard mapping was released");
-    return mit->second.base + t.begin;
+    return mit->second.base() + t.begin;
   }
   // Reads the first n bytes of a tensor with pread on a descriptor without readahead,
   // or from the values that Prefetch already read.
@@ -395,12 +527,13 @@ class Checkpoint {
     const auto& t = Info(name);
     if (offset > t.end - t.begin || n > t.end - t.begin - offset) Error(name, "read past the end of the tensor");
     if (const auto held = small_.find(name); held != small_.end()) {
+      if (held->second.size() != t.end - t.begin) Error(name, "the held value does not have the size of the tensor");
       if (n) std::memcpy(dst, held->second.data() + offset, n);  // a 0-byte value has no data pointer
       return;
     }
     const auto mit = maps_.find(t.file);
     if (mit == maps_.end()) Error(name, "shard mapping was released");
-    if (const int error = PreadAll(mit->second.read_fd, dst, n, t.begin + offset)) Error(name, ReadFailure(error));
+    if (const int error = PreadAll(mit->second.read_fd(), dst, n, t.begin + offset)) Error(name, ReadFailure(error));
   }
   std::vector<std::string> NamesEndingWith(std::string_view suffix) const {
     std::vector<std::string> names;
@@ -418,8 +551,10 @@ class Checkpoint {
     std::vector<Item> items;
     for (const auto& name : names) {
       const auto& t = Info(name);  // loads headers here, before any thread starts
-      if (t.end - t.begin <= max_bytes && !small_.count(name))
-        items.push_back({&name, maps_.at(t.file).read_fd, t.begin, size_t(t.end - t.begin)});
+      if (t.end - t.begin > max_bytes || small_.count(name)) continue;
+      const auto mit = maps_.find(t.file);
+      if (mit == maps_.end()) Error(name, "shard mapping was released");
+      items.push_back({&name, mit->second.read_fd(), t.begin, size_t(t.end - t.begin)});
     }
     std::vector<std::vector<uint8_t>> values(items.size());
     std::vector<int> errors(items.size(), 0);
@@ -453,7 +588,11 @@ class Checkpoint {
 
  private:
   friend class NoMappedReads;
-  struct Map { const uint8_t* base; size_t size; int read_fd; };
+  // A shard that is not part of the checkpoint yet. An error before the commit unmaps and closes it.
+  struct ParsedShard {
+    MappedShard shard;
+    std::vector<std::pair<std::string, TensorInfo>> tensors;  // in header order
+  };
   static constexpr int kShortRead = -1, kNoMemory = -2;
   static std::string ReadFailure(int error) {
     if (error == kShortRead) return "short read";
@@ -477,8 +616,8 @@ class Checkpoint {
         file.find('\\') != std::string::npos || file.find('\0') != std::string::npos)
       Fail(dir_ + "/" + index_, "", "shard name must be a plain filename");
   }
-  void CheckTensor(const std::string& path, const std::string& name, const TensorInfo& ti,
-                   const std::vector<int64_t>& offsets, uint64_t payload) {
+  static void CheckTensor(const std::string& path, const std::string& name, const TensorInfo& ti,
+                          const std::vector<int64_t>& offsets, uint64_t payload) {
     if (offsets.size() != 2) Fail(path, name, "data_offsets must contain two offsets");
     if (offsets[0] < 0 || offsets[1] < offsets[0] || uint64_t(offsets[1]) > payload)
       Fail(path, name, "data_offsets lie outside the mapped payload");
@@ -492,103 +631,168 @@ class Checkpoint {
     }
     if (bytes != uint64_t(offsets[1] - offsets[0])) Fail(path, name, "shape and dtype do not match payload size");
   }
-  void LoadHeader(const std::string& file, bool index_shard = true) {
-    if (maps_.count(file)) return;
-    for (auto& [name, ti] : ParseHeader(file, dir_ + "/" + file)) {
-      if (index_shard) {
-        bool replaced = false;
-        for (const auto& prefix : replaced_prefixes_) {
-          if (name.starts_with(prefix)) { replaced = true; break; }
-        }
-        if (replaced) continue;
-      }
+  // The scope of an extra file (AddFile).
+  static void CheckScope(const std::string& path, const std::string& name, std::string_view prefix, bool exact) {
+    if (exact ? name != prefix : !name.starts_with(prefix)) Fail(path, name, "tensor is outside " + std::string(prefix));
+  }
+  // Points the index at `file` for every tensor that it holds.
+  void TakeNames(const std::string& file) {
+    for (const auto& [name, ti] : tensors_) {
+      if (ti.file != file) continue;
+      shard_of_[name] = file;
+      small_.erase(name);
+    }
+  }
+  bool Replaced(const std::string& name) const {
+    for (const auto& prefix : replaced_prefixes_)
+      if (name.starts_with(prefix)) return true;
+    return false;
+  }
+  // Reads and checks the header, then adds the shard and its tensors together: an error changes nothing.
+  void LoadHeader(const std::string& file, bool index_shard = true, std::string_view allowed_prefix = {},
+                  bool exact_name = false) {
+    const std::string path = dir_ + "/" + file;
+    if (maps_.count(file)) {
+      for (const auto& [name, ti] : tensors_)
+        if (ti.file == file) CheckScope(path, name, allowed_prefix, exact_name);
+      return;
+    }
+    ParsedShard parsed = ParseShard(file, path, /*nofollow=*/false);
+    for (const auto& [name, ti] : parsed.tensors) CheckScope(path, name, allowed_prefix, exact_name);
+    std::unordered_map<std::string, TensorInfo> added;
+    size_t shadowed = 0;
+    for (auto& [name, ti] : parsed.tensors) {
+      if (index_shard && Replaced(name)) continue;
       // A mixed index is the only source of names: a shard gives only the names that the index maps to it. A name
       // that the index does not list could not be read anyway (Info needs the index), so its copies are skipped too
       // (two source packs both hold the vision tower in their shards).
       if (mixed_ && index_shard) {
         const auto owner = shard_of_.find(name);
         if (owner == shard_of_.end() || owner->second != file) {
-          ++shadowed_;
+          ++shadowed;
           continue;
         }
       }
-      if (!tensors_.emplace(name, ti).second && !wins_.count(tensors_.at(name).file))
-        Fail(dir_ + "/" + file, name, "duplicate tensor name across checkpoint shards");
+      if (const auto held = tensors_.find(name); held == tensors_.end()) added.emplace(name, std::move(ti));
+      else if (!wins_.count(held->second.file)) Fail(path, name, "duplicate tensor name across checkpoint shards");
     }
+    tensors_.reserve(tensors_.size() + added.size());  // the merge then allocates nothing
+    maps_.emplace(file, std::move(parsed.shard));
+    tensors_.merge(added);
+    shadowed_ += shadowed;
   }
-  // Maps path under the key file and returns its tensors in header order.
-  std::vector<std::pair<std::string, TensorInfo>> ParseHeader(const std::string& file, const std::string& path) {
-    std::vector<std::pair<std::string, TensorInfo>> found;
-    std::unordered_set<std::string> names;
-    const int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) Fail(path, "", "cannot open shard: " + std::string(std::strerror(errno)));
+  // Maps an already-open descriptor. One open decides the file: the type and size checks, the mapping and the small
+  // reads all use it. When /proc is absent, allow_path_fallback allows reopening path; FD-bound overrides dup fd.
+  static MappedShard MapOpenShard(int fd, const std::string& path, bool allow_path_fallback, int fallback_flags) {
+    if (fd < 0) Fail(path, "", "cannot open shard: invalid descriptor");
     struct stat sb{};
-    if (fstat(fd, &sb) != 0) { const int e = errno; close(fd); Fail(path, "", "fstat failed: " + std::string(std::strerror(e))); }
-    if (!S_ISREG(sb.st_mode) || sb.st_size < 8) { close(fd); Fail(path, "", "shard is not a regular file or is shorter than 8 bytes"); }
-    if (uint64_t(sb.st_size) > std::numeric_limits<size_t>::max()) { close(fd); Fail(path, "", "shard exceeds host address space"); }
-    void* p = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
-    const int map_error = errno;
-    close(fd);
-    if (p == MAP_FAILED) Fail(path, "", "mmap failed: " + std::string(std::strerror(map_error)));
-    // A second descriptor for small reads: POSIX_FADV_RANDOM on it leaves the mapping's readahead as it is.
-    const int read_fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (read_fd < 0) {
-      const int open_error = errno;
-      munmap(p, size_t(sb.st_size));
-      Fail(path, "", "cannot open shard: " + std::string(std::strerror(open_error)));
+    if (fstat(fd, &sb) != 0) {
+      const int err = errno;
+      Fail(path, "", "fstat failed: " + std::string(std::strerror(err)));
     }
-    posix_fadvise(read_fd, 0, 0, POSIX_FADV_RANDOM);
-    const Map m{static_cast<const uint8_t*>(p), size_t(sb.st_size), read_fd};
-    maps_.emplace(file, m);
+    if (!S_ISREG(sb.st_mode) || sb.st_size < 8)
+      Fail(path, "", "shard is not a regular file or is shorter than 8 bytes");
+    if (uint64_t(sb.st_size) > std::numeric_limits<size_t>::max()) Fail(path, "", "shard exceeds host address space");
+    // A second open file for small reads: POSIX_FADV_RANDOM on it leaves the mapping's readahead as it is. The /proc
+    // name always opens the file of fd. Without /proc, path fallback runs only for path-based opens.
+    FdGuard read_fd(open(("/proc/self/fd/" + std::to_string(fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+    if (read_fd.Get() < 0)
+      read_fd = FdGuard(allow_path_fallback ? open(path.c_str(), fallback_flags) : fcntl(fd, F_DUPFD_CLOEXEC, 0));
+    if (read_fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
+    struct stat again{};
+    if (fstat(read_fd.Get(), &again) != 0 || !S_ISREG(again.st_mode) || again.st_dev != sb.st_dev ||
+        again.st_ino != sb.st_ino || again.st_size != sb.st_size)
+      Fail(path, "", "shard changed during the open");
+    void* p = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) {
+      const int err = errno;
+      Fail(path, "", "mmap failed: " + std::string(std::strerror(err)));
+    }
+    MappedShard shard(static_cast<const uint8_t*>(p), size_t(sb.st_size), std::move(read_fd));
+    posix_fadvise(shard.read_fd(), 0, 0, POSIX_FADV_RANDOM);
+    return shard;
+  }
+  // Maps path. nofollow: path must not be a link.
+  static MappedShard MapShard(const std::string& path, bool nofollow) {
+    const int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (nofollow ? O_NOFOLLOW : 0);
+    const FdGuard fd(open(path.c_str(), flags));
+    if (fd.Get() < 0) {
+      const int err = errno;
+      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+    }
+    return MapOpenShard(fd.Get(), path, /*allow_path_fallback=*/true, flags);
+  }
+  // The shard at path with its tensors, which carry the key `file`.
+  static ParsedShard ParseShard(const std::string& file, const std::string& path, bool nofollow) {
+    return ParseMappedShard(file, path, MapShard(path, nofollow));
+  }
+  static ParsedShard ParseShardFd(const std::string& file, const std::string& path, int fd) {
+    return ParseMappedShard(file, path, MapOpenShard(fd, path, /*allow_path_fallback=*/false, 0));
+  }
+  static ParsedShard ParseMappedShard(const std::string& file, const std::string& path, MappedShard shard) {
+    ParsedShard out{std::move(shard), {}};
+    const uint8_t* base = out.shard.base();
+    const size_t size = out.shard.size();
     uint64_t hlen = 0;
-    for (int b = 0; b < 8; ++b) hlen |= uint64_t(m.base[b]) << (8 * b);
-    if (hlen > m.size - 8) Fail(path, "", "header length exceeds file size");
+    for (int b = 0; b < 8; ++b) hlen |= uint64_t(base[b]) << (8 * b);
+    if (hlen > size - 8) Fail(path, "", "header length exceeds file size");
+    if (hlen > kMaxHeaderBytes) Fail(path, "", "header length exceeds " + std::to_string(kMaxHeaderBytes) + " bytes");
+    std::unordered_set<std::string> names;
     const uint64_t data0 = 8 + hlen;
-    Scanner sc(std::string_view(reinterpret_cast<const char*>(m.base + 8), size_t(hlen)), path);
+    Scanner sc(std::string_view(reinterpret_cast<const char*>(base + 8), size_t(hlen)), path);
     sc.Expect('{');
     while (!sc.Peek('}')) {
-      const std::string name = sc.Str();
+      const std::string name = sc.Str(kMaxNameBytes);
       sc.Tensor(name);
       sc.Expect(':');
       if (name == "__metadata__") sc.Skip();
       else {
-        TensorInfo ti;
-        ti.file = file;
-        std::vector<int64_t> offsets;
-        unsigned fields = 0;
-        sc.Expect('{');
-        while (!sc.Peek('}')) {
-          const std::string key = sc.Str();
-          sc.Expect(':');
-          const unsigned bit = key == "dtype" ? 1 : key == "shape" ? 2 : key == "data_offsets" ? 4 : 0;
-          if (bit && (fields & bit)) Fail(path, name, "duplicate tensor field " + key);
-          fields |= bit;
-          if (key == "dtype") ti.dtype = sc.Str();
-          else if (key == "shape") ti.shape = sc.IntArray();
-          else if (key == "data_offsets") offsets = sc.IntArray();
-          else sc.Skip();
-          sc.Separator('}');
-        }
-        sc.Expect('}');
-        if (fields != 7) Fail(path, name, "missing dtype, shape, or data_offsets");
-        CheckTensor(path, name, ti, offsets, m.size - data0);
-        ti.begin = data0 + uint64_t(offsets[0]);
-        ti.end = data0 + uint64_t(offsets[1]);
+        if (names.size() == kMaxShardTensors)
+          Fail(path, name, "shard holds more than " + std::to_string(kMaxShardTensors) + " tensors");
         if (!names.insert(name).second) Fail(path, name, "duplicate tensor name in one file");
-        found.emplace_back(name, ti);
+        out.tensors.emplace_back(name, ParseTensor(sc, file, path, name, data0, size - data0));
       }
       sc.Tensor("");
       sc.Separator('}');
     }
     sc.Expect('}');
     sc.Finish();
-    return found;
+    return out;
+  }
+  static TensorInfo ParseTensor(Scanner& sc, const std::string& file, const std::string& path, const std::string& name,
+                                uint64_t data0, uint64_t payload) {
+    TensorInfo ti;
+    ti.file = file;
+    std::vector<int64_t> offsets;
+    unsigned fields = 0;
+    sc.Expect('{');
+    while (!sc.Peek('}')) {
+      const std::string key = sc.Str(kMaxNameBytes);
+      sc.Expect(':');
+      const unsigned bit = key == "dtype" ? 1 : key == "shape" ? 2 : key == "data_offsets" ? 4 : 0;
+      if (bit && (fields & bit)) Fail(path, name, "duplicate tensor field " + key);
+      fields |= bit;
+      if (key == "dtype") ti.dtype = sc.Str(kMaxDtypeBytes);
+      else if (key == "shape") ti.shape = sc.IntArray(kMaxRank);
+      else if (key == "data_offsets") offsets = sc.IntArray(kMaxRank);
+      else sc.Skip();
+      sc.Separator('}');
+    }
+    sc.Expect('}');
+    if (fields != 7) Fail(path, name, "missing dtype, shape, or data_offsets");
+    CheckTensor(path, name, ti, offsets, payload);
+    ti.begin = data0 + uint64_t(offsets[0]);
+    ti.end = data0 + uint64_t(offsets[1]);
+    return ti;
   }
   std::string dir_;
   std::string index_ = "model.safetensors.index.json";
   std::unordered_map<std::string, std::string> shard_of_;
   std::unordered_map<std::string, TensorInfo> tensors_;
-  std::map<std::string, Map> maps_;
+  std::map<std::string, MappedShard> maps_;
   std::unordered_set<std::string> wins_;
   std::vector<std::string> replaced_prefixes_;
   bool mixed_ = false;

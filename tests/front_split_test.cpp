@@ -5,6 +5,7 @@
 #include "../engine/exl3/decode_split.h"
 #include "../engine/exl3/prefill_items.h"
 #include <cassert>
+#include <climits>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -26,9 +27,36 @@ std::vector<std::pair<int, int>> Io(const std::vector<DenseMatrix>& group) {
   return io;
 }
 
+// Shapes from a file header: an empty group, a short rank and values outside int must not reach an index or a cast.
+void MalformedGroups() {
+  const FrontLoad none = FrontLoadSplits({});
+  assert(none.splits.empty() && none.bad == -1);
+  auto refused = [](const std::vector<std::vector<int64_t>>& trellis, int bad) {
+    const FrontLoad load = FrontLoadSplits(trellis);
+    return load.bad == bad && load.splits == std::vector<int>(trellis.size(), 0);
+  };
+  assert(refused({{160}}, 0));
+  assert(refused({{160, 768, 96}, {160, 768}}, 1));
+  assert(refused({{160, 768, 96, 1}}, 0));
+  assert(refused({{(int64_t(1) << 32) + 160, 768, 96}}, 0));
+  assert(refused({{160, (int64_t(1) << 32) + 768, 96}}, 0));
+  assert(refused({{160, 768, (int64_t(1) << 32) + 96}}, 0));
+  assert(refused({{INT_MAX / 16 + 1, 768, 96}}, 0));
+  for (const int64_t bad : {int64_t(0), int64_t(-160), INT64_MIN}) {
+    assert(refused({{bad, 768, 96}}, 0));
+    assert(refused({{160, bad, 96}}, 0));
+    assert(refused({{160, 768, bad}}, 0));
+  }
+  assert(!FrontFitsShape(0, 768, 1) && !FrontFitsShape(160, 0, 2) && !FrontFitsShape(160, 768, 0));
+  assert(!FrontFitsShape(-160, 768, 1) && !FrontFitsShape(160, -768, 2) && FrontFitsShape(160, 768, 2));
+  assert(SplitFor(0, 20) == 0 && SplitFor(-8, 20) == 0 && SplitFor(160, 20) == 8);
+  assert(DecodeTarget({}) == 20 && DecodeSplits({}).empty() && FrontGroupSplits({}).empty());
+}
+
 }  // namespace
 
 int main() {
+  MalformedGroups();
   // 4.05 QSA input (trunk and MTP layer): q, k, v K6 and the indexer K4.
   // Engine order sent it through LinPolicyKernel and LinGemvKernel, not the ring.
   assert((FrontGroupSplits(QsaIn(6, 4)) == std::vector<int>{2, 2, 2, 2}));

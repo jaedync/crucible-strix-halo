@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -43,6 +44,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -94,25 +96,26 @@ inline PleFetchConfig ParsePleFetch(const char* text) {
 class GatherPool {
  public:
   explicit GatherPool(int workers) {
-    for (int w = 0; w < workers; ++w) {
-      threads_.emplace_back([this, w] { Loop(w + 1); });
-      pthread_setname_np(threads_.back().native_handle(), "ple-gather");
+    threads_.reserve(size_t(std::max(workers, 0)));
+    try {
+      for (int w = 0; w < workers; ++w) {
+        threads_.emplace_back([this, w] { Loop(w + 1); });
+        pthread_setname_np(threads_.back().native_handle(), "ple-gather");
+      }
+    } catch (...) {
+      Stop();  // a thread that is still joinable in its destructor ends the process
+      throw;
     }
   }
-  ~GatherPool() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      stop_ = true;
-    }
-    wake_.notify_all();
-    for (auto& t : threads_) t.join();
-  }
+  ~GatherPool() { Stop(); }
   GatherPool(const GatherPool&) = delete;
   GatherPool& operator=(const GatherPool&) = delete;
   int Parts() const { return int(threads_.size()) + 1; }
 
-  // Runs job(part) for every part, part 0 on the caller, and returns when all end.
+  // Runs job(part) for every part, part 0 on the caller, and returns when all end. Callers take turns. When parts
+  // throw, the caller gets the first error after the last part has ended, so no part still uses the job.
   void Run(const std::function<void(int)>& job) {
+    std::lock_guard<std::mutex> turn(run_mu_);
     {
       std::lock_guard<std::mutex> lock(mu_);
       job_ = &job;
@@ -120,13 +123,37 @@ class GatherPool {
       ++generation_;
     }
     wake_.notify_all();
-    job(0);
-    std::unique_lock<std::mutex> lock(mu_);
-    done_.wait(lock, [&] { return pending_ == 0; });
-    job_ = nullptr;
+    RunPart(job, 0);
+    std::exception_ptr error;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      done_.wait(lock, [&] { return pending_ == 0; });
+      job_ = nullptr;
+      error = std::exchange(error_, nullptr);
+    }
+    if (error) std::rethrow_exception(error);
   }
 
  private:
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    wake_.notify_all();
+    for (auto& t : threads_) t.join();
+    threads_.clear();
+  }
+
+  void RunPart(const std::function<void(int)>& job, int part) noexcept {
+    try {
+      job(part);
+    } catch (...) {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!error_) error_ = std::current_exception();
+    }
+  }
+
   void Loop(int part) {
     uint64_t seen = 0;
     for (;;) {
@@ -138,18 +165,43 @@ class GatherPool {
         seen = generation_;
         job = job_;
       }
-      (*job)(part);
+      RunPart(*job, part);
       std::lock_guard<std::mutex> lock(mu_);
       if (--pending_ == 0) done_.notify_one();
     }
   }
   std::vector<std::thread> threads_;
-  std::mutex mu_;
+  std::mutex run_mu_;  // one Run at a time
+  std::mutex mu_;      // the fields below
   std::condition_variable wake_, done_;
   const std::function<void(int)>* job_ = nullptr;
+  std::exception_ptr error_;
   uint64_t generation_ = 0;
   int pending_ = 0;
   bool stop_ = false;
+};
+
+// An open table file that belongs to its holder, and the path for messages. fd -1 holds none.
+class PleOwnedFd {
+ public:
+  // Takes fd in every case: an error in the copy of the path closes it.
+  PleOwnedFd(int fd, const std::string& path) try : fd_(fd), path_(path) {
+  } catch (...) {
+    if (fd >= 0) close(fd);
+  }
+  ~PleOwnedFd() { if (fd_ >= 0) close(fd_); }
+  PleOwnedFd(PleOwnedFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)), path_(std::move(other.path_)) {}
+  PleOwnedFd& operator=(PleOwnedFd&& other) noexcept {
+    std::swap(fd_, other.fd_);
+    std::swap(path_, other.path_);
+    return *this;
+  }
+  int Get() const { return fd_; }
+  const std::string& Path() const { return path_; }
+
+ private:
+  int fd_;
+  std::string path_;
 };
 
 class PleHostTable {
@@ -175,53 +227,59 @@ class PleHostTable {
   PleHostTable(const std::string& path, size_t row_bytes, std::vector<PleSegment> segments)
       : PleHostTable(std::vector<std::string>{path}, row_bytes, std::move(segments)) {}
 
-  PleHostTable(std::vector<std::string> paths, size_t row_bytes, std::vector<PleSegment> segments) : row_(row_bytes) {
-    if (paths.empty() || row_bytes == 0 || segments.empty())
+  PleHostTable(const std::vector<std::string>& paths, size_t row_bytes, std::vector<PleSegment> segments)
+      : PleHostTable(OpenAll(paths), row_bytes, std::move(segments)) {}
+
+  // The rows come from these open files; no path is opened again, so a file that replaces one of them later is not read.
+  PleHostTable(std::vector<PleOwnedFd> files, size_t row_bytes, std::vector<PleSegment> segments) : row_(row_bytes) {
+    if (files.empty() || row_bytes == 0 || segments.empty())
       throw std::invalid_argument("PLE host table geometry is empty");
     size_t total_pages = 0;
-    files_.reserve(paths.size());
-    try {
-      for (const std::string& path : paths) {
-        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
-        struct stat sb{};
-        if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-          close(fd);
-          throw std::runtime_error("PLE table is not a regular file: " + path);
-        }
-        const size_t fsize = size_t(sb.st_size);
-        // Read-only private pages are the page-cache pages; nothing is copied.
-        void* p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-        const int error = errno;
-        close(fd);
-        if (p == MAP_FAILED) throw std::runtime_error("cannot map PLE table " + path + ": " + std::strerror(error));
-        // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
-        madvise(p, fsize, MADV_RANDOM);
-        const size_t pages = (fsize + kPage - 1) / kPage;
-        files_.push_back({path, static_cast<const uint8_t*>(p), fsize, total_pages});
-        total_pages += pages;
+    files_.reserve(files.size());
+    for (const PleOwnedFd& file : files) {
+      const std::string& path = file.Path();
+      const std::string name = BaseName(path);
+      struct stat sb{};
+      if (fstat(file.Get(), &sb) != 0 || !S_ISREG(sb.st_mode))
+        throw std::runtime_error("PLE table is not a regular file: " + name);
+      if (sb.st_size <= 0)
+        throw std::runtime_error("PLE table is empty: " + name);
+      if (uint64_t(sb.st_size) > std::numeric_limits<size_t>::max())
+        throw std::runtime_error("PLE table exceeds host address space: " + name);
+      const size_t fsize = size_t(sb.st_size);
+      const size_t pages = fsize / kPage + (fsize % kPage != 0);
+      if (pages > std::numeric_limits<size_t>::max() - 63 - total_pages)
+        throw std::invalid_argument("PLE host table has too many pages");
+      std::string key = path;  // copy before mmap so a string allocation throw cannot leak the mapping
+      // Read-only private pages are the page-cache pages; nothing is copied.
+      void* p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, file.Get(), 0);
+      if (p == MAP_FAILED) {
+        const int err = errno;
+        throw std::runtime_error("cannot map PLE table " + name + ": " + std::strerror(err));
       }
-      for (const auto& s : segments) {
-        const bool next_row =
-            segs_.empty() ? s.first_row == 0 : s.first_row == segs_.back().first_row + segs_.back().rows;
-        if (s.file_idx < 0 || size_t(s.file_idx) >= files_.size())
-          throw std::invalid_argument("PLE host table segment file index out of range");
-        const auto& f = files_[size_t(s.file_idx)];
-        if (!next_row || s.rows <= 0 || s.file_offset > f.size || uint64_t(s.rows) > (f.size - s.file_offset) / row_)
-          throw std::invalid_argument("PLE host table segment lies outside " + f.path);
-        // Back-to-back shards in one file merge so lookup stays a multiply.
-        if (!segs_.empty() && segs_.back().file_idx == s.file_idx &&
-            segs_.back().file_offset + uint64_t(segs_.back().rows) * row_ == s.file_offset)
-          segs_.back().rows += s.rows;
-        else
-          segs_.push_back(s);
-      }
-    } catch (...) {
-      for (auto& f : files_)
-        if (f.base) munmap(const_cast<uint8_t*>(f.base), f.size);
-      throw;
+      files_.emplace_back(std::move(key), static_cast<const uint8_t*>(p), fsize, total_pages);
+      // Fault readahead (read_ahead_kb is 4096 on the test host) would read megabytes per row.
+      madvise(p, fsize, MADV_RANDOM);
+      total_pages += pages;
     }
-    rows_ = segs_.back().first_row + segs_.back().rows;
+    for (const auto& s : segments) {
+      if (s.file_idx < 0 || size_t(s.file_idx) >= files_.size())
+        throw std::invalid_argument("PLE host table segment file index out of range");
+      const auto& f = files_[size_t(s.file_idx)];
+      // rows_ is the sum of the segments so far: each one starts at the row after the last.
+      if (s.first_row != rows_ || s.rows <= 0 || s.file_offset > f.size ||
+          uint64_t(s.rows) > (f.size - s.file_offset) / row_)
+        throw std::invalid_argument("PLE host table segment lies outside " + BaseName(f.path));
+      if (s.rows > std::numeric_limits<int64_t>::max() - rows_)
+        throw std::invalid_argument("PLE host table has too many rows");
+      rows_ += s.rows;
+      // Back-to-back shards in one file merge so lookup stays a multiply.
+      if (!segs_.empty() && segs_.back().file_idx == s.file_idx &&
+          segs_.back().file_offset + uint64_t(segs_.back().rows) * row_ == s.file_offset)
+        segs_.back().rows += s.rows;
+      else
+        segs_.push_back(s);
+    }
     seen_words_ = (total_pages + 63) / 64;
     seen_ = std::make_unique<std::atomic<uint64_t>[]>(seen_words_);
   }
@@ -238,8 +296,6 @@ class PleHostTable {
     }
     hint_wake_.notify_all();
     if (hint_.joinable()) hint_.join();
-    for (auto& f : files_)
-      if (f.base) munmap(const_cast<uint8_t*>(f.base), f.size);
   }
   PleHostTable(const PleHostTable&) = delete;
   PleHostTable& operator=(const PleHostTable&) = delete;
@@ -252,7 +308,7 @@ class PleHostTable {
   // are the rows that it sent, and hint_waits counts its pauses for a gather.
   struct Stats {
     std::atomic<uint64_t> hint_ns{0}, copy_ns{0}, fresh_pages{0}, major_faults{0}, max_ahead_rows{0};
-    std::atomic<uint64_t> gather_peak{0}, hint_peak{0}, hint_rows{0}, hint_waits{0};
+    std::atomic<uint64_t> gather_peak{0}, hint_peak{0}, hint_rows{0}, hint_waits{0}, hint_oom{0};
   };
   Stats& stats() { return stats_; }
 
@@ -293,6 +349,12 @@ class PleHostTable {
     }
   }
 
+  // The first item of part k when n items go to `parts` parts: n * k / parts, without a product that can wrap.
+  static size_t PartBegin(size_t n, int k, int parts) {
+    const size_t part = size_t(k), count = size_t(parts);
+    return n / count * part + n % count * part / count;
+  }
+
   int64_t Rows() const { return rows_; }
   size_t Segments() const { return segs_.size(); }
   size_t RowBytes() const { return row_; }
@@ -325,6 +387,7 @@ class PleHostTable {
     }
     hints_ = std::move(rows);
     hint_pos_ = 0;
+    ++hint_gen_;
     hint_wake_.notify_all();
   }
 
@@ -362,12 +425,39 @@ class PleHostTable {
       Part(rows, 0, n, out);
       return;
     }
-    if (!pool_) pool_ = std::make_unique<GatherPool>(kParts - 1);
-    const int parts = pool_->Parts();
-    pool_->Run([&](int k) { Part(rows, n * k / parts, n * (k + 1) / parts, out); });
+    GatherPool& pool = EnsurePool();
+    const int parts = pool.Parts();
+    pool.Run([&](int k) { Part(rows, PartBegin(n, k, parts), PartBegin(n, k + 1, parts), out); });
   }
 
  private:
+  static std::string BaseName(const std::string& path) {
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+  }
+
+  // The open of a FIFO must not wait for a writer, so the constructor above gets it and refuses it.
+  static std::vector<PleOwnedFd> OpenAll(const std::vector<std::string>& paths) {
+    std::vector<PleOwnedFd> files;
+    files.reserve(paths.size());
+    for (const std::string& path : paths) {
+      const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+      if (fd < 0) {
+        const int err = errno;
+        throw std::runtime_error("cannot open PLE table " + BaseName(path) + ": " + std::strerror(err));
+      }
+      files.emplace_back(fd, path);
+    }
+    return files;
+  }
+
+  // Gathers of two threads can both be the first one that needs the workers.
+  GatherPool& EnsurePool() {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    if (!pool_) pool_ = std::make_unique<GatherPool>(kParts - 1);
+    return *pool_;
+  }
+
   struct RowLoc {
     int file_idx;
     size_t offset;
@@ -383,18 +473,19 @@ class PleHostTable {
     const size_t limit = size_t(fetch.inflight);
     // One read at a time needs one part.
     const bool split = limit != 1 && (n >= kPoolRows || (fetch.mode >= 2 && n >= kFetchParMin));
-    gather_ahead_ = 0;
+    std::atomic<uint64_t> gather_ahead{0};
     if (!split) {
-      FetchPart(rows, 0, n, out, limit);
+      FetchPart(rows, 0, n, out, limit, &gather_ahead);
     } else {
-      if (!pool_) pool_ = std::make_unique<GatherPool>(kParts - 1);
+      GatherPool& pool = EnsurePool();
       // A limit below the part count uses fewer parts, so each has at least one read.
-      const int parts = limit ? int(std::min(size_t(pool_->Parts()), limit)) : pool_->Parts();
-      pool_->Run([&](int k) {
-        if (k < parts) FetchPart(rows, n * k / parts, n * (k + 1) / parts, out, limit / parts);
+      const int parts = limit ? int(std::min(size_t(pool.Parts()), limit)) : pool.Parts();
+      pool.Run([&](int k) {
+        if (k < parts)
+          FetchPart(rows, PartBegin(n, k, parts), PartBegin(n, k + 1, parts), out, limit / parts, &gather_ahead);
       });
     }
-    RaiseTo(stats_.gather_peak, gather_ahead_);
+    RaiseTo(stats_.gather_peak, gather_ahead.load(std::memory_order_relaxed));
   }
 
   void HintRow(int64_t r) const {
@@ -408,7 +499,8 @@ class PleHostTable {
   // resident, or already queued, costs one cheap call; a page that was evicted is read again, in flight with the
   // others, so the copy takes minor faults on pages whose read is queued. Without out, only the hints are sent.
   // limit: the most rows that this part hints and has not yet copied (0: the kFetchAhead blocks).
-  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out, size_t limit = 0) {
+  void FetchPart(const int64_t* rows, size_t b, size_t e, uint8_t* out, size_t limit = 0,
+                 std::atomic<uint64_t>* gather_ahead = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     const long major0 = out ? MajorFaults() : 0;
     std::chrono::steady_clock::duration hint_time{};
@@ -442,7 +534,7 @@ class PleHostTable {
     stats_.copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0 - hint_time).count();
     stats_.fresh_pages += e - b;
     RaiseTo(stats_.max_ahead_rows, max_ahead);
-    gather_ahead_ += max_ahead;
+    if (gather_ahead) gather_ahead->fetch_add(max_ahead, std::memory_order_relaxed);
   }
   static void RaiseTo(std::atomic<uint64_t>& peak, uint64_t value) {
     uint64_t seen = peak.load(std::memory_order_relaxed);
@@ -551,29 +643,50 @@ class PleHostTable {
 
   void HintLoop() {
     setpriority(PRIO_PROCESS, 0, 19);  // this thread only (Linux thread id 0 = caller)
-    std::deque<int64_t> sent;  // HintLimited
-    for (;;) {
-      std::vector<int64_t> piece;
-      PleFetchConfig fetch;
-      size_t limit = 0;
+    std::deque<int64_t> sent;          // HintLimited
+    std::vector<int64_t> piece;
+    auto drop_hints = [&](uint64_t gen, const char* msg) {
+      sent.clear();
+      std::vector<int64_t>().swap(piece);
       {
-        std::unique_lock<std::mutex> lock(hint_mu_);
-        if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
-        hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
-        if (hint_stop_) return;
-        fetch = fetch_.load(std::memory_order_relaxed);
-        limit = size_t(fetch.inflight);
-        if (!limit) sent.clear();
-        // Small pieces let a newer Hint replace the rest soon.
-        const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
-        piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
-        hint_pos_ += n;
+        std::lock_guard<std::mutex> lock(hint_mu_);
+        if (hint_gen_ == gen) {
+          hints_.clear();
+          hint_pos_ = 0;
+        }
       }
-      piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
-                  piece.end());
-      if (limit) HintLimited(piece, limit, sent);
-      else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
-      else Part(piece.data(), 0, piece.size(), nullptr);
+      ++stats_.hint_oom;
+      std::fprintf(stderr, "%s\n", msg);
+    };
+    for (;;) {
+      uint64_t gen = 0;
+      try {
+        PleFetchConfig fetch;
+        size_t limit = 0;
+        {
+          std::unique_lock<std::mutex> lock(hint_mu_);
+          if (hint_pos_ >= hints_.size()) sent.clear();  // the next hints can come much later, with these pages evicted
+          hint_wake_.wait(lock, [&] { return hint_stop_ || hint_pos_ < hints_.size(); });
+          if (hint_stop_) return;
+          gen = hint_gen_;
+          fetch = fetch_.load(std::memory_order_relaxed);
+          limit = size_t(fetch.inflight);
+          if (!limit) sent.clear();
+          // Small pieces let a newer Hint replace the rest soon.
+          const size_t n = std::min(limit ? std::min(limit, kHintPiece) : kHintPiece, hints_.size() - hint_pos_);
+          piece.assign(hints_.begin() + hint_pos_, hints_.begin() + hint_pos_ + n);
+          hint_pos_ += n;
+        }
+        piece.erase(std::remove_if(piece.begin(), piece.end(), [&](int64_t r) { return r < 0 || r >= rows_; }),
+                    piece.end());
+        if (limit) HintLimited(piece, limit, sent);
+        else if (fetch.mode > 0) FetchPart(piece.data(), 0, piece.size(), nullptr);
+        else Part(piece.data(), 0, piece.size(), nullptr);
+      } catch (const std::bad_alloc&) {
+        drop_hints(gen, "PLE hint dropped on out-of-memory");
+      } catch (const std::exception& e) {
+        drop_hints(gen, e.what());
+      }
     }
   }
 
@@ -586,17 +699,23 @@ class PleHostTable {
     uint32_t* error_ptr = nullptr;
   };
 
+  // One mapped file; the destructor unmaps it.
   struct MappedFile {
+    MappedFile(std::string file_path, const uint8_t* map, size_t bytes, size_t first_page) noexcept
+        : path(std::move(file_path)), base(map), size(bytes), page_offset(first_page) {}
+    ~MappedFile() { if (base) munmap(const_cast<uint8_t*>(base), size); }
+    MappedFile(MappedFile&& other) noexcept
+        : path(std::move(other.path)), base(std::exchange(other.base, nullptr)), size(other.size),
+          page_offset(other.page_offset) {}
+    MappedFile& operator=(MappedFile&&) = delete;
     std::string path;
-    const uint8_t* base = nullptr;
-    size_t size = 0;
-    size_t page_offset = 0;
+    const uint8_t* base;
+    size_t size, page_offset;
   };
   const size_t row_;
   std::vector<MappedFile> files_;
   std::atomic<PleFetchConfig> fetch_{PleFetchConfig{}};
   std::atomic<int> gathers_{0};  // HintPause objects alive
-  std::atomic<uint64_t> gather_ahead_{0};  // the sum of the part peaks of the running fetch gather
   int64_t rows_ = 0;
   std::vector<PleSegment> segs_;
   std::unique_ptr<std::atomic<uint64_t>[]> seen_;
@@ -612,9 +731,11 @@ class PleHostTable {
   std::condition_variable hint_wake_;
   std::vector<int64_t> hints_;
   size_t hint_pos_ = 0;
+  uint64_t hint_gen_ = 0;
   std::atomic<bool> hint_stop_{false};  // set under hint_mu_; HintLimited reads it without the lock
   std::exception_ptr front_error_;
   bool front_job_ = false, front_done_ = false, front_running_ = false, front_stop_ = false;
+  std::mutex pool_mu_;  // the start of pool_
   std::unique_ptr<GatherPool> pool_;
   Stats stats_;
 };

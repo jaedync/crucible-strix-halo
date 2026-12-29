@@ -3,6 +3,7 @@
 // chunk size with block 0 and retargeted to other blocks by swapping their job arrays.
 #pragma once
 #include <map>
+#include <utility>
 #include "model.h"
 #include "multimodal.h"
 #include "../../exl3/prefill_linear.h"
@@ -26,6 +27,15 @@ class VisionEncoder {
     Loader(dir, true).LoadVision(w_);
     std::fprintf(stderr, "vision tower %.2f GB loaded in %.1f s\n", w_.bytes / 1e9,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  }
+  VisionEncoder(const VisionEncoder&) = delete;
+  VisionEncoder& operator=(const VisionEncoder&) = delete;
+  ~VisionEncoder() {
+    const FatalMode mode = CurrentFatalMode();
+    const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
+    if (!plans_.empty() || HasScratch() || !w_.buffers.empty()) HIP_OK_CLEANUP(hipDeviceSynchronize());
+    plans_.clear();
+    FreeScratch();
   }
 
   size_t WeightBytes() const { return w_.bytes; }
@@ -100,6 +110,22 @@ class VisionEncoder {
   struct Plans {
     Group qkv, o, fc1, fc2, m1, m2;
     uint64_t used = 0;  // epoch of the last image that used these plans
+    Plans() = default;
+    Plans(const Plans&) = delete;
+    Plans& operator=(const Plans&) = delete;
+    ~Plans() { Free(); }
+    void Free() noexcept {
+      const FatalMode mode = CurrentFatalMode();
+      const FatalScope scope(mode == FatalMode::kExit ? mode : FatalMode::kRecord);
+      for (Group* g : {&qkv, &o, &fc1, &fc2, &m1, &m2}) {
+        g->base.Free();
+        for (auto& [lin, gemm] : g->per) {
+          if (void* p = std::exchange(lin, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+          if (void* p = std::exchange(gemm, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        }
+        g->per.clear();
+      }
+    }
   };
 
   static LinJob Job(const Lin& L, const float* src, int lds, float* dst, int ldd, int R) {
@@ -114,6 +140,7 @@ class VisionEncoder {
   // Same per-job device records as PrefillLinear::Build, for each block's weights.
   void BuildGroup(Group& g, const std::vector<std::vector<LinJob>>& blocks) {
     g.base.Build(blocks[0], PrefillGemmShape{8, true}, nullptr, partial_, partial_cap_, xh_, xh_cap_);
+    g.per.reserve(blocks.size());
     for (const auto& jobs : blocks) {
       std::vector<LinJob> lin = g.base.jobs;
       std::vector<Exl3GemmJob> gemm;
@@ -123,7 +150,9 @@ class VisionEncoder {
         const LinJob& j = lin[i];
         gemm.push_back({j.tiles, j.xh, j.partial, nullptr, j.I, j.O, j.R, 1, j.K, j.R, 0});
       }
-      g.per.push_back({PrefillUpload(lin), PrefillUpload(gemm)});
+      g.per.push_back({nullptr, nullptr});
+      g.per.back().first = PrefillUpload(lin);
+      g.per.back().second = PrefillUpload(gemm);
     }
   }
 
@@ -173,15 +202,7 @@ class VisionEncoder {
         oldest = it;
     if (oldest == plans_.end()) return;
     HIP_OK(hipDeviceSynchronize());
-    FreePlans(*oldest->second);
     plans_.erase(oldest);
-  }
-
-  static void FreePlans(Plans& p) {
-    for (Group* g : {&p.qkv, &p.o, &p.fc1, &p.fc2, &p.m1, &p.m2}) {
-      g->base.Free();
-      for (auto& [lin, gemm] : g->per) { HIP_OK(hipFree(lin)); HIP_OK(hipFree(gemm)); }
-    }
   }
 
   void Block(float* x, int b, int n, int gw, int npad) {
@@ -223,38 +244,60 @@ class VisionEncoder {
     vision::OutputKernel<<<(outs + 255) / 256, 256>>>(big_, w_.bm2, merged, out);
   }
 
+  bool HasScratch() const noexcept {
+    return x_ || attn_ || ln_ || y_ || big_ || t1_ || qh_ || kh_ || vt_ || rgb_;
+  }
+
+  void FreeScratch() noexcept {
+    auto release = [](auto*& p) noexcept {
+      if (void* q = std::exchange(p, nullptr)) HIP_OK_CLEANUP(hipFree(q));
+    };
+    release(x_); release(attn_); release(ln_); release(y_); release(big_); release(t1_);
+    release(qh_); release(kh_); release(vt_); release(rgb_);
+    capacity_ = 0;
+    rgb_capacity_ = 0;
+    scratch_bytes_ = 0;
+  }
+
   // Grow-only buffers. Growth drops the plans, which hold pointers into the old buffers.
   void Reserve(int n, size_t rgb_bytes) {
     if (n <= capacity_ && rgb_bytes <= rgb_capacity_) return;
+    const int next_cap = std::max(n, capacity_);
+    const size_t next_rgb = std::max(rgb_bytes, rgb_capacity_);
     HIP_OK(hipDeviceSynchronize());
-    for (auto& [key, p] : plans_) FreePlans(*p);
     plans_.clear();
-    for (void* q : {(void*)x_, (void*)ln_, (void*)y_, (void*)big_, (void*)t1_, (void*)attn_, (void*)qh_, (void*)kh_,
-                    (void*)vt_, (void*)rgb_})
-      if (q) HIP_OK(hipFree(q));
-    capacity_ = std::max(n, capacity_);
-    rgb_capacity_ = std::max(rgb_bytes, rgb_capacity_);
-    const size_t N = capacity_, C = vision::kHidden, chunk = std::min<size_t>(N, kChunk);
+    FreeScratch();
+    const size_t N = size_t(next_cap), C = vision::kHidden, chunk = std::min<size_t>(N, kChunk);
     const size_t npad = (N + 63) / 64 * 64, heads = size_t(vision::kHeads) * vision::kHeadPad * npad;
-    scratch_bytes_ = 0;
+    size_t bytes = 0;
     auto alloc = [&](auto*& p, size_t count) {
       using T = std::remove_reference_t<decltype(*p)>;
-      HIP_OK(hipMalloc(&p, count * sizeof(T)));
-      scratch_bytes_ += count * sizeof(T);
+      T* fresh = nullptr;
+      HIP_OK(hipMalloc(&fresh, count * sizeof(T)));
+      p = fresh;
+      bytes += count * sizeof(T);
     };
-    alloc(x_, N * C);
-    alloc(attn_, N * C);
-    alloc(ln_, chunk * C);
-    alloc(y_, chunk * C);
-    // big_: fc1 output of one chunk, the merger LayerNorm of every patch, or the merger output.
-    alloc(big_, std::max(chunk * vision::kInter, N * C));
-    // t1_: q, k, v of one chunk at kChunk strides, or the merger fc1 output.
-    alloc(t1_, std::max(size_t(3) * kChunk * C, N / 4 * vision::kMergeIn));
-    alloc(qh_, heads);
-    alloc(kh_, heads);
-    alloc(vt_, heads);
-    alloc(rgb_, rgb_capacity_);
-    if (scratch_bytes_ != ScratchBytesFor(capacity_, rgb_capacity_)) throw std::logic_error("vision scratch accounting");
+    try {
+      alloc(x_, N * C);
+      alloc(attn_, N * C);
+      alloc(ln_, chunk * C);
+      alloc(y_, chunk * C);
+      // big_: fc1 output of one chunk, the merger LayerNorm of every patch, or the merger output.
+      alloc(big_, std::max(chunk * vision::kInter, N * C));
+      // t1_: q, k, v of one chunk at kChunk strides, or the merger fc1 output.
+      alloc(t1_, std::max(size_t(3) * kChunk * C, N / 4 * vision::kMergeIn));
+      alloc(qh_, heads);
+      alloc(kh_, heads);
+      alloc(vt_, heads);
+      alloc(rgb_, next_rgb);
+      if (bytes != ScratchBytesFor(next_cap, next_rgb)) throw std::logic_error("vision scratch accounting");
+    } catch (...) {
+      FreeScratch();
+      throw;
+    }
+    capacity_ = next_cap;
+    rgb_capacity_ = next_rgb;
+    scratch_bytes_ = bytes;
     std::fprintf(stderr, "vision scratch for %d patches: %.1f MiB\n", capacity_, scratch_bytes_ / 1048576.0);
   }
 

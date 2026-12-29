@@ -1,6 +1,7 @@
 // Decode split policy, shared by plan building and the front tile order.
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -8,8 +9,9 @@
 
 namespace crucible {
 
-// A fixed span and divisor keep reductions independent of activation row count.
+// A fixed span and divisor keep reductions independent of activation row count. 0 for a matrix without row tiles.
 inline int SplitFor(int A, int target) {
+  if (A <= 0) return 0;
   for (int d = 1; d <= A; ++d)
     if (A % d == 0 && A / d <= target) return d;
   return A;
@@ -20,9 +22,10 @@ inline int SplitFor(int A, int target) {
 // this too, because the front tile order depends on each matrix's split.
 inline int DecodeTarget(const std::vector<std::pair<int, int>>& io) {
   int target = 20;
+  if (io.empty()) return target;
   for (int t : {160, 80, 40, 20}) {
-    long waves = 0;
-    for (const auto& [I, O] : io) waves += (long)(O / 16) * SplitFor(I / 16, t);
+    int64_t waves = 0;
+    for (const auto& [I, O] : io) waves += int64_t(O / 16) * SplitFor(I / 16, t);
     target = t;
     if (waves >= 900) break;
   }
@@ -34,7 +37,7 @@ constexpr int kFrontCols = 8, kFrontTiles = 4;
 
 // A front order applies when every split span and the column count divide.
 inline bool FrontFitsShape(int A, int B, int S) {
-  return S > 0 && A % S == 0 && (A / S) % kFrontTiles == 0 && B % kFrontCols == 0;
+  return A > 0 && B > 0 && S > 0 && A % S == 0 && (A / S) % kFrontTiles == 0 && B % kFrontCols == 0;
 }
 
 // The split S of each matrix of one dense decode group. The plan builder
@@ -73,16 +76,24 @@ inline std::vector<int> FrontGroupSplits(const std::vector<DenseMatrix>& group) 
 // Loader::FrontSplits without the checkpoint: the trellis shapes (row tiles,
 // column tiles, 16 K) of one group in group order. splits: the front splits,
 // or all 0 (engine order); bad: the first matrix whose split does not fit the
-// front order (the loader stops on it), or -1.
+// front order, or whose shape is not three positive counts that fit the int
+// geometry (the loader stops on it), or -1.
 struct FrontLoad {
   std::vector<int> splits;
   int bad = -1;
 };
 inline FrontLoad FrontLoadSplits(const std::vector<std::vector<int64_t>>& trellis) {
+  constexpr int64_t kMaxCount = std::numeric_limits<int>::max();
+  const auto fits = [](int64_t count, int64_t most) { return count > 0 && count <= most; };
   std::vector<DenseMatrix> group;
-  for (const auto& shape : trellis) group.push_back({(int)shape[0] * 16, (int)shape[1] * 16, (int)shape[2] / 16});
+  for (const auto& shape : trellis) {
+    if (shape.size() != 3 || !fits(shape[0], kMaxCount / 16) || !fits(shape[1], kMaxCount / 16) ||
+        !fits(shape[2], kMaxCount))
+      return {std::vector<int>(trellis.size(), 0), int(group.size())};
+    group.push_back({int(shape[0]) * 16, int(shape[1]) * 16, int(shape[2]) / 16});
+  }
   FrontLoad out{FrontGroupSplits(group)};
-  if (out.splits[0] == 0) return out;
+  if (out.splits.empty() || out.splits[0] == 0) return out;
   for (size_t i = 0; i < group.size() && out.bad < 0; ++i)
     if (!FrontFitsShape(group[i].I / 16, group[i].O / 16, out.splits[i])) out.bad = (int)i;
   return out;

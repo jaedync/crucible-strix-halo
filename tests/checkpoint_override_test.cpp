@@ -1,9 +1,15 @@
 // Checkpoint::Override (MTP draft sidecar): replaces only existing tensors under a
-// prefix, with the same dtype and shape, and stops on anything else.
+// prefix, with the same dtype and shape, and stops on anything else. Also the scope of the extra files (AddFile,
+// ReplacePrefixWithFile), the limits of the index and of a shard header, and the state after a refused file.
 #include "../engine/exl3/safetensors.h"
+#include "../engine/model/flashnext/active_config.h"
+#include "../engine/model/flashnext/mtp_sidecar.h"
 #include <cassert>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -64,7 +70,303 @@ static int Child(F fn, std::string* err = nullptr) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+// A folder with one shard and its index; removed at the end of the case.
+struct Pack {
+  fs::path root;
+  Pack() {
+    char dir[] = "/tmp/crucible-override-case-XXXXXX";
+    assert(mkdtemp(dir));
+    root = dir;
+    Write(root / "one.safetensors", {{"mtp.a", "F16", {4}, 1}, {"mtp.b", "BF16", {2, 2}, 2}, {"trunk.c", "F16", {4}, 3}});
+    Index("{\"weight_map\":{\"mtp.a\":\"one.safetensors\",\"mtp.b\":\"one.safetensors\",\"trunk.c\":\"one.safetensors\"}}");
+  }
+  ~Pack() { fs::remove_all(root); }
+  void Index(const std::string& text) const {
+    std::ofstream(root / "model.safetensors.index.json", std::ios::binary | std::ios::trunc) << text;
+  }
+  std::string At(const char* name) const { return (root / name).string(); }
+};
+
+// A shard whose header is the given text, with `payload` zero bytes after it.
+static void WriteRaw(const fs::path& path, const std::string& header, size_t payload) {
+  std::ofstream file(path, std::ios::binary);
+  for (int i = 0; i < 8; ++i) file.put(char(uint64_t(header.size()) >> (8 * i)));
+  file << header << std::string(payload, '\0');
+  file.close();
+  assert(file);
+}
+
+// The message of the fatal error that fn throws (the C ABI mode), or "" when it throws none.
+template <class F>
+static std::string Fault(F fn) {
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  try {
+    fn();
+  } catch (const crucible::FatalError& error) {
+    return error.what();
+  }
+  return "";
+}
+static bool Holds(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+static uint8_t First(st::Checkpoint& ck, const std::string& name) {
+  uint8_t value = 0;
+  ck.ReadBytes(name, &value, 1);
+  return value;
+}
+
+// The sidecar path is a switch value, so it must name the file itself. A shard may be a link (a Hugging Face snapshot).
+static void OverrideFollowsNoLink() {
+  const Pack pack;
+  Write(pack.At("side.safetensors"), {{"mtp.a", "F16", {4}, 9}});
+  fs::create_symlink(pack.At("side.safetensors"), pack.At("link.safetensors"));
+  std::string err;
+  assert(Child([&] { st::Checkpoint(pack.root.string()).Override(pack.At("link.safetensors"), "mtp."); }, &err) == 1);
+  assert(Holds(err, "link.safetensors") && Holds(err, "cannot open shard"));
+  fs::rename(pack.At("one.safetensors"), pack.At("blob"));
+  fs::create_symlink("blob", pack.At("one.safetensors"));
+  st::Checkpoint ck(pack.root.string());
+  assert(ck.Data("mtp.a")[0] == 1 && First(ck, "mtp.b") == 2);
+}
+
+// Prefetch holds small values by name. A file that takes over a name must drop the held value.
+static void ReplacedNamesDropHeldValues() {
+  const Pack pack;
+  Write(pack.At("side.safetensors"), {{"mtp.a", "F16", {4}, 9}});
+  st::Checkpoint ck(pack.root.string());
+  assert(ck.Prefetch({"mtp.a", "mtp.b"}) == 2);
+  assert(ck.Override(pack.At("side.safetensors"), "mtp.") == 1);
+  assert(First(ck, "mtp.a") == 9 && First(ck, "mtp.b") == 2);
+}
+
+static void OverrideReportsItsNames() {
+  const Pack pack;
+  Write(pack.At("side.safetensors"), {{"mtp.b", "BF16", {2, 2}, 8}, {"mtp.a", "F16", {4}, 9}});
+  Write(pack.At("bad.safetensors"), {{"mtp.a", "F16", {4}, 9}, {"trunk.c", "F16", {4}, 9}});
+  st::Checkpoint ck(pack.root.string());
+  std::vector<std::string> names{"stale"};
+  assert(!Fault([&] { ck.Override(pack.At("bad.safetensors"), "mtp.", false, &names); }).empty());
+  assert(names == std::vector<std::string>{"stale"});  // a refused file reports nothing
+  assert(ck.Override(pack.At("side.safetensors"), "mtp.", false, &names) == 2);
+  std::sort(names.begin(), names.end());
+  assert((names == std::vector<std::string>{"mtp.a", "mtp.b"}));
+}
+
+// SEC-16: an extra file holds only the names of its role. The check comes before the first change of the checkpoint.
+static void ExtraFilesKeepTheirScope() {
+  const Pack pack;
+  Write(pack.At("extra.safetensors"), {{"ple.x", "F16", {4}, 5}, {"trunk.c", "F16", {4}, 6}});
+  Write(pack.At("scoped.safetensors"), {{"ple.x", "F16", {4}, 5}, {"ple.xy", "F16", {4}, 7}});
+  for (const bool wins : {false, true}) {
+    st::Checkpoint ck(pack.root.string());
+    assert(Holds(Fault([&] { ck.AddFile("extra.safetensors", wins, "ple."); }), "trunk.c: tensor is outside ple."));
+    assert(ck.MappedShardCount() == 0 && !ck.Has("ple.x") && First(ck, "trunk.c") == 3);
+    // An exact name takes no longer name that starts with it.
+    assert(Holds(Fault([&] { ck.AddFile("scoped.safetensors", wins, "ple.x", /*exact_name=*/true); }), "ple.xy"));
+    assert(!ck.Has("ple.x") && !ck.Has("ple.xy"));
+    ck.AddFile("scoped.safetensors", wins, "ple.");
+    assert(First(ck, "ple.x") == 5 && First(ck, "ple.xy") == 7);
+  }
+  // The scope also holds for a file that an index shard load mapped before.
+  st::Checkpoint ck(pack.root.string());
+  assert(First(ck, "mtp.a") == 1);
+  assert(Holds(Fault([&] { ck.AddFile("one.safetensors", false, "mtp."); }), "trunk.c"));
+}
+
+static void ReplacedPrefixKeepsItsScope() {
+  const Pack pack;
+  Write(pack.At("mtp4.safetensors"), {{"mtp.a", "F16", {4}, 9}, {"trunk.c", "F16", {4}, 6}});
+  st::Checkpoint ck(pack.root.string());
+  assert(Holds(Fault([&] { ck.ReplacePrefixWithFile("mtp4.safetensors", "mtp."); }), "trunk.c"));
+  assert(ck.MappedShardCount() == 0 && ck.Has("mtp.b") && First(ck, "mtp.a") == 1 && First(ck, "trunk.c") == 3);
+  // An empty prefix would drop every tensor of the index.
+  assert(Holds(Fault([&] { ck.ReplacePrefixWithFile("mtp4.safetensors", ""); }), "prefix"));
+  assert(ck.Has("mtp.b") && ck.Has("trunk.c"));
+}
+
+// A refused shard leaves no mapping, so a second read names the same cause.
+static void RefusedShardLeavesNoState() {
+  const Pack pack;
+  WriteRaw(pack.At("one.safetensors"),
+           "{\"mtp.a\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]},\"mtp.b\":{\"dtype\":\"F16\"}}", 8);
+  st::Checkpoint ck(pack.root.string());
+  const std::string first = Fault([&] { ck.Info("mtp.a"); });
+  assert(Holds(first, "missing dtype, shape, or data_offsets") && ck.MappedShardCount() == 0);
+  assert(Fault([&] { ck.Info("mtp.a"); }) == first);
+}
+
+static void ReleasedShardsNameTheTensor() {
+  const Pack pack;
+  st::Checkpoint ck(pack.root.string());
+  assert(First(ck, "mtp.a") == 1);
+  ck.EvictAndReleaseAll();
+  assert(Holds(Fault([&] { ck.Prefetch({"mtp.a"}); }), "mtp.a: shard mapping was released"));
+}
+
+// The index is a regular file of at most 64 MiB. The alarm ends an open that waits for the writer of a FIFO.
+static void IndexIsABoundedRegularFile() {
+  const Pack pack;
+  const std::string index = pack.At("model.safetensors.index.json");
+  auto stops = [&](const std::string& reason) {
+    std::string err;
+    const int code = Child([&] { alarm(10); st::Checkpoint ck(pack.root.string()); }, &err);
+    return code == 1 && Holds(err, reason);
+  };
+  fs::resize_file(index, (uintmax_t(64) << 20) + 1);
+  assert(stops("larger than"));
+  fs::remove(index);
+  assert(mkfifo(index.c_str(), 0600) == 0);
+  assert(stops("not a regular file"));
+  fs::remove(index);
+  fs::create_directory(index);
+  assert(stops("not a regular file"));
+}
+
+static void HeaderLimits() {
+  const Pack pack;
+  const std::string file = pack.At("one.safetensors");
+  auto fault = [&] {
+    st::Checkpoint ck(pack.root.string());
+    return Fault([&] { ck.Info("mtp.a"); });
+  };
+  auto tensor = [](const std::string& name, const std::string& dtype, const std::string& shape) {
+    return "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[" + shape + "],\"data_offsets\":[0,8]}";
+  };
+  const std::string good = tensor("mtp.a", "F16", "4");
+  WriteRaw(file, "{" + good + "}", 8);
+  assert(fault().empty());
+  WriteRaw(file, "{" + good + "," + tensor(std::string(4096, 'n'), "F16", "4") + "}", 8);
+  assert(fault().empty());
+  WriteRaw(file, "{" + good + "," + tensor(std::string(4097, 'n'), "F16", "4") + "}", 8);
+  assert(Holds(fault(), "string exceeds 4096 bytes"));
+  WriteRaw(file, "{" + tensor("mtp.a", std::string(65, 'F'), "4") + "}", 8);
+  assert(Holds(fault(), "string exceeds 64 bytes"));
+  std::string ones = "4";
+  for (int i = 1; i < 32; ++i) ones += ",1";
+  WriteRaw(file, "{" + tensor("mtp.a", "F16", ones) + "}", 8);
+  assert(fault().empty());
+  WriteRaw(file, "{" + tensor("mtp.a", "F16", ones + ",1") + "}", 8);
+  assert(Holds(fault(), "array exceeds 32 values"));
+  // Metadata text has no limit of its own: it is checked and skipped.
+  WriteRaw(file, "{\"__metadata__\":{\"note\":\"" + std::string(100000, 'm') + "\"}," + good + "}", 8);
+  assert(fault().empty());
+  // 100 MiB and one byte of header, in a sparse file.
+  const uint64_t length = (uint64_t(100) << 20) + 1;
+  {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    for (int i = 0; i < 8; ++i) out.put(char(length >> (8 * i)));
+  }
+  fs::resize_file(file, 8 + length + 8);
+  assert(Holds(fault(), "header length exceeds 104857600 bytes"));
+}
+
+// SkipStr accepts and refuses the same texts as Str, and stops at the same byte.
+static void SkippedStringsAreChecked() {
+  const std::vector<std::string> texts = {"\"\"", "\"plain\"x", "\"a\\n\\u00e9\\ud83d\\ude00b\",", "\"open", "\"bad\\q\"",
+                                          "\"\\ud83d\"", "\"\\ude00\"", "\"\\u12\"", "\"ctl\n\"", "\"end\\", "nostring"};
+  for (const std::string& text : texts) {
+    auto run = [&](bool skip) {
+      st::Scanner sc(text, "JSON", /*recover=*/true);
+      try {
+        if (skip) sc.SkipStr();
+        else sc.Str();
+      } catch (const std::runtime_error& error) {
+        return std::string(error.what());
+      }
+      return "ok " + std::to_string(sc.pos());
+    };
+    assert(run(true) == run(false));
+  }
+  const std::string three = "\"abc\"";
+  st::Scanner fits(three, "JSON", true), over(three, "JSON", true);
+  assert(fits.Str(3) == "abc");
+  try { over.Str(2); assert(false); } catch (const std::runtime_error& error) { assert(Holds(error.what(), "exceeds 2 bytes")); }
+}
+
+// Hostile weight_map index with more than st::kMaxShardTensors entries must fail closed.
+static void IndexWeightMapEnforcesMaxShardTensors() {
+  const Pack pack;
+  {
+    std::ofstream out(pack.At("model.safetensors.index.json"), std::ios::binary | std::ios::trunc);
+    out << "{\"weight_map\":{";
+    for (size_t i = 0; i <= st::kMaxShardTensors; ++i) {
+      if (i) out << ',';
+      out << '"' << i << "\":\"s\"";
+    }
+    out << "}}";
+    out.close();
+    assert(out);
+  }
+  const std::string err = Fault([&] { st::Checkpoint ck(pack.root.string()); });
+  assert(Holds(err, "index holds more than " + std::to_string(st::kMaxShardTensors) + " tensors"));
+}
+
+// OverrideFd binds to the single open descriptor across an atomic path swap (zero TOCTOU).
+static void OverrideFdBindsSingleOpenAcrossPathSwap() {
+  auto open_fds = [] {
+    int count = 0;
+    DIR* dir = opendir("/proc/self/fd");
+    assert(dir);
+    while (readdir(dir)) ++count;
+    closedir(dir);
+    return count;
+  };
+  const int before_fds = open_fds();
+  {
+    const Pack pack;
+    const std::string side_a = pack.At("side_a.safetensors");
+    const std::string side_b = pack.At("side_b.safetensors");
+    const std::string side_live = pack.At("side_live.safetensors");
+    Write(side_a, {{"mtp.a", "F16", {4}, 9}});
+    Write(side_b, {{"mtp.a", "F16", {4}, 42}, {"mtp.b", "BF16", {2, 2}, 43}});
+    fs::rename(side_a, side_live);
+    const uint64_t expected_bytes = fs::file_size(side_live);
+
+    std::string reason;
+    const crucible::MtpSidecarFd fd = crucible::OpenMtpSidecar(side_live, &reason);
+    assert(fd.Get() >= 0 && fd.Bytes() == expected_bytes);
+    std::optional<uint64_t> hashed_bytes;
+    const std::string id_a = crucible::SidecarIdFd(fd.Get(), &hashed_bytes);
+    assert(hashed_bytes && *hashed_bytes == expected_bytes && id_a != "unreadable");
+
+    // Atomically replace side_live with side_b before OverrideFd maps the pinned descriptor.
+    fs::rename(side_b, side_live);
+
+    st::Checkpoint ck(pack.root.string());
+    std::vector<std::string> names;
+    size_t mapped_bytes = 0;
+    assert(ck.OverrideFd(fd.Get(), side_live, "mtp.", /*allow_empty=*/true, &names, &mapped_bytes) == 1);
+    assert(mapped_bytes == expected_bytes);
+    assert(names == std::vector<std::string>{"mtp.a"});
+    assert(ck.Data("mtp.a")[0] == 9 && First(ck, "mtp.b") == 2);
+
+    // Invalid, directory, and short (< 8 byte) FDs fail closed.
+    assert(Holds(Fault([&] { ck.OverrideFd(-1, pack.At("bad_fd"), "mtp."); }), "invalid descriptor"));
+    const st::FdGuard dir_fd(open(pack.root.c_str(), O_RDONLY | O_CLOEXEC));
+    assert(dir_fd.Get() >= 0);
+    assert(Holds(Fault([&] { ck.OverrideFd(dir_fd.Get(), pack.At("dir_fd"), "mtp."); }), "not a regular file"));
+    const std::string short_path = pack.At("short.safetensors");
+    std::ofstream(short_path, std::ios::binary) << "1234";
+    const st::FdGuard short_fd(open(short_path.c_str(), O_RDONLY | O_CLOEXEC));
+    assert(short_fd.Get() >= 0);
+    assert(Holds(Fault([&] { ck.OverrideFd(short_fd.Get(), short_path, "mtp."); }), "shorter than 8 bytes"));
+  }
+  assert(open_fds() == before_fds);
+}
+
 int main() {
+  OverrideFollowsNoLink();
+  ReplacedNamesDropHeldValues();
+  OverrideReportsItsNames();
+  ExtraFilesKeepTheirScope();
+  ReplacedPrefixKeepsItsScope();
+  RefusedShardLeavesNoState();
+  ReleasedShardsNameTheTensor();
+  IndexIsABoundedRegularFile();
+  IndexWeightMapEnforcesMaxShardTensors();
+  OverrideFdBindsSingleOpenAcrossPathSwap();
+  HeaderLimits();
+  SkippedStringsAreChecked();
   char dir[] = "/tmp/crucible-override-XXXXXX";
   assert(mkdtemp(dir));
   const fs::path root(dir);

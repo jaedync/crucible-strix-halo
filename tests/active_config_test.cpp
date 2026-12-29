@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 int main() {
   using namespace crucible;
@@ -25,6 +27,17 @@ int main() {
   // sha256("abc") = ba7816bf...
   assert(SidecarId(side) == "3B-sha256:ba7816bf");
   assert(SidecarId(std::string(dir) + "/none") == "unreadable");
+  // The identity is of the named file: no link, no FIFO (its open would wait for a writer), no folder, at most 4 GiB.
+  const std::string link = std::string(dir) + "/link", fifo = std::string(dir) + "/fifo", large = std::string(dir) + "/large";
+  assert(symlink(side.c_str(), link.c_str()) == 0 && SidecarId(link) == "unreadable");
+  assert(SidecarId(dir) == "unreadable");
+  assert(mkfifo(fifo.c_str(), 0600) == 0);
+  alarm(10);
+  assert(SidecarId(fifo) == "unreadable");
+  std::ofstream(large, std::ios::binary) << "x";
+  std::filesystem::resize_file(large, (uintmax_t(4) << 30) + 1);  // sparse
+  assert(SidecarId(large) == "unreadable");
+  alarm(0);
 
   unsetenv("CRUCIBLE_EXACT_RESUME");
   setenv("CRUCIBLE_EXACT_RESUME", "1", 1);
@@ -33,6 +46,30 @@ int main() {
   const std::string line = ActiveConfig();
   assert(line == "active config: CRUCIBLE_EXACT_RESUME=1 CRUCIBLE_MTP_SIDECAR=3B-sha256:ba7816bf");
   assert(line.find(dir) == std::string::npos && line.find('/') == std::string::npos);
+
+  // SidecarIdFd uses pread without moving file offset, enforces kMaxSidecarIdBytes, and matches SidecarId.
+  const int side_fd = open(side.c_str(), O_RDONLY | O_CLOEXEC);
+  assert(side_fd >= 0);
+  assert(lseek(side_fd, 2, SEEK_SET) == 2);
+  std::optional<uint64_t> out_bytes;
+  const std::string fd_id = SidecarIdFd(side_fd, &out_bytes);
+  assert(fd_id == "3B-sha256:ba7816bf" && out_bytes && *out_bytes == 3);
+  assert(lseek(side_fd, 0, SEEK_CUR) == 2);  // pread left file offset untouched
+  close(side_fd);
+  assert(SidecarIdFd(-1, &out_bytes) == "unreadable" && !out_bytes.has_value());
+  const int large_fd = open(large.c_str(), O_RDONLY | O_CLOEXEC);
+  assert(large_fd >= 0 && SidecarIdFd(large_fd, &out_bytes) == "unreadable" && !out_bytes.has_value());
+  close(large_fd);
+
+  // ActiveConfig(side_id) emits the bound FD identity with zero path reopen even after path unlink or FIFO swap.
+  std::filesystem::remove(side);
+  assert(ActiveConfig() == "active config: CRUCIBLE_EXACT_RESUME=1 CRUCIBLE_MTP_SIDECAR=unreadable");
+  assert(ActiveConfig(fd_id) == "active config: CRUCIBLE_EXACT_RESUME=1 CRUCIBLE_MTP_SIDECAR=3B-sha256:ba7816bf");
+  assert(mkfifo(side.c_str(), 0600) == 0);
+  alarm(10);
+  assert(ActiveConfig(fd_id) == "active config: CRUCIBLE_EXACT_RESUME=1 CRUCIBLE_MTP_SIDECAR=3B-sha256:ba7816bf");
+  alarm(0);
+
   unsetenv("CRUCIBLE_EXACT_RESUME");
   unsetenv("CRUCIBLE_MTP_SIDECAR");
   assert(ActiveConfig() == "active config: none");

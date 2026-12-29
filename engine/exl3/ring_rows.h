@@ -380,7 +380,7 @@ __global__ void __launch_bounds__(320) LinRingRowsKernel(const LinJob* __restric
                                                         int row_off = 0) {
   static_assert(R >= 1 && R <= ring_rows::kRingRowsMax);
   __shared__ lin_ring::Control control;
-  __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRows(R)];
+  alignas(16) __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRows(R)];
   __shared__ uint32_t arrived;
   __shared__ int last;
   if (blockIdx.x == 0 && threadIdx.x == 0) PublishWeights(jobs[items[0].job].tiles);
@@ -445,7 +445,7 @@ __global__ void __launch_bounds__(320) LinRingRowsDyn32Kernel(const LinJob* __re
                                                               int actual_R) {
   constexpr int R = ring_rows::kRingRowsMax;
   __shared__ lin_ring::Control control;
-  __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRows(R)];
+  alignas(16) __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRows(R)];
   __shared__ uint32_t arrived;
   __shared__ int last;
   if (blockIdx.x == 0 && threadIdx.x == 0) PublishWeights(jobs[items[0].job].tiles);
@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(320) LinRingRowsWideKernel(const LinJob* __res
                                                             int row_off = 0) {
   static_assert(R >= 1 && R <= ring_rows::kRingRowsMax);
   __shared__ lin_ring::Control control;
-  __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRowsWide(R)];
+  alignas(16) __shared__ uint32_t payload[ring_rows::kSlots * ring_rows::SlotWordsRowsWide(R)];
   __shared__ uint32_t arrived;
   __shared__ int last;
   if (blockIdx.x == 0 && threadIdx.x == 0) PublishWeights(jobs[items[0].job].tiles);

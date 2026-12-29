@@ -229,8 +229,22 @@ void TestSyntheticQwen4Validation() {
   }
 
   st::Checkpoint ck(dir.string());
+#ifdef QWEN4_MODEL_TARGET
   assert(CheckpointIsNativeFp8Bf16(ck));
   ValidateCheckpoint(ck);
+#else
+  assert(!CheckpointIsNativeFp8Bf16(ck));
+  const pid_t pid = ::fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    std::freopen("/dev/null", "w", stderr);
+    ValidateCheckpoint(ck);
+    ::_exit(0);
+  }
+  int status = 0;
+  assert(::waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) != 0);
+#endif
 
   fs::remove_all(dir);
 }

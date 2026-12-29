@@ -1,13 +1,17 @@
 // CRUCIBLE_PLE_BF16 on the CPU: the header check of the BF16 n-gram table and the host
-// gather of its 320-byte rows (engine/model/flashnext/weight_validation.h, ple_host.h).
+// gather of its rows (320 bytes, or 256 with QWEN4_MODEL_TARGET; engine/model/flashnext/weight_validation.h, ple_host.h).
+// Also the check of the pack's own n-gram table (ValidatePle) and the scope of the sidecar files of a pack.
 #include "../engine/model/flashnext/weight_validation.h"
 #include "../engine/model/flashnext/ple_host.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <random>
 #include <string>
@@ -112,10 +116,236 @@ float IntegerRound16(uint16_t bits) {
   std::memcpy(&f, &out, 4);
   return f;
 }
+
+namespace fs = std::filesystem;
+const std::string kPle = "model.language_model." + std::string(kPleTensor);
+const std::string kNgram = kPle + "ple_embedding.ngram_embedding.";
+
+struct Tensor {
+  std::string name, dtype;
+  std::vector<int64_t> shape;
+  std::string head;  // the first bytes; the rest of the tensor stays a hole of the file
+};
+
+void WriteShard(const fs::path& path, const std::vector<Tensor>& tensors) {
+  std::string json = "{";
+  std::vector<uint64_t> begins;
+  uint64_t end = 0;
+  for (const Tensor& t : tensors) {
+    uint64_t bytes = st::DtypeBytes(t.dtype);
+    std::string shape;
+    for (const int64_t d : t.shape) {
+      bytes *= uint64_t(d);
+      shape += (shape.empty() ? "" : ",") + std::to_string(d);
+    }
+    begins.push_back(end);
+    end += bytes;
+    json += (json.size() > 1 ? "," : "") + ("\"" + t.name) + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[" + shape +
+            "],\"data_offsets\":[" + std::to_string(begins.back()) + "," + std::to_string(end) + "]}";
+  }
+  json += "}";
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  for (int b = 0; b < 8; ++b) out.put(char(uint64_t(json.size()) >> (8 * b)));
+  out << json;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    out.seekp(std::streamoff(8 + json.size() + begins[i]));
+    out << tensors[i].head;
+  }
+  out.close();
+  CHECK(out.good());
+  fs::resize_file(path, 8 + json.size() + end);
+}
+
+// A checkpoint folder with one indexed shard; removed at the end of the case.
+struct Folder {
+  fs::path root;
+  explicit Folder(const std::vector<Tensor>& tensors) {
+    std::string pattern = TempDir() + "/ple_bf16_packXXXXXX";
+    CHECK(mkdtemp(pattern.data()));
+    root = pattern;
+    WriteShard(root / "model.safetensors", tensors);
+    std::ofstream index(root / "model.safetensors.index.json");
+    index << "{\"weight_map\":{";
+    for (size_t i = 0; i < tensors.size(); ++i) index << (i ? "," : "") << "\"" << tensors[i].name << "\":\"model.safetensors\"";
+    index << "}}";
+  }
+  ~Folder() { fs::remove_all(root); }
+  Folder(const Folder&) = delete;
+  Folder& operator=(const Folder&) = delete;
+};
+
+// The message of the fatal error that fn throws (the C ABI mode), or "" when it throws none.
+std::string Fault(const std::function<void()>& fn) {
+  const FatalScope scope(FatalMode::kThrow);
+  try {
+    fn();
+  } catch (const FatalError& error) {
+    return error.what();
+  }
+  return "";
+}
+
+std::string Words(int64_t value, int count) {
+  std::string out;
+  for (int i = 0; i < count; ++i) out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+  return out;
+}
+
+// The fault of ValidatePle on a pack with these table tensors beside the fixed tensors of the block.
+std::string PleFault(std::vector<Tensor> table) {
+  std::vector<Tensor> all = {{kPle + "key_proj.weight", "F16", {kWide, kHidden}, ""},
+                             {kPle + "value_proj.weight", "F16", {kHidden, kHidden}, ""},
+                             {kPle + "norm_key.weight", "F16", {kWide}, ""},
+                             {kPle + "norm_query.weight", "F16", {kWide}, ""},
+                             {kPle + "norm_conv.weight", "F16", {kWide}, ""},
+                             {kPle + "conv1d.weight", "F16", {kWide, 1, 4}, ""},
+                             {kNgram + "layer_multipliers", "I64", {3}, Words(1, 3)},
+                             {kNgram + "head_vocab_sizes", "I64", {kPleHeads}, Words(4, kPleHeads)},
+                             {kNgram + "head_offsets", "I64", {kPleHeads}, Words(0, kPleHeads)},
+                             {kNgram + "head_bias", "F16", {kPleHeads, kPleRowDim}, ""}};
+  all.insert(all.end(), table.begin(), table.end());
+  const Folder pack(all);
+  st::Checkpoint ck(pack.root.string());
+  return Fault([&] { ValidatePle(ck, kPle); });
+}
+
+void PackTables() {
+  const auto exl3 = [](const char* shard, int k) {
+    return Tensor{kNgram + shard + ".trellis", "I16", {8, kPleRowDim / 16 * k + 1}, ""};
+  };
+  CHECK(PleFault({exl3("shard_0", 4), exl3("shard_1", 4)}).empty());
+  // SEC-11: the host table and the gather kernel take one row width.
+  const std::string mixed = PleFault({exl3("shard_0", 4), exl3("shard_1", 6)});
+  CHECK(Has(mixed, "shard_1.trellis") && Has(mixed, "one row width"));
+  const auto fp8 = [](std::vector<int64_t> scale) {
+    return std::vector<Tensor>{{kNgram + "shard_0.weight", "F8_E4M3", {8, kPleRowDim}, ""},
+                               {kNgram + "weight_scale", "F32", std::move(scale), ""}};
+  };
+#ifdef QWEN4_MODEL_TARGET
+  CHECK(PleFault(fp8({})).empty() && PleFault(fp8({1})).empty() && PleFault(fp8({1, 1})).empty());
+  CHECK(Has(PleFault(fp8({2})), "scalar") && Has(PleFault(fp8({1, 0})), "scalar"));
+  CHECK(PleFault({{kNgram + "weight", "BF16", {8, kPleRowDim}, ""}}).empty());
+#else
+  // The Flash-Next engine has no kernel for the FP8 and BF16 tables of a Qwen4 checkpoint.
+  CHECK(Has(PleFault(fp8({})), "required PLE table is missing"));
+  CHECK(Has(PleFault({{kNgram + "weight", "BF16", {8, kPleRowDim}, ""}}), "required PLE table is missing"));
+#endif
+}
+
+// FN-06: only the Qwen4 build runs a checkpoint of BF16 linears.
+void NativeLinearsNeedTheQwen4Build() {
+  const Folder pack({{"model.language_model.layers.0.linear_attn.in_proj_qkv.weight", "BF16", {1}, ""}});
+  st::Checkpoint ck(pack.root.string());
+#ifdef QWEN4_MODEL_TARGET
+  CHECK(CheckpointIsNativeFp8Bf16(ck) && MtpLayerIsNativeFp8Bf16(ck));
+#else
+  CHECK(!CheckpointIsNativeFp8Bf16(ck) && !MtpLayerIsNativeFp8Bf16(ck));
+#endif
+}
+
+// SEC-16: each sidecar file of a pack holds only the tensors of its role.
+void SidecarsKeepTheirScope() {
+  struct Case { std::string file, good, foreign; };
+  const std::string visual = "model.visual.", mixer = "mtp.hyper_connection_mixer.";
+  const std::vector<Case> cases = {
+      {"ngram_embedding.safetensors", kNgram + "trellis", kPle + "key_proj.weight"},
+      {"ngram_embedding-00001-of-00001.safetensors", kNgram + "shard_0.trellis", "lm_head.trellis"},
+      {"vision_k6.safetensors", visual + "patch_embed.proj.weight", "mtp.fc_hidden.trellis"},
+      {"mtp4.safetensors", "mtp.fc_embedding.weight", "lm_head.trellis"},
+      {"mtp_hyper_connection_mixer_patch.safetensors", mixer + "hc_norm.weight", "mtp.fc_embedding.weight"},
+      {"mtp_fc_hidden_bf16.safetensors", "mtp.fc_hidden.weight", "mtp.fc_hidden.weight_scale"},
+  };
+  for (const Case& c : cases) {
+    const Folder pack({{"lm_head.trellis", "I16", {4}, "head"}});
+    const std::string dir = pack.root.string();
+    WriteShard(pack.root / c.file, {{c.good, "BF16", {4}, "good"}});
+    {
+      st::Checkpoint ck(dir);
+      const bool fc_hidden = AttachCheckpointSidecars(ck, dir, /*vision=*/true);
+      CHECK(fc_hidden == (c.good == "mtp.fc_hidden.weight") && ck.Has(c.good));
+    }
+    WriteShard(pack.root / c.file, {{c.good, "BF16", {4}, "good"}, {c.foreign, "I16", {4}, "evil"}});
+    st::Checkpoint ck(dir);
+    const std::string fault = Fault([&] { AttachCheckpointSidecars(ck, dir, /*vision=*/true); });
+    CHECK(Has(fault, c.file) && Has(fault, c.foreign) && Has(fault, "tensor is outside "));
+    CHECK(!ck.Has(c.good) && ck.MappedShardCount() == 0 && !std::memcmp(ck.Data("lm_head.trellis"), "head", 4));
+  }
+}
+
+int OpenFds() {
+  int count = 0;
+  for ([[maybe_unused]] const auto& entry : fs::directory_iterator("/proc/self/fd")) ++count;
+  return count;
+}
+
+// SEC-15: the caller gets the file that passed the check. A check that fails, or that has no taker, closes it.
+void CheckedFileGoesToTheCaller(const std::string& good, const std::string& payload, int64_t rows) {
+  const std::string path = WriteFile(good), link = path + ".link";
+  CHECK(symlink(path.c_str(), link.c_str()) == 0);  // a Hugging Face snapshot holds links
+  const int before = OpenFds();
+  CheckPleBf16File(path, kTensor, rows);
+  int fd = -1;
+  bool threw = false;
+  try {
+    CheckPleBf16File(path, kTensor, rows + 1, &fd);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  CHECK(threw && fd == -1 && OpenFds() == before);
+  const PleBf16File file = CheckPleBf16File(link, kTensor, rows, &fd);
+  CHECK(fd >= 0 && OpenFds() == before + 1);
+  const std::string other = WriteFile(std::string(good.size(), '\0'));
+  CHECK(rename(other.c_str(), path.c_str()) == 0);  // another file takes the path after the check
+  {
+    std::vector<PleOwnedFd> files;
+    files.push_back(PleOwnedFd(fd, link));
+    PleHostTable table(std::move(files), kPleBf16RowBytes, {{0, file.rows, file.offset}});
+    std::vector<uint8_t> row(kPleBf16RowBytes);
+    const int64_t last = rows - 1;
+    table.Gather(&last, 1, row.data());
+    CHECK(!std::memcmp(row.data(), payload.data() + size_t(last) * kPleBf16RowBytes, kPleBf16RowBytes));
+  }
+  CHECK(OpenFds() == before);
+  unlink(path.c_str());
+  CHECK(mkfifo(path.c_str(), 0600) == 0);
+  alarm(10);  // an open that waits for a writer ends the test
+  std::string reason;
+  try {
+    CheckPleBf16File(path, kTensor, rows);
+  } catch (const std::runtime_error& e) {
+    reason = e.what();
+  }
+  alarm(0);
+  CHECK(Has(reason, "not a regular file") && OpenFds() == before);
+  unlink(link.c_str());
+  unlink(path.c_str());
+}
+
+// A row count whose byte size has no 64-bit value: 2^58 + 1 rows fold to the size of one row.
+void RowCountsDoNotFold() {
+  constexpr int64_t kFolded = (int64_t(1) << 58) + 1;
+  static_assert(uint64_t(kFolded) * kPleBf16RowBytes == kPleBf16RowBytes);
+  const std::string row(kPleBf16RowBytes, '\1');
+  const std::string folded = Safetensors(TensorJson(kTensor, "BF16", kFolded, kPleRowDim, 0, row.size()), row);
+  CHECK(Has(Reject(folded, kFolded), "row count"));
+  for (const int64_t rows : {int64_t(0), int64_t(-1)})
+    CHECK(Has(Reject(Safetensors(TensorJson(kTensor, "BF16", rows, kPleRowDim, 0, 0), ""), rows), "row count"));
+  // The end of the header plus the largest offsets of the format.
+  constexpr uint64_t kTop = uint64_t(INT64_MAX);
+  CHECK(Has(Reject(Safetensors(TensorJson(kTensor, "BF16", 1, kPleRowDim, kTop - row.size(), kTop), row), 1), "file size"));
+}
 }  // namespace
 
 int main() {
+#ifdef QWEN4_MODEL_TARGET
+  static_assert(kPleBf16RowBytes == 256);
+#else
   static_assert(kPleBf16RowBytes == 320);
+#endif
+  PackTables();
+  NativeLinearsNeedTheQwen4Build();
+  SidecarsKeepTheirScope();
+  RowCountsDoNotFold();
   // The switch: unset or empty is off; a path needs the host table.
   CHECK(PleBf16Path(nullptr, false) == nullptr && PleBf16Path("", true) == nullptr);
   CHECK(!std::strcmp(PleBf16Path("/x/t.safetensors", true), "/x/t.safetensors"));
@@ -165,6 +395,7 @@ int main() {
   CHECK(f.rows == kRows);
   CHECK(f.offset == good.size() - payload.size());
   CHECK(f.offset % PleHostTable::kPage != 0);
+  CheckedFileGoesToTheCaller(good, payload, kRows);
 
   // Header checks: each case names its reason.
   const uint64_t n = payload.size();
@@ -195,10 +426,11 @@ int main() {
     CHECK(Has(reason, "cannot open"));
   }
 
-  // The host table gathers the exact file bytes of 320-byte rows: decode-sized, at the shard edge,
+  // The host table gathers the exact file bytes of the rows: decode-sized, at the shard edge,
   // first and last row, and prefill-sized (the worker pool).
   PleHostTable t(path, kPleBf16RowBytes, {{0, f.rows, f.offset}});
-  CHECK(t.Rows() == kRows && t.Segments() == 1 && t.RowBytes() == 320);
+  constexpr size_t kRow = kPleBf16RowBytes;
+  CHECK(t.Rows() == kRows && t.Segments() == 1 && t.RowBytes() == kRow);
   auto expect = [&](int64_t r) { return good.data() + f.offset + size_t(r) * kPleBf16RowBytes; };
   for (size_t count : {size_t(16), size_t(4096 * 16)}) {
     std::vector<int64_t> rows(count);
@@ -210,7 +442,7 @@ int main() {
     std::vector<uint8_t> out(count * kPleBf16RowBytes, 0xa5);
     for (int pass = 0; pass < 2; ++pass) {
       t.Gather(rows.data(), count, out.data());
-      for (size_t i = 0; i < count; ++i) CHECK(!std::memcmp(out.data() + i * 320, expect(rows[i]), 320));
+      for (size_t i = 0; i < count; ++i) CHECK(!std::memcmp(out.data() + i * kRow, expect(rows[i]), kRow));
     }
     std::vector<uint8_t> async(count * kPleBf16RowBytes, 0x5a);
     t.Start(rows.data(), count, async.data());
@@ -220,17 +452,17 @@ int main() {
   // Every row that crosses a page edge reads both pages.
   int crossing = 0;
   for (int64_t r = 0; r < kRows && crossing < 64; ++r) {
-    const uint64_t o = f.offset + uint64_t(r) * 320;
-    if (o / PleHostTable::kPage == (o + 319) / PleHostTable::kPage) continue;
-    uint8_t row[320];
+    const uint64_t o = f.offset + uint64_t(r) * kRow;
+    if (o / PleHostTable::kPage == (o + kRow - 1) / PleHostTable::kPage) continue;
+    uint8_t row[kRow];
     t.Gather(&r, 1, row);
-    CHECK(!std::memcmp(row, expect(r), 320));
+    CHECK(!std::memcmp(row, expect(r), kRow));
     ++crossing;
   }
   CHECK(crossing == 64);
   // Out-of-range rows fail closed.
   for (int64_t bad : {int64_t(-1), kRows}) {
-    uint8_t row[320];
+    uint8_t row[kRow];
     bool threw = false;
     try {
       t.Gather(&bad, 1, row);

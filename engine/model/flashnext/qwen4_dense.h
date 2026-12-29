@@ -28,6 +28,7 @@ namespace crucible {
 inline constexpr int64_t kMaxDenseDim =
     static_cast<int64_t>(std::numeric_limits<int>::max()) - qwen4::kFp8Block + 1;
 inline constexpr int kMaxDenseLayers = 1024;
+inline constexpr size_t kMaxDenseConfigBytes = size_t(4) << 20;
 inline constexpr int kExl3Align = 128;
 
 struct Qwen4DenseConfig {
@@ -590,17 +591,14 @@ struct Qwen4DenseLoadPlan {
 };
 
 // Detect whether `dir/config.json` describes a Qwen4 dense checkpoint ("qwen4" / "qwen4_text").
-// Returns std::nullopt for non-dense families (qwen4_moe, qwen4_exp, hy_v4_flash) or missing config.json.
+// Returns std::nullopt for non-dense families (qwen4_moe, qwen4_exp, hy_v4_flash) and for a config.json that is missing,
+// not a regular file or larger than kMaxDenseConfigBytes.
 // Throws std::runtime_error if model_type is qwen4 / qwen4_text and validation fails.
 inline std::optional<Qwen4DenseConfig> DetectQwen4DenseCheckpoint(const std::string& dir) {
-  const std::filesystem::path cfg_path = std::filesystem::path(dir) / "config.json";
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(cfg_path, ec)) return std::nullopt;
-  std::ifstream in(cfg_path, std::ios::binary);
-  if (!in) return std::nullopt;
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  const std::string text = ss.str();
+  const std::optional<std::string> config =
+      st::ReadRegularFileBounded((std::filesystem::path(dir) / "config.json").string(), kMaxDenseConfigBytes);
+  if (!config) return std::nullopt;
+  const std::string& text = *config;
 
   std::string outer_type;
   try {

@@ -1,9 +1,12 @@
 #include "../engine/model/flashnext/multimodal.h"
 #include <fstream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cassert>
+#include <climits>
 #include <cstdlib>
 #include <dirent.h>
+#include <filesystem>
 #include <functional>
 #include <new>
 #include <string>
@@ -112,6 +115,151 @@ static void ImageFiles() {
   assert(fails(directory, true));
   for (const auto& p : {link, path}) std::remove(p.c_str());
   rmdir(dir.c_str());
+}
+
+static ImageInput WritePixels(const std::string& path) {
+  std::vector<uint8_t> rgb(32 * 32 * 3, 7);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+  ImageInput image = Image(0, 32, 32);
+  image.path = path;
+  image.digest = ImageDigest(32, 32, rgb.data(), rgb.size());
+  return image;
+}
+
+template <class F>
+static bool Refuses(F fn) {
+  try { fn(); } catch (const std::runtime_error& error) {
+    assert(std::string(error.what()).find('/') == std::string::npos);  // the text never names the file
+    return true;
+  }
+  return false;
+}
+
+// Sets TMPDIR for one case.
+struct TempFolderVariable {
+  std::string saved;
+  bool had;
+  explicit TempFolderVariable(const char* value) {
+    const char* old = std::getenv("TMPDIR");
+    had = old != nullptr;
+    if (had) saved = old;
+    if (value) setenv("TMPDIR", value, 1);
+    else unsetenv("TMPDIR");
+  }
+  ~TempFolderVariable() {
+    if (had) setenv("TMPDIR", saved.c_str(), 1);
+    else unsetenv("TMPDIR");
+  }
+};
+
+// The server stages pixels below /dev/shm or its temp folder. The engine reads no other file, and no link leads out.
+static void PixelsStayInTheStagingFolders() {
+  char pattern[] = "/var/tmp/crucible-mm-XXXXXX";
+  assert(mkdtemp(pattern));
+  const std::string outside = pattern, inside = TempDir();
+  const std::vector<int> ids{kImagePad};
+  const auto refused = [&](const ImageInput& image) {
+    const bool open = Refuses([&] { CheckImageFile(image); });
+    assert(Refuses([&] { ReadImagePixels(image); }) == open);
+    return open;
+  };
+  const ImageInput far = WritePixels(outside + "/a.rgb"), near = WritePixels(inside + "/a.rgb");
+  const auto at = [&](const std::string& path) {
+    ImageInput image = near;
+    image.path = path;
+    return image;
+  };
+  {
+    const TempFolderVariable unset(nullptr);
+    CheckImages(std::vector<ImageInput>{near}, ids);
+    assert(!refused(near) && refused(far));
+    assert(Refuses([&] { CheckImages(std::vector<ImageInput>{far}, ids); }));
+    // No way out by "..", also where the file exists. A repeated slash is the same file.
+    const std::string up = "/tmp/.." + outside + "/a.rgb";
+    assert(access(up.c_str(), R_OK) == 0 && refused(at(up)));
+    assert(Refuses([&] { CheckImages(std::vector<ImageInput>{at(up)}, ids); }));
+    assert(!refused(at("/tmp//" + inside.substr(5) + "/a.rgb")));
+    // The staging folder itself, and a folder whose name only starts like one.
+    assert(refused(at("/tmp")) && refused(at("/dev/shm")) && refused(at("/tmpx/a.rgb")));
+    // A link in the middle of the path, to a folder outside and to one inside.
+    assert(symlink(outside.c_str(), (inside + "/out").c_str()) == 0 && refused(at(inside + "/out/a.rgb")));
+    assert(mkdir((inside + "/real").c_str(), 0700) == 0);
+    WritePixels(inside + "/real/a.rgb");
+    assert(symlink("real", (inside + "/alias").c_str()) == 0);
+    assert(!refused(at(inside + "/real/a.rgb")) && refused(at(inside + "/alias/a.rgb")));
+  }
+  {
+    const TempFolderVariable set(outside.c_str());
+    CheckImages(std::vector<ImageInput>{far}, ids);
+    assert(!refused(far) && !refused(near));
+  }
+  {
+    // The operator picks the temp folder, so the folder itself can be a link.
+    const std::string root = inside + "/root";
+    assert(symlink(outside.c_str(), root.c_str()) == 0);
+    const TempFolderVariable set(root.c_str());
+    assert(!refused(at(root + "/a.rgb")));
+  }
+  {
+    // The qualification replay makes a relative TMPDIR absolute, so the engine reads it from the working folder too.
+    const std::filesystem::path working = std::filesystem::current_path();
+    std::filesystem::current_path("/var/tmp");
+    const TempFolderVariable set(outside.substr(std::strlen("/var/tmp/")).c_str());
+    assert(!refused(far));
+    std::filesystem::current_path(working);
+  }
+  {
+    const TempFolderVariable set("/");  // no confinement at all, so it is no staging folder
+    assert(refused(far) && !refused(near));
+  }
+  std::filesystem::remove_all(outside);
+  std::filesystem::remove_all(inside);
+}
+
+// The pixels come from the file that the open of the request checked.
+static void PixelsComeFromTheCheckedFile() {
+  const std::string dir = TempDir();
+  const ImageInput image = WritePixels(dir + "/a.rgb");
+  CheckImageFile(image);
+  const ImageInput bound = image;  // the session keeps a copy
+  assert(ReadImagePixels(bound).size() == image.Bytes());
+  WritePixels(dir + "/b.rgb");
+  assert(std::rename((dir + "/b.rgb").c_str(), (dir + "/a.rgb").c_str()) == 0);
+  assert(Refuses([&] { ReadImagePixels(bound); }));  // the same bytes in another file
+  CheckImageFile(image);  // the next open checks the file again
+  assert(ReadImagePixels(image).size() == image.Bytes() && Refuses([&] { ReadImagePixels(bound); }));
+  std::filesystem::remove_all(dir);
+}
+
+static void PixelsFromAnOpenFile() {
+  const std::string dir = TempDir();
+  const ImageInput image = WritePixels(dir + "/a.rgb");
+  const int fd = open(image.path.c_str(), O_RDONLY | O_CLOEXEC);
+  assert(fd >= 0 && ReadImagePixels(fd, image) == ReadImagePixels(image));
+  assert(ReadImagePixels(fd, image).size() == image.Bytes());  // the file position does not matter, and fd stays open
+  ImageInput larger = image;
+  larger.height = 64;
+  assert(Refuses([&] { ReadImagePixels(fd, larger); }));
+  close(fd);
+  assert(Refuses([&] { ReadImagePixels(-1, image); }));
+  // A FIFO has no size, and its open must not wait for a writer.
+  const std::string fifo = dir + "/fifo";
+  assert(mkfifo(fifo.c_str(), 0600) == 0);
+  ImageInput pipe = image;
+  pipe.path = fifo;
+  alarm(10);
+  assert(Refuses([&] { CheckImageFile(pipe); }) && Refuses([&] { ReadImagePixels(pipe); }));
+  alarm(0);
+  std::filesystem::remove_all(dir);
+}
+
+// The end of an image near INT_MAX has no int value (UBSan stops an int sum).
+static void ImageEndsDoNotFold() {
+  const std::vector<int> ids(8, kImagePad);
+  for (const int offset : {INT_MAX, INT_MAX - 1, 8, 7})
+    assert(Refuses([&] { CheckImages(std::vector<ImageInput>{Image(offset, 32, 64)}, ids); }));
+  assert(Refuses([&] { CheckImages(std::vector<ImageInput>{Image(-1, 32, 32)}, ids); }));
+  CheckImages(std::vector<ImageInput>{Image(0, 32, 64), Image(6, 32, 64)}, ids);
 }
 
 static void ParseAndCheck() {
@@ -248,6 +396,10 @@ int main() {
   Sha256Vectors();
   DigestMatchesServer();
   ImageFiles();
+  PixelsStayInTheStagingFolders();
+  PixelsComeFromTheCheckedFile();
+  PixelsFromAnOpenFile();
+  ImageEndsDoNotFold();
   ParseAndCheck();
   MropeMatchesReference();
   CacheKeysSeparateImages();

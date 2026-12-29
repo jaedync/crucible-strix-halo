@@ -8,8 +8,10 @@
 #include "../engine/model/flashnext/geometry.h"
 #include "../engine/exl3/kernels/lane_window.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -158,9 +160,47 @@ void Expect(bool ok, const std::string& what) {
   }
 }
 
+// The width of a trellis from its word count, for every count of a tile and for counts that a cast to int would fold.
+void TrellisWidths() {
+  std::map<int64_t, int> want;
+  for (const int k : kSupportedDecodeK) want[16 * k] = k;
+  for (const int k : kWideDecodeK) want[16 * k] = k;
+  for (const int k : kHalfDecodeK) want[8 * (2 * (k / 10) + 1)] = k;
+  for (int64_t words = -300; words <= 300; ++words) {
+    const auto it = want.find(words);
+    Expect(TrellisK(words) == (it == want.end() ? 0 : it->second), "TrellisK of " + std::to_string(words));
+  }
+  // ValidateLinear builds the wanted shape from the width, so the two must be inverse.
+  for (const auto& [words, k] : want) Expect(WidthHalves(k) * 8 == words, "words of K" + KName(k));
+  constexpr int64_t kFold = int64_t(1) << 36;  // 16 * 2^32: a cast of words / 16 to int drops it
+  for (const auto& [words, k] : want) Expect(TrellisK(kFold + words) == 0, "folded width " + std::to_string(words));
+  Expect(TrellisK(std::numeric_limits<int64_t>::min()) == 0, "TrellisK of the lowest value");
+}
+
+// The size of the n-gram table over its shards: a reversed range and a sum that does not fit stop the load.
+void PleTableSums() {
+  constexpr uint64_t kTop = std::numeric_limits<uint64_t>::max();
+  constexpr int64_t kRows = std::numeric_limits<int64_t>::max();
+  PleTableSize size;
+  Expect(size.Add(100, 420, 1) && size.Add(420, 1060, 2) && size.bytes == 960 && size.rows == 3, "two shards add up");
+  Expect(!size.Add(8, 7, 1) && !size.Add(0, kTop, 1) && !size.Add(0, 0, kRows) && !size.Add(0, 8, -1), "bad shards");
+  Expect(size.bytes == 960 && size.rows == 3, "a refused shard changes nothing");
+  uint64_t sum = 5;
+  Expect(CheckedBytesAdd(kTop - 1, 1, &sum) && sum == kTop, "the largest sum");
+  Expect(!CheckedBytesAdd(kTop, 1, &sum) && sum == kTop, "an overflow keeps the sum");
+}
+
 }  // namespace
 
 int main() {
+  TrellisWidths();
+  PleTableSums();
+#ifdef QWEN4_MODEL_TARGET
+  // The packs below are Flash-Next packs: their row width and geometry belong to the default build.
+  if (failures) return 1;
+  std::printf("load_plan_test: OK\n");
+  return 0;
+#endif
   // Digests of the d36be2a6 plans of 3.05 and 4.05 (the Legacy* decisions on the fixtures). 4.05 changed
   // from 877fc0f3ad5d9126 at e80d21cc: 5cb41d21 loads its mixed K6/K4 QSA input group in front order.
   const std::map<std::string, uint64_t> pinned = {
