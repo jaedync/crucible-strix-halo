@@ -8,6 +8,7 @@ use super::http_fetch::{
 use super::stage_swap::{
     self, best_effort_promote_pending_ref, collect_external_engram_shards, ensure_owned_dir, has_dir_candidates,
     materialize_blob_file, promote_pending_ref, verify_owned_dir, verify_ref_target, write_ref_atomic,
+    MAX_REF_FILE_BYTES,
 };
 use crucible_chat::pyjson::{self, Duplicates, LoadOptions};
 use crucible_chat::Value;
@@ -30,7 +31,6 @@ pub const MISSING_CACHE_DIR_ERR: &str =
 pub const DEFAULT_PULL_SPACE_RESERVE_BYTES: u64 = 16u64 << 30;
 const MAX_API_BYTES: u64 = 16 << 20;
 const MAX_WEIGHT_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_REF_FILE_BYTES: u64 = 256;
 const MAX_SINGLE_FILE_BYTES: u64 = 64u64 << 30;
 const MAX_ENGRAM_FILE_BYTES: u64 = 256u64 << 30;
 const MAX_EXTERNAL_ENGRAM_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -1325,10 +1325,7 @@ fn stage_and_activate_snapshot(
         }
         check_snapshot(&snap_stage)
             .map_err(|problem| format!("incomplete snapshot {}@{commit}: {problem}", spec.repo_id()))?;
-        if fs::symlink_metadata(snap_dir).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("refusing symlinked snapshot directory {}", snap_dir.display()));
-        }
-        stage_swap::activate_dir_atomic(&snap_stage, snap_dir, &snap_old)
+        stage_swap::activate_snapshot_atomic(&snap_stage, snap_dir, &snap_old, snapshot_complete)
     })();
     if stage_res.is_err() {
         let _ = fs::remove_dir_all(&snap_stage);
@@ -1341,17 +1338,27 @@ pub fn resolve_or_pull(spec: &RepoSpec, opts: &HfOptions, log: &mut dyn FnMut(&s
     if opts.cache_dir.as_os_str().is_empty() || !opts.cache_dir.is_absolute() {
         return Err(MISSING_CACHE_DIR_ERR.into());
     }
-    let existing = match snapshot_path_checked(spec, &opts.cache_dir)? {
+    let mut existing = match snapshot_path_checked(spec, &opts.cache_dir)? {
         Some(p) => Some(p),
         None => recover_cached_snapshot(spec, &opts.cache_dir)?,
     };
+    // Activation can complete while the previous live snapshot is missing or needs repair.
+    if !opts.offline && !is_commit_sha(&spec.revision) {
+        let model = opts.cache_dir.join(spec.cache_folder_name());
+        let validate = |commit: &str| {
+            let snaps = model.join("snapshots");
+            let snap = snaps.join(commit);
+            (valid_segment(commit)
+                && verify_owned_dir(&snaps).is_ok()
+                && verify_owned_dir(&snap).is_ok()
+                && check_snapshot(&snap).is_ok())
+            .then_some(snap)
+        };
+        existing = best_effort_promote_pending_ref(&model, &spec.repo_id(), &spec.revision, validate).or(existing);
+    }
     if let Some(existing) = existing {
         match check_snapshot(&existing) {
             Ok(()) => {
-                if !opts.offline && !is_commit_sha(&spec.revision) {
-                    let model_dir = opts.cache_dir.join(spec.cache_folder_name());
-                    best_effort_promote_pending_ref(&model_dir, &spec.repo_id(), &spec.revision);
-                }
                 log(&format!("crucible: using cached HF snapshot {} -> {}", spec.repo_id(), existing.display()));
                 return Ok(existing);
             }
@@ -2849,6 +2856,89 @@ mod tests {
         assert!(!stale_tmp.exists(), "leftover .tmp dir must be cleaned");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn s7_7_recover_pending_before_repair_of_broken_live_snapshot() {
+        let cache_dir = std::env::temp_dir().join(format!("crucible-hf-damaged-{}", std::process::id()));
+        let spec = parse_repo_spec_unconditional("org/repair").unwrap();
+        let model = cache_dir.join(spec.cache_folder_name());
+        let live = model.join("refs/main");
+        let pending = model.join("refs/main.pending");
+        let new = model.join("snapshots/C2");
+        fs::create_dir_all(model.join("refs")).unwrap();
+        fs::create_dir_all(model.join("snapshots/incomplete")).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        fs::write(new.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(new.join("model.safetensors"), b"weights").unwrap();
+        let opts = HfOptions { endpoint: String::new(), cache_dir, offline: false, ..HfOptions::default() };
+        for broken in ["incomplete", "missing"] {
+            fs::write(&live, broken).unwrap();
+            fs::write(&pending, "C2").unwrap();
+            assert_eq!(resolve_or_pull(&spec, &opts, &mut |_| {}).unwrap(), new);
+            assert_eq!(fs::read(&live).unwrap(), b"C2");
+            assert!(!pending.exists());
+        }
+        fs::remove_file(&live).unwrap();
+        fs::write(&pending, "missing").unwrap();
+        assert!(resolve_or_pull(&spec, &opts, &mut |_| {}).is_err());
+        assert!(!pending.exists());
+        fs::remove_dir_all(&opts.cache_dir).unwrap();
+    }
+
+    #[test]
+    fn s7_7_promote_pending_ref_over_existing_ref_and_prune_incomplete_pending() {
+        let cache_dir = std::env::temp_dir().join(format!("crucible-hf-repull-{}", std::process::id()));
+        let spec = parse_repo_spec_unconditional("org/repull").unwrap();
+        let model = cache_dir.join(spec.cache_folder_name());
+        let live = model.join("refs/main");
+        let pending = model.join("refs/main.pending");
+        fs::create_dir_all(model.join("refs")).unwrap();
+        fs::write(&live, "C1").unwrap();
+        let old = model.join("snapshots/C1");
+        let new = model.join("snapshots/C2");
+        for snap in [&old, &new] {
+            fs::create_dir_all(snap).unwrap();
+            fs::write(snap.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+            fs::write(snap.join("tokenizer.json"), b"{}").unwrap();
+            fs::write(snap.join("model.safetensors"), b"weights").unwrap();
+        }
+        let opts = HfOptions { endpoint: String::new(), cache_dir, offline: false, ..HfOptions::default() };
+        let resolve = || resolve_or_pull(&spec, &opts, &mut |_| {}).unwrap();
+        assert_eq!(resolve(), old);
+        assert!(!model.join(".pull.lock").exists());
+        fs::write(&pending, "C2").unwrap();
+        let offline = HfOptions { offline: true, ..opts.clone() };
+        assert_eq!(resolve_or_pull(&spec, &offline, &mut |_| {}).unwrap(), old);
+        assert!(!model.join(".pull.lock").exists());
+        let lock = RepoLockGuard::acquire(&model, &spec.repo_id()).unwrap();
+        assert_eq!(resolve(), old);
+        assert_eq!(fs::read(&pending).unwrap(), b"C2");
+        drop(lock);
+        assert_eq!(resolve(), new);
+        assert_eq!(fs::read(&live).unwrap(), b"C2");
+        assert!(!pending.exists());
+
+        fs::remove_file(old.join("tokenizer.json")).unwrap();
+        std::os::unix::fs::symlink(&new, model.join("snapshots/link")).unwrap();
+        for stale in ["C1", "missing", "../snapshots/C2", "link", "  ", &"x".repeat(257)] {
+            fs::write(&pending, stale).unwrap();
+            assert_eq!(resolve(), new);
+            assert_eq!(fs::read(&live).unwrap(), b"C2");
+            assert!(!pending.exists(), "{stale:?}");
+        }
+        std::os::unix::fs::symlink(&live, &pending).unwrap();
+        assert_eq!(resolve(), new);
+        assert!(pending.is_symlink());
+        assert_eq!(fs::read(&live).unwrap(), b"C2");
+        fs::remove_file(&pending).unwrap();
+        fs::rename(&live, &pending).unwrap();
+        std::os::unix::fs::symlink(&pending, &live).unwrap();
+        assert!(resolve_or_pull(&spec, &opts, &mut |_| {}).is_err());
+        assert!(live.is_symlink());
+        assert_eq!(fs::read(&pending).unwrap(), b"C2");
+        fs::remove_dir_all(&opts.cache_dir).unwrap();
     }
 
     #[test]
