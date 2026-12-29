@@ -425,6 +425,70 @@ class FetchQwen4MtpBf16Test(unittest.TestCase):
         self.assertEqual(f16_to_bf16(0x7E00) & 0x7FC0, 0x7FC0)
         self.assertEqual(f32_bits_to_bf16(0x7F800001) & 0x7FC0, 0x7FC0)
 
+    def test_safetensors_index_and_header_byte_caps(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fetch_qwen4_mtp_bf16", TOOL)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        self.assertEqual(mod.MAX_INDEX_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(mod.MAX_HEADER_BYTES, 100 * 1024 * 1024)
+
+        # 1. > 8 MiB (9 MiB) index succeeds over both local extract and HTTP Range fetch.
+        nine_src = self.t / "nine-mib-src"
+        nine_src.mkdir()
+        shard_name = "model-00001-of-00001.safetensors"
+        (nine_src / shard_name).write_bytes(
+            make_safetensors({TENSOR_NAME: ("BF16", [ROWS, COLS], self.payload)})
+        )
+        prefix = json.dumps({"weight_map": {TENSOR_NAME: shard_name}}).encode("utf-8")
+        nine_idx = prefix + b" " * ((9 * 1024 * 1024) - len(prefix))
+        (nine_src / "model.safetensors.index.json").write_bytes(nine_idx)
+        self.assertEqual(mod.extract_from_local(nine_src), self.payload)
+
+        handler = type("H", (_RangeHandler,), {"root": nine_src})
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        self.assertEqual(mod.fetch_from_http(base_url, allow_insecure_local=True), self.payload)
+
+        # 2. > 64 MiB index fails closed on local extract.
+        over_src = self.t / "over-idx-src"
+        over_src.mkdir()
+        over_idx = over_src / "model.safetensors.index.json"
+        with open(over_idx, "wb") as f:
+            f.write(prefix)
+            f.truncate((64 * 1024 * 1024) + 1)
+        with self.assertRaises(mod.FetchError):
+            mod.extract_from_local(over_src)
+
+        # 3. 65 MiB safetensors header succeeds; > 100 MiB header fails closed.
+        hdr_ok_src = self.t / "hdr-65mib-src"
+        hdr_ok_src.mkdir()
+        hdr_prefix = (
+            f'{{"{TENSOR_NAME}":{{"dtype":"BF16","shape":[{ROWS},{COLS}],"data_offsets":[0,{TENSOR_BYTES}]}}'
+        ).encode("utf-8")
+        hdr_len = 65 * 1024 * 1024
+        hdr_bytes = hdr_prefix + b" " * (hdr_len - len(hdr_prefix) - 1) + b"}"
+        with open(hdr_ok_src / shard_name, "wb") as f:
+            f.write(struct.pack("<Q", hdr_len))
+            f.write(hdr_bytes)
+            f.write(self.payload)
+        (hdr_ok_src / "model.safetensors.index.json").write_bytes(prefix)
+        self.assertEqual(mod.extract_from_local(hdr_ok_src), self.payload)
+
+        hdr_over_src = self.t / "hdr-over-src"
+        hdr_over_src.mkdir()
+        over_hdr_len = (100 * 1024 * 1024) + 1
+        with open(hdr_over_src / shard_name, "wb") as f:
+            f.write(struct.pack("<Q", over_hdr_len))
+            f.write(b"{}")
+        (hdr_over_src / "model.safetensors.index.json").write_bytes(prefix)
+        with self.assertRaises(mod.FetchError):
+            mod.extract_from_local(hdr_over_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -126,8 +126,8 @@ pub const ENGINE_KEEP_SWITCHES: [&str; 60] = [
 ];
 /// Opt-in server-only env var for per-request prefix-cache hit/miss telemetry logging (`--log-prefix-cache`).
 pub const LOG_PREFIX_CACHE_ENV: &str = "CRUCIBLE_LOG_PREFIX_CACHE";
-/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity/banner server-only vars).
-pub const SERVER_ONLY_VARIABLES: [&str; 10] = [
+/// server/backend.py: SERVER_ONLY_VARIABLES (+ M3 plugin/root/re-exec/identity/banner/container/lenient server-only vars).
+pub const SERVER_ONLY_VARIABLES: [&str; 12] = [
     "CRUCIBLE_PREFILL_ADAPT",
     "CRUCIBLE_NO_UPDATE_CHECK",
     "CRUCIBLE_UPDATE_CHECK",
@@ -138,6 +138,8 @@ pub const SERVER_ONLY_VARIABLES: [&str; 10] = [
     "CRUCIBLE_PRIVATE_RUNTIME_REEXEC",
     crate::identity::FULL_DIGEST_ENV,
     crate::cli::banner::NO_BANNER_ENV,
+    crate::cli::api_key::CONTAINER_SWITCH,
+    crate::lenient::ENV,
 ];
 
 /// Resolve opt-in prefix-cache telemetry logging from `--log-prefix-cache` or `CRUCIBLE_LOG_PREFIX_CACHE`.
@@ -827,5 +829,26 @@ mod tests {
         opts.cache_breakpoints = Some(Value::List(Vec::new()));
         let job_empty = build_job(&make_shared(true), &[1, 2, 3], &req, &opts).unwrap();
         assert!(job_empty.payload.get("cache_breakpoints").is_none());
+    }
+
+    #[test]
+    fn engine_environment_treats_container_open_bind_and_lenient_fields_as_server_only() {
+        let environ: Environ = [
+            (crate::cli::api_key::CONTAINER_SWITCH, "1"),
+            (crate::lenient::ENV, "0"),
+            ("CRUCIBLE_FUSE", "1"),
+            ("CRUCIBLE_UNKNOWN_SWITCH", "x"),
+            ("PATH", "/bin"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (kept, removed) = engine_environment(&environ, None);
+        assert!(SERVER_ONLY_VARIABLES.contains(&crate::cli::api_key::CONTAINER_SWITCH));
+        assert!(SERVER_ONLY_VARIABLES.contains(&crate::lenient::ENV));
+        assert_eq!(removed, vec!["CRUCIBLE_UNKNOWN_SWITCH".to_string()]);
+        assert!(!kept.contains_key(crate::cli::api_key::CONTAINER_SWITCH));
+        assert!(!kept.contains_key(crate::lenient::ENV));
+        assert!(kept.contains_key("CRUCIBLE_FUSE"));
     }
 }

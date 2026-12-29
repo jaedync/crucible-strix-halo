@@ -289,7 +289,7 @@ impl CompletionResponse {
             .then(|| crucible_chat::inkling2::Inkling2StreamParser::new().with_ignore_eos(request.ignore_eos))
             .map(|parser| Box::new(parser.with_forms(call_forms(request))));
         let muse_glimmer = (chat && service.tokenizer.flag("muse_glimmer")).then(|| {
-            let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new();
+            let parser = crucible_chat::muse_glimmer::MuseGlimmerStreamParser::new().with_ignore_eos(request.ignore_eos);
             Box::new(match &tools {
                 Some(output) => parser.with_definitions(output.definitions.clone()),
                 None => parser,
@@ -1591,6 +1591,123 @@ mod tests {
                     let usage = output.last().and_then(|frame| frame.get("usage")).expect("usage");
                     assert!(usage.get("tool_call_fallback").is_none(), "{note}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_ignore_eos_continues_past_mid_stream_eot_and_eos() {
+        use crucible_chat::muse_glimmer::{EOS_TOKEN, EOS_TOKEN_ID, EOT_TOKEN, EOT_TOKEN_ID};
+
+        struct SeqTokenizer(Vec<(i64, String)>);
+        impl Backend for SeqTokenizer {
+            fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+                unreachable!()
+            }
+        }
+        impl Tokenizer for SeqTokenizer {
+            fn has(&self, _: &str) -> bool {
+                false
+            }
+            fn flag(&self, name: &str) -> bool {
+                name == "muse_glimmer"
+            }
+            fn encode(&self, _: &Request) -> Res<Vec<i64>> {
+                unreachable!()
+            }
+            fn encode_images(&self, _: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+                unreachable!()
+            }
+            fn render_chat(&self, _: &Request) -> Res<String> {
+                unreachable!()
+            }
+            fn stream(&self) -> Res<StreamState> {
+                Ok(Value::Null.into())
+            }
+            fn step(&self, _: &StreamState, token: i64) -> Res<String> {
+                Ok(self.0.iter().find(|(id, _)| *id == token).map(|(_, s)| s.clone()).unwrap_or_default())
+            }
+            fn decode(&self, ids: &[i64]) -> Res<String> {
+                Ok(ids
+                    .iter()
+                    .map(|id| self.0.iter().find(|(t, _)| t == id).map(|(_, s)| s.as_str()).unwrap_or(""))
+                    .collect())
+            }
+        }
+
+        let eot = i64::from(EOT_TOKEN_ID);
+        let eos = i64::from(EOS_TOKEN_ID);
+        let cases = [
+            (
+                "decoded-stop-tokens-and-literal-markers",
+                vec![
+                    (1000, " to=user<|message|>".into()),
+                    (1001, "Hello".into()),
+                    (eot, EOT_TOKEN.into()),
+                    (1002, " after-eot ".into()),
+                    (eos, EOS_TOKEN.into()),
+                    (1003, " after-eos ".into()),
+                    (1004, EOT_TOKEN.into()),
+                    (1005, "+".into()),
+                    (1006, EOS_TOKEN.into()),
+                    (1007, "!".into()),
+                ],
+                format!("Hello after-eot  after-eos {EOT_TOKEN}+{EOS_TOKEN}!"),
+            ),
+            (
+                "delayed-utf8-prefix-before-stop-token",
+                vec![
+                    (1000, " to=user<|message|>".into()),
+                    (1001, "Hi".into()),
+                    (eot, format!("\u{FFFD}{EOT_TOKEN}")),
+                    (1002, "!".into()),
+                ],
+                "Hi\u{FFFD}!".into(),
+            ),
+        ];
+
+        for (label, pieces, expected) in &cases {
+            for stream in [false, true] {
+                let mut request = Request::new("chat", "m", pieces.len() as i64, 0);
+                request.ignore_eos = true;
+                request.stream = stream;
+                let tok = Arc::new(SeqTokenizer(pieces.clone()));
+                let log = Arc::new(StderrLog);
+                let service = Service::new(tok.clone(), tok, Default::default(), None, None, log.clone());
+                let mut wire = Wire {
+                    conn: Box::new(Capture(vec![])),
+                    response_started: false,
+                    close_connection: false,
+                    last_write: 0.0,
+                    jobs: vec![],
+                    client_request_id: None,
+                    log,
+                    canary: false,
+                };
+                let mut response = CompletionResponse::new(&service, &request, &[1], None).unwrap();
+                response.start(&mut wire).unwrap();
+                for (id, _) in pieces {
+                    response.token(&mut wire, &service, *id, Value::Null).unwrap();
+                }
+                response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
+                let raw = wire.conn.into_any().downcast::<Capture>().unwrap().0;
+                let body = String::from_utf8(raw).unwrap();
+                let frames: Vec<Value> = if !stream {
+                    vec![pyjson::loads(&body).unwrap()]
+                } else {
+                    body.strip_suffix("data: [DONE]\n\n")
+                        .unwrap()
+                        .split_terminator("\n\n")
+                        .map(|s| pyjson::loads(s.strip_prefix("data: ").unwrap()).unwrap())
+                        .collect()
+                };
+                let content: String = frames
+                    .iter()
+                    .filter_map(|f| choice(f).get(if stream { "delta" } else { "message" })?.get("content")?.as_str())
+                    .collect();
+                let reason = choice(frames.last().unwrap()).get("finish_reason").and_then(Value::as_str);
+                assert_eq!(content, *expected, "{label} stream={stream}");
+                assert_eq!(reason, Some("length"), "{label} stream={stream}");
             }
         }
     }

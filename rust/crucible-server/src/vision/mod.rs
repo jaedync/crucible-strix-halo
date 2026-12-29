@@ -1086,13 +1086,19 @@ mod vtf09_tests {
         assert!(!got);
         fs::remove_file(&fifo).unwrap();
 
-        // 2. Oversized (> 8 MiB) valid JSON config.json must be rejected.
+        // 2. 9 MiB valid JSON config.json succeeds (<= 64 MiB cap); > MAX_INDEX_BYTES is rejected.
         let prefix = br#"{"model_type":"hy_v4_flash"}"#;
-        let mut big = Vec::with_capacity((8 << 20) + 1);
-        big.extend_from_slice(prefix);
-        big.resize((8 << 20) + 1, b' ');
-        fs::write(&fifo, &big).unwrap();
-        assert!(!is_hy4(&dir), "oversized config.json (> 8 MiB) must not be parsed");
+        let mut nine = Vec::with_capacity(9 << 20);
+        nine.extend_from_slice(prefix);
+        nine.resize(9 << 20, b' ');
+        fs::write(&fifo, &nine).unwrap();
+        assert!(is_hy4(&dir), "9 MiB config.json (<= 64 MiB) must be parsed");
+
+        let mut big_f = fs::File::create(&fifo).unwrap();
+        std::io::Write::write_all(&mut big_f, prefix).unwrap();
+        big_f.set_len(crate::cli::mtp_fetch::MAX_INDEX_BYTES + 1).unwrap();
+        drop(big_f);
+        assert!(!is_hy4(&dir), "oversized config.json (> MAX_INDEX_BYTES) must not be parsed");
 
         let _ = fs::remove_dir_all(&dir);
     }

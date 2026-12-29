@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 pub const FULL_DIGEST_ENV: &str = "CRUCIBLE_IDENTITY_FULL_DIGEST";
 
 const MAX_METADATA_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
 const NON_SAFETENSORS_PREFIX_BYTES: u64 = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 4;
@@ -322,7 +322,7 @@ pub fn default_cache_path() -> Option<PathBuf> {
 /// Tier 1 synchronous manifest digest of a checkpoint directory or single shard file.
 ///
 /// Follows symlinks via `File::open` and hashes only canonical relative names (never absolute paths or symlink
-/// targets). Reads metadata JSON (`<= 64 MiB`), safetensors 8-byte LE header length and JSON header (`<= 64 MiB`),
+/// targets). Reads metadata JSON (`<= 64 MiB`), safetensors 8-byte LE header length and JSON header (`<= 100 MiB`),
 /// and at most the first `1 MiB` of non-safetensors shards — zero safetensors weight payload bytes are read.
 pub fn compute_manifest_digest(checkpoint: &Path) -> Result<WeightsDigest, String> {
     let meta = fs::metadata(checkpoint).map_err(|e| format!("checkpoint stat failed: {e}"))?;
@@ -1089,5 +1089,33 @@ mod tests {
         assert!(state.worker.lock().unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safetensors_header_cap_accepts_65mib_and_rejects_over_100mib() {
+        let ok_dir = temp_dir("hdr-65mib");
+        let ok_len: u64 = 65 * 1024 * 1024;
+        let ok_path = ok_dir.join("model.safetensors");
+        let mut f = File::create(&ok_path).unwrap();
+        f.write_all(&ok_len.to_le_bytes()).unwrap();
+        f.set_len(8 + ok_len).unwrap();
+        drop(f);
+        let (got_len, hdr, _) = read_safetensors_header(&ok_path).expect("65 MiB safetensors header must succeed");
+        assert_eq!(got_len, ok_len);
+        assert_eq!(hdr.len() as u64, ok_len);
+        let manifest = compute_manifest_digest(&ok_dir).expect("manifest digest must accept 65 MiB header");
+        assert_eq!(manifest.shard_count, 1);
+        let _ = fs::remove_dir_all(&ok_dir);
+
+        let over_dir = temp_dir("hdr-over-100mib");
+        let over_len: u64 = (100 * 1024 * 1024) + 1;
+        let over_path = over_dir.join("model.safetensors");
+        let mut f2 = File::create(&over_path).unwrap();
+        f2.write_all(&over_len.to_le_bytes()).unwrap();
+        f2.set_len(8 + over_len).unwrap();
+        drop(f2);
+        assert!(read_safetensors_header(&over_path).is_err(), "> 100 MiB header must fail closed");
+        assert!(compute_manifest_digest(&over_dir).is_err(), "> 100 MiB header must fail manifest digest");
+        let _ = fs::remove_dir_all(&over_dir);
     }
 }

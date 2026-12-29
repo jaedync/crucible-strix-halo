@@ -48,8 +48,8 @@ FC_SHA_TO_REVISION = {
     EXPECTED_TENSOR_SHA256: "pre-1207",
     MTP_1207_TENSOR_SHA256: "1207",
 }
-MAX_INDEX_BYTES = 8 << 20
-MAX_HEADER_BYTES = 16 << 20
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+MAX_HEADER_BYTES = 100 * 1024 * 1024
 
 
 class FetchError(Exception):
@@ -146,6 +146,8 @@ def extract_from_local(src_dir):
     index_path = src / "model.safetensors.index.json"
     if not index_path.is_file():
         raise FetchError(f"Missing {index_path}.")
+    if index_path.stat().st_size > MAX_INDEX_BYTES:
+        raise FetchError(f"{index_path} exceeds {MAX_INDEX_BYTES} byte limit.")
     shard_name = _shard_name_from_index(index_path.read_bytes())
     shard_path = src / shard_name
     if not shard_path.is_file():
@@ -293,9 +295,12 @@ def probe_mtp_revision(checkpoint_dir, norm_map=None):
         index_path = ckpt / "model.safetensors.index.json"
         if index_path.is_file():
             try:
-                doc = json.loads(index_path.read_text(encoding="utf-8"))
-                wm = doc.get("weight_map") if isinstance(doc, dict) else None
-                shard = wm.get(MTP_NORM_TENSOR_NAME) if isinstance(wm, dict) else None
+                if index_path.stat().st_size > MAX_INDEX_BYTES:
+                    shard = None
+                else:
+                    doc = json.loads(index_path.read_text(encoding="utf-8"))
+                    wm = doc.get("weight_map") if isinstance(doc, dict) else None
+                    shard = wm.get(MTP_NORM_TENSOR_NAME) if isinstance(wm, dict) else None
             except (OSError, ValueError):
                 shard = None
             if isinstance(shard, str) and "/" not in shard and "\\" not in shard and shard not in ("", ".", ".."):

@@ -189,10 +189,17 @@ mod tests {
         assert_eq!(err.kind, "OSError");
         fs::remove_file(&fifo).unwrap();
 
-        // 2. Oversized > 8 MiB file must fail with EFBIG (OSError).
+        // 2. 9 MiB JSON succeeds (<= 64 MiB cap); > MAX_INDEX_BYTES fails with EFBIG (OSError).
+        let nine = dir.join("nine.json");
+        let mut nine_bytes = Vec::with_capacity(9 << 20);
+        nine_bytes.extend_from_slice(br#"{"ok":true}"#);
+        nine_bytes.resize(9 << 20, b' ');
+        fs::write(&nine, &nine_bytes).unwrap();
+        assert_eq!(read_text(&nine).expect("9 MiB file must succeed").len(), 9 << 20);
+
         let big = dir.join("big.json");
         let f = File::create(&big).unwrap();
-        f.set_len((8 << 20) + 1).unwrap();
+        f.set_len(crate::cli::mtp_fetch::MAX_INDEX_BYTES + 1).unwrap();
         drop(f);
         let err = read_text(&big).expect_err("oversized file must fail");
         assert_eq!(err.kind, "OSError");
