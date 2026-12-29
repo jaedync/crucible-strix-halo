@@ -79,6 +79,7 @@ struct ParsedPreFlight {
     kv_min_segments: u64,
     prefill_checkpoint_interval: i64,
     dsv41_expert_stream: Option<Dsv41ExpertStream>,
+    draft_overlay: Option<PathBuf>,
     window: i64,
     explicit_window: Option<i64>,
     explicit_margin: Option<i64>,
@@ -129,6 +130,25 @@ fn validate_parsed_preflight(
     if !(0..=crate::api::MAX_MTP_WINDOW).contains(&window) {
         return Err(format!("--mtp-window must be in [0,{}]", crate::api::MAX_MTP_WINDOW));
     }
+    let (draft_overlay_path, overlay_valid) = match parsed.str("draft_overlay") {
+        Some(raw) if caps.supports_draft_overlay => {
+            let valid = !raw.is_empty() && raw.len() <= 4096 && !raw.chars().any(char::is_control);
+            let path = if valid { PathBuf::from(resolve_cli_path(&raw)?) } else { PathBuf::from(&raw) };
+            (Some(path), valid)
+        }
+        Some(raw) => (Some(PathBuf::from(raw)), true),
+        None => (None, true),
+    };
+    let exact = std::env::var("CRUCIBLE_EXACT").ok().as_deref().map(str::trim) == Some("1");
+    let (draft_overlay, _) = crate::cli::run::validate_draft_overlay_preflight(
+        family,
+        ckpt,
+        draft_overlay_path.as_deref(),
+        overlay_valid,
+        parsed.str("draft_overlay_sha256").as_deref(),
+        Some(window),
+        exact,
+    )?;
     let explicit_margin = parsed.int("prompt_cache_ram_margin_gib");
     if explicit_margin.is_some_and(|g| !(0..=crate::sched::slot_lru::MAX_PROMPT_CACHE_RAM_MARGIN_GIB).contains(&g)) {
         return Err(format!(
@@ -162,6 +182,7 @@ fn validate_parsed_preflight(
         kv_min_segments,
         prefill_checkpoint_interval,
         dsv41_expert_stream,
+        draft_overlay: draft_overlay.map(PathBuf::from),
         window,
         explicit_window,
         explicit_margin,
@@ -283,13 +304,14 @@ fn evaluate_auto_fit_attempt(
     can_degrade: bool,
 ) -> Result<AttemptOutcome, String> {
     let dtype = parsed.str("kv_cache_dtype");
-    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run(
+    let (fp, storage, moe) = uma_fit::measure_checkpoint_for_run_with_overlay(
         ckpt,
         pf.window,
         dtype.as_deref(),
         moe_base,
         try_vision,
         pf.dsv41_expert_stream.as_ref(),
+        pf.draft_overlay.as_deref(),
     )
     .map_err(|e| e.to_string())?;
     let run = memory_fit::GlmRun {

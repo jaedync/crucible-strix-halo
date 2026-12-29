@@ -552,6 +552,18 @@ pub(super) fn measure_checkpoint_for_run(
     vision: bool,
     expert_stream: Option<&Dsv41ExpertStream>,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
+    measure_checkpoint_for_run_with_overlay(checkpoint, window, dtype, moe, vision, expert_stream, None)
+}
+
+pub(super) fn measure_checkpoint_for_run_with_overlay(
+    checkpoint: &Path,
+    window: i64,
+    dtype: Option<&str>,
+    moe: MoeFit,
+    vision: bool,
+    expert_stream: Option<&Dsv41ExpertStream>,
+    draft_overlay: Option<&Path>,
+) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
     let compact = std::env::var("CRUCIBLE_COMPACT_STATE").ok().as_deref() != Some("0");
     let exact = std::env::var("CRUCIBLE_EXACT").ok();
     let env_kv = std::env::var("CRUCIBLE_QSA_KV_QUANT").ok();
@@ -578,6 +590,7 @@ pub(super) fn measure_checkpoint_for_run(
             head_screen: &head_screen,
             vision,
             expert_stream,
+            draft_overlay,
         },
         kv_layout,
         pending_rows(&span),
@@ -598,7 +611,14 @@ pub fn measure_checkpoint_with(checkpoint: &Path, compact: bool) -> CheckpointFo
 
 pub fn measure_checkpoint_with_kv(checkpoint: &Path, compact: bool, kv_layout: KvCacheLayout) -> CheckpointFootprint {
     let window = detect_family(checkpoint).caps().default_mtp_window;
-    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+    let modes = StorageModes {
+        exact: false,
+        pool: "auto",
+        head_screen: "auto",
+        vision: false,
+        expert_stream: None,
+        draft_overlay: None,
+    };
     measure_storage(checkpoint, compact, window, modes, kv_layout, 8)
         .unwrap_or_else(|_| fail_closed_measurement(checkpoint, compact, window, kv_layout, 8))
         .0
@@ -753,6 +773,7 @@ struct StorageModes<'a> {
     head_screen: &'a str,
     vision: bool,
     expert_stream: Option<&'a Dsv41ExpertStream>,
+    draft_overlay: Option<&'a Path>,
 }
 
 /// The checkpoint config of a family with its own sizing model. An unreadable config gives `None`.
@@ -985,7 +1006,7 @@ impl WeightScan {
         }
         let mut device_bytes = None;
         if let Some(cfg) = deepseekv41 {
-            let mtp = window != 0 && cfg.num_nextn_predict_layers > 0;
+            let mtp = window != 0 && cfg.num_nextn_predict_layers > 0 && modes.draft_overlay.is_none();
             if let Some((total, routed)) =
                 deepseekv41_shard_bytes(path, keys, cfg, mtp, modes.vision && cfg.has_vision)
             {
@@ -1064,6 +1085,46 @@ impl WeightScan {
         }
     }
 
+    fn charge_dsv41_draft_overlay(
+        &mut self,
+        cfg: Option<&formats::DeepseekV41Config>,
+        overlay: &Path,
+    ) -> Result<(), String> {
+        let cfg = cfg.ok_or_else(|| "DeepSeek-V4.1 --draft-overlay needs a readable config.json".to_string())?;
+        if cfg.num_nextn_predict_layers <= 0 {
+            return Err("--draft-overlay requires a DeepSeek-V4.1 checkpoint with num_nextn_predict_layers > 0".into());
+        }
+        match fs::symlink_metadata(overlay) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("--draft-overlay must be a regular file, not a symbolic link: {}", overlay.display()));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("--draft-overlay must be an existing file: {}", overlay.display()));
+            }
+            Err(e) => return Err(format!("cannot inspect --draft-overlay {}: {e}", overlay.display())),
+            Ok(_) => {}
+        }
+        let bytes = if let Some((_, Value::Dict(header))) = super::mtp_fetch::read_safetensors_header(overlay) {
+            let mut total = 0u64;
+            for (key, value) in &header {
+                if key == "__metadata__" {
+                    continue;
+                }
+                if let Some(b) = memory_fit::deepseekv41_tensor_bytes(cfg, key, value, true, false) {
+                    total = total.saturating_add(b);
+                } else {
+                    total = fs::metadata(overlay).map(|m| m.len()).unwrap_or(0);
+                    break;
+                }
+            }
+            total
+        } else {
+            fs::metadata(overlay).map(|m| m.len()).unwrap_or(0)
+        };
+        self.weights_bytes = self.weights_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
     /// Replace the exact counted safetensors device bytes (not the padded sidecar file size)
     /// and charge the UMA cache plus both 4 KiB-padded pinned staging buffers.
     fn charge_expert_stream(
@@ -1117,7 +1178,7 @@ fn measure_storage(
     kv_layout: KvCacheLayout,
     pending_rows: u64,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoePack), String> {
-    let StorageModes { exact, pool, head_screen, vision, expert_stream } = modes;
+    let StorageModes { exact, pool, head_screen, vision, expert_stream, draft_overlay } = modes;
     let family = detect_family(checkpoint);
     let caps = family.caps();
     let policy = family.uma_policy();
@@ -1165,6 +1226,11 @@ fn measure_storage(
         let hidden = policy.qsa_head_screen_hidden.filter(|_| screen_on && scan.exl3);
         hidden.map_or(0, |hidden| head_screen_total_bytes(hidden, 248_320))
     };
+    if scan.weights_bytes != 0 && window != 0 {
+        if let Some(overlay) = draft_overlay.filter(|_| sizing == UmaSizing::DeepseekV41) {
+            scan.charge_dsv41_draft_overlay(configs.deepseekv41.as_ref(), overlay)?;
+        }
+    }
     if let Some(stream) = expert_stream.filter(|_| sizing == UmaSizing::DeepseekV41) {
         scan.charge_expert_stream(configs.deepseekv41.as_ref(), stream)?;
     }
@@ -1521,7 +1587,7 @@ mod tests {
                         cache_mib: parsed.int("conversation_cache_mib").unwrap(), reserve_override_mib: Some(reserve * 1024),
                         static_backend: false, kv_min_segments: parsed.kv_pool_controls().unwrap().2,
                         moe_base: MoeFit::default(), ple_host_active: false, mtp_window: parsed.int("mtp_window").unwrap_or(0),
-                        kv_cache_dtype: None, expert_stream: None,
+                        kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
                     };
                     // The ladder emits the minimum even on an impossible host. Only the
                     // final native check admits the run. Compare that decision with slot bytes.
@@ -1678,7 +1744,7 @@ mod tests {
                 let outcome = check_serve_text_uma(&ServeVisionCheck {
                     checkpoint: dir, host: &host, streams: 8, ctx, short_streams: 0, short_ctx: 0,
                     cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
-                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
                 });
                 assert_eq!(matches!(outcome, VisionUmaOutcome::Fit), fits, "ctx {ctx}, {host:?}");
                 let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
@@ -1705,7 +1771,7 @@ mod tests {
             check_serve_text_uma(&ServeVisionCheck {
                 checkpoint: dir, host: &host, streams: 2, ctx, short_streams: 0, short_ctx: 0,
                 cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 0,
-                moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+                moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
             })
         };
         let kb = need.div_ceil(1024);
@@ -1730,7 +1796,7 @@ mod tests {
         let mut req = ServeVisionCheck {
             checkpoint: dir, host: &host, streams: 1, ctx: 1_048_576, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: None, static_backend: true, kv_min_segments: 0, moe_base: MoeFit::default(),
-            ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+            ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
         };
         let large = check_serve_text_uma(&req);
         req.ctx = 32_768;
@@ -1900,7 +1966,7 @@ mod tests {
         let decision = check_serve_text_uma(&ServeVisionCheck {
             checkpoint: root, host: &host, streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0,
             cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: 1,
-            moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None,
+            moe_base: MoeFit::default(), ple_host_active: false, mtp_window: 0, kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
         });
         assert!(matches!(decision, VisionUmaOutcome::Refuse(msg) if msg.contains("50.0 GiB budget")));
         fs::write(parent.join("memory.current"), u64::MAX.to_string()).unwrap();
@@ -2109,7 +2175,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.json"), r#"{"model_type":"inkling2_loop"}"#).unwrap();
         let measure = |exact, head_screen| {
-            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false, expert_stream: None };
+            let modes = StorageModes { exact, pool: "auto", head_screen, vision: false, expert_stream: None, draft_overlay: None };
             measure_storage(&dir, true, 0, modes, KvCacheLayout::Fp16, 8).unwrap().0.head_screen_bytes
         };
         let index = dir.join("model.safetensors.index.json");
@@ -2147,7 +2213,7 @@ mod tests {
                 &dir,
                 true,
                 window,
-                StorageModes { exact, pool, head_screen, vision: false, expert_stream: None },
+                StorageModes { exact, pool, head_screen, vision: false, expert_stream: None, draft_overlay: None },
                 kv,
                 8,
             )
@@ -2588,7 +2654,7 @@ mod tests {
             &dir,
             true,
             0,
-            StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None },
+            StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None, draft_overlay: None },
             KvCacheLayout::Fp16,
             8,
         )
@@ -2610,6 +2676,7 @@ mod tests {
                 head_screen: "auto",
                 vision: false,
                 expert_stream: Some(&stream),
+                draft_overlay: None,
             },
             KvCacheLayout::Fp16,
             8,
@@ -2684,6 +2751,7 @@ mod tests {
             reserve_override_mib: Some(reserve_mib),
             kv_min_segments: 0,
             expert_stream: None,
+            draft_overlay: None,
         };
         assert!(matches!(check_serve_text_uma(&make_req(&host_fit)), VisionUmaOutcome::Fit));
         assert!(matches!(check_serve_vision_uma(&make_req(&host_fit)), VisionUmaOutcome::Refuse(_)));
@@ -2706,7 +2774,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crucible-vtf09-uma-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None };
+        let modes = StorageModes {
+        exact: false,
+        pool: "auto",
+        head_screen: "auto",
+        vision: false,
+        expert_stream: None,
+        draft_overlay: None,
+    };
 
         // 1. FIFO at model.safetensors.index.json must return immediately without blocking.
         let fifo = dir.join("model.safetensors.index.json");
@@ -2854,6 +2929,7 @@ mod tests {
                 reserve_override_mib: None,
                 kv_min_segments: 0,
                 expert_stream: None,
+                draft_overlay: None,
             });
             assert!(
                 matches!(text_uma, VisionUmaOutcome::Refuse(_)),
@@ -2944,6 +3020,71 @@ mod tests {
             let (sym_fp, _, _) = measure_checkpoint_for_run(&control.0, 0, None, MoeFit::default(), false, None)
                 .expect("symlinked plain .safetensors shard pointing to regular file must succeed");
             assert_eq!(sym_fp.weights_bytes, 256);
+        }
+    }
+
+    #[test]
+    fn deepseekv41_draft_overlay_replaces_base_mtp_weight_accounting() {
+        let dir = TempDir::new("crucible-uma-dsv41-overlay");
+        fs::write(
+            dir.0.join("config.json"),
+            r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text","hidden_size":128,"num_hidden_layers":1,"n_routed_experts":1,"num_experts_per_tok":1,"moe_intermediate_size":128,"num_nextn_predict_layers":1}}"#,
+        )
+        .unwrap();
+        let make_st = |header: &str| {
+            let mut out = (header.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(header.as_bytes());
+            out
+        };
+        let base_header = r#"{"model.layers.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[0,256]},"mtp.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[256,512]},"mtp.0.ffn.experts.0.w1.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[512,33280]}}"#;
+        fs::write(dir.0.join("base.safetensors"), make_st(base_header)).unwrap();
+        fs::write(
+            dir.0.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.layers.0.attn_norm.weight":"base.safetensors","mtp.0.attn_norm.weight":"base.safetensors","mtp.0.ffn.experts.0.w1.weight":"base.safetensors"}}"#,
+        )
+        .unwrap();
+        // Overlay replaces BF16 expert (65,536 B on device) with EXL3 2-bit trellis (16,384 B) + scales (512 B) + mul1 (0 B).
+        let overlay = dir.0.join("dspark_overlay.safetensors");
+        let overlay_header = r#"{"__metadata__":{"crucible_provenance":"public"},"mtp.0.attn_norm.weight":{"dtype":"BF16","shape":[128],"data_offsets":[0,256]},"mtp.0.ffn.experts.0.w1.trellis":{"dtype":"I16","shape":[8,8,32],"data_offsets":[256,4352]},"mtp.0.ffn.experts.0.w1.suh":{"dtype":"F16","shape":[128],"data_offsets":[4352,4608]},"mtp.0.ffn.experts.0.w1.svh":{"dtype":"F16","shape":[128],"data_offsets":[4608,4864]},"mtp.0.ffn.experts.0.w1.mul1":{"dtype":"I32","shape":[],"data_offsets":[4864,4868]}}"#;
+        fs::write(&overlay, make_st(overlay_header)).unwrap();
+
+        let (base_no_mtp, _, _) =
+            measure_checkpoint_for_run_with_overlay(&dir.0, 0, None, MoeFit::default(), false, None, None).unwrap();
+        let (base_with_mtp, _, _) =
+            measure_checkpoint_for_run_with_overlay(&dir.0, 4096, None, MoeFit::default(), false, None, None).unwrap();
+        let (overlaid, _, _) = measure_checkpoint_for_run_with_overlay(
+            &dir.0,
+            4096,
+            None,
+            MoeFit::default(),
+            false,
+            None,
+            Some(&overlay),
+        )
+        .unwrap();
+        let trunk_norm = 128 * 4;
+        let base_mtp = 128 * 4 + 128 * 128 * 4;
+        let overlay_mtp = 128 * 4 + (8 * 8 * 32 * 2) + 256 + 256;
+        assert_eq!(base_no_mtp.weights_bytes, trunk_norm);
+        assert_eq!(base_with_mtp.weights_bytes, trunk_norm + base_mtp);
+        assert_eq!(overlaid.weights_bytes, trunk_norm + overlay_mtp);
+
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("overlay_link.safetensors");
+            std::os::unix::fs::symlink(&overlay, &link).unwrap();
+            let err = measure_checkpoint_for_run_with_overlay(
+                &dir.0,
+                4096,
+                None,
+                MoeFit::default(),
+                false,
+                None,
+                Some(&link),
+            )
+            .err()
+            .expect("symlinked overlay must be refused in UMA accounting");
+            assert!(err.contains("symbolic link"), "{err}");
         }
     }
 }

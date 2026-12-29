@@ -11,7 +11,7 @@ use self::config::{
     validate_sidecar_and_path_flags,
 };
 use self::family_init::hy4_start;
-pub(super) use self::family_init::validate_family_flags;
+pub(super) use self::family_init::{validate_draft_overlay_preflight, validate_family_flags};
 use self::launch::run_and_cleanup;
 use self::runtime::{
     apply_env_and_startup_notices, build_engine_options, resolve_http_and_auth, resolve_vision_and_uma_fit,

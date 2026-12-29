@@ -548,19 +548,37 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Unknown serve flag must fail closed.
+  // Unknown serve flag and fail-closed --draft-overlay / --draft-overlay-sha256 refusals over dlopen ABI.
   {
-    const char* bad_argv[] = {"--ctx", "128", "--streams", "1", "--unknown-flag", "1"};
-    crucible_serve_cfg_t bad_srv_cfg{};
-    bad_srv_cfg.struct_size = sizeof(bad_srv_cfg);
-    bad_srv_cfg.checkpoint = valid_str.c_str();
-    bad_srv_cfg.args = bad_argv;
-    bad_srv_cfg.n_args = 6;
-    std::vector<std::string> bad_lines;
-    crucible_serve_t* bad_srv = nullptr;
-    int32_t bad_exit = 0;
-    CHECK(vt.serve_start(&bad_srv_cfg, &CollectLine, &bad_lines, &bad_srv, &bad_exit) == CRUCIBLE_E_INVALID_ARGUMENT);
-    CHECK(bad_srv == nullptr && bad_exit == 2);
+    auto check_refused = [&](std::initializer_list<const char*> flag_list, crucible_status_t want_status,
+                             int32_t want_exit) {
+      std::vector<const char*> argv(flag_list);
+      crucible_serve_cfg_t sc{};
+      sc.struct_size = sizeof(sc);
+      sc.checkpoint = valid_str.c_str();
+      sc.args = argv.data();
+      sc.n_args = argv.size();
+      std::vector<std::string> err_lines;
+      crucible_serve_t* s = nullptr;
+      int32_t ex = 0;
+      CHECK(vt.serve_start(&sc, &CollectLine, &err_lines, &s, &ex) == want_status);
+      CHECK(s == nullptr && ex == want_exit);
+    };
+    const std::string fake_ov = (base / "fake_overlay.safetensors").string();
+    {
+      std::ofstream out(fake_ov, std::ios::binary);
+      out << "placeholder";
+    }
+    check_refused({"--ctx", "128", "--streams", "1", "--unknown-flag", "1"}, CRUCIBLE_E_INVALID_ARGUMENT, 2);
+    check_refused({"--ctx", "128", "--streams", "1", "--draft-overlay-sha256",
+                   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+                  CRUCIBLE_E_INVALID_ARGUMENT, 2);
+    check_refused({"--ctx", "128", "--streams", "1", "--draft-overlay", fake_ov.c_str(), "--draft-overlay-sha256",
+                   "not-hex"},
+                  CRUCIBLE_E_INVALID_ARGUMENT, 2);
+    check_refused({"--ctx", "128", "--streams", "1", "--mtp-window", "0", "--draft-overlay", fake_ov.c_str()},
+                  CRUCIBLE_E_INVALID_ARGUMENT, 2);
+    check_refused({"--ctx", "128", "--streams", "1", "--draft-overlay", fake_ov.c_str()}, CRUCIBLE_E_CONFIG, 1);
   }
 
   int token_events = 0;

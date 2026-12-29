@@ -3,8 +3,9 @@ use super::super::family::UmaSizing;
 use super::super::memory_fit;
 use super::super::moe_fit::MoeFit;
 use super::{
-    budget_for_family, measure_checkpoint_for_run, reserve_mib_for_class, CheckpointFootprint, Dsv41ExpertStream,
-    HostMemory, QsaLayout, SlotStorage, UmaDefaults, BYTES_PER_GIB, BYTES_PER_MIB, DEEPSEEKV41_RESERVE_MIB_128G,
+    budget_for_family, measure_checkpoint_for_run_with_overlay, reserve_mib_for_class, CheckpointFootprint,
+    Dsv41ExpertStream, HostMemory, QsaLayout, SlotStorage, UmaDefaults, BYTES_PER_GIB, BYTES_PER_MIB,
+    DEEPSEEKV41_RESERVE_MIB_128G,
 };
 use std::path::Path;
 
@@ -34,6 +35,7 @@ pub(in crate::cli) struct ServeVisionCheck<'a> {
     pub reserve_override_mib: Option<i64>,
     pub kv_min_segments: u64,
     pub expert_stream: Option<&'a Dsv41ExpertStream>,
+    pub draft_overlay: Option<&'a Path>,
 }
 
 // GLM and DeepSeek include a two-segment minimum in their layout functions. Replace it once.
@@ -122,13 +124,14 @@ fn measure(
     req: &ServeVisionCheck<'_>,
     vision: bool,
 ) -> Result<(CheckpointFootprint, SlotStorage, MoeFit), String> {
-    measure_checkpoint_for_run(
+    measure_checkpoint_for_run_with_overlay(
         req.checkpoint,
         req.mtp_window,
         req.kv_cache_dtype,
         req.moe_base,
         vision,
         req.expert_stream,
+        req.draft_overlay,
     )
 }
 
@@ -375,6 +378,7 @@ mod tests {
                 reserve_override_mib: None,
                 kv_min_segments: 0,
                 expert_stream: None,
+                draft_overlay: None,
             };
             assert!(matches!(check_serve_text_uma(&req), VisionUmaOutcome::Refuse(_)), "{tag} text must refuse");
             assert!(matches!(check_serve_vision_uma(&req), VisionUmaOutcome::Refuse(_)), "{tag} vision must refuse");

@@ -235,7 +235,7 @@ fn hosts() -> Vec<HostMemory> {
 
 fn measured(dir: &Path, window: i64, dtype: Option<&str>, vision: bool) -> (CheckpointFootprint, SlotStorage, MoeFit) {
     let kv_layout = KvCacheLayout::resolve(None, dtype);
-    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision, expert_stream: None };
+    let modes = StorageModes { exact: false, pool: "auto", head_screen: "auto", vision, expert_stream: None, draft_overlay: None };
     let (fp, storage, pack) = measure_storage(dir, true, window, modes, kv_layout, 8).unwrap();
     (fp, storage, MoeFit { pack, ..MoeFit::default() })
 }
@@ -293,7 +293,7 @@ fn check_lines(dir: &Path) -> String {
                 let req = ServeVisionCheck {
                     checkpoint: dir, host: &host, mtp_window: 4096, kv_cache_dtype: None, moe_base: MoeFit::default(),
                     ple_host_active: false, static_backend, streams, ctx, short_streams, short_ctx: 65_536,
-                    cache_mib: 2048, reserve_override_mib, kv_min_segments, expert_stream: None,
+                    cache_mib: 2048, reserve_override_mib, kv_min_segments, expert_stream: None, draft_overlay: None,
                 };
                 for (kind, outcome) in [("vision", check_serve_vision_uma(&req)), ("text", check_serve_text_uma(&req))] {
                     let line = match outcome {
@@ -358,7 +358,7 @@ fn mode_lines(dir: &Path) -> String {
     for (exact, pool, head_screen) in [(true, "auto", "auto"), (false, "1", "0"), (false, "0", "1")] {
         for expert_stream in [None, Some(&stream)] {
             for window in [0, 4096] {
-                let modes = StorageModes { exact, pool, head_screen, vision: true, expert_stream };
+                let modes = StorageModes { exact, pool, head_screen, vision: true, expert_stream, draft_overlay: None };
                 let kv_layout = KvCacheLayout::resolve(None, None);
                 let result = match measure_storage(dir, true, window, modes, kv_layout, 8) {
                     Ok((fp, s, pack)) => format!(
