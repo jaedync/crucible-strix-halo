@@ -1,11 +1,20 @@
 // CRUCIBLE_PLE_BF16 on the CPU: the header check of the BF16 n-gram table and the host
 // gather of its rows (320 bytes, or 256 with QWEN4_MODEL_TARGET; engine/model/flashnext/weight_validation.h, ple_host.h).
 // Also the check of the pack's own n-gram table (ValidatePle) and the scope of the sidecar files of a pack.
+#undef _FORTIFY_SOURCE
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static ino_t g_negative_fstat_ino = 0;
+extern "C" int fstat(int fd, struct stat* info) noexcept {
+  const int rc = int(::syscall(SYS_fstat, fd, info));
+  if (rc == 0 && g_negative_fstat_ino != 0 && info->st_ino == g_negative_fstat_ino) info->st_size = -1;
+  return rc;
+}
+
 #include "../engine/model/flashnext/weight_validation.h"
 #include "../engine/model/flashnext/ple_host.h"
-
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -395,6 +404,22 @@ int main() {
   CHECK(f.rows == kRows);
   CHECK(f.offset == good.size() - payload.size());
   CHECK(f.offset % PleHostTable::kPage != 0);
+  // CRU-M9: CheckPleBf16File must reject st_size < 0 before casting to uint64_t.
+  {
+    struct stat st{};
+    CHECK(::stat(path.c_str(), &st) == 0);
+    const int before = OpenFds();
+    int fd = -1;
+    std::string reason;
+    g_negative_fstat_ino = st.st_ino;
+    try {
+      (void)CheckPleBf16File(path, kTensor, kRows, &fd);
+    } catch (const std::runtime_error& e) {
+      reason = e.what();
+    }
+    g_negative_fstat_ino = 0;
+    CHECK(Has(reason, "negative file size") && fd == -1 && OpenFds() == before);
+  }
   CheckedFileGoesToTheCaller(good, payload, kRows);
 
   // Header checks: each case names its reason.

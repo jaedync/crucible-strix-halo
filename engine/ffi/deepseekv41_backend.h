@@ -8,7 +8,6 @@
 #include <bit>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -108,7 +107,8 @@ inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
   const std::filesystem::path root(checkpoint);
   for (const auto& candidate : {root / "tokenizer.json", root / "tokenizer-compat" / "tokenizer.json"}) {
     std::error_code ec;
-    if (std::filesystem::is_regular_file(candidate, ec)) return candidate.string();
+    const auto st = std::filesystem::symlink_status(candidate, ec);
+    if (st.type() != std::filesystem::file_type::not_found) return candidate.string();
   }
   return {};
 }
@@ -117,17 +117,11 @@ inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
 inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int& think_end_out, int& dsml_out) {
   think_end_out = -1;
   dsml_out = -1;
-  if (tok_path.empty()) return;
-  static constexpr uint64_t kMaxTokenizerBytes = uint64_t{64} << 20;
-  std::error_code ec;
-  const uint64_t fsize = std::filesystem::file_size(tok_path, ec);
-  if (ec || fsize == 0 || fsize > kMaxTokenizerBytes) return;
-  std::ifstream in(tok_path, std::ios::binary);
-  if (!in) return;
-  std::string text(static_cast<size_t>(fsize), '\0');
-  in.read(text.data(), static_cast<std::streamsize>(text.size()));
-  text.resize(static_cast<size_t>(in.gcount()));
-  if (text.empty()) return;
+  if (tok_path.empty() || tok_path.find('\0') != std::string::npos) return;
+  static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
+  const auto loaded = st::ReadRegularFileBounded(tok_path, kMaxTokenizerBytes);
+  if (!loaded || loaded->empty()) return;
+  const std::string& text = *loaded;
   static constexpr std::string_view kThinkEnd = "</think>";
   static constexpr std::string_view kDsml = "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c";
   int vocab_think_end = -1;
@@ -363,13 +357,11 @@ inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers,
   const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
   std::string sha = "none";
   if (!tokenizer.empty()) {
-    std::ifstream in(tokenizer, std::ios::binary);
+    static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
+    const auto text = st::ReadRegularFileBounded(tokenizer, kMaxTokenizerBytes);
+    if (!text) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
     crucible::Sha256 hash;
-    std::vector<char> buf(size_t{1} << 20);
-    while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
-      hash.Update(reinterpret_cast<const uint8_t*>(buf.data()), size_t(in.gcount()));
-    }
-    if (!in.eof() || in.bad()) throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41: --state-dir needs a readable tokenizer.json");
+    if (!text->empty()) hash.Update(reinterpret_cast<const uint8_t*>(text->data()), text->size());
     sha = hash.HexDigest();
   }
   return "deepseekv41-kv-v3|ckpt=" + checkpoint + "|layers=" + std::to_string(layers) + "|mtp=" + (dspark ? "1" : "0") +

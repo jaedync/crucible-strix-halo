@@ -611,6 +611,11 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
+    const int64_t qkv_rows64 = detail::CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
+    if (qkv_rows64 <= 0 || qkv_rows64 > std::numeric_limits<int>::max() || v.hidden_size > kVisionMaxHiddenSize) {
+      throw std::invalid_argument("glm5_next gpu: vision qkv width exceeds limits");
+    }
+    const int qkv_rows = static_cast<int>(qkv_rows64);
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.visual.patch_embed.proj.weight"));
     a2_bytes = CheckedAddBytes(a2_bytes, detail::TensorF32Bytes(ck, "model.visual.patch_embed.proj.bias"));
     for (int b = 0; b < v.depth; ++b) {
@@ -624,7 +629,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
         a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.k_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias));
         a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias));
       } else {
-        a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias));
+        a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.qkv", v.hidden_size, qkv_rows, false, false, v.attention_bias));
       }
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias));
       a1_bytes = CheckedAddBytes(a1_bytes, detail::LinearUploadBytes(ck, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias));
@@ -788,6 +793,11 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
 
   if (cfg.has_vision) {
     const auto& v = cfg.vision;
+    const int64_t qkv_rows64 = detail::CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
+    if (qkv_rows64 <= 0 || qkv_rows64 > std::numeric_limits<int>::max() || v.hidden_size > kVisionMaxHiddenSize) {
+      throw std::invalid_argument("glm5_next gpu: vision qkv width exceeds limits");
+    }
+    const int qkv_rows = static_cast<int>(qkv_rows64);
     dw.vision.loaded = true;
     dw.vision.patch_embed_w = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.weight", ops);
     dw.vision.patch_embed_b = detail::PlanTensorF32(ck, dw.arena2_small_embed, "model.visual.patch_embed.proj.bias", ops);
@@ -808,7 +818,7 @@ inline Glm5NextDeviceWeights LoadGlm5NextGpuWeightsFromCheckpoint(const std::str
         blk.v_proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.v_proj", v.hidden_size, v.hidden_size, true, false, v.attention_bias, ops);
       } else {
         blk.split_qkv = false;
-        blk.qkv_fused = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, 3 * v.hidden_size, false, false, v.attention_bias, ops);
+        blk.qkv_fused = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.qkv", v.hidden_size, qkv_rows, false, false, v.attention_bias, ops);
       }
       blk.proj = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "attn.proj", v.hidden_size, v.hidden_size, exl3, false, v.attention_bias, ops);
       blk.mlp_gate = detail::PlanLinear(ck, dw.arena1_attn_head_vision, bp + "mlp.gate_proj", v.hidden_size, v.intermediate_size, exl3, false, v.attention_bias, ops);

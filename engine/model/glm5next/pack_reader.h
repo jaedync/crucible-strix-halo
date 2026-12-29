@@ -421,6 +421,9 @@ inline void ValidateVisionTower(st::Checkpoint& ck, const Glm5NextVisionGeometry
     ValidateLinear(ck, prefix, in_dim, out_dim, IsExl3Prefix(ck, prefix, exl3), require_bias, allow_optional_bias, out);
   };
   const int64_t qkv_rows = CheckedMulInt64(3, v.hidden_size, "3*vision.hidden_size");
+  if (qkv_rows <= 0 || qkv_rows > std::numeric_limits<int>::max() || v.hidden_size > kVisionMaxHiddenSize) {
+    throw std::runtime_error("glm5_next pack: vision qkv width exceeds limits");
+  }
   RequireFloatShape(ck, "model.visual.patch_embed.proj.weight",
                     {v.hidden_size, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size}, out);
   RequireFloatShape(ck, "model.visual.patch_embed.proj.bias", {v.hidden_size}, out);

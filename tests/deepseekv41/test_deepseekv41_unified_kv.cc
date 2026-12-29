@@ -24,6 +24,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -2969,6 +2970,49 @@ static void TestSpillIdentityFollowsTokenizer() {
   const std::string second = Dsv41SpillIdentity(dir.string(), 40, true);
   CHECK(none != first && first != second && none != second);
   CHECK(second != Dsv41SpillIdentity(dir.string(), 39, true) && second != Dsv41SpillIdentity(dir.string(), 40, false));
+
+  // CRU-H8: symlinked tokenizer.json (HF snapshot) hashes identically; FIFO, non-regular, and >64 MiB reject immediately.
+  const fs::path blob = dir / "tok.blob";
+  fs::rename(dir / "tokenizer.json", blob);
+  fs::create_symlink(blob, dir / "tokenizer.json");
+  CHECK(Dsv41SpillIdentity(dir.string(), 40, true) == second);
+  fs::remove(dir / "tokenizer.json");
+  fs::remove(blob);
+
+  const auto expect_fail_closed = [&]() {
+    ::alarm(2);
+    bool threw = false;
+    try {
+      (void)Dsv41SpillIdentity(dir.string(), 40, true);
+    } catch (const Failure&) {
+      threw = true;
+    }
+    ::alarm(0);
+    CHECK(threw);
+  };
+
+  CHECK(::mkfifo((dir / "tokenizer.json").c_str(), 0600) == 0);
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  const fs::path fifo_target = dir / "real.fifo";
+  CHECK(::mkfifo(fifo_target.c_str(), 0600) == 0);
+  fs::create_symlink(fifo_target, dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+  fs::remove(fifo_target);
+
+  fs::create_symlink("/dev/zero", dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  fs::create_directory(dir / "tokenizer.json");
+  expect_fail_closed();
+  fs::remove(dir / "tokenizer.json");
+
+  write("x");
+  fs::resize_file(dir / "tokenizer.json", (uint64_t{64} << 20) + 1);
+  expect_fail_closed();
   fs::remove_all(dir);
 }
 

@@ -37,8 +37,10 @@ int hipStreamSynchronize(int) { return 0; }
 // A test cannot chown. An inode in this set belongs to another user for every fstat and fstatat of this program (these
 // definitions come before the C library's).
 std::set<ino_t> foreign_inodes;
+std::set<ino_t> negative_size_inodes;
 static int Disown(int result, struct stat* info) {
   if (result == 0 && foreign_inodes.contains(info->st_ino)) info->st_uid = ::geteuid() + 1;
+  if (result == 0 && negative_size_inodes.contains(info->st_ino)) info->st_size = -1;
   return result;
 }
 // What another engine does just before the next fstat call or the next exclusive flock on a file of this program (one time).
@@ -1023,6 +1025,45 @@ void ConcurrentEngines() {
   assert(UnheldBytes(root) <= 3 * kKvFile);
 }
 
+// CRU-M9: StateSiblings must clamp negative st_size to 0 in ScanFolder and UnlinkTierFiles instead of wrapping uint64_t.
+void NegativeStSizeClampedToZero() {
+  const fs::path root = NewRoot("negative-size");
+  const fs::path sibling_rel = KvFolder("neg");
+  const fs::path sibling_dir = root / sibling_rel;
+  fs::create_directories(sibling_dir);
+  fs::permissions(root / "kv_pages_v1", fs::perms::owner_all);
+  fs::permissions(sibling_dir, fs::perms::owner_all);
+  const fs::path good_file = sibling_dir / "good0001.kvp";
+  const fs::path neg_file = sibling_dir / "neg00002.kvp";
+  { std::ofstream(good_file, std::ios::binary) << std::string(4096, 'g'); }
+  { std::ofstream(neg_file, std::ios::binary) << std::string(4096, 'n'); }
+  struct stat st{};
+  assert(::lstat(neg_file.c_str(), &st) == 0);
+  negative_size_inodes.insert(st.st_ino);
+
+  StateFd root_fd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  assert(root_fd.Valid());
+  StateSiblings siblings(std::move(root_fd), KvFolder("own").string(), logs.Sink(), 0);
+
+  // 1. ScanFolder must clamp neg_file's negative st_size to 0 rather than wrapping folder.bytes.
+  auto scanned = siblings.Scan();
+  assert(scanned.size() == 1 && scanned[0].files == 2 && scanned[0].bytes == 4096);
+
+  // 2. UnlinkTierFiles left_bytes path (read-only dir causes OpenStateLock to fail EACCES -> counts staying files).
+  fs::permissions(sibling_dir, fs::perms::owner_read | fs::perms::owner_exec);
+  auto blocked = scanned[0];
+  assert(siblings.Remove(blocked, "cap"));
+  assert(blocked.left_files == 2 && blocked.left_bytes == 4096);
+
+  // 3. UnlinkTierFiles removed_bytes path (writable dir unlinks both files -> clamps neg_file size to 0).
+  fs::permissions(sibling_dir, fs::perms::owner_all);
+  auto removable = scanned[0];
+  assert(siblings.Remove(removable, "cap"));
+  assert(removable.removed_files == 2 && removable.removed_bytes == 4096 && removable.gone);
+
+  negative_size_inodes.erase(st.st_ino);
+}
+
 // Random starts, writes, stops and restarts of 5 paged and 4 slot-state identities, up to 3 live at once. After each
 // step of a live engine: its own bytes plus the bytes of all unheld folders are at or below the cap; the files of the
 // other live engines are the same; the folders that left are the ones used longest ago, and no more than needed.
@@ -1115,7 +1156,8 @@ int main(int argc, char** argv) {
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
       TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
       TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
-      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines)};
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines),
+      TEST(NegativeStSizeClampedToZero)};
 #undef TEST
   bool found = argc < 2;
   for (const auto& [name, test] : tests)

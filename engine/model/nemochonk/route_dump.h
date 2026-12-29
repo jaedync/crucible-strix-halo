@@ -84,6 +84,10 @@ class RouteDumpFile {
       Close();
       throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: not a regular file: " + path);
     }
+    if (st.st_size < 0) {
+      Close();
+      throw std::runtime_error("CRUCIBLE_ROUTE_DUMP: negative file size: " + path);
+    }
     size_ = uint64_t(st.st_size);
   }
   RouteDumpFile(RouteDumpFile&& o) noexcept : fd_(std::exchange(o.fd_, -1)), size_(std::exchange(o.size_, 0)) {}

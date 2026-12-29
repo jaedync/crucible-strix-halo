@@ -360,6 +360,7 @@ inline PleBf16File CheckPleBf16File(const std::string& path, const std::string& 
   if (file.Get() < 0) fail(std::string("cannot open: ") + std::strerror(errno));
   struct stat sb{};
   if (fstat(file.Get(), &sb) != 0 || !S_ISREG(sb.st_mode)) fail("not a regular file");
+  if (sb.st_size < 0) fail("negative file size");
   const uint64_t size = uint64_t(sb.st_size);
   auto read_at = [&](void* dst, size_t n, uint64_t at) {
     auto* out = static_cast<uint8_t*>(dst);
