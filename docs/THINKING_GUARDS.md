@@ -31,6 +31,9 @@ The three mechanisms change what a model writes. For a comparison with another e
 - The repeat penalty and the loop guard act only while the thinking block is open.
   Answer text and tool-call arguments have no penalty from this feature.
   A tool call that repeats itself has its own guard, `--tool-loop-guard` (see [Tool calls](SERVER.md#tool-calls)).
+- When `ignore_eos` is `true`, the server skips implicit `--thinking-answer-room`, `--min-thinking-tokens`, and server-level `--max-thinking-tokens` caps.
+  It still honors explicit per-request thinking budgets and keeps Stage 1 repeat penalties and Stage 2 loop guards active (capped at 4 closes per reply).
+  Across all eight families (including GLM-5.3 and Muse-Glimmer), `ignore_eos: true` keeps mid-stream end-of-turn tokens from stopping the stream before `max_tokens`.
 
 ## Answer room
 
@@ -168,7 +171,9 @@ At `max_tokens` 16,384, the answer room is unchanged between the prior and curre
 - The rates come from one model family and one task set. The replay shows how often a guard acts on recorded text.
   It does not show the text that the model writes after a penalty.
 - Text that is an exact repeat by request can meet both stages. For example, a thought that writes one 20-word sentence more than three times gets the penalty.
-- Mistral 5 Nano and DeepSeek V4.1 can call a tool from an open thought. The penalty and the loop guard end at the start of that call.
+- DeepSeek V4.1 can call a tool from an open thought; its penalty and loop guard end at the start of that call.
+  Mistral 5 Nano keeps an open `[TOOL_CALLS]` block inside `[THINK]` under thinking caps and the Stage 2 loop guard until `[/THINK]`.
+  It also keeps `--tool-loop-guard` active on held calls.
   Qwen 4, Flash-Next, GLM-5.3, and Hy4.1-flash do not end thinking at a tool tag.
   A quoted or real call inside an open thought of those families stays under the active guards for that family.
 - A loop with fewer than 8 different tokens runs for 2,048 tokens before the loop guard acts. The answer room closes it earlier if `max_tokens` is small.

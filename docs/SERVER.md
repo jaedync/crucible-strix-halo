@@ -116,7 +116,7 @@ The response returns raw values in `choices[0].logprobs.content`. A penalized to
 | Family group | Structured output (`response_format`) | `strict: true` tool grammar | `logprobs` / `top_logprobs` |
 | --- | --- | --- | --- |
 | Qwen4, Flash-Next, NemoChonk, DeepSeek-V4.1, Hy4.1-flash | Supported | Enforced | Supported |
-| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | Plugin fails (HTTP 503) |
+| GLM-5.3-Flash, Inkling-2-Mini, Muse-Glimmer | HTTP 400 (`constraint_unsupported`) | Silent non-strict fallback | HTTP 400 (unsupported by model) |
 
 ### List and cancel requests (`GET /v1/requests`, `POST /v1/requests/{id}/cancel`)
 
@@ -175,8 +175,9 @@ Wildcard `::` sets `IPV6_V6ONLY=0` so IPv4 clients connect too.
 Loopback and private LAN addresses start without a key. Non-loopback private binds print a warning.
 Public, wildcard (`0.0.0.0`, `::`), mapped IPv6, and reserved addresses require `--api-key-file` (exit 2 without it).
 The Docker image is the one exception (`CRUCIBLE_CONTAINER_OPEN_BIND=1` with a container marker).
-In Docker, `0.0.0.0` and `::` start without a key and with the `Host` check off unless `--allowed-host` or `CRUCIBLE_ALLOWED_HOSTS` is set (see [Docker](DOCKER.md)).
-Outside Docker, an unkeyed server enforces strict `Host` validation allowing loopback names and the bind address.
+In Docker, `0.0.0.0` and `::` start without a key.
+The default loopback `Host` allowlist (`localhost`, `127.0.0.1`, `[::1]`, and the bind address) stays active unless `--api-key-file`, `--allowed-host`, or `CRUCIBLE_ALLOWED_HOSTS` is set (see [Docker](DOCKER.md)).
+Outside Docker, an unkeyed server enforces the same strict `Host` validation.
 See [Security](../SECURITY.md) for the full exposure and threat model.
 
 ### API key
@@ -193,11 +194,15 @@ Duplicate auth headers return HTTP 400. Missing or invalid keys return HTTP 401 
 
 ### System prompt file (`--system-prompt-file`)
 
-Use `--system-prompt-file PATH` to prepend a fixed text block to the first system message of every chat request on every model family, including native encoders such as NemoChonk that have no checkpoint chat template.
-`PATH` is expanded (`~`) and must name a regular UTF-8 file (not a symbolic link) of 1 to 65536 bytes. The server opens the file once, checks the opened descriptor, trims leading and trailing whitespace, and exits with code 2 before loading the model when the file is missing, unreadable, a link, not regular, empty, or larger than the limit.
+Use `--system-prompt-file PATH` to prepend fixed text to the first system message of every chat request on every family.
+`PATH` expands `~` and must name a regular non-symlink UTF-8 file of `1..65536` bytes.
+The server opens and checks the file once at startup, trims outer whitespace, and exits with code 2 on any error.
 
-If the chat starts with a `system` message, its content becomes `<file text>\n\n<message content>`; a whitespace-only system message becomes the file text. If the chat has no leading system message, the server adds one with the file text. A leading list of text parts gets the file text as a new first text part. Later system messages are unchanged.
-The server reads the file once at start, so restart the server to apply edits. `GET /v1/identity` reports `system_prompt_enabled` as a boolean and the startup banner prints `System prompt file: on`; neither exposes the path or text. The prompt-rendering routes `/apply-template` and `/tokenize` do return the rendered prompt text and its token IDs, which include the file text because that is what the model receives.
+If the chat starts with `system`, the server prepends `<file text>\n\n` (or replaces whitespace-only text); otherwise it adds a leading `system` message.
+Later system messages stay unchanged.
+Restart the server to apply edits.
+`GET /v1/identity` reports `system_prompt_enabled` (boolean) and the startup banner prints `System prompt file: on`, hiding the path and text.
+`/apply-template` and `/tokenize` return the rendered prompt and token IDs including the file text.
 
 ### Tokenize and apply the template (`POST /tokenize`, `POST /v1/tokenize`, `POST /apply-template`)
 
@@ -216,12 +221,13 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 
 | Anthropic field | Mapped chat behavior |
 | --- | --- |
-| `system` (string or text blocks) or `system` message | First `system` message |
+| `system` (string, text blocks, or `null`) or `system` message | First `system` message (`"system": null` counts as absent) |
 | User `text` and `image` blocks, or string content | One `user` message (images active when vision loads) |
-| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `; a `tool_reference` becomes the line `Tool loaded: NAME`). `tool_name` follows the function name rules (1 to 64 letters, digits, underscores, or hyphens), and names absent from `tools` are accepted. |
+| User `tool_result` blocks | One `tool` message each before user text (`tool_call_id = tool_use_id`; `is_error: true` prefixes `Error: `; a `tool_reference` becomes the line `Tool loaded: NAME`). `tool_name` follows function name rules (`1..128` ASCII letters, digits, underscores, periods, or hyphens), and names absent from `tools` are accepted. |
 | Assistant `text`, `thinking`, `tool_use` blocks | `content`, `reasoning_content` (`redacted_thinking` ignored), and `tool_calls` |
-| `tools` (`name`, `description`, `input_schema`, `strict`) | Function tools (`parameters = input_schema`; server tools refused) |
+| `tools` (`name`, `description`, `input_schema`, `strict`, `allowed_callers`) | Function tools (`parameters = input_schema`, up to `256` tools; `allowed_callers` accepts `"direct"`; server tools refused) |
 | `defer_loading` on a tool (`true`, `false`, or `null`) | The tool stays in the prompt and callable, with the same limits as other tools; other types return HTTP 400 |
+| `stop_sequences` | Up to `64` stop strings (`1..4096` UTF-8 bytes each); OpenAI `stop` stays at `4` strings |
 | `tool_choice` (`auto`, `none`, `any`, named `tool`) | `auto`, `none`, `required`, or named function |
 | `disable_parallel_tool_use: true` | `parallel_tool_calls: false` |
 | `thinking` (`disabled`, `enabled`, `adaptive`) | `enable_thinking` (`budget_tokens` maps to `max_thinking_tokens` when `enabled`) |
@@ -238,9 +244,10 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | --- | --- |
 | Concurrent connections | Up to `256` active connections. Unkeyed servers return HTTP 503 immediately above `256`. Keyed servers admit up to `64` waiters and can evict idle unauthenticated connections (see [Security](../SECURITY.md#limits-on-connections)). |
 | Request timeouts | `10 s` for the request line and headers (`head_deadline_seconds`), then `60 s` for the body (`read_deadline_seconds`). Stalled stream writes abort after `30 s` on both batched and `--serial` connections. |
-| Request framing | Refuses `Transfer-Encoding: chunked` (HTTP 400). Requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415). |
+| Request framing | Refuses any `Transfer-Encoding` header (even empty), bare CR, obs-fold, and malformed header lines with HTTP 400. Requires a single ASCII decimal `Content-Length` (HTTP 411) and `Content-Type: application/json` (HTTP 415). |
 | Line and body limits | Exceeding `ready.line_bytes` (`max(2 MiB, 8 * ctx + 1 MiB)` on `engine/serve` and NemoChonk; `16 MiB` on hosted plugins) or `--max-body-mib` returns HTTP 413. Request JSON bodies and nested tool-call arguments have a limit of `500,000` nodes and `48 MiB` of structural weight. Violations return HTTP 400 (`invalid_request_error`, with `code: "json_node_limit"` on OpenAI and utility routes; `/v1/messages` omits `code`). Concurrent POST uploads share a server-wide byte budget of `min(512 MiB, 16 * --max-body-mib)` or `--max-body-mib` if larger (HTTP 503 with `Retry-After: 1`). |
 | Per-client cap | `--max-requests-per-client N` (`0..64`, default `0`) limits open requests per peer IP (HTTP 429). |
+| Server-only environment | `CRUCIBLE_NO_BANNER` suppresses the startup banner. `CRUCIBLE_CONTAINER_OPEN_BIND` and `CRUCIBLE_LENIENT_FIELDS` also stay in the Rust server (`SERVER_ONLY_VARIABLES` in `rust/crucible-server/src/sched/backend.rs`) and never pass to engine plugins. |
 | Engine errors and switches | Unknown engine errors log as `other` with length and SHA-256 prefix unless `--log-engine-errors` is set. Only `kServe` switches in `engine/switches.h` (`ENGINE_KEEP_SWITCHES` in `rust/crucible-server/src/sched/backend.rs`) pass to plugins; others are stripped and logged once. |
 | Content special tokens | `--content-special-tokens text` (default) encodes special-token strings in client content as literal text; `--content-special-tokens parse` restores legacy parsing. Model-generated added tokens keep their IDs when echoed verbatim for replay (cleared on restart). `/v1/completions` keeps raw control tokens. |
 | Adaptive prefill | `CRUCIBLE_PREFILL_ADAPT` (NemoChonk batch mode, multiple of 128 in `512..2048`, off by default) shrinks interleaved chunks past `100,000` prefix tokens and tightens `--prefill-interleave` toward `2`. |
@@ -416,7 +423,7 @@ Muse-Glimmer rejects animated `GIF` and `WebP` files with HTTP 400; other vision
 | Muse-Glimmer | `4096 * 28^2` (`3,211,264`) | Unit `28`, Lanczos, EXIF orientation, still only | `> 200:1` centered `[128,128,128]` pad; `<= 4,096` patches/image, `16,384`/prompt |
 
 - **Preprocessing:** Muse-Glimmer discards alpha and applies EXIF orientation. Other vision families ignore EXIF orientation, composite alpha onto white, and reject aspect ratios above `200:1`. `--vision-max-pixels` (`65,536..4,194,304`) overrides the family pixel cap.
-- **Limits:** Only `user` and `tool` messages accept images. Limits are `256` images per request (`--vision-max-images`), `16 MiB` encoded per image (`--vision-max-image-mib`), and `4x` the pixel cap before resize. HTTP/HTTPS URLs and video parts return HTTP 400. Prompts whose image tokens exceed `--ctx` fail before decoding further images.
+- **Limits:** Only `user` and `tool` messages accept images. Limits are `256` images (`--vision-max-images`), `16 MiB` encoded per image (`--vision-max-image-mib`), and `4x` the pixel cap before resize. Additional caps enforce `256 MiB` cumulative decoded RGB per request, `128` progressive JPEG scans (`128 MiB` decoder RAM), and `16 MiB` PNG metadata. HTTP/HTTPS URLs and video parts return HTTP 400. Oversized image token counts fail before decoding further images.
 - **Caching:** Resized RGB8 images stage through private `/dev/shm` files (`0700` dir, `0600` files, deleted after completion) and key prefix reuse by SHA-256 digest. Muse-Glimmer requires identical images in the same order and token offsets. Text-only prompts produce identical tokens with vision on or off.
 
 ## Free-form findings with a final verdict
@@ -462,9 +469,10 @@ A call grammar activates for `strict: true` tools, `tool_choice: "required"` or 
 
 - **Tagged formats:** Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1 (DSML), and Hy4 parse checkpoint tags (plus JSON inside `<tool_call>` tags, lenient whitespace/quotes, and Checkpoint `<invoke>` calls when non-strict). Example markup in Markdown code blocks, quotes, or lines with trailing text stays content (capped at `128` examples).
 - **Native JSON (`Mistral 5 Nano`, `Inkling-2-Mini`):** Validated as a complete call group and emitted whole.
-- **Native ATEM XML (`Muse-Glimmer`):** Parses `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>` blocks using tool schemas. Declared string parameters keep raw text; other values decode finite JSON or stay strings. Malformed or unterminated XML returns as content with `tool_call_fallback: true`.
+- **Native ATEM XML (`Muse-Glimmer`):** Uses an iterative single-pass parser for `<atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>` blocks using tool schemas. It rejects duplicate parameters, duplicate `name` attributes, and JSON spans crossing sibling tags. Declared string parameters keep raw text; other values decode finite JSON or stay strings. Malformed or unterminated XML returns as content with `tool_call_fallback: true`.
 - **Fallback and schema checks:** Well-formed non-strict calls that fail only JSON Schema checks still emit as `tool_calls` (`crucible_tool_pass`). The client then returns schema errors to the model. Duplicate identical Qwen parameters deduplicate (`duplicate_parameter`). Malformed calls, policy violations, or strict failures return as `content` with `usage.tool_call_fallback: true` and a fixed code in `usage.tool_call_invalid`.
-- **History and limits:** Tool results use `{"role":"tool","tool_call_id":"...","content":...}` (`null`, omitted, or `[]` means empty). Truncated JSON argument strings in history auto-close; duplicate keys or `NaN` return HTTP 400. Schema checks enforce `65,536` steps, `16,384` JSON nodes, and `128 KiB` compact UTF-8 (`4,096` nodes and `16,384` steps per grammar schema). They also limit refs to `512`, nesting depth to `64`, and ref chains to `32`, with no regex execution.
+- **History and limits:** Tool results use `{"role":"tool","tool_call_id":"...","content":...}` (`null`, omitted, or `[]` means empty). Truncated history JSON auto-closes; duplicate keys or `NaN` return HTTP 400. Non-strict MCP requests allow `256` tools (`MAX_TOOLS`), `128`-byte dotted names (`[A-Za-z0-9_.-]`), `65,536` nodes, `262,144` work steps (`MAX_SCHEMA_WORK`), and `512 KiB` UTF-8. Strict grammars keep `4,096` nodes, `16,384` steps, and a `1 MiB` cumulative cap (`MAX_SPEC_BYTES` / `kMaxSpecBytes`). They support canonical `allOf`, disjoint `oneOf`, root `anyOf` object unions, and raw-string regex constraints. Both cap refs at `512`, depth at `64`, and ref chains at `32`, with no regex execution.
+- **Coding-agent parity:** `/v1/chat/completions` and `/v1/responses` accept consecutive and mid-conversation `system` and `developer` messages. `/v1/responses` also accepts `text.verbosity` (`low`, `medium`, `high`), `defer_loading` on functions, and `tool_choice` `allowed_tools` (`auto` or `required`).
 
 ### Tool guards and retries
 

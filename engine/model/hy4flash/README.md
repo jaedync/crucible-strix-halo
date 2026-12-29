@@ -21,7 +21,7 @@ See [Run Hy4.1-flash](../../../docs/models/hy4flash.md) and [HY4_FLASH_DESIGN.md
 | `kv_pool_layout.h` | Paged KV segment tables and page layout for 12 sparse layers and 30 sliding rings |
 | `prefill_policy.h` | Pass-size dispatch policy, Engram worker count, and exact-mode row order rules |
 | `arena_plan.h` | Pure-host UMA byte planner for weights, KV segments, slots, and workspaces |
-| `hy4flash_tu_api.h` | Host-only launch declarations (`Hy4Pass`, `Hy4DflyPass`) across the three HIP TUs |
+| `hy4flash_tu_api.h` | Host-only launch declarations (`Hy4Pass`, `Hy4DflyPass`, `Hy4DflyBatchPass`) across the three HIP TUs |
 | `mrope.h` | Interleaved M-RoPE plane mapping (`[12,10,10]`) and bank-padded workspace pointers |
 | `engram_ssd.h` | 16-worker NVMe Engram prefetch pool and striped row cache (`<= 254 MiB`) |
 | `gpu_weights.h` | Checkpoint validator and HIP weight uploader for text, vision, and draft arenas |

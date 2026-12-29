@@ -52,6 +52,10 @@ CRUCIBLE_PLE_HOST=1 CRUCIBLE_PLE_BF16=/path/to/ngram16/ngram_embedding_bf16.safe
 
 Use the path that the command prints for your model.
 The engine reads rows from the SSD during decode.
+When whole grid chunks merge during prefill, the host table hints the PLE rows of the next two launches.
+When prefill interleaves with decoders or replays a turn, hints stay at two grid chunks.
+Set `CRUCIBLE_PLE_FETCH=1,inflight=N` or `2,inflight=N` (`N` in `1..2048`) to limit concurrent SSD row reads.
+That limit also pauses background hints while a gather runs.
 An SSD can be slow for minutes after large writes, so one prefill chunk can take minutes.
 While the engine reads 256 KiB/s or more, the server waits up to 1800 seconds for its next event.
 The server stops an engine that stays silent and reads less for 300 seconds.

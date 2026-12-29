@@ -65,8 +65,9 @@ The target model verifies all proposals in both modes.
 ### DFlash2 runtime behavior
 
 - **Block size and packing:** The default block has eight rows (one anchor and seven proposals).
-  In batched serve, a solo request expands up to 16 rows in burst mode only when `CRUCIBLE_SPEC_SPAN` is explicitly set (`9` to `16`).
-  Leaving `CRUCIBLE_SPEC_SPAN` unset keeps DFlash2 at 8 rows.
+  In batched serve, explicit `CRUCIBLE_SPEC_SPAN` (`9` to `16`) expands both solo neural MTP and DFlash2 draft blocks to that span.
+  `DraftCosts` calibrates spans through `R=16`.
+  Leaving `CRUCIBLE_SPEC_SPAN` unset keeps neural drafting at 8 rows.
   Under concurrency, one eight-row draft pass packs two four-row prefixes or four two-row prefixes.
   Each prefix keeps its own convolution boundary, attention window, and selector.
 - **Weight format and adaptive depth:** `--dflash` defaults to a hybrid `Q4_64` 5-layer draft body with `Q8_64` context and KV projections (`q4_body = true`).
@@ -84,6 +85,9 @@ The target model verifies all proposals in both modes.
   It sets the default model ID to `qwen4-35b-a3b` and prepends `.crucible/rocm-runtime/lib` when a private ROCm runtime is installed.
 - **Host PLE residency:** The server sets `CRUCIBLE_PLE_HOST=1` automatically when `ngram_embedding.safetensors` or sharded `ngram_embedding-*.safetensors` sidecars exist.
   Pass `CRUCIBLE_PLE_HOST=1` explicitly for official FP8 checkpoints, whose PLE weights are sharded inside `model-*.safetensors`.
+  When whole grid chunks merge, prefill hints PLE rows for the next two launches (staying at two grid chunks when interleaved or replayed).
+  Set `CRUCIBLE_PLE_FETCH=1,inflight=N` or `2,inflight=N` (`N` in `1..2048`) to cap concurrent SSD reads.
+  That cap also pauses background hints while a gather runs.
 - **Context and 1M slot size:** Default context is `262,144` tokens before memory fit, and native RoPE reaches `1M` tokens.
   In default batch mode without short slots, Qwen4 uses the unified paged KV pool ([UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md)).
   Serial mode, short slots, and loop adapters use static slots and a `2,048 MiB` host cache by default ([CONVERSATION_CACHE.md](CONVERSATION_CACHE.md)).

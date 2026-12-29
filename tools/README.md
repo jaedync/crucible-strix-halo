@@ -8,7 +8,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 - `gates.py`: gate runner (`python3 tools/gates.py --help`). Do not edit it while a gate runs.
 - `layout.py` and `layout_map.tsv`: engine module rank map and include rules.
 - `work_paths.py` and `work_paths.sh`: shared work directory layout (`WORK_DIR`, default `~/crucible-work`).
-- `gpu-run`: single-lock stand-in for a GPU job queue. Copy it to `$WORK_DIR/bin/gpu-run` or replace it with a queue binary that uses the same CLI.
+- `gpu-run`: event-driven exclusive `flock` stand-in for a GPU job queue, locking `$XDG_STATE_HOME/crucible/gpu.lock` (fallback `~/.local/state/crucible/gpu.lock`, override `GPU_RUN_LOCK`) and verifying the lock inode. Copy it to `$WORK_DIR/bin/gpu-run` or replace it with a queue binary that uses the same CLI.
 - `tok.py`: tokenize prompts with a checkpoint tokenizer.
 - `h2h_decode.py`: HTTP comparison harness across servers.
 

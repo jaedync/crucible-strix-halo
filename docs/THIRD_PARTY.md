@@ -79,7 +79,9 @@ Preserve their full notices when distributing an environment or a linked binary.
 Direct Python package metadata was checked in the release test environment on 2026-10-03.
 NumPy's wheel also declares 0BSD, MIT, Zlib, and CC0-1.0 terms.
 PyTorch's CPU wheel also declares Apache-2.0, LLVM exceptions, BSD-2-Clause, BSL-1.0, and MIT terms.
-Dependency resolution is not locked yet. Recheck the actual installed distributions before shipping an environment.
+Linux x86_64 Python 3.12 CI dependencies are hash-pinned in `.ci/requirements-cpu.txt` and `.ci/requirements-ref.txt`.
+CI installs those wheels with `--no-deps --only-binary=:all: --require-hashes`.
+Recheck the installed distributions in any custom environment before shipping it.
 This source release does not include model weights or a bundled Python environment.
 
 ## Model weights

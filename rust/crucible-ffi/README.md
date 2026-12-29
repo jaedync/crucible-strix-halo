@@ -9,7 +9,7 @@ C++ ABI charter: [engine/ffi/README.md](../../engine/ffi/README.md).
 `src/plugin.rs` provides `EnginePlugin` and `PluginServeLine` to load per-family shared libraries (`libcrucible_<family>.so`) at runtime:
 
 - **Symbol isolation:** Each plugin compiles with `-fvisibility=hidden` and `engine/ffi/plugin_v1.map`, exporting only `crucible_plugin_v1`.
-- **Load flags:** `EnginePlugin::load` calls `dlopen` with `RTLD_NOW | RTLD_LOCAL`. `EnginePlugin::load_resident` adds `RTLD_NODELETE` so HIP exit destructors stay mapped until process exit.
+- **Load flags:** Both `EnginePlugin::load` and `EnginePlugin::load_resident` call `dlopen` with `RTLD_NOW | RTLD_LOCAL` first and call `dlclose` if handshake validation fails. After a valid handshake, `EnginePlugin::load_resident` promotes the verified handle with `RTLD_NOLOAD | RTLD_NODELETE` so HIP exit destructors stay mapped until process exit.
 - **Fail-closed handshake:** Validation checks `struct_size`, `CRUCIBLE_PLUGIN_ABI_VERSION`, `CRUCIBLE_ABI_VERSION`, non-null `family_name` and `build_info`, and every required vtable function pointer.
 - **Thread affinity:** `EnginePlugin` is `Send + Sync`. `PluginServeLine` is `!Send` so one dedicated thread owns the HIP device state and runs the `batch-v1` serve loop.
 
