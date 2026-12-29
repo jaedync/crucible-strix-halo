@@ -811,9 +811,43 @@ void TestConfigReadIsBounded() {
   fs::remove_all(dir);
 }
 
+// CRU-M10: ValidateVisionTower and ValidateGlm5NextPack must reject 3 * vision.hidden_size > INT_MAX and unbounded hidden_size.
+void TestVisionQkvOverflowRejected() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("crucible_glm5next_vis_qkv_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  const Glm5NextConfig base_cfg = MakeExl3TinyConfig();
+  WriteSafetensorsCheckpoint(dir, BuildSyntheticPack(base_cfg, /*exl3=*/false, /*include_qkv_fallback=*/false));
+  st::Checkpoint ck(dir.string());
+
+  for (int bad_h : {715827883, 715827884, 65540}) {
+    Glm5NextVisionGeometry bad_v = kGlm5NextVisionTiny;
+    bad_v.spatial_merge_size = 1;
+    bad_v.num_heads = 1;
+    bad_v.hidden_size = bad_h;
+    Glm5NextPackSummary sum;
+    std::string what;
+    try {
+      detail::ValidateVisionTower(ck, bad_v, /*exl3=*/false, sum);
+    } catch (const std::runtime_error& e) {
+      what = e.what();
+    }
+    Expect(what.find("vision qkv width exceeds limits") != std::string::npos,
+           "ValidateVisionTower rejects oversized vision.hidden_size before tensor checks");
+
+    Glm5NextConfig bad_cfg = base_cfg;
+    bad_cfg.has_vision = true;
+    bad_cfg.vision = bad_v;
+    ExpectThrows([&] { (void)ValidateGlm5NextPack(ck, bad_cfg); },
+                 "ValidateGlm5NextPack rejects oversized vision.hidden_size");
+  }
+  fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
+  TestVisionQkvOverflowRejected();
   TestMixedLinearFormats();
   TestUploadTensorShapes();
   TestConfigReadIsBounded();

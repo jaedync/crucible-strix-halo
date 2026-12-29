@@ -240,6 +240,25 @@ int main() {
   auto overflow_patch = kGlm5NextVisionTiny;
   overflow_patch.in_channels = overflow_patch.temporal_patch_size = std::numeric_limits<int>::max();
   CHECK(!overflow_patch.IsValid());
+  // CRU-M10: reject vision.hidden_size exceeding upper bound or overflowing 3 * hidden_size in signed int32.
+  for (int bad_h : {715827883, 715827884, 65540}) {
+    auto overflow_qkv = kGlm5NextVisionTiny;
+    overflow_qkv.spatial_merge_size = 1;
+    overflow_qkv.num_heads = 1;
+    overflow_qkv.hidden_size = bad_h;
+    CHECK(!overflow_qkv.IsValid());
+  }
+  {
+    auto max_valid_vis = kGlm5NextVisionTiny;
+    max_valid_vis.spatial_merge_size = 1;
+    max_valid_vis.num_heads = 1;
+    max_valid_vis.hidden_size = 65536;
+    CHECK(max_valid_vis.IsValid());
+  }
+  CHECK(ExpectParseFails(
+      R"({"model_type":"glm5_next","vision_config":{"spatial_merge_size":1,"num_heads":1,"hidden_size":715827884}})"));
+  CHECK(ExpectParseFails(
+      R"({"model_type":"glm5_next","vision_config":{"spatial_merge_size":1,"num_heads":1,"hidden_size":715827883}})"));
   CHECK(kGlm5NextFlash.DefaultNumKdaLayers() == 34);
   CHECK(kGlm5NextFlash.DefaultNumMlaLayers() == 11);
   CHECK(kGlm5NextVision.HeadDim() == 64);
@@ -342,7 +361,7 @@ int main() {
     big_cfg.layer_types = {LayerKind::kLinearKda, LayerKind::kMlaDsa};
     big_cfg.mlp_layer_types = {MlpKind::kDense, MlpKind::kSparseMoe};
     // MlaQWidth() + MlaVWidth() > INT32_MAX (each is 64 * 20_000_000 = 1.28e9 < INT32_MAX, sum = 2.56e9 > INT32_MAX),
-    // and num_experts_per_tok * moe_intermediate_size * 2 > INT32_MAX, and 3 * vision.hidden_size > INT32_MAX.
+    // and num_experts_per_tok * moe_intermediate_size * 2 > INT32_MAX.
     big_cfg.geom.qk_head_dim = 20000000;
     big_cfg.geom.qk_nope_head_dim = 20000000;
     big_cfg.geom.v_head_dim = 20000000;
@@ -350,7 +369,7 @@ int main() {
     big_cfg.geom.num_experts_per_tok = 8;
     big_cfg.geom.moe_intermediate_size = 200000000;
     big_cfg.vision.depth = 1;
-    big_cfg.vision.hidden_size = 800000000;
+    big_cfg.vision.hidden_size = kVisionMaxHiddenSize;
     big_cfg.vision.num_heads = 16;
     big_cfg.vision.spatial_merge_size = 1;
     CHECK(big_cfg.geom.IsValid());
@@ -360,8 +379,9 @@ int main() {
     const auto big_arenas = PlanGlm5NextWeightArenas(big_cfg);
     CHECK(big_arenas.TotalBytes() > 0);
 
-    // Extreme depth=24 with 800M vision width cleanly throws std::overflow_error on 64-bit size_t overflow.
-    big_cfg.vision.depth = 24;
+    // Extreme routed expert count cleanly throws std::overflow_error on 64-bit size_t overflow.
+    big_cfg.geom.n_routed_experts = 2000000000;
+    big_cfg.geom.moe_intermediate_size = 2000000000;
     bool overflow_threw = false;
     try {
       (void)PlanGlm5NextWeightArenas(big_cfg);

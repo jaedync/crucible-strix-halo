@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1060,7 +1061,88 @@ void ImplicitThoughtBounds() {
   std::puts("PASS: an implicit constraint keeps think tokens in the vocabulary, and the stop token ends a thought call");
 }
 
+// CRU-H8: LoadConstraintVocab and LoadTekkenConstraintVocab must open with O_NONBLOCK, verify S_ISREG,
+// follow valid Hugging Face snapshot symlinks, and enforce the 64 MiB byte cap without hanging or OOM.
+void BoundedTokenizerFileReads() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("crucible_constraint_io_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  const std::string bpe_json = R"({"model":{"vocab":{"a":0,"<|end|>":1}},"added_tokens":[{"id":1,"content":"<|end|>"}]})";
+  const std::string tekken_json =
+      R"({"config":{"default_num_special_tokens":3},"special_tokens":[{"rank":2,"token_str":"</s>"}],)"
+      R"("vocab":[{"rank":0,"token_bytes":"YQ=="}]})";
+
+  // 1. Valid regular file and symlink (HF snapshot layout) both load cleanly.
+  const fs::path bpe_file = dir / "tokenizer.json";
+  const fs::path bpe_link = dir / "tokenizer_link.json";
+  { std::ofstream out(bpe_file, std::ios::binary); out << bpe_json; }
+  fs::create_symlink(bpe_file, bpe_link);
+  assert(ConstraintVocabRows(*LoadConstraintVocab(bpe_file.string(), 4, 1)) == 4);
+  assert(ConstraintVocabRows(*LoadConstraintVocab(bpe_link.string(), 4, 1)) == 4);
+
+  const fs::path tek_file = dir / "tekken.json";
+  const fs::path tek_link = dir / "tekken_link.json";
+  { std::ofstream out(tek_file, std::ios::binary); out << tekken_json; }
+  fs::create_symlink(tek_file, tek_link);
+  assert(ConstraintVocabRows(*LoadTekkenConstraintVocab(tek_file.string(), 4, 2, {})) == 4);
+  assert(ConstraintVocabRows(*LoadTekkenConstraintVocab(tek_link.string(), 4, 2, {})) == 4);
+
+  const auto expect_refused = [](auto fn, std::string_view needle) {
+    ::alarm(2);
+    bool threw = false;
+    std::string what;
+    try {
+      (void)fn();
+    } catch (const ConstraintError& e) {
+      threw = true;
+      what = e.what();
+    }
+    ::alarm(0);
+    assert(threw && what.find(needle) != std::string::npos);
+  };
+
+  // 2. FIFO, symlink to FIFO, directory, and /dev/zero must fail immediately without hanging.
+  const fs::path fifo = dir / "tok.fifo";
+  assert(::mkfifo(fifo.c_str(), 0600) == 0);
+  const fs::path fifo_link = dir / "tok_fifo_link.json";
+  fs::create_symlink(fifo, fifo_link);
+  for (const fs::path& bad : {fifo, fifo_link, dir, fs::path("/dev/zero")}) {
+    expect_refused([&] { return LoadConstraintVocab(bad.string(), 4, 1); }, "not a regular file");
+    expect_refused([&] { return LoadTekkenConstraintVocab(bad.string(), 4, 2, {}); }, "not a regular file");
+  }
+
+  // 3. Valid JSON padded past 64 MiB must be rejected before parsing.
+  constexpr size_t kLimit = size_t(64) << 20;
+  const std::string pad(1 << 20, ' ');
+  auto write_oversize = [&](const fs::path& path, const std::string& head) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << head;
+    size_t rem = (kLimit + 1) - head.size();
+    while (rem > 0) {
+      const size_t n = std::min(rem, pad.size());
+      out.write(pad.data(), std::streamsize(n));
+      rem -= n;
+    }
+    assert(out.good());
+  };
+  const fs::path big_bpe = dir / "big_tokenizer.json";
+  write_oversize(big_bpe, bpe_json);
+  expect_refused([&] { return LoadConstraintVocab(big_bpe.string(), 4, 1); }, "64 MiB");
+  fs::remove(big_bpe);
+
+  const fs::path big_tek = dir / "big_tekken.json";
+  write_oversize(big_tek, tekken_json);
+  expect_refused([&] { return LoadTekkenConstraintVocab(big_tek.string(), 4, 2, {}); }, "64 MiB");
+  fs::remove(big_tek);
+
+  fs::remove_all(dir);
+  std::puts("PASS: constraint vocab loaders reject FIFOs, non-regular files, and >64 MiB files immediately");
+}
+
 int main() {
+  BoundedTokenizerFileReads();
   assert(ConstraintLibraryVersion() == "xgrammar 0.2.9 crucible-1");
   auto vocab = MakeConstraintVocab(CharTokens(), kStop);
   assert(ConstraintVocabRows(*vocab) == 100);

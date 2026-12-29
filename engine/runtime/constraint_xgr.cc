@@ -43,6 +43,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
@@ -293,12 +294,46 @@ class XgrammarState final : public GrammarState {
   std::shared_ptr<const std::vector<uint8_t>> special_;
 };
 
+constexpr size_t kMaxTokenizerBytes = size_t(64) << 20;
+
 std::string ReadFile(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
-  std::ostringstream text;
-  text << in.rdbuf();
-  return text.str();
+  if (path.empty() || path.find('\0') != std::string::npos)
+    throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+  int raw_fd = -1;
+  do {
+    raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  } while (raw_fd < 0 && errno == EINTR);
+  if (raw_fd < 0) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+  struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) : fd(f) {}
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+  } file{raw_fd};
+  struct stat st{};
+  if (::fstat(file.fd, &st) != 0) throw ConstraintError("constraint_vocab: the tokenizer file does not open");
+  if (!S_ISREG(st.st_mode)) throw ConstraintError("constraint_vocab: the tokenizer file is not a regular file");
+  if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > kMaxTokenizerBytes)
+    throw ConstraintError("constraint_vocab: the tokenizer file exceeds 64 MiB");
+  std::string text;
+  text.reserve(static_cast<size_t>(st.st_size));
+  std::array<char, 65536> buf{};
+  for (;;) {
+    const size_t want = std::min(buf.size(), (kMaxTokenizerBytes + 1) - text.size());
+    const ssize_t got = ::read(file.fd, buf.data(), want);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      throw ConstraintError("constraint_vocab: the tokenizer file could not be read");
+    }
+    if (got == 0) break;
+    if (static_cast<size_t>(got) > kMaxTokenizerBytes - text.size())
+      throw ConstraintError("constraint_vocab: the tokenizer file exceeds 64 MiB");
+    text.append(buf.data(), static_cast<size_t>(got));
+  }
+  return text;
 }
 
 std::vector<uint8_t> SpecialRows(const std::vector<std::string>& tokens, int rows, int stop) {

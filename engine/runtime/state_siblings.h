@@ -393,11 +393,11 @@ class StateSiblings {
       if (!TierFile(folder.kind, at, name, info)) continue;
       const bool stays = folder.removed_files >= limit;
       if (!stays && ::unlinkat(at, name.c_str(), 0) == 0) {
-        folder.removed_bytes += uint64_t(info.st_size);
+        folder.removed_bytes += uint64_t(std::max<off_t>(0, info.st_size));
         ++folder.removed_files;
       } else if (stays || errno != ENOENT) {
         if (!stays && !first) first = errno;
-        folder.left_bytes += uint64_t(info.st_size);
+        folder.left_bytes += uint64_t(std::max<off_t>(0, info.st_size));
         ++folder.left_files;
       }
     }
@@ -461,7 +461,7 @@ class StateSiblings {
     }
     for (const auto& name : names) {
       if (!TierFile(folder.kind, at, name, info)) continue;
-      folder.bytes += uint64_t(info.st_size);
+      folder.bytes += uint64_t(std::max<off_t>(0, info.st_size));
       ++folder.files;
       folder.used_ns = std::max(folder.used_ns, ModifiedNs(info));
     }

@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -952,8 +953,59 @@ static void RunGreedyDryCase() {
   CHECK(sampler.Draw(req, row, 2) == 3);
 }
 
+// CRU-H8: Dsv41FindSpecialTokenIds and Dsv41FindTokenizerJson must not hang on FIFOs or read >64 MiB.
+static void RunBoundedTokenizerReadCase() {
+  const fs::path dir = fs::temp_directory_path() / ("crucible_dsv41_tok_io_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+
+  const fs::path blob = dir / "tok.blob";
+  {
+    std::ofstream out(blob);
+    out << R"({"version":"1.0","added_tokens":[{"id":3,"content":"</think>"},{"id":4,"content":"\uFF5CDSML\uFF5C"}],"model":{"vocab":{}}})";
+  }
+  const fs::path tok = dir / "tokenizer.json";
+  fs::create_symlink(blob, tok);
+  int te = -1, ds = -1;
+  crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(tok.string(), 256, te, ds);
+  CHECK(te == 3 && ds == 4);
+  CHECK(crucible::ffi::deepseekv41::Dsv41FindTokenizerJson(dir.string()) == tok.string());
+  fs::remove(tok);
+
+  // FIFO must be surfaced by Dsv41FindTokenizerJson (so callers fail closed) and rejected immediately without hanging.
+  CHECK(::mkfifo(tok.c_str(), 0600) == 0);
+  CHECK(crucible::ffi::deepseekv41::Dsv41FindTokenizerJson(dir.string()) == tok.string());
+  ::alarm(2);
+  te = 99;
+  ds = 99;
+  crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(tok.string(), 256, te, ds);
+  ::alarm(0);
+  CHECK(te == -1 && ds == -1);
+  fs::remove(tok);
+
+  // Directory and /dev/zero must fail immediately with (-1, -1).
+  for (const fs::path& bad : {dir, fs::path("/dev/zero")}) {
+    ::alarm(2);
+    te = 99;
+    ds = 99;
+    crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(bad.string(), 256, te, ds);
+    ::alarm(0);
+    CHECK(te == -1 && ds == -1);
+  }
+
+  // Oversize (>64 MiB) regular file must be rejected without allocating.
+  { std::ofstream out(tok); out << "{}"; }
+  fs::resize_file(tok, (uint64_t{64} << 20) + 1);
+  te = 99;
+  ds = 99;
+  crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(tok.string(), 256, te, ds);
+  CHECK(te == -1 && ds == -1);
+  fs::remove_all(dir);
+}
+
 int main() {
   RunGreedyDryCase();
+  RunBoundedTokenizerReadCase();
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
   fs::remove_all(base);

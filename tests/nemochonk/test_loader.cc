@@ -1,3 +1,15 @@
+#undef _FORTIFY_SOURCE
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static ino_t g_negative_fstat_ino = 0;
+extern "C" int fstat(int fd, struct stat* info) noexcept {
+  const int rc = int(::syscall(SYS_fstat, fd, info));
+  if (rc == 0 && g_negative_fstat_ino != 0 && info->st_ino == g_negative_fstat_ino) info->st_size = -1;
+  return rc;
+}
+
 #include "../../engine/model/nemochonk/weights.h"
 #include "../../engine/model/nemochonk/route_dump.h"
 #include "../../engine/model/nemochonk/kernels/expert_scales.h"
@@ -159,6 +171,27 @@ void RouteDumpFiles() {
   const auto records = ReadRouteDump(dump.string());
   assert(records.size() == 2 && records[1].moe_layer == 3 && records[1].rows[0].token_id == 42);
   assert(std::equal(ids.begin(),ids.end(),records[1].ids.begin(),records[1].ids.end()));
+
+  // CRU-M9: RouteDumpFile must reject st_size < 0 before casting to uint64_t.
+  {
+    struct stat neg_st{};
+    assert(stat(dump.c_str(), &neg_st) == 0);
+    struct NegGuard {
+      explicit NegGuard(ino_t ino) { g_negative_fstat_ino = ino; }
+      ~NegGuard() { g_negative_fstat_ino = 0; }
+    } neg_guard(neg_st.st_ino);
+    for (auto fn : {std::function<void()>([&] { (void)RouteDumpFile(dump.string(), O_RDONLY); }),
+                    std::function<void()>([&] { (void)ReadRouteDump(dump.string()); }),
+                    std::function<void()>([&] { RouteDumpWriter writer(dump.string()); })}) {
+      std::string what;
+      try {
+        fn();
+      } catch (const std::runtime_error& e) {
+        what = e.what();
+      }
+      assert(what.find("negative file size") != std::string::npos);
+    }
+  }
 
   // A write that fails half way (here at a file size limit) keeps the complete records and accepts the next one.
   {

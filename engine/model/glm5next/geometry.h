@@ -13,6 +13,8 @@ namespace crucible::glm5next {
 // The noaux_tc router stores these tables in LDS.
 inline constexpr int kMoeMaxExperts = 512;
 inline constexpr int kMoeMaxGroups = 32;
+inline constexpr int kVisionMaxHiddenSize = 65536;
+static_assert(int64_t(3) * int64_t(kVisionMaxHiddenSize) <= std::numeric_limits<int>::max());
 
 enum class LayerKind : uint8_t {
   kLinearKda = 0,
@@ -53,7 +55,7 @@ struct Glm5NextVisionGeometry {
   constexpr bool IsValid() const noexcept {
     constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
     if (depth <= 0 || depth > 256) return false;
-    if (hidden_size <= 0 || intermediate_size <= 0 || num_heads <= 0) return false;
+    if (hidden_size <= 0 || hidden_size > kVisionMaxHiddenSize || intermediate_size <= 0 || num_heads <= 0) return false;
     if ((hidden_size % num_heads) != 0) return false;
     const int hd = HeadDim();
     if (hd <= 0 || (hd % 4) != 0) return false;
@@ -63,6 +65,7 @@ struct Glm5NextVisionGeometry {
     if (out_hidden_size <= 0 || projection_intermediate_size <= 0) return false;
     if (!IsFinite(swiglu_limit) || !(swiglu_limit > 0.0f)) return false;
     if (!IsFinite(rms_norm_eps) || !(rms_norm_eps >= 0.0f)) return false;
+    if (int64_t(3) * int64_t(hidden_size) > kMaxInt) return false;
     if (int64_t(hidden_size) * int64_t(spatial_merge_size) > kMaxInt / int64_t(spatial_merge_size)) return false;
     if (int64_t(in_channels) * temporal_patch_size > kMaxInt / patch_size / patch_size) {
       return false;
