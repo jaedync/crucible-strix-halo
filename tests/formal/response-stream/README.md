@@ -6,7 +6,8 @@ A chat reply must give the same text, calls, finish reasons and counts in server
 Each choice must stay within `max_tokens` and withhold stop sequences. Each modeled choice has at most one thought.
 A fault can expose a stop string, lose held text at end of file (EOF), miscount tokens or end a reply early.
 
-[The Quint model](responseStream.qnt) and [the check record](fv.json) cover commit `986eb9d`.
+[The Quint model](responseStream.qnt) and [the check record](fv.json) cover commit `b1abe01`.
+The server closes each XML stream once. Later parser calls fall outside this model.
 A parser test alone cannot check how a forced close affects token counts after a continuation.
 A relay test alone cannot detect a lost prefix. TLC checks every permitted order within the stated bounds.
 Quint also generates traces for [the Rust replay](../../../rust/crucible-server/tests/response_stream_model.rs).
@@ -15,14 +16,14 @@ Quint also generates traces for [the Rust replay](../../../rust/crucible-server/
 
 Server paths in this document start at `rust/crucible-server/src`. Chat paths start at `rust/crucible-chat/src`.
 
-1. The handler plans the prompt and computes `ThinkCap` (`handler.rs:956-964`, `service.rs:666-676,753-764`, `thinking.rs:144-174`).
+1. The handler plans the prompt and computes `ThinkCap` (`handler.rs:956-964`, `service.rs:666-676,753-764`, `thinking.rs:149-179`).
    The replay enables the loop guard for open thinking with close IDs (`handler/pro.rs:303-306`, `service.rs:698-708`).
    Single-choice requests submit one job directly (`handler.rs:1005-1028`). Multi-choice requests spawn one worker thread per choice (`handler/choices.rs:141-198`).
 2. `build_job` sets `max_tokens` and `stop_ids` on the job payload (`sched/backend/submit.rs:663-675`, `sched/job.rs:427-433`).
    When `ignore_eos` is true, `stop_ids` is empty. The batch backend keeps the full `max_tokens` (`sched/batch_backend.rs:631`).
    Each token uses one position. An end-of-sequence (EOS) stop takes priority at the limit (`sched/batch/events.rs:149-175`, `service.rs:265-293`).
 3. `CompletionResponse::token` decodes each token and passes text to `ThinkSplitter` (`response.rs:603-615,640-656`).
-   Text mode holds partial `</think>` prefixes, while ID mode closes thinking only on `end_id` (`thinking.rs:43-77`).
+   Text mode holds partial `</think>` prefixes, while ID mode closes thinking only on `end_id` (`thinking.rs:45-78`).
    While thinking is open, each token, including the close token, increments `reasoning_tokens`. Only answer text enters `StopSequences`.
 4. `StopSequences` runs per-character Knuth-Morris-Pratt (KMP) matching over four stop strings (`stop.rs:43-142`).
    On simultaneous matches, the earliest match start wins and clears held text (`stop.rs:120-131`).
@@ -33,8 +34,8 @@ Server paths in this document start at `rust/crucible-server/src`. Chat paths st
    It injects the close within remaining `max_tokens`, records closure when complete, and submits a continuation if room remains.
    A natural close clears the job cap (`handler.rs:1115-1117`). Only a complete forced close sets `reasoning_closed_by` and `reasoning_closed_at`.
    The handler tests the phase before `observe`. It does not call `disable()` on a natural close.
-6. On engine `done` or early stop, `conclude` flushes both `ThinkSplitter` and `StopSequences` (`response.rs:877-908`, `thinking.rs:81-87`, `stop.rs:144-148`).
-   A matched stop sets `finish_reason` to `"stop"`. Valid lenient tool calls set `"tool_calls"` (`response.rs:908-938`, `rust/crucible-chat/src/tools/output.rs:806-845`, `rust/crucible-chat/src/tools/lenient.rs:854-869`).
+6. On engine `done` or early stop, `conclude` flushes both `ThinkSplitter` and `StopSequences` (`response.rs:877-908`, `thinking.rs:85-92`, `stop.rs:144-148`).
+   A matched stop sets `finish_reason` to `"stop"`. Valid lenient tool calls set `"tool_calls"` (`response.rs:908-938`, `rust/crucible-chat/src/tools/output.rs:812-868`, `rust/crucible-chat/src/tools/lenient.rs:854-869`).
    `deliver` records the finish outcome and emits the choice result (`response.rs:1045-1147`).
 7. For `n > 1`, workers send indexed frames over a bounded channel to `Handler::relay` (`handler/choices.rs:16-22,199-244`, `response/choices.rs:27-38`).
    Shared registration tracks live `completion_tokens` across choices (`handler/requests.rs:74-84,114-120,144-166`, `active_requests.rs:66-103,151-156`).
@@ -106,7 +107,7 @@ The model compresses each deterministic prefix into one step. Rust processes eac
   Both index orders test which pair of close fields the handler retains.
   In trace 275, choice 1 finishes first. Usage still reports the budget close at token 513 for choice 0.
 
-The tokenizer uses `close_ids` and two fixture IDs for the Qwen4 cue, followed by the end ID (`thinking.rs:185-201`).
+The tokenizer uses `close_ids` and two fixture IDs for the Qwen4 cue, followed by the end ID (`thinking.rs:190-206`).
 The production tokenizer uses its own segmentation (`cli/native_tokenizer.rs:1252-1260`).
 Only `cycle` has room for the full cue. Other forced closes use the last ID alone when space permits.
 The replay uses the Qwen4 parser, an empty EOS string and an incremental decoder with no extra bytes at EOF.
@@ -121,7 +122,8 @@ See [HTTP reply ownership](../http-reply-ownership/README.md) and [tool loop ret
 
 ## Replay and results
 
-Quint 0.33.1 and TLC checked the model at `986eb9d`.
+At `b1abe01`, TLC verified all 14 invariants in 22,309 states. Both `release-tag` and `lose-tag` violated `splitterLossless`.
+Quint 0.33.1 and TLC produced the full results below at `986eb9d`.
 
 | Check | Result |
 | --- | --- |

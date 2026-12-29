@@ -6,7 +6,8 @@ This folder holds a checked model of the unified KV pool of Qwen4. The model is 
 tables, the reference counts, prefix sharing, eviction, segments, and the recurrent checkpoints. TLC checks each order of
 events inside the bounds of a check. A replay runs the same event orders on the real C++ classes.
 
-**State:** The model is synced to commit `e4dc421` (from `f437a2a` after `#544`, `#570`, `#575`, `#584`, `#590`, `#597`, and `#603`). It includes the CK1 fix (`#474`) and the changes for `#297` and `#375`. The first version followed `d0c65b3`. Prompts without `shared_prefix_tokens` keep the modeled eviction order after `#584`.
+**State:** The model covers `8dd7a77`. PR #622 stages host data before the device writes. The modeled page and slot transitions stay the same.
+The previous sync at `e4dc421` included #544, #570, #575, #584, #590, #597 and #603. It includes the CK1 fix (`#474`) and the changes for `#297` and `#375`. The first version followed `d0c65b3`. Prompts without `shared_prefix_tokens` keep the modeled eviction order after `#584`.
 The runs below name the code `1b4fcaa`. That is the commit of #523 on its branch, before the squash. The covered files are the same in both.
 The checks use Quint 0.33.1 and TLC. From `cdc765a` to `b7698da` (#491), `kv_page_pool.h` added `FindNode` and `NodeTokens` for tree reads.
 In the same change, `kv_spill_policy.h` added a callback for each checkpoint dropped during a prune.
@@ -22,7 +23,8 @@ Commit `1b4fcaa` (#297, #375) gave the pool new rules for a contraction and for 
   first, then the least recently used ones. Proven and unproven pages have one order here.
 - The pages of one release have one use stamp, so a conversation leaves from its last page back.
 
-TLC did not run all checks again on this commit. The section Checks and bounds names the ones that ran.
+At `8dd7a77`, TLC verified `sharing` in 2,175 states and `gdn-bf16` in 73 states.
+Both controls, `defect-stop-then-promote` and `defect-gdn-bf16`, violated their target properties.
 
 | File | Content |
 | --- | --- |

@@ -19,6 +19,8 @@ HF = CHAT / 'tools/hy4_frame.rs'
 HY = CHAT / 'tools/hy4.rs'
 OUT = CHAT / 'tools/output.rs'
 STREAM = CHAT / 'tools/stream.rs'
+THINK = CHAT / 'thinking.rs'
+REPLAY = Path('rust/crucible-chat/tests/chat_tool_stream_model.rs')
 FRAME = CHAT / 'tools/frame.rs'
 
 # Compile the switches together, then activate exactly one per Cargo process.
@@ -29,8 +31,8 @@ CHANGES = {
                   "delta.push_str(&combined[..marker + if ON { START.len() } else { 0 }]);"),
     'drop-tail': (G, "tail.content.push_str(&remaining);",
                   "if !ON { tail.content.push_str(&remaining); }"),
-    'retain-prose': (HY, "let keep = held(&combined);",
-                     "let keep = if ON { combined.len() } else { held(&combined) };"),
+    'retain-prose': (OUT, "let keep = self.held(&combined);",
+                     "let keep = if ON && self.flavor == Flavor::Hy4 { combined.len() } else { self.held(&combined) };"),
     'wrong-index': (HS, "Value::Int(self.calls.len() as i64 - 1)",
                     "Value::Int(self.calls.len() as i64 - i64::from(!ON))"),
     'one-call': (G, "match parse_unschematized_call(body) {",
@@ -89,8 +91,8 @@ CHANGES = {
                     "if !ON { self.send(deltas, &piece); }\n        self.pos += end"),
     'lost-string': (STREAM, "self.send(deltas, &piece[1..piece.len() - 1]);",
                     "if !ON { self.send(deltas, &piece[1..piece.len() - 1]); }"),
-    'skip-call': (STREAM, "if stripped.starts_with(START) {\n            self.pos += rest.len()",
-                  "if !ON && stripped.starts_with(START) {\n            self.pos += rest.len()"),
+    'skip-call': (STREAM, "if stripped.starts_with(START) {",
+                  "if !ON && stripped.starts_with(START) {"),
     'skip-hy-key': (HS, "if key.is_empty() || self.keys.contains(key) {",
                     "if ON || key.is_empty() || self.keys.contains(key) {"),
     'drop-hy-value': (HS, "self.send(deltas, &piece[1..piece.len() - 1]);",
@@ -101,6 +103,32 @@ CHANGES = {
                     "if ON { return Ok(text[start..].find(END).map_or(Scan::Open, |at| Scan::At(start + at))); } match strict_end(text, start + START.len(), definitions, b)? {"),
     'drop-json': (G, "return if eof || arg.next_arg.advance(body, body.len())",
                   "return if ON || eof || arg.next_arg.advance(body, body.len())"),
+    'pad-name': (HS, "let end = text.len() - held_suffix(rest, &TAGS);",
+                 "if ON && pystr::len(pystr::lstrip(&text[self.call_start..])) > LONGEST + "
+                 "self.definitions.keys().map(|name| pystr::len(name)).max().unwrap_or(0) { return Err(ToolError::Stopped); } "
+                 "let end = text.len() - held_suffix(rest, &TAGS);"),
+    'pad-cut': (OUT, "let started = self.streamed_calls_started();",
+                "let started = self.streamed_calls_started() && (!ON || self.flavor != Flavor::Hy4 || "
+                "text.contains(super::hy4::CALL_END));"),
+    'rescan-spaces': (STREAM, "self.pos = text.len() - stripped.len();",
+                      "if !ON || !stripped.is_empty() { self.pos = text.len() - stripped.len(); }"),
+    'rescan-hy4': (HS, "self.pos = text.len() - stripped.len();",
+                   "if !ON || !stripped.is_empty() { self.pos = text.len() - stripped.len(); }"),
+    'keep-fallback': (OUT, "self.pending.clear();\n                // Deltas of a call",
+                      "if !ON { self.pending.clear(); }\n                // Deltas of a call"),
+    'repeat-xml': (OUT, "if let Some(done) = self.finished.as_deref() {",
+                   "if let Some(done) = self.finished.as_deref().filter(|_| !ON || !self.streamed_calls_started()) {"),
+    'fresh-id': (OUT, "return done.clone().map(|(message, why)| (message, Vec::new(), why));",
+                 "if ON && !self.streamed_calls_started() && self.stream.as_ref().is_some_and(|s| s.stopped) && !self.fallback { "
+                 "return self.finish_once(reason).map(|(m, _, w)| (m, Vec::new(), w)); } "
+                 "return done.clone().map(|(message, why)| (message, Vec::new(), why));"),
+    'reopen-xml': (OUT, "if self.finished.is_some() {\n            return Ok(String::new());",
+                   "if !ON && self.finished.is_some() {\n            return Ok(String::new());"),
+    'reopen-tail': (OUT, "if self.finished.is_some() {\n            return Ok(());",
+                    "if !ON && self.finished.is_some() {\n            return Ok(());"),
+    'reopen-argument': (OUT, "stream.close();", "if !ON { stream.close(); }"),
+    'reopen-thought': (THINK, "if self.closed {", "if self.closed && (!ON || !self.thinking) {"),
+    'reopen-answer': (THINK, "if self.closed ", "if self.closed && (!ON || self.thinking) "),
     'stop-before-body': (M, "if let Some((pos, tag)) = find_earliest(&self.buf, tags) {",
                          "if let Some((pos, tag)) = find_earliest(&self.buf, tags).filter(|_| !ON) {"),
 }
@@ -122,7 +150,7 @@ def inject(tree, names):
 
 
 def add_meters(tree):
-    """Expose the private between-call cursor in the control, without moving it."""
+    """Measure the live cursor in the private copy without moving it."""
     for rel, function, family in [(STREAM, 'between', 'Q'), (HS, 'tag_ahead', 'H')]:
         path = tree / rel
         if not path.resolve().is_relative_to(tree.resolve()):
@@ -138,6 +166,21 @@ def add_meters(tree):
                  f'\n            eprintln!("BETWEEN {family} {{}}", rest.len());\n        }}')
         path.write_text(source[:pos] + meter + source[pos:], encoding='utf-8')
 
+    # Compare each modeled hold with the actual position in the private build only.
+    stream = tree / STREAM
+    replay = tree / REPLAY
+    if not replay.resolve().is_relative_to(tree.resolve()):
+        raise ValueError(f'{REPLAY} must stay in the private copy')
+    marker = 'assert_eq!(s.a.gap.n(), 0, "{at} unconsumed spaces");'
+    source = replay.read_text(encoding='utf-8')
+    if source.count(marker) != 1:
+        raise ValueError('Expected one between-call check')
+    probe = ('if !s.a.stopped { assert_eq!(p.stream.as_ref().unwrap().probe_pos(), '
+             'text.len() - hold.len(), "{at} between-call cursor"); }')
+    replay.write_text(source.replace(marker, marker + probe), encoding='utf-8')
+    with stream.open('a', encoding='utf-8') as file:
+        file.write('\nimpl ToolCallStream { pub fn probe_pos(&self) -> usize { self.pos } }\n')
+
 
 def check_meters(output):
     # Fresh parsers at each single cut must not count as one cumulative run.
@@ -146,9 +189,9 @@ def check_meters(output):
         if len(runs) != 1:
             raise RuntimeError(f'{family}: expected one scalar feed sequence')
         sizes = [int(n) for n in re.findall(rf'BETWEEN {family} (\d+)', runs[0])]
-        if sizes != list(range(1, 25)):
+        if sizes != [1] * 24:
             raise RuntimeError(f'{family}: missing between-call scan witness: {sizes}')
-        print(f'{family}: 24 space feeds scanned 1 through 24 bytes ({sum(range(1, 25))} in total)')
+        print(f'{family}: 24 space feeds scanned one byte each ({sum(sizes)} in total)')
 
 
 def replay(tree, name):

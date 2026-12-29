@@ -1,7 +1,7 @@
 {
   "spec": "chatToolStream.qnt",
   "quint": "0.33.1",
-  "syncCommit": "801ea9471a7019d8ed0e55846e78b7a97e83ab17",
+  "syncCommit": "b1abe01961f1f36f135912f39fd9aaa515bd56d3",
   "covers": [
     {
       "path": "rust/crucible-chat/src/tools/mod.rs",
@@ -9,11 +9,11 @@
     },
     {
       "path": "rust/crucible-chat/src/thinking.rs",
-      "what": "43-122: reasoning, text-mode holdback and flush"
+      "what": "45-127: reasoning, text-mode holdback and flush"
     },
     {
       "path": "rust/crucible-chat/src/tools/output.rs",
-      "what": "500-550,554-614,625-647,686-723,788-887,996-1088: stream entry, pending, open calls, fallback and reconciliation"
+      "what": "502-553,558-617,628-650,689-726,791-910,1019-1111: stream entry, pending, open calls, fallback and reconciliation"
     },
     {
       "path": "rust/crucible-chat/src/tools/qwen4.rs",
@@ -25,11 +25,11 @@
     },
     {
       "path": "rust/crucible-chat/src/tools/stream.rs",
-      "what": "82-107,144-257,287-340,359-455,469-532,648-661: phases, key checks, partial strings and indexed deltas"
+      "what": "83-108,145-263,293-346,365-461,475-538,654-667: phases, key checks, partial strings and indexed deltas"
     },
     {
       "path": "rust/crucible-chat/src/tools/hy4.rs",
-      "what": "24-31,68-104,108-190,204-263: tags, structure, pending, error codes and final calls"
+      "what": "24-31,68-104,108-190,204-226: tags, structure, pending, error codes and final calls"
     },
     {
       "path": "rust/crucible-chat/src/tools/hy4_frame.rs",
@@ -37,7 +37,7 @@
     },
     {
       "path": "rust/crucible-chat/src/tools/hy4_stream.rs",
-      "what": "19-108,112-186,191-294: state steps, name bound, key and value guards, reconciliation"
+      "what": "19-115,118-192,197-300: state steps, name bound, key and value guards, reconciliation"
     },
     {
       "path": "rust/crucible-chat/src/glm5next.rs",
@@ -73,78 +73,97 @@
   "checks": [
     {
       "name": "at-sync",
-      "why": "Hy4 can reject a padded name before the next tag arrives.",
+      "why": "Check all 16 properties with the four XML fixes enabled.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-pad-name",
+      "base": "at-sync",
+      "mirrors": "tools/hy4_stream.rs:89-105: include name padding in the length limit",
+      "replace": [
+        {
+          "from": "pure val BOUND_NAME = FIXED",
+          "to": "pure val BOUND_NAME = false"
+        }
+      ],
       "expect": {
         "violates": "chunkInvariance"
       }
     },
     {
-      "name": "at-sync-cut",
-      "why": "Hy4 changes the finish reason when the split suppresses partial arguments.",
+      "name": "mutant-pad-cut",
+      "base": "at-sync",
+      "mirrors": "tools/hy4_stream.rs:89-105, tools/output.rs:842-847: stop before the cut argument starts",
+      "replace": [
+        {
+          "from": "pure val BOUND_NAME = FIXED",
+          "to": "pure val BOUND_NAME = false"
+        }
+      ],
       "expect": {
         "violates": "incompletePolicy"
       }
     },
     {
-      "name": "at-sync-between",
-      "why": "Qwen4 and Hy4 rescan inter-call whitespace beyond a delimiter length.",
+      "name": "mutant-rescan-spaces",
+      "base": "at-sync",
+      "mirrors": "tools/stream.rs:209-223, tools/hy4_stream.rs:56-76: retain whitespace between calls",
+      "replace": [
+        {
+          "from": "pure val CONSUME_SPACES = FIXED",
+          "to": "pure val CONSUME_SPACES = false"
+        }
+      ],
       "expect": {
         "violates": "boundedHoldback"
       }
     },
     {
-      "name": "at-sync-prefix",
-      "why": "Qwen4 retains an incomplete opener on fallback.",
+      "name": "mutant-keep-fallback",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:833-847: keep the incomplete opener after fallback",
+      "replace": [
+        {
+          "from": "pure val DRAIN_PREFIX = FIXED",
+          "to": "pure val DRAIN_PREFIX = false"
+        }
+      ],
       "expect": {
         "violates": "prefixDrained"
       }
     },
     {
-      "name": "at-sync-repeat",
-      "why": "A second finish repeats deferred XML arguments or a complete Hy4 call.",
+      "name": "mutant-repeat-xml",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:814-827: parse the XML tail twice",
+      "replace": [
+        {
+          "from": "pure val CLOSE_XML = FIXED",
+          "to": "pure val CLOSE_XML = false"
+        }
+      ],
       "expect": {
         "violates": "finishIdempotence"
       }
     },
     {
-      "name": "at-sync-late",
-      "why": "The XML APIs accept more text, reasoning or argument bytes after finish.",
+      "name": "mutant-reopen-xml",
+      "base": "at-sync",
+      "mirrors": "thinking.rs:45-49,85-92, tools/output.rs:689-692,791-800: accept late feeds",
+      "replace": [
+        {
+          "from": "pure val CLOSE_XML = FIXED",
+          "to": "pure val CLOSE_XML = false"
+        }
+      ],
       "expect": {
         "violates": "finishDrainsAndSilences"
       }
     },
     {
-      "name": "at-sync-rest",
-      "invariants": [
-        "noTagLeakage",
-        "losslessPlainTextFlush",
-        "callMonotonicity",
-        "atemRejectsDuplicateParamAndAttr",
-        "atemPreservesLiteralCloseInJson",
-        "atemInterInvokeGarbageRejected",
-        "ignoreEosParity",
-        "segmentRouting",
-        "valueFraming",
-        "rejectMalformed"
-      ],
-      "expect": "pass",
-      "why": "Check every unaffected property against the original parsers."
-    },
-    {
-      "name": "fixed",
-      "replace": [
-        {
-          "from": "pure val FIXED = false",
-          "to": "pure val FIXED = true"
-        }
-      ],
-      "why": "Advance past inter-call spaces, count only the Hy4 name, drain the fallback prefix and latch the first XML finish.",
-      "expect": "pass"
-    },
-    {
       "name": "mutant-drop-prefix",
-      "base": "fixed",
-      "mirrors": "tools/output.rs:707: drop the pending opening tag",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:710: drop the pending opening tag",
       "replace": [
         {
           "from": "if (b.phase == \"padded\"",
@@ -157,8 +176,8 @@
     },
     {
       "name": "mutant-leak-open",
-      "base": "fixed",
-      "mirrors": "tools/output.rs:711: include the opening tag in text",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:714: include the opening tag in text",
       "replace": [
         {
           "from": "else if (x == \"op\") { ...a, phase:",
@@ -171,7 +190,7 @@
     },
     {
       "name": "mutant-drop-tail",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1273: omit the pending text at EOF",
       "replace": [
         {
@@ -185,8 +204,8 @@
     },
     {
       "name": "mutant-retain-prose",
-      "base": "fixed",
-      "mirrors": "tools/hy4.rs:230: retain a full plain chunk",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:706: retain a full plain chunk",
       "replace": [
         {
           "from": "if (HEADS.contains(x))",
@@ -199,8 +218,8 @@
     },
     {
       "name": "mutant-wrong-index",
-      "base": "fixed",
-      "mirrors": "tools/hy4_stream.rs:126: start call indices at one",
+      "base": "at-sync",
+      "mirrors": "tools/hy4_stream.rs:132: start call indices at one",
       "replace": [
         {
           "from": "a.indices.append(a.calls.length())",
@@ -213,7 +232,7 @@
     },
     {
       "name": "mutant-one-call",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1434: skip the second GLM call",
       "replace": [
         {
@@ -227,7 +246,7 @@
     },
     {
       "name": "mutant-duplicate-key",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:431: overwrite a parameter",
       "replace": [
         {
@@ -241,7 +260,7 @@
     },
     {
       "name": "mutant-duplicate-name",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:349: accept a second name attribute",
       "replace": [
         {
@@ -255,7 +274,7 @@
     },
     {
       "name": "mutant-first-close",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:392: end JSON at the first literal close",
       "replace": [
         {
@@ -269,7 +288,7 @@
     },
     {
       "name": "mutant-merge-sibling",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:371: ignore a sibling parameter",
       "replace": [
         {
@@ -283,7 +302,7 @@
     },
     {
       "name": "mutant-merge-invoke",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:371: ignore the invoke boundary",
       "replace": [
         {
@@ -297,7 +316,7 @@
     },
     {
       "name": "mutant-merge-wrapper",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:371: ignore the wrapper boundary",
       "replace": [
         {
@@ -311,7 +330,7 @@
     },
     {
       "name": "mutant-first-only",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:401: skip later boundaries in the candidate span",
       "replace": [
         {
@@ -325,7 +344,7 @@
     },
     {
       "name": "mutant-accept-gap",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:535: permit preamble after an invoke",
       "replace": [
         {
@@ -339,7 +358,7 @@
     },
     {
       "name": "mutant-ban-preamble",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:535: reject the leading preamble",
       "replace": [
         {
@@ -353,7 +372,7 @@
     },
     {
       "name": "mutant-stop-ignored",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:971: stop at ignored Muse markers",
       "replace": [
         {
@@ -367,7 +386,7 @@
     },
     {
       "name": "mutant-keep-id",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1250: keep the decoded suffix of an ignored ID",
       "replace": [
         {
@@ -381,7 +400,7 @@
     },
     {
       "name": "mutant-no-inject",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:752: omit a missing stop marker",
       "replace": [
         {
@@ -395,7 +414,7 @@
     },
     {
       "name": "mutant-stop-in-call",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1392: ignore the setting inside a GLM call",
       "replace": [
         {
@@ -409,7 +428,7 @@
     },
     {
       "name": "mutant-wrong-recipient",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:948: route self to visible text",
       "replace": [
         {
@@ -423,7 +442,7 @@
     },
     {
       "name": "mutant-skip-thought",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1364: stay in content at the thought marker",
       "replace": [
         {
@@ -437,7 +456,7 @@
     },
     {
       "name": "mutant-lost-escape",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "tools/frame.rs:166: misread the escaped quote in the JSON cursor",
       "replace": [
         {
@@ -459,7 +478,7 @@
     },
     {
       "name": "mutant-raw-json",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "tools/hy4_frame.rs:19: take the first Hy4 value close inside JSON",
       "replace": [
         {
@@ -473,7 +492,7 @@
     },
     {
       "name": "mutant-run-truncated",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:798: execute a length-truncated ATEM segment",
       "replace": [
         {
@@ -487,7 +506,7 @@
     },
     {
       "name": "mutant-skip-eof",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:802: refuse valid ATEM at ordinary EOF",
       "replace": [
         {
@@ -501,7 +520,7 @@
     },
     {
       "name": "mutant-empty-open",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1277: skip the empty open call diagnostic",
       "replace": [
         {
@@ -515,8 +534,8 @@
     },
     {
       "name": "mutant-cut-stop",
-      "base": "fixed",
-      "mirrors": "tools/output.rs:824: return stop after partial call deltas",
+      "base": "at-sync",
+      "mirrors": "tools/output.rs:847: return stop after partial call deltas",
       "replace": [
         {
           "from": "if (started) \"length\" else \"stop\"",
@@ -529,7 +548,7 @@
     },
     {
       "name": "mutant-glm-repeat",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:977: allow repeated GLM keys",
       "replace": [
         {
@@ -543,8 +562,8 @@
     },
     {
       "name": "mutant-keep-pending",
-      "base": "fixed",
-      "mirrors": "tools/hy4.rs:258: copy instead of draining the prefix",
+      "base": "at-sync",
+      "mirrors": "tools/hy4.rs:222: copy instead of draining the prefix",
       "replace": [
         {
           "from": "else emit({ ...a, hold: [] }, a.hold[0])",
@@ -557,11 +576,11 @@
     },
     {
       "name": "mutant-repeat-tail",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "muse_glimmer.rs:780: repeat completed calls on a second finish",
       "replace": [
         {
-          "from": "val cached = FIXED or NATIVE.contains(s.p.f)",
+          "from": "val cached = CLOSE_XML or NATIVE.contains(s.p.f)",
           "to": "val cached = s.p.f != \"M\""
         }
       ],
@@ -571,7 +590,7 @@
     },
     {
       "name": "mutant-resume",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1281: resume visible output after EOF",
       "replace": [
         {
@@ -585,7 +604,7 @@
     },
     {
       "name": "mutant-drop-json",
-      "base": "fixed",
+      "base": "at-sync",
       "mirrors": "glm5next.rs:1151: allow plain fallback before EOF while JSON remains open",
       "replace": [
         {
@@ -660,7 +679,8 @@
       "witnessGReverse",
       "witnessGDeferred",
       "witnessQTail",
-      "witnessHTail"
+      "witnessHTail",
+      "witnessHDeferred"
     ]
   }
 }

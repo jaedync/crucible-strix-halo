@@ -61,13 +61,13 @@ module toolLoopRetry {
     s' = { ...s, phase: "terminal", result: "gone" },
   }
 
-  // response.rs:561-584; chat/tools/stream.rs:124-141. A complete earlier tool has gone out.
+  // response.rs:561-584; chat/tools/stream.rs:125-142. A complete earlier tool has gone out.
   action priorCall = all {
     s.phase == "ready", s.mode == "buffered", not(s.prior),
     s' = { ...s, prior: true, answered: true },
   }
 
-  // messages_api.rs:438; response.rs:441-453,570-582; chat/tools/stream.rs:124-141,186-188.
+  // messages_api.rs:438; response.rs:441-453,570-582; chat/tools/stream.rs:125-142,193-195.
   // Include the start of the string argument. Eager deltas advance call_parts at every piece.
   action startCall = all {
     s.phase == "ready",
@@ -90,7 +90,7 @@ module toolLoopRetry {
            first: if (hit) "loop" else "", closing: hit },
   }
 
-  // chat/tools/stream.rs:132-141; response.rs:569-584,906-920; sched/batch/events.rs:560-610,667-676.
+  // chat/tools/stream.rs:133-142; response.rs:569-584,906-920; sched/batch/events.rs:560-610,667-676.
   // The final token and done arrive together. A broken call may stop or run out of room.
   action finish(reason: str): bool = all {
     Set("argument", "near", "passed").contains(s.phase),
