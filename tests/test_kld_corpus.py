@@ -12,6 +12,7 @@ from hashlib import sha256
 import pytest
 
 from tools.kld_reference import corpus
+from tools.qualification import kld_inputs
 
 FAMILIES = ("qwen4", "nemochonk", "flashnext", "glm5next", "deepseekv41",
             "muse_glimmer", "hy4flash", "inkling2")
@@ -81,6 +82,68 @@ def test_seed_and_pilot_separation(release):
         corpus.generate("qwen4", seed=True)
 
 
+def test_generator_is_uniform_across_the_frozen_release(tmp_path, release):
+    assert corpus.GENERATOR == "kld-corpus-v2"
+    assert all(c["generator"] == corpus.GENERATOR for c in release)
+    cases, ids = corpus.encode_cases(release, byte_encoder)
+    (tmp_path / "ids.u32").write_bytes(ids)
+
+    def read(first, rest):
+        lines = [corpus.canonical(dict(c, generator=first if i == 0 else rest)) for i, c in enumerate(cases)]
+        (tmp_path / "cases.jsonl").write_bytes(("\n".join(lines) + "\n").encode())
+        return kld_inputs.read_cases(tmp_path, "qwen4", corpus.VOCAB["qwen4"])
+
+    for version in ("kld-corpus-v1", "kld-corpus-v2"):
+        assert len(read(version, version)) == 128
+    with pytest.raises(ValueError, match="generator"):
+        read("kld-corpus-v1", "kld-corpus-v2")
+    with pytest.raises(ValueError, match="Unexpected case"):
+        read("unknown", "unknown")
+
+
+@pytest.mark.parametrize("category", ["prose_factual", "long_context_64k", "multimodal_vision"])
+def test_answer_then_operator_note(release, category):
+    # Qwen4 uses a separate token for each digit. Leave room for words after the answer.
+    for c in select(release, category):
+        f = c["fixture"]
+        answer = f["current"] if c["target_len"] else f["answer"]
+        assert "precaution" in c["messages"][-1]["content"]
+        assert c["continuation"].startswith(answer + ". ")
+        note = c["continuation"][len(answer) + 2:]
+        assert len(note.split()) >= 5 and note[0].isalpha()
+        if category == "prose_factual":
+            # The answer and period must leave at least two note tokens, even for gate codes.
+            assert len(re.findall(r"[a-zA-Z]+|[0-9]|:| (?=[0-9])", answer)) <= 5
+        if category == "multimodal_vision":
+            assert answer.isdecimal() and len(answer) <= 4
+            if f["kind"] != "chart":
+                assert answer == c["image_specs"][0]["primitive"]["values"][0][-4:]
+        if c["target_len"]:
+            assert re.fullmatch(r"V[0-9]{3}", answer)
+            assert f["obsolete"] not in c["continuation"]
+
+
+def test_post_result_notes_cover_both_halves(release):
+    cases = select(release, "tool_calling_and_json")
+    for quick in (True, False):
+        half = [c for c in cases if c["quick"] == quick]
+        assert Counter(c["fixture"]["score"] for c in half) == {
+            "post_result": 6, "tool_opener": 1, "argument_key": 5}
+        for c in half:
+            f = c["fixture"]
+            if f["score"] != "post_result":
+                continue
+            assert "recommend" in c["messages"][0]["content"]
+            assert not any(char.isdigit() for char in c["continuation"].split(".")[0])
+            results = c["messages"][-len(f["calls"]):]
+            assert c["messages"][-len(results)-1]["tool_calls"] == f["calls"]
+            assert [m["tool_call_id"] for m in results] == [call["id"] for call in reversed(f["calls"])]
+            for call, result in zip(f["calls"], reversed(results), strict=True):
+                tag = json.loads(call["function"]["arguments"])["bin"]
+                units = json.loads(result["content"])["units"]
+                assert f"{tag}: {units} units" in c["continuation"]
+
+
 def test_corrections_and_solved_branch_pairs(release):
     prose = select(release, "prose_factual")
     assert Counter(c["fixture"]["kind"] for c in prose) == dict.fromkeys(
@@ -122,7 +185,7 @@ def test_tools_preserve_ids_order_and_escaped_argument_bytes(release):
             assert len(calls) == 2 and c["messages"][1]["tool_calls"] == calls
             assert [m["tool_call_id"] for m in c["messages"][2:]] == [call["id"] for call in reversed(calls)]
         elif f["kind"] == "retry":
-            assert c["messages"][-1]["role"] == "tool" and "error" in c["messages"][-1]["content"]
+            assert c["messages"][2]["role"] == "tool" and "error" in c["messages"][2]["content"]
             assert c["messages"][1]["tool_calls"][0]["function"]["arguments"] != args
         elif f["kind"] == "nested":
             assert not args.isascii() and '\\"' in args and isinstance(json.loads(args)["item"], dict)
@@ -183,6 +246,7 @@ def test_write_canonical_recipes_and_assets(tmp_path, release):
     out = tmp_path / "out"
     summary = corpus.write_corpus(out, "qwen4", repo=tmp_path)
     assert summary["mode"] == "recipes" and summary["diff_source"] == "synthetic"
+    assert summary["generator"] == corpus.GENERATOR
     assert (summary["cases"], summary["rows"], summary["quick_cases"], summary["quick_rows"]) == (128, 1024, 64, 512)
     assert not (out / "ids.u32").exists()
     raw = (out / "cases.jsonl").read_bytes()

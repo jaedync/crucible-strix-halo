@@ -82,7 +82,7 @@ def _case(case, index, family, offset):
     require(case['family'] == family and type(case['case_id']) is int and case['case_id'] == index
             and case['category'] in policy.categories(family) and type(case['quick']) is bool
             and case['split'] == 'release' and case['seed'] == metrics.SEED
-            and case['generator'] == 'kld-corpus-v1', 'Unexpected case')
+            and case['generator'] in ('kld-corpus-v1', 'kld-corpus-v2'), 'Unexpected case')
     require(isinstance(case['cluster_id'], str) and case['cluster_id'] and case['cluster_id'] == case['source_id']
             and isinstance(case['messages'], list) and case['messages'] and isinstance(case['tools'], list),
             'Missing source cluster or input')
@@ -115,6 +115,7 @@ def read_cases(root, family, vocab, files=None):
     offset, records, clusters = 0, [], {}
     for i, case in enumerate(cases):
         _case(case, i, family, offset)
+        require(case['generator'] == cases[0]['generator'], 'Mixed corpus generators')
         part = ids[offset:offset+case['ids_count']]
         require(len(part) == case['ids_count'], 'Missing IDs')
         offset += len(part)
