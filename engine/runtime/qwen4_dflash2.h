@@ -434,6 +434,19 @@ inline DFlashMappedSafetensors OpenAndParseDFlash2Safetensors(const std::string&
   return out;
 }
 
+// Grows a device aux_concat buffer [cap, kDFlashAuxWidth] of floats. Clears ptr and cap before releasing the previous
+// allocation and commits both only after alloc succeeds so a hipMalloc OOM never double-frees in FreeArenas.
+template <class AllocFn, class FreeFn>
+inline void EnsureDFlashAuxCapacity(float*& ptr, int& cap, int rows, AllocFn&& alloc, FreeFn&& free_fn) {
+  if (rows <= cap) return;
+  if (ptr) { float* old = std::exchange(ptr, nullptr); cap = 0; free_fn(old); }
+  const int next_cap = std::max(rows, 64);
+  float* next = nullptr;
+  alloc(&next, static_cast<size_t>(next_cap) * kDFlashAuxWidth * sizeof(float));
+  ptr = next;
+  cap = next_cap;
+}
+
 #ifdef __HIPCC__
 
 // ---- DFlash2 GPU kernels (gfx1151 wave32, SCRATCH=0) ------------------------------------------
@@ -1412,10 +1425,9 @@ class DFlash2Drafter {
   using TensorEntry = DFlashTensorEntry;
 
   void EnsureAuxCapacity(int R) {
-    if (R <= aux_cap_) return;
-    if (aux_concat_) HIP_OK(hipFree(aux_concat_));
-    aux_cap_ = std::max(R, 64);
-    HIP_OK(hipMalloc(&aux_concat_, (size_t)aux_cap_ * kDFlashAuxWidth * sizeof(float)));
+    EnsureDFlashAuxCapacity(aux_concat_, aux_cap_, R,
+                            [](float** out, size_t n) { HIP_OK(hipMalloc(out, n)); },
+                            [](float* p) noexcept { HIP_OK_CLEANUP(hipFree(p)); });
   }
 
   void Load(const std::string& dir) {
@@ -1680,8 +1692,8 @@ class DFlash2Drafter {
     void* ptrs[] = {weights_arena_, q8_arena_, q4_arena_, kv_arena_, work_arena_, static_cast<void*>(aux_concat_)};
     weights_arena_ = q8_arena_ = q4_arena_ = kv_arena_ = work_arena_ = nullptr;
     aux_concat_ = nullptr;
-    for (void* p : ptrs)
-      if (p) HIP_OK_CLEANUP(hipFree(p));
+    aux_cap_ = 0;
+    for (void* p : ptrs) if (p) HIP_OK_CLEANUP(hipFree(p));
   }
 
   bool use_quant_ = true;
@@ -1717,29 +1729,13 @@ class DFlash2Drafter {
   float* aux_concat_ = nullptr;
   int aux_cap_ = 0;
 
-  float* ctx_proj_ = nullptr;
-  float* ctx_hidden_ = nullptr;
-  float* ctx_k_ = nullptr;
-  float* ctx_v_ = nullptr;
-  float* blk_res_ = nullptr;
-  float* blk_h_ = nullptr;
-  float* blk_tmp_ = nullptr;
-  float* blk_conv_p_ = nullptr;
-  float* blk_d1_ = nullptr;
-  float* blk_q_ = nullptr;
-  float* blk_k_ = nullptr;
-  float* blk_v_ = nullptr;
-  float* blk_attn_ = nullptr;
-  float* blk_mlp_mid_ = nullptr;
-  float* sel_proj_ = nullptr;
-  float* cand_vals_ = nullptr;
-  int* cand_ids_ = nullptr;
-  float* topk_tmp_vals_ = nullptr;
-  int* topk_tmp_ids_ = nullptr;
+  float *ctx_proj_ = nullptr, *ctx_hidden_ = nullptr, *ctx_k_ = nullptr, *ctx_v_ = nullptr;
+  float *blk_res_ = nullptr, *blk_h_ = nullptr, *blk_tmp_ = nullptr, *blk_conv_p_ = nullptr, *blk_d1_ = nullptr;
+  float *blk_q_ = nullptr, *blk_k_ = nullptr, *blk_v_ = nullptr, *blk_attn_ = nullptr, *blk_mlp_mid_ = nullptr;
+  float *sel_proj_ = nullptr, *cand_vals_ = nullptr, *topk_tmp_vals_ = nullptr;
+  int *cand_ids_ = nullptr, *topk_tmp_ids_ = nullptr;
   DFlashWalkOut* walk_out_dev_ = nullptr;
-  float* rope_inv_freq_ = nullptr;
-  float* attn_part_acc_ = nullptr;
-  float* attn_part_ml_ = nullptr;
+  float *rope_inv_freq_ = nullptr, *attn_part_acc_ = nullptr, *attn_part_ml_ = nullptr;
 };
 
 #endif  // __HIPCC__

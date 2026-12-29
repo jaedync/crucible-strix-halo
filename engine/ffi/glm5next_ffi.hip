@@ -785,6 +785,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     } catch (const Failure&) {
       throw;
     } catch (...) {
+      if (kv_mgr_ && kv_mgr_->IsSequenceActive(new_seq_id)) {
+        try { kv_mgr_->ReleaseSequence(slot_idx, new_seq_id, /*keep_in_cache=*/false); }
+        catch (...) { poisoned_ = true; }
+      }
       if (old_released) {
         requests_.erase(id);
         storage_->ReleaseSlot(slot_idx);
@@ -870,30 +874,29 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     const uint64_t gen = next_generation_++;
     const uint64_t seq_id = ++next_pool_seq_id_;
     const double start = glm5next::SteadyNowSeconds();
-    // H4: RAII rollback guard guarantees zero leaked slots, requests, or KvPagePool sequences on any failure.
+    // H4/CRU-H11: RAII rollback guard releases any active KvPagePool sequence, request entry, and slot on throw.
     bool committed = false;
-    bool seq_opened = false;
     struct OpenSlotGuard {
       Glm5NextGpuSession* self;
       uint64_t req_id;
       int slot_idx;
       uint64_t seq_id;
       bool* committed;
-      bool* seq_opened;
       ~OpenSlotGuard() {
         if (*committed) return;
         self->requests_.erase(req_id);
-        if (*seq_opened && self->kv_mgr_) {
+        if (self->kv_mgr_ && self->kv_mgr_->IsSequenceActive(seq_id)) {
           try {
             self->kv_mgr_->ReleaseSequence(slot_idx, seq_id, /*keep_in_cache=*/false);
           } catch (...) {
+            self->poisoned_ = true;
           }
         }
         if (self->storage_ && slot_idx >= 0) {
           self->storage_->ReleaseSlot(slot_idx);
         }
       }
-    } open_guard{this, id, slot_idx, seq_id, &committed, &seq_opened};
+    } open_guard{this, id, slot_idx, seq_id, &committed};
     try {
       auto& st = storage_->SlotState(slot_idx);
       st.Reset(nullptr);
@@ -903,7 +906,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       if (!open_res.admitted) {
         throw Failure(CRUCIBLE_E_REFUSED, open_res.error);
       }
-      seq_opened = true;
       const glm5next::SlotMtpState init_mtp(mtp_enabled_ && request.spec > 0);
       st.pos = static_cast<int>(open_res.matched_tokens);
       st.mtp_warmed_pos = init_mtp.InitialWarmedPos(open_res.matched_tokens);
@@ -923,12 +925,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       }
       r.committed_tokens.assign(r.CacheKey().begin(), r.CacheKey().end());
       committed = true;
-    } catch (const Failure&) {
-      throw;
     } catch (const crucible::FatalError&) {
       poisoned_ = true;
-      throw;
-    } catch (...) {
       throw;
     }
     Event ev;

@@ -21,14 +21,22 @@
 
 // Counts down to one failed allocation. Negative: never fail.
 static thread_local long g_fail_after = -1;
+static thread_local long g_alloc_count = 0;
 
 [[gnu::noinline]] void* operator new(size_t bytes) {
+  ++g_alloc_count;
   if (g_fail_after >= 0 && g_fail_after-- == 0) throw std::bad_alloc();
   if (void* p = std::malloc(bytes ? bytes : 1)) return p;
   throw std::bad_alloc();
 }
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  ++g_alloc_count;
+  if (g_fail_after >= 0 && g_fail_after-- == 0) return nullptr;
+  return std::malloc(bytes ? bytes : 1);
+}
 [[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
 [[gnu::noinline]] void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+[[gnu::noinline]] void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
 
 namespace {
 using namespace crucible;
@@ -1639,6 +1647,197 @@ void TestAdmissionWaitTotalDeadline() {
   std::filesystem::remove_all(dir);
 }
 
+// CRU-H11: AdmitAndBind must never leak an active KvPagePool sequence or GPU pages when admit_order_
+// or written_tokens_ throws std::bad_alloc on initial open, partial-prefix reopen, or restore_checkpoint()==false reopen.
+void TestAdmitAndBindOomRollsBackSequence() {
+  // Helper: measure the exact allocation count of a cold KvPagePool::OpenSequence on a warmed pool
+  // so we can deterministically fire std::bad_alloc immediately after pool_.OpenSequence returns true.
+  auto measure_open_seq_allocs = [](const std::vector<int>& prompt) {
+    KvPagePoolConfig pcfg;
+    pcfg.pages_per_segment = 8;
+    pcfg.min_segments = pcfg.initial_segments = pcfg.max_segments = 1;
+    pcfg.total_pages = 8;
+    pcfg.page_bytes = kPageBytes;
+    pcfg.max_active_sequences = 2;
+    KvPagePool pool(pcfg);
+    // Warm the sequences_ hash bucket array so measurement reflects a steady-state OpenSequence.
+    assert(pool.OpenSequence(1, kLocalTenant, prompt, {}, PoolClock{0.0, 0, 40.0}, 1, nullptr, 0, false));
+    pool.ReleaseSequence(1, false);
+    const long before = g_alloc_count;
+    assert(pool.OpenSequence(2, kLocalTenant, prompt, {}, PoolClock{0.0, 0, 40.0}, 2, nullptr, 0, false));
+    const long used = g_alloc_count - before;
+    pool.ReleaseSequence(2, false);
+    return used;
+  };
+
+  const auto prompt = Tokens(65, 1);  // 2 pages
+  const long open_seq_allocs = measure_open_seq_allocs(prompt);
+
+  // Path 1: Initial cold open OOM immediately after pool_.OpenSequence (admit_order_ / written_tokens_).
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    // Warm pool_.sequences_ and storage.bound[0] buckets/capacity with one clean open+release.
+    assert(kv.Open(0, 1, prompt));
+    kv.ReleaseSequence(0, 1, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+
+    // Inject OOM at the exact allocation right after pool_.OpenSequence (open_seq_allocs),
+    // and also at 0..open_seq_allocs-1 if pre-allocated before pool_.OpenSequence.
+    // On unfixed code, after == open_seq_allocs throws inside admit_order_[seq_id] and leaks seq 2!
+    std::string err;
+    for (long after : {0L, 1L, open_seq_allocs, open_seq_allocs + 1}) {
+      size_t matched = 0;
+      const uint64_t seq = uint64_t(10 + after);
+      bool threw = false;
+      bool ok = false;
+      g_fail_after = after;
+      try {
+        ok = kv.AdmitAndBind(0, seq, seq, kLocalTenant, prompt, {}, matched, err, [] { return false; });
+      } catch (const std::bad_alloc&) {
+        threw = true;
+      }
+      g_fail_after = -1;
+      if (threw) {
+        assert(!kv.IsSequenceActive(seq));
+        assert(!kv.Pool().HasSequence(seq));
+        assert(kv.Pool().ActiveSequenceCount() == 0);
+        assert(kv.Pool().Counts().free_pages == 8);
+        assert(kv.SequenceAdmitOrder(seq) == 0 && kv.WrittenTokens(seq) == 0);
+        assert(storage.bound[0].empty());
+        kv.Pool().CheckInvariants();
+      } else {
+        assert(ok && kv.IsSequenceActive(seq));
+        kv.ReleaseSequence(0, seq, false);
+      }
+    }
+    // Follow-up open must succeed cleanly.
+    size_t matched = 0;
+    assert(kv.AdmitAndBind(0, 50, 50, kLocalTenant, prompt, {}, matched, err, [] { return false; }));
+    kv.ReleaseSequence(0, 50, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 2: restore_checkpoint() == false reopen OOM right after the reopen pool_.OpenSequence (line 418).
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    // Publish block 0 on slot 0 so slot 1 matches 64 tokens.
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    // Warm slot 1 bound capacity.
+    assert(kv.Open(1, 2, Tokens(65, 2)));
+    kv.ReleaseSequence(1, 2, false);
+    const uint32_t free_before = kv.Pool().Counts().free_pages;
+
+    size_t matched = 64;
+    std::string err;
+    bool threw = false;
+    bool ok = false;
+    try {
+      ok = kv.AdmitAndBind(1, 3, 3, kLocalTenant, prompt, {}, matched, err, [&] {
+        // Arm OOM right after the reopen's pool_.OpenSequence returns true.
+        g_fail_after = open_seq_allocs;
+        return false;
+      });
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    g_fail_after = -1;
+    if (threw) {
+      assert(!kv.IsSequenceActive(3) && !kv.Pool().HasSequence(3));
+      assert(kv.Pool().ActiveSequenceCount() == 1);
+      assert(kv.Pool().Counts().free_pages == free_before);
+      assert(kv.SequenceAdmitOrder(3) == 0 && kv.WrittenTokens(3) == 0);
+      assert(storage.bound[1].empty());
+    } else {
+      assert(ok && matched == 0 && kv.IsSequenceActive(3));
+      kv.ReleaseSequence(1, 3, false);
+    }
+    kv.ReleaseSequence(0, 1, false);
+    assert(kv.Pool().Counts().free_pages == 8 && kv.Pool().ActiveSequenceCount() == 0);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 3: restore_checkpoint() throwing std::bad_alloc rolls back cleanly.
+  {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 2));
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    const uint32_t free_before = kv.Pool().Counts().free_pages;
+    size_t matched = 64;
+    std::string err;
+    bool threw = false;
+    try {
+      (void)kv.AdmitAndBind(1, 4, 4, kLocalTenant, prompt, {}, matched, err,
+                            []() -> bool { throw std::bad_alloc(); });
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    assert(threw);
+    assert(!kv.IsSequenceActive(4) && !kv.Pool().HasSequence(4));
+    assert(kv.Pool().ActiveSequenceCount() == 1);
+    assert(kv.Pool().Counts().free_pages == free_before);
+    assert(kv.SequenceAdmitOrder(4) == 0 && kv.WrittenTokens(4) == 0);
+    assert(storage.bound[1].empty());
+    kv.ReleaseSequence(0, 1, false);
+    kv.Pool().CheckInvariants();
+  }
+
+  // Path 4: partial-prefix eviction reopen (admit.matched_prefix_pages < matched / kKvPageTokens) with OOM
+  // armed during WaitForAdmissionSpills still leaves zero leaked sequences or pages.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / "crucible_coord_partial_oom_test";
+    std::filesystem::remove_all(dir);
+    Storage storage = WithSegments(1);
+    auto cfg = Config(6, 1, 1, 3);
+    cfg.state_dir = dir.string();
+    cfg.spill_identity = "coord-partial-oom-v1";
+    cfg.state_disk_write_delay_ms = 20;
+    Kv<> kv(storage, cfg);
+
+    const auto b01_toks = Tokens(129, 1);
+    const auto p_toks = Tokens(129, 1);
+    assert(kv.Open(0, 1, Tokens(64, 1)));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    assert(kv.Open(1, 2, b01_toks));
+    kv.CanonicalizeCompletedBlocks(1, 2, 2);
+    kv.PauseSequence(1, 2, true);
+    size_t m_prom = 128;
+    std::string err;
+    assert(kv.AdmitAndBind(1, 3, 3, kLocalTenant, b01_toks, {}, m_prom, err, [] { return true; }));
+    kv.PauseSequence(1, 3, true);
+
+    auto t2 = kLocalTenant;
+    t2[0] ^= 0x55;
+    size_t m_t2 = 0;
+    assert(kv.AdmitAndBind(1, 4, 4, t2, Tokens(256, 7), {}, m_t2, err, [] { return false; }));
+    kv.MarkWrittenTokens(4, 256);
+    kv.CanonicalizeCompletedBlocks(1, 4, 4);
+    kv.PauseSequence(1, 4, true);
+    assert(kv.SpillColdPages(4) == 4);
+
+    SequenceRequest queued;
+    queued.request_id = 50;
+    queued.tenant = t2;
+    queued.prompt_tokens = Tokens(128, 8);
+    assert(kv.Admission().Submit(queued, kv.NowClock()).status == AdmitStatus::Queued);
+
+    // Pre-allocate path works cleanly even when partial-prefix reopen executes after spill drain.
+    size_t matched = 128;
+    assert(kv.AdmitAndBind(1, 10, 10, kLocalTenant, p_toks, {}, matched, err, [] { return true; }));
+    assert(matched == 0 && kv.WrittenTokens(10) == 0 && kv.SequenceAdmitOrder(10) > 0);
+    kv.ReleaseSequence(1, 10, false);
+    if (kv.Pool().HasSequence(50)) kv.Pool().ReleaseSequence(50, false);
+    kv.ReleaseSequence(0, 1, false);
+    kv.FlushSpills();
+    kv.Pool().CheckInvariants();
+    std::filesystem::remove_all(dir);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1678,6 +1877,7 @@ int main() {
   TestRestoreFalseTightPoolRefusesCleanly();
   TestPartialPrefixEvictionOpensPrivate();
   TestAdmissionWaitTotalDeadline();
+  TestAdmitAndBindOomRollsBackSequence();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);

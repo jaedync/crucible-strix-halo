@@ -1,6 +1,7 @@
 // CPU unit tests for Qwen4 DFlash2 helpers (layer tap mapping, BF16 rounding, 2-tap grouped conv, bigram selector,
 // lossless sampled verification parity, and serve --dflash settings validation).
 #include "../engine/runtime/draft_vocab.h"
+#include "../engine/runtime/fatal.h"
 #include "../engine/runtime/qwen4_dflash2.h"
 #include "../engine/runtime/sampling_generation.h"
 #include "../engine/serve/serve_settings.h"
@@ -1169,6 +1170,94 @@ int main() {
     }
 
     fs::remove_all(dir);
+  }
+
+  // 18. CRU-H5: EnsureDFlashAuxCapacity clears ptr and cap before hipFree and commits both only after hipMalloc succeeds.
+  {
+    crucible::FatalScope scope(crucible::FatalMode::kThrow);
+    float* aux = nullptr;
+    int cap = 0;
+    int live_allocs = 0;
+    bool fail_alloc = false;
+    bool dirty_out_on_fail = false;
+    bool fail_free = false;
+    auto mock_alloc = [&](float** out, size_t bytes) {
+      if (fail_alloc) {
+        if (dirty_out_on_fail) *out = reinterpret_cast<float*>(uintptr_t(0xDEADBEEF));
+        crucible::HipFailed("hipErrorOutOfMemory", __FILE__, __LINE__, "mock hipMalloc");
+      }
+      *out = static_cast<float*>(std::malloc(bytes));
+      assert(*out != nullptr);
+      ++live_allocs;
+    };
+    auto mock_free = [&](float* p) {
+      if (p) --live_allocs;
+      std::free(p);
+      if (fail_free) crucible::HipFailed("hipErrorInvalidValue", __FILE__, __LINE__, "mock hipFree");
+    };
+    auto free_arenas = [&] {
+      float* p = std::exchange(aux, nullptr);
+      cap = 0;
+      if (p) {
+        --live_allocs;
+        std::free(p);
+      }
+    };
+
+    // Initial allocation and no-op reuse within capacity.
+    EnsureDFlashAuxCapacity(aux, cap, 256, mock_alloc, mock_free);
+    assert(aux != nullptr && cap == 256 && live_allocs == 1);
+    float* first_ptr = aux;
+    EnsureDFlashAuxCapacity(aux, cap, 128, mock_alloc, mock_free);
+    assert(aux == first_ptr && cap == 256 && live_allocs == 1);
+
+    // Growth OOM (even with dirty out-param): old buffer freed once, aux == nullptr, cap == 0, FreeArenas no double-free.
+    fail_alloc = true;
+    dirty_out_on_fail = true;
+    bool threw_oom = false;
+    try {
+      EnsureDFlashAuxCapacity(aux, cap, 1024, mock_alloc, mock_free);
+    } catch (const crucible::FatalError& err) {
+      threw_oom = (err.Kind() == crucible::FatalKind::kDevice);
+    }
+    fail_alloc = false;
+    dirty_out_on_fail = false;
+    assert(threw_oom && aux == nullptr && cap == 0 && live_allocs == 0);
+    free_arenas();
+    assert(live_allocs == 0);
+
+    // Recovery after OOM with smaller R=512 (< 1024) must allocate rather than returning early on stale cap.
+    EnsureDFlashAuxCapacity(aux, cap, 512, mock_alloc, mock_free);
+    assert(aux != nullptr && cap == 512 && live_allocs == 1);
+
+    // Failure during hipFree still leaves aux == nullptr and cap == 0 so FreeArenas cannot double-free.
+    fail_free = true;
+    bool threw_free = false;
+    try {
+      EnsureDFlashAuxCapacity(aux, cap, 1024, mock_alloc, mock_free);
+    } catch (const crucible::FatalError& err) {
+      threw_free = (err.Kind() == crucible::FatalKind::kDevice);
+    }
+    fail_free = false;
+    assert(threw_free && aux == nullptr && cap == 0 && live_allocs == 0);
+    free_arenas();
+    assert(live_allocs == 0);
+
+    // Structural wiring check: DFlash2Drafter::EnsureAuxCapacity delegates to EnsureDFlashAuxCapacity
+    // and FreeArenas resets aux_cap_ = 0.
+    std::ifstream in(FindDFlashHeader());
+    assert(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const size_t e0 = src.find("void EnsureAuxCapacity(int R)");
+    const size_t e1 = src.find("void Load(", e0);
+    assert(e0 != std::string::npos && e1 != std::string::npos && e0 < e1);
+    assert(src.substr(e0, e1 - e0).find("EnsureDFlashAuxCapacity(aux_concat_, aux_cap_, R,") != std::string::npos);
+    const size_t f0 = src.find("void FreeArenas()");
+    const size_t f1 = src.find("bool use_quant_", f0);
+    assert(f0 != std::string::npos && f1 != std::string::npos && f0 < f1);
+    assert(src.substr(f0, f1 - f0).find("aux_cap_ = 0;") != std::string::npos);
   }
 
   std::printf("qwen4_dflash2_test: OK\n");

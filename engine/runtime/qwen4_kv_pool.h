@@ -1058,8 +1058,8 @@ class QsaUnifiedKvController {
 
   // The least shared_use in the reserve: the `reserve` most recently used shared starts stay whatever they cost. Their age
   // grows while a chat uses them, because its requests load later checkpoints, so the cost alone can drop them.
-  uint64_t SharedReserveFloor(size_t reserve) const {
-    std::vector<uint64_t> uses;
+  uint64_t SharedReserveFloor(size_t reserve, std::vector<uint64_t>& uses) const {
+    uses.clear();
     for (const auto& [cid, entry] : ckpt_store_)
       if (entry.shared_use) uses.push_back(entry.shared_use);
     if (uses.size() <= reserve) return 1;
@@ -1072,9 +1072,9 @@ class QsaUnifiedKvController {
   // costs half. A busy conversation thus gives up its own checkpoints, and an idle one keeps the last one that it has. On
   // a tie, the least recently used one goes. The reserve of shared starts goes only when nothing else can: the store must
   // not pass its cap for it. Returns 0 when all but `newest` are in use.
-  uint64_t CheckpointToDrop(uint64_t newest, size_t reserve) {
+  uint64_t CheckpointToDrop(uint64_t newest, size_t reserve, std::vector<uint64_t>& uses) {
     MeasureCheckpointEnds();
-    const uint64_t victim = CheapestCheckpoint(newest, SharedReserveFloor(reserve));
+    const uint64_t victim = CheapestCheckpoint(newest, SharedReserveFloor(reserve, uses));
     return victim ? victim : CheapestCheckpoint(newest, std::numeric_limits<uint64_t>::max());
   }
 
@@ -1100,21 +1100,42 @@ class QsaUnifiedKvController {
                               bool shared_start = false) {
     const size_t ckpt_bytes = std::max<size_t>(1, static_cast<size_t>(opts_.recurrent_checkpoint_bytes));
     const size_t cap = std::max<size_t>(4, static_cast<size_t>(opts_.cache_budget_bytes) / ckpt_bytes);
-    ++ckpt_saves_;
-    const auto [it, added] = ckpt_store_.try_emplace(cid);
-    CkptEntry& entry = it->second;
-    if (added) {
-      entry.lru_it = ckpt_lru_.insert(ckpt_lru_.end(), cid);
-    } else {
-      spare_ckpt_ = std::move(entry.data);  // the same block again
+    const auto existing = ckpt_store_.find(cid);
+    const bool adding = (existing == ckpt_store_.end());
+    // Pre-allocate the LRU node and eviction scratch before mutating ckpt_store_ or ckpt_lru_ so
+    // host std::bad_alloc never leaves a singular std::list iterator or dangling links.
+    std::list<uint64_t> new_lru_node;
+    if (adding) new_lru_node.push_back(cid);
+    std::vector<uint64_t> reserve_scratch;
+    if (ckpt_store_.size() + (adding ? 1u : 0u) > cap) {
+      reserve_scratch.reserve(ckpt_store_.size() + (adding ? 1u : 0u));
     }
+    CkptEntry* entry_ptr = nullptr;
+    if (adding) {
+      const auto [it, inserted] = ckpt_store_.try_emplace(cid);
+      (void)inserted;
+      entry_ptr = &it->second;
+      ckpt_lru_.splice(ckpt_lru_.end(), new_lru_node);
+      entry_ptr->lru_it = std::prev(ckpt_lru_.end());
+      entry_ptr->token_pos = token_pos;
+      try {
+        LinkCheckpoint(cid, node);
+      } catch (...) {
+        (void)RemoveCheckpoint(cid);
+        throw;
+      }
+    } else {
+      entry_ptr = &existing->second;
+      spare_ckpt_ = std::move(entry_ptr->data);  // the same block again
+      entry_ptr->token_pos = token_pos;
+    }
+    ++ckpt_saves_;
+    CkptEntry& entry = *entry_ptr;
     entry.data = std::move(payload);
-    entry.token_pos = token_pos;
-    if (added) LinkCheckpoint(cid, node);
     if (shared_start) entry.shared_use = ++shared_uses_;
     TouchCheckpoint(cid);
     while (ckpt_store_.size() > cap) {
-      const uint64_t victim = CheckpointToDrop(cid, cap / 4);
+      const uint64_t victim = CheckpointToDrop(cid, cap / 4, reserve_scratch);
       if (victim == 0) break;
       spare_ckpt_ = RemoveCheckpoint(victim);
     }
