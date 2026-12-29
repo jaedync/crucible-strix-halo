@@ -1547,6 +1547,23 @@ target_include_directories(peft_lora_test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_link_libraries(peft_lora_test PRIVATE Threads::Threads)
 add_test(NAME peft_lora_test COMMAND peft_lora_test)
 
+add_hip_tu(peft_lora_gpu_test_obj tests/peft_lora_gpu_test.hip PEFT_LORA_GPU_TEST_OBJ)
+set(PEFT_LORA_GPU_TEST_BIN "${CMAKE_BINARY_DIR}/bin/peft_lora_gpu_test")
+add_custom_command(
+  OUTPUT "${PEFT_LORA_GPU_TEST_BIN}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/bin"
+  COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
+          "${PEFT_LORA_GPU_TEST_OBJ}"
+          "${LAYERS_TU_OBJ}"
+          ${CRUCIBLE_LINK_RPATH} -pthread
+          -o "${PEFT_LORA_GPU_TEST_BIN}"
+  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels
+          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}"
+  COMMENT "LINK ${PEFT_LORA_GPU_TEST_BIN}"
+  COMMAND_EXPAND_LISTS
+)
+add_custom_target(peft_lora_gpu_test DEPENDS "${PEFT_LORA_GPU_TEST_BIN}")
+
 add_hip_tu(test_huffman_silicon_v0452_gpu_obj tests/test_huffman_silicon_v0452_gpu.hip TEST_HUFFMAN_SILICON_V0452_OBJ)
 set(TEST_HUFFMAN_SILICON_V0452_BIN "${CMAKE_BINARY_DIR}/bin/test_huffman_silicon_v0452_gpu")
 add_custom_command(
