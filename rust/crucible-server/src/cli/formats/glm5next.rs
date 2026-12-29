@@ -191,8 +191,8 @@ fn read_core(text: &Dict) -> Result<Glm5NextConfig, String> {
     if num_attention_heads == 0
         || v_head_dim == 0
         || intermediate_size == 0
-        || num_attention_heads * v_head_dim > i32::MAX as i64
-        || num_attention_heads * qk_head_dim > i32::MAX as i64
+        || num_attention_heads.checked_mul(v_head_dim).is_none_or(|w| w > i32::MAX as i64)
+        || num_attention_heads.checked_mul(qk_head_dim).is_none_or(|w| w > i32::MAX as i64)
     {
         return Err("glm5_next invalid workspace dimensions".into());
     }
@@ -249,7 +249,11 @@ fn read_core(text: &Dict) -> Result<Glm5NextConfig, String> {
 fn check_core(c: &Glm5NextConfig, unkept: &UnkeptFields) -> Result<(), String> {
     let UnkeptFields { qk_nope_head_dim, qk_rope_head_dim, mla_use_nope, mhc } = *unkept;
     let (num_layers, first_dense) = (c.num_hidden_layers, c.first_k_dense_replace);
-    if c.hidden_size <= 0 || !(1..=1024).contains(&num_layers) || c.vocab_size <= 0 {
+    if c.hidden_size <= 0
+        || c.hidden_size > i32::MAX as i64 / 2
+        || !(1..=1024).contains(&num_layers)
+        || c.vocab_size <= 0
+    {
         return Err("glm5_next text_config core dimensions must be positive".into());
     }
     if first_dense < 0 || first_dense > num_layers {
@@ -274,13 +278,18 @@ fn check_core(c: &Glm5NextConfig, unkept: &UnkeptFields) -> Result<(), String> {
     if c.index_n_heads <= 0
         || c.index_head_dim <= 0
         || c.index_head_dim % 2 != 0
+        || c.index_n_heads.checked_mul(c.index_head_dim).is_none_or(|w| w > i32::MAX as i64)
         || c.index_topk <= 0
+        || c.index_topk > i32::MAX as i64 - 67
         || c.index_topk % c.index_kpool != 0
     {
         return Err("glm5_next invalid DSA indexer dimensions".into());
     }
     if mhc {
-        if !(2..=16).contains(&c.hc_mult) || !(1..=256).contains(&c.hc_sinkhorn_iters) {
+        if !(2..=16).contains(&c.hc_mult)
+            || !(1..=256).contains(&c.hc_sinkhorn_iters)
+            || c.hc_mult.checked_mul(c.hidden_size).is_none_or(|w| w > i32::MAX as i64)
+        {
             return Err("glm5_next invalid mHC configuration".into());
         }
     } else if c.hc_mult != 1 {
@@ -297,7 +306,11 @@ fn check_core(c: &Glm5NextConfig, unkept: &UnkeptFields) -> Result<(), String> {
         return Err(format!("glm5_next num_nextn_predict_layers must be in 0..=4, got {}", c.num_nextn_predict_layers));
     }
     if first_dense < num_layers
-        && (c.n_routed_experts <= 0 || c.num_experts_per_tok <= 0 || c.num_experts_per_tok > c.n_routed_experts)
+        && (c.n_routed_experts <= 0
+            || c.num_experts_per_tok <= 0
+            || c.num_experts_per_tok > c.n_routed_experts
+            || c.moe_intermediate_size <= 0
+            || c.n_shared_experts.checked_mul(c.moe_intermediate_size).is_none_or(|w| w > i32::MAX as i64))
     {
         return Err("glm5_next invalid MoE expert counts".into());
     }
@@ -316,7 +329,14 @@ fn read_attention_layers(text: &Dict, c: &mut Glm5NextConfig) -> Result<(), Stri
     c.kda_num_heads = require_int(linear, LABEL, "num_heads", GLM5NEXT_KDA_HEADS)?;
     c.kda_head_dim = require_int(linear, LABEL, "head_dim", GLM5NEXT_KDA_HEAD_DIM)?;
     c.kda_short_conv_kernel = require_int(linear, LABEL, "short_conv_kernel_size", GLM5NEXT_KDA_CONV_KERNEL)?;
-    if c.kda_num_heads <= 0 || c.kda_head_dim <= 0 || !(1..=32).contains(&c.kda_short_conv_kernel) {
+    if c.kda_num_heads <= 0
+        || c.kda_head_dim <= 0
+        || !(1..=32).contains(&c.kda_short_conv_kernel)
+        || c.kda_num_heads
+            .checked_mul(c.kda_head_dim)
+            .and_then(|kw| kw.checked_mul(3))
+            .is_none_or(|qkv| qkv > i32::MAX as i64)
+    {
         return Err("glm5_next invalid linear_attn_config dimensions".into());
     }
     let layer_is_mla = mla_layers(text, c.num_hidden_layers)?;
@@ -446,7 +466,19 @@ fn read_vision(config: &Dict, hidden_size: i64) -> Result<Option<Glm5NextVisionC
         out_hidden_size: int("out_hidden_size", hidden_size)?,
         projection_intermediate_size: int("projection_intermediate_size", 10240)?,
     };
-    if v.depth <= 0
+    let merged_ok = v
+        .hidden_size
+        .checked_mul(v.spatial_merge_size)
+        .and_then(|w| w.checked_mul(v.spatial_merge_size))
+        .is_some_and(|w| w <= i32::MAX as i64);
+    let qkv_ok = v.hidden_size.checked_mul(3).is_some_and(|w| w <= i32::MAX as i64);
+    let patch_ok = v
+        .in_channels
+        .checked_mul(v.temporal_patch_size)
+        .and_then(|w| w.checked_mul(v.patch_size))
+        .and_then(|w| w.checked_mul(v.patch_size))
+        .is_some_and(|w| w <= i32::MAX as i64);
+    if !(1..=256).contains(&v.depth)
         || v.hidden_size <= 0
         || v.intermediate_size <= 0
         || v.num_heads <= 0
@@ -460,6 +492,9 @@ fn read_vision(config: &Dict, hidden_size: i64) -> Result<Option<Glm5NextVisionC
         || v.spatial_merge_size <= 0
         || (v.image_size / v.patch_size) % v.spatial_merge_size != 0
         || v.projection_intermediate_size <= 0
+        || !merged_ok
+        || !qkv_ok
+        || !patch_ok
     {
         return Err("glm5_next invalid vision_config geometry".into());
     }
@@ -470,4 +505,30 @@ fn read_vision(config: &Dict, hidden_size: i64) -> Result<Option<Glm5NextVisionC
         ));
     }
     Ok(Some(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_h4_glm5next_config_rejects_overflowing_dimensions() {
+        let dir = TestDir::new("cru-h4-glm5next");
+        let bad_configs = [
+            r#"{"model_type":"glm5_next","linear_attn_config":{"num_heads":2147483520,"head_dim":2147483520,"short_conv_kernel_size":2}}"#,
+            r#"{"model_type":"glm5_next","linear_attn_config":{"num_heads":3074457345618258603,"head_dim":9223372036854775807,"short_conv_kernel_size":2}}"#,
+            r#"{"model_type":"glm5_next","hidden_size":2147483520}"#,
+            r#"{"model_type":"glm5_next","index_n_heads":2147483520,"index_head_dim":2147483520}"#,
+            r#"{"model_type":"glm5_next","moe_intermediate_size":0}"#,
+            r#"{"model_type":"glm5_next","n_shared_experts":100000,"moe_intermediate_size":100000}"#,
+            r#"{"model_type":"glm5_next","vision_config":{"depth":257}}"#,
+            r#"{"model_type":"glm5_next","vision_config":{"hidden_size":715827884,"num_heads":4,"image_size":448,"patch_size":14,"spatial_merge_size":1,"out_hidden_size":4096}}"#,
+            r#"{"model_type":"glm5_next","vision_config":{"in_channels":2147483520}}"#,
+        ];
+        for cfg in bad_configs {
+            dir.write("config.json", cfg);
+            assert!(glm5next_config(&dir.0).is_err(), "expected Err for {cfg}");
+        }
+    }
 }

@@ -27,7 +27,9 @@ use dsv41_sidecar::dsv41_expert_sidecar_layout;
 pub(super) use dsv41_sidecar::{resolve_dsv41_expert_stream, validate_dsv41_expert_stream, Dsv41ExpertStream};
 #[cfg(test)]
 pub(super) use dsv41_sidecar::{dsv41_checkpoint_fingerprint, write_dsv41_test_sidecar, DSV41_HASH_CALLS};
-pub(super) use ladders::{hy4flash_defaults, qsa_cache_mib, recommend_with_run};
+pub(super) use ladders::{hy4flash_defaults, qsa_cache_mib, recommend_with_checkpoint, RecommendRunOpts};
+#[cfg(test)]
+pub(super) use ladders::recommend_with_run;
 pub use ladders::{
     recommend_defaults, recommend_muse_glimmer_defaults, recommend_muse_glimmer_defaults_with_prefill,
     DEEPSEEKV41_RESERVE_MIB_128G,
@@ -177,7 +179,7 @@ pub(super) struct SlotStorage {
 
 impl SlotStorage {
     fn qsa_layer_bytes(self, rows: i64) -> u64 {
-        qsa_layer_bytes_with(rows as u64, self.compact, self.kv_layout, self.pool_bf16)
+        qsa_layer_bytes_with(u64::try_from(rows).unwrap_or(0), self.compact, self.kv_layout, self.pool_bf16)
     }
 
     fn moe_slot_bytes(self, qwen4: bool) -> u64 {
@@ -768,6 +770,20 @@ impl FamilyConfigs {
     }
 }
 
+fn is_plain_shard_name(name: &str) -> bool {
+    if name.is_empty()
+        || !name.ends_with(".safetensors")
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
 /// What the weight index and the shard files say about a checkpoint.
 #[derive(Default)]
 struct WeightScan {
@@ -843,7 +859,7 @@ impl WeightScan {
             if k.starts_with("mtp.") {
                 self.has_mtp = true;
             }
-            let Some(name) = v.as_str().filter(|name| !name.contains("..") && !name.contains('/')) else { continue };
+            let Some(name) = v.as_str().filter(|name| is_plain_shard_name(name)) else { continue };
             if is_deepseekv41 && memory_fit::is_engram_sidecar(name) {
                 if let Some(cfg) = &configs.deepseekv41 {
                     projections = projections.saturating_add(memory_fit::engram_projection_bytes(k, cfg));
@@ -918,7 +934,7 @@ impl WeightScan {
             }
         }
         // Keep the file-size fallback for other families and incomplete or unreadable headers.
-        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().map(|m| m.len())) {
+        if let Some(bytes) = device_bytes.or_else(|| fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())) {
             self.weights_bytes = self.weights_bytes.saturating_add(bytes);
         }
         Ok(())
@@ -977,7 +993,9 @@ impl WeightScan {
 
     fn add_file(&mut self, path: &Path) {
         if let Ok(meta) = fs::metadata(path) {
-            self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            if meta.is_file() {
+                self.weights_bytes = self.weights_bytes.saturating_add(meta.len());
+            }
         }
     }
 
@@ -1277,7 +1295,7 @@ impl QsaLayout {
         UmaBudget {
             weights: fp.weights_bytes.saturating_add(ple), state_and_scratch: state, kv, kv_label,
             cache,
-            reserve: (self.reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB),
+            reserve: u64::try_from(self.reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB),
         }
     }
 }
@@ -1300,7 +1318,7 @@ impl UmaDefaults {
             moe.inkling_draft_bytes(self.streams, exact)
         };
         let weights = fp.weights_bytes.saturating_add(draft);
-        let reserve = (self.host_reserve_mib.max(0) as u64).saturating_mul(BYTES_PER_MIB);
+        let reserve = u64::try_from(self.host_reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB);
         let load = fp.weights_bytes.saturating_add(reserve).saturating_add(moe.inkling_upload_bytes(mtp));
         let fixed = reserve.saturating_add(fp.head_screen_bytes).saturating_add(moe.inkling_workspace(self.streams, exact));
         let session = memory_fit::inkling2_layout_fits_uma(
@@ -2674,5 +2692,38 @@ mod tests {
         assert_eq!(scan.weights_bytes, 0, "oversized index.json (> MAX_INDEX_BYTES) must not be parsed");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cru_h5_weight_scan_rejects_dot_empty_non_safetensors_and_dir_shards() {
+        let tmp = TempDir::new("crucible-cru-h5-weight-map");
+        let dir = &tmp.0;
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+        let shard_bytes = 1_048_576u64;
+        fs::write(dir.join("model-00001.safetensors"), vec![0u8; shard_bytes as usize]).unwrap();
+        fs::create_dir_all(dir.join("dir.safetensors")).unwrap();
+
+        // 1. "." shard name must not return directory size (4096 B) and bypass metadata.total_size.
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"metadata":{"total_size":21474836480},"weight_map":{"w":"."}}"#,
+        )
+        .unwrap();
+        assert_eq!(measure_checkpoint_with(dir, true).weights_bytes, 21_474_836_480);
+
+        // 2. "", "config.json", directory named "dir.safetensors", hidden, and backslash names must be skipped,
+        // falling back to add_folder (only regular .safetensors files).
+        for bad_shard in ["", ".", "..", "config.json", "dir.safetensors", ".hidden.safetensors", "sub\\\\a.safetensors"] {
+            fs::write(
+                dir.join("model.safetensors.index.json"),
+                format!(r#"{{"weight_map":{{"w":"{bad_shard}"}}}}"#),
+            )
+            .unwrap();
+            assert_eq!(
+                measure_checkpoint_with(dir, true).weights_bytes,
+                shard_bytes,
+                "bad shard {bad_shard:?} must not bypass weight accounting"
+            );
+        }
     }
 }

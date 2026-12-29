@@ -4,6 +4,7 @@ use crucible_chat::{Dict, Value};
 use std::path::Path;
 
 const LABEL: &str = "inkling2";
+const MAX_LOOP_PASSES: i64 = 64;
 
 pub const INKLING2_MODEL_TYPE: &str = "inkling2_loop";
 pub const INKLING2_TEXT_MODEL_TYPE: &str = "inkling2_loop_text";
@@ -88,20 +89,41 @@ pub fn inkling2_config(checkpoint: &Path) -> Result<Inkling2Config, String> {
     let sliding_window = int("sliding_window_size", INKLING2_SLIDING_WINDOW)?;
     let sconv_kernel = int("sconv_kernel_size", INKLING2_SCONV_KERNEL)?;
     let max_pos = int("model_max_length", INKLING2_MAX_POSITION_EMBEDDINGS)?;
-    if hidden_size <= 0 || !(1..=1024).contains(&num_layers) || kv_heads <= 0 || head_dim <= 0 {
+    if hidden_size <= 0
+        || hidden_size > i32::MAX as i64 / 2
+        || !(1..=1024).contains(&num_layers)
+        || kv_heads <= 0
+        || head_dim <= 0
+        || kv_heads.checked_mul(head_dim).is_none_or(|w| w > i32::MAX as i64)
+    {
         return Err("inkling2 text_config dimensions must be positive".into());
     }
-    if sliding_window <= 0 || sconv_kernel <= 0 || max_pos <= 0 || max_pos > INKLING2_MAX_POSITION_EMBEDDINGS {
+    if sliding_window <= 0
+        || sliding_window > INKLING2_MAX_POSITION_EMBEDDINGS
+        || sconv_kernel <= 0
+        || kv_heads.checked_mul(sconv_kernel).is_none_or(|w| w > i32::MAX as i64)
+        || max_pos <= 0
+        || max_pos > INKLING2_MAX_POSITION_EMBEDDINGS
+    {
         return Err(format!(
             "inkling2 requires sliding_window/sconv > 0 and model_max_length in [1, 1048576], got {max_pos}"
         ));
     }
 
     let layer_loop = LayerLoop::read(text, num_layers)?;
-    let logical_apps = num_layers + (layer_loop.passes - 1) * (layer_loop.end - layer_loop.start);
+    let loop_len = layer_loop.end - layer_loop.start;
+    let extra_apps = (layer_loop.passes - 1)
+        .checked_mul(loop_len)
+        .ok_or_else(|| "inkling2 loop_config application count overflow".to_string())?;
+    let logical_apps = num_layers
+        .checked_add(extra_apps)
+        .filter(|&n| n <= i32::MAX as i64)
+        .ok_or_else(|| "inkling2 loop_config application count overflow".to_string())?;
     let is_local = local_layers(text, num_layers)?;
-    let full_layers = (0i64..).zip(&is_local).filter(|(_, local)| !**local);
-    let total_full_apps = full_layers.map(|(layer, _)| layer_loop.applications(layer)).sum();
+    let mut full_layers = (0i64..).zip(&is_local).filter(|(_, local)| !**local);
+    let total_full_apps = full_layers
+        .try_fold(0i64, |acc, (layer, _)| acc.checked_add(layer_loop.applications(layer)))
+        .ok_or_else(|| "inkling2 full-attention application count overflow".to_string())?;
 
     let trunk = MtpLayout {
         present: checkpoint.join("mtp.safetensors").is_file(),
@@ -158,7 +180,7 @@ impl LayerLoop {
             Some(_) => return Err("inkling2 loop_config must be an object or null".into()),
         };
         let Self { start, end, passes } = found;
-        if passes < 1 || start <= 0 || start >= end || end > num_layers {
+        if !(1..=MAX_LOOP_PASSES).contains(&passes) || start <= 0 || start >= end || end > num_layers {
             return Err(format!(
                 "inkling2 invalid loop_config: core=[{start}, {end}), passes={passes}, layers={num_layers}"
             ));
@@ -225,7 +247,9 @@ impl MtpLayout {
         if !(1..=8).contains(&layers)
             || kv_heads <= 0
             || head_dim <= 0
+            || kv_heads.checked_mul(head_dim).is_none_or(|w| w > i32::MAX as i64)
             || sliding_window <= 0
+            || sliding_window > INKLING2_MAX_POSITION_EMBEDDINGS
             || !(2..=64).contains(&block_size)
         {
             return Err(
@@ -259,4 +283,30 @@ fn count_mtp_layers(ids: &[Value], layers: i64) -> Result<i64, String> {
         }
     }
     Ok(ids.len() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_h4_inkling2_config_rejects_excessive_loop_passes_and_overflowing_dims() {
+        let dir = TestDir::new("cru-h4-inkling2");
+        let bad_configs = [
+            r#"{"model_type":"inkling2_loop","loop_config":{"core_start":6,"core_end":18,"num_passes":4611686018427387904}}"#,
+            r#"{"model_type":"inkling2_loop","loop_config":{"core_start":6,"core_end":18,"num_passes":2147483520}}"#,
+            r#"{"model_type":"inkling2_loop","loop_config":{"core_start":6,"core_end":18,"num_passes":65}}"#,
+            r#"{"model_type":"inkling2_loop","hidden_size":2147483520}"#,
+            r#"{"model_type":"inkling2_loop","num_key_value_heads":2147483520,"head_dim":2147483520}"#,
+            r#"{"model_type":"inkling2_loop","mtp_config":{"num_key_value_heads":2147483520,"head_dim":2147483520}}"#,
+        ];
+        for cfg in bad_configs {
+            dir.write("config.json", cfg);
+            assert!(inkling2_config(&dir.0).is_err(), "expected Err for {cfg}");
+        }
+        dir.write("config.json", r#"{"model_type":"inkling2_loop","loop_config":{"core_start":6,"core_end":18,"num_passes":64}}"#);
+        let ok = inkling2_config(&dir.0).expect("64 loop passes should be accepted");
+        assert_eq!(ok.logical_apps, 24 + 63 * 12);
+    }
 }

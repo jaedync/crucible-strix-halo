@@ -140,6 +140,12 @@ fn validate_parsed_preflight(
     if explicit_mem_reserve_gib.is_some_and(|g| !(1..=128).contains(&g)) {
         return Err("--memory-reserve-gib must be in [1,128] GiB".into());
     }
+    if parsed.int("host_reserve_mib").is_some_and(|h| h < 0) {
+        return Err("--host-reserve-mib must be non-negative".into());
+    }
+    if parsed.int("conversation_cache_mib").is_some_and(|c| c < 0) {
+        return Err("--conversation-cache-mib must be non-negative".into());
+    }
     let mem_reserve_mib = explicit_mem_reserve_gib.map(|g| g * 1024);
     let vision_mode = options::VisionMode::from_args(parsed);
     if vision_mode == options::VisionMode::On {
@@ -206,13 +212,20 @@ fn normalize_explicit_flags(
 ) -> Result<PreFlightFlags, String> {
     // The native parser resolves abbreviations, repeated flags and Python integer syntax.
     let explicit_host = parsed.int("host_reserve_mib");
+    if explicit_host.is_some_and(|h| h < 0) {
+        return Err("--host-reserve-mib must be non-negative".into());
+    }
+    let explicit_cache = parsed.int("conversation_cache_mib");
+    if explicit_cache.is_some_and(|c| c < 0) {
+        return Err("--conversation-cache-mib must be non-negative".into());
+    }
     let explicit_adm = parsed.int("admission_reserve_mib");
     if explicit_adm.is_some_and(|a| !(1024..=1_048_576).contains(&a)) {
         return Err("--admission-reserve-mib must be in [1024,1048576] MiB".into());
     }
     flags.explicit_ctx = parsed.int("ctx");
     flags.explicit_streams = parsed.int("streams");
-    flags.explicit_cache_mib = parsed.int("conversation_cache_mib");
+    flags.explicit_cache_mib = explicit_cache;
     flags.explicit_host_reserve_mib = explicit_host.or(mem_reserve_mib);
     flags.explicit_uma_reserve_mib = match (explicit_host, explicit_adm, mem_reserve_mib) {
         (Some(h), Some(a), _) => Some(h.max(a)),
@@ -285,14 +298,17 @@ fn evaluate_auto_fit_attempt(
         vision: try_vision,
         ..Default::default()
     };
-    let Some(mut rec) = uma_fit::recommend_with_run(
+    let Some(mut rec) = uma_fit::recommend_with_checkpoint(
+        ckpt,
         host,
         &fp,
-        ple_host_active,
-        run,
-        moe,
-        flags.explicit_uma_reserve_mib,
-        full_cache,
+        uma_fit::RecommendRunOpts {
+            ple_host: ple_host_active,
+            run,
+            moe,
+            reserve_override_mib: flags.explicit_uma_reserve_mib,
+            full_cache_mib: full_cache,
+        },
     ) else {
         return Ok(AttemptOutcome::NoRecommendation);
     };
@@ -583,4 +599,38 @@ pub(super) fn prepare_for_backend(
         out.insert(insert_pos, "--no-update-check".into());
     }
     Ok(PreparedServe { argv: out, set_ple_host, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::uma_fit::MemoryClass;
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_m6_prepare_serve_rejects_negative_host_reserve_and_cache_mib() {
+        let dir = TestDir::new("cru-m6-neg-mib");
+        dir.write("config.json", r#"{"model_type":"glm5_next"}"#);
+        dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":21474836480}}"#);
+        let host = HostMemory {
+            mem_total_kb: Some(128 << 20),
+            mem_available_kb: Some(120 << 20),
+            hard_cap_kb: None,
+            kfd_gfx: vec![],
+            class: MemoryClass::Full128G,
+        };
+        let path = dir.0.to_str().unwrap();
+        for (flag, extra) in [
+            ("--host-reserve-mib", vec!["--host-reserve-mib", "-1"]),
+            ("--conversation-cache-mib", vec!["--conversation-cache-mib", "-1"]),
+            ("--host-reserve-mib", vec!["--no-auto-fit", "--host-reserve-mib", "-1"]),
+            ("--conversation-cache-mib", vec!["--no-auto-fit", "--conversation-cache-mib", "-1"]),
+        ] {
+            let mut argv = vec!["crucible".into(), "--offline".into(), "--no-state-dir".into(), path.into()];
+            argv.extend(extra.into_iter().map(String::from));
+            let err = prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default())
+                .expect_err(&format!("expected negative {flag} rejection for {argv:?}"));
+            assert!(err.contains(flag), "expected {flag} in error: {err}");
+        }
+    }
 }

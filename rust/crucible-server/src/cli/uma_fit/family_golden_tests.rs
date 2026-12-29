@@ -403,9 +403,9 @@ fn damage_config(dir: &Path, family: FamilyId) {
 /// (family, storage modes with a good config, all sections with an unreadable config).
 const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::NemoChonk, ["256152105d57eb07", "88131631cec27b67"]),
-    (FamilyId::DeepseekV41, ["3876581e6472546f", "4982a0f1918f9f49"]),
+    (FamilyId::DeepseekV41, ["3876581e6472546f", "b8fbf6da57575a72"]),
     // The fallback uses the stock vision plan when it cannot read the checkpoint geometry.
-    (FamilyId::Glm, ["0005942cabf8698e", "fa70149ea40a9e9c"]),
+    (FamilyId::Glm, ["0005942cabf8698e", "df9c47a929417e77"]),
     (FamilyId::Inkling, ["8eeafc11a5606169", "f434f132274764ae"]),
     (FamilyId::MuseGlimmer, ["b40c19d96dec108e", "a8b5b3dde39b07ab"]),
     (FamilyId::Hy4Flash, ["4370134d0d90dbca", "ac5770d2159be081"]),

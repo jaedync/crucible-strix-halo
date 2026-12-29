@@ -267,9 +267,9 @@ fn section(dir: &TestDir, parser: &Parser) -> String {
 
 const GOLDEN: &[(&str, &str)] = &[
     ("qwen4_dense", "0a2c6aaf096e0d74"),
-    ("inkling2", "17ac66148c3f0586"),
-    ("muse_glimmer", "a0aea05194d514fa"),
-    ("glm5next", "e34ed6c594045d4b"),
+    ("inkling2", "fc48e5e98fa7323b"),
+    ("muse_glimmer", "9b50eabe11bceaca"),
+    ("glm5next", "f8036685402c12a8"),
     ("deepseekv41", "8834c2e6480d1d28"),
 ];
 

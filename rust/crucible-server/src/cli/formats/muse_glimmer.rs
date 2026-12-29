@@ -87,6 +87,7 @@ pub fn muse_glimmer_config(checkpoint: &Path) -> Result<MuseGlimmerConfig, Strin
     let vocab_size = int("vocab_size", MUSE_GLIMMER_VOCAB_SIZE)?;
     let sliding_window = int("sliding_window", MUSE_GLIMMER_SLIDING_WINDOW)?;
     let max_pos = int("max_position_embeddings", MUSE_GLIMMER_MAX_POSITION_EMBEDDINGS)?;
+    const MAX_DIM: i64 = 1_048_576;
     if hidden_size <= 0
         || intermediate_size <= 0
         || !(1..=1024).contains(&num_layers)
@@ -102,12 +103,36 @@ pub fn muse_glimmer_config(checkpoint: &Path) -> Result<MuseGlimmerConfig, Strin
             "muse_glimmer requires sliding_window > 0 and max_position_embeddings in [1, 1048576], got {max_pos}"
         ));
     }
-    let total_full = if let Some(Value::List(types)) = text.get("layer_types") {
-        types.iter().filter(|v| v.as_str() == Some("full_attention")).count() as i64
-    } else {
-        num_layers / 4
-    };
-    let total_sliding = (num_layers - total_full).max(0);
+    if hidden_size > MAX_DIM
+        || intermediate_size > MAX_DIM
+        || q_heads > MAX_DIM
+        || kv_heads > MAX_DIM
+        || head_dim > MAX_DIM
+        || vocab_size > MAX_DIM
+        || sliding_window > MAX_DIM
+        || q_heads.checked_mul(head_dim).is_none_or(|w| w > i32::MAX as i64)
+        || kv_heads.checked_mul(head_dim).is_none_or(|w| w > i32::MAX as i64)
+    {
+        return Err("muse_glimmer text_config dimensions out of range".into());
+    }
+    match text.get("layer_types") {
+        None | Some(Value::Null) => {}
+        Some(Value::List(types)) if types.len() == num_layers as usize => {
+            for (l, entry) in types.iter().enumerate() {
+                let want = if l % 4 == 3 { "full_attention" } else { "sliding_attention" };
+                if entry.as_str() != Some(want) {
+                    return Err(format!(
+                        "muse_glimmer layer_types does not match 3:1 sliding/full schedule at layer {l}"
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err("muse_glimmer layer_types must be a list of length num_hidden_layers".into());
+        }
+    }
+    let total_full = num_layers / 4;
+    let total_sliding = num_layers - total_full;
     Ok(MuseGlimmerConfig {
         hidden_size,
         intermediate_size,
@@ -121,4 +146,35 @@ pub fn muse_glimmer_config(checkpoint: &Path) -> Result<MuseGlimmerConfig, Strin
         sliding_window,
         max_position_embeddings: max_pos,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::TestDir;
+
+    #[test]
+    fn cru_m5_muse_glimmer_rejects_invalid_layer_types_and_oversized_dims() {
+        let dir = TestDir::new("cru-m5-muse-glimmer");
+        let bad_configs = [
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":52,"layer_types":[]}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":52,"layer_types":["full_attention","sliding_attention"]}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":4,"layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention"]}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":4,"layer_types":["sliding_attention","sliding_attention","sliding_attention","unknown_attention"]}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":4,"layer_types":"full_attention"}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"hidden_size":1048577}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"sliding_window":1048577}}"#,
+            r#"{"model_type":"muse_glimmer","text_config":{"vocab_size":1048577}}"#,
+        ];
+        for cfg in bad_configs {
+            dir.write("config.json", cfg);
+            assert!(muse_glimmer_config(&dir.0).is_err(), "expected Err for {cfg}");
+        }
+        dir.write(
+            "config.json",
+            r#"{"model_type":"muse_glimmer","text_config":{"num_hidden_layers":4,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"]}}"#,
+        );
+        let ok = muse_glimmer_config(&dir.0).expect("valid 3:1 layer_types must parse");
+        assert_eq!((ok.total_full_layers, ok.total_sliding_layers), (1, 3));
+    }
 }
