@@ -277,6 +277,45 @@ void ConcurrentGatherFetchKeepsIndependentAheadCounters(const std::string& path,
   }
 }
 
+void CheckHintPause(const std::string& path) {
+  using Table = crucible::PleHostTable;
+  const bool excluded = Ends([&] {
+    Table table(path, 64, {{0, 256, 0}});
+    table.SetFetch(1, 8);
+    const std::vector<int64_t> hints(32768, 0);
+    table.Hint(hints);
+    auto& issued = table.stats().hint_rows;
+    uint64_t last = 0, queued = hints.size();
+    for (int i = 0; i < 256; ++i) {
+      // Race pause entry against the next hint, not against a sleeping thread.
+      if (last == queued) {
+        table.Hint(hints);
+        queued += hints.size();
+      }
+      while (issued == last) std::this_thread::yield();
+      Table::HintPause pause(table);
+      last = issued.load();
+      const int64_t id = i;
+      uint8_t out[64];
+      table.Gather(&id, 1, out);
+      CHECK(issued == last);
+    }
+  });
+  const bool stopped = Ends([&] {
+    alarm(10);
+    Table table(path, 64, {{0, 1, 0}});
+    table.SetFetch(1, 1);
+    // Simulate a permanent pause. Never call ~HintPause on a destroyed table.
+    alignas(Table::HintPause) unsigned char storage[sizeof(Table::HintPause)];
+    ::new (storage) Table::HintPause(table);
+    table.Hint({0});
+    while (!table.stats().hint_waits) std::this_thread::yield();
+    CHECK(table.stats().hint_rows == 0);
+  });
+  CHECK(stopped);
+  CHECK(excluded);
+}
+
 void EmptyRegularFileAndBaseNameAndErrnoChecks() {
   namespace fs = std::filesystem;
   const int before_fds = OpenFds();
@@ -346,6 +385,7 @@ int main() {
   const std::string path = WriteFile(file);
   auto expect = [&](int64_t r) { return file.data() + kHeader + r * kRow; };
 
+  CheckHintPause(path);
   CHECK(Ends(PoolReturnsTheErrorOfAJob));
   CHECK(Ends(PoolRunsOneCallerAtATime));
   CHECK(Ends(PoolStopsWhenAWorkerCannotStart));
