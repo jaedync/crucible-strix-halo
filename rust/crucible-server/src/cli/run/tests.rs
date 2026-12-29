@@ -2891,17 +2891,51 @@ fn dsv41_draft_overlay_forwards_options_and_enforces_preflight() {
         spy.engine_options
     );
 
-    // Exact mode disables --draft-overlay via SpyStartup env.
+    // Exact mode permits --draft-overlay for DeepSeek-V4.1 and forwards both overlay flags.
     let mut spy_exact = SpyStartup::new(vec![
         "crucible".into(),
         ckpt.clone(),
         "--draft-overlay".into(),
         expected_path.clone(),
+        "--draft-overlay-sha256".into(),
+        sha_upper.into(),
         "--no-update-check".into(),
     ])
     .with_env("CRUCIBLE_EXACT", "1");
-    assert_eq!(main(&mut spy_exact), Flow::Exit(2));
-    assert!(spy_exact.stderr.contains("exact"), "{}", spy_exact.stderr);
+    assert_eq!(main(&mut spy_exact), Flow::Return(0), "{}", spy_exact.stderr);
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay" && w[1] == expected_path),
+        "{:?}",
+        spy_exact.engine_options
+    );
+    assert!(
+        spy_exact.engine_options.windows(2).any(|w| w[0] == "--draft-overlay-sha256" && w[1] == sha_lower),
+        "{:?}",
+        spy_exact.engine_options
+    );
+
+    // NemoChonk keeps exact-mode refusal for --draft-overlay.
+    let nemo = Scratch::new("spy-nemo-overlay-exact");
+    std::fs::write(
+        nemo.0.join("params.json"),
+        r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},"moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        nemo.0.join("tekken.json"),
+        r#"{"config":{"default_vocab_size":262144},"vocab":[],"special_tokens":[]}"#,
+    )
+    .unwrap();
+    let mut spy_nemo_exact = SpyStartup::new(vec![
+        "crucible".into(),
+        nemo.0.to_string_lossy().into_owned(),
+        "--draft-overlay".into(),
+        expected_path.clone(),
+        "--no-update-check".into(),
+    ])
+    .with_env("CRUCIBLE_EXACT", "1");
+    assert_eq!(main(&mut spy_nemo_exact), Flow::Exit(2));
+    assert!(spy_nemo_exact.stderr.contains("exact"), "{}", spy_nemo_exact.stderr);
 
     // --mtp-window 0 disables --draft-overlay.
     let mut spy_mtp0 = SpyStartup::new(vec![

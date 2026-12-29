@@ -166,6 +166,23 @@ fn cli_rejects_missing_file_orphan_sha_bad_hex_and_non_nemochonk_family() {
     assert_eq!(badhex_out.status.code(), Some(2));
     let badhex_err = String::from_utf8_lossy(&badhex_out.stderr);
     assert!(badhex_err.contains("--draft-overlay-sha256 must be 64 hexadecimal characters"), "{badhex_err}");
+
+    // NemoChonk keeps exact-mode refusal for --draft-overlay -> exit 2.
+    let nemo_exact = std::process::Command::new(bin)
+        .env("CRUCIBLE_EXACT", "1")
+        .args([
+            "serve",
+            nemo.to_str().unwrap(),
+            "--no-update-check",
+            "--no-vision",
+            "--draft-overlay",
+            overlay.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn nemo exact");
+    assert_eq!(nemo_exact.status.code(), Some(2));
+    let nemo_exact_err = String::from_utf8_lossy(&nemo_exact.stderr);
+    assert!(nemo_exact_err.contains("exact"), "{nemo_exact_err}");
 }
 
 #[test]
@@ -252,8 +269,9 @@ fn deepseek_v41_validates_draft_overlay_preflight_rules() {
     let mtp0_err = String::from_utf8_lossy(&mtp0.stderr);
     assert!(mtp0_err.contains("--mtp-window 0"), "{mtp0_err}");
 
-    // CRUCIBLE_EXACT=1 disables draft overlay -> exit 2.
-    let exact = std::process::Command::new(bin)
+    // CRUCIBLE_EXACT=1 allows DeepSeek-V4.1 --draft-overlay (never refuses on exact mode);
+    // combining CRUCIBLE_EXACT=1 with --mtp-window 0 still refuses on --mtp-window 0.
+    let exact_ok_preflight = std::process::Command::new(bin)
         .env("CRUCIBLE_EXACT", "1")
         .args([
             "serve",
@@ -262,12 +280,33 @@ fn deepseek_v41_validates_draft_overlay_preflight_rules() {
             "--no-vision",
             "--draft-overlay",
             overlay.to_str().unwrap(),
+            "--draft-overlay-sha256",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ])
         .output()
         .expect("spawn dsv41 exact");
-    assert_eq!(exact.status.code(), Some(2));
-    let exact_err = String::from_utf8_lossy(&exact.stderr);
-    assert!(exact_err.contains("exact"), "{exact_err}");
+    let exact_err = String::from_utf8_lossy(&exact_ok_preflight.stderr);
+    assert!(
+        !exact_err.contains("disabled in exact mode"),
+        "DeepSeek-V4.1 --draft-overlay must be allowed under CRUCIBLE_EXACT=1: {exact_err}"
+    );
+    let exact_mtp0 = std::process::Command::new(bin)
+        .env("CRUCIBLE_EXACT", "1")
+        .args([
+            "serve",
+            dsv41.to_str().unwrap(),
+            "--no-update-check",
+            "--no-vision",
+            "--mtp-window",
+            "0",
+            "--draft-overlay",
+            overlay.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn dsv41 exact mtp-window 0");
+    assert_eq!(exact_mtp0.status.code(), Some(2));
+    let exact_mtp0_err = String::from_utf8_lossy(&exact_mtp0.stderr);
+    assert!(exact_mtp0_err.contains("--mtp-window 0"), "{exact_mtp0_err}");
 
     // Symlink overlay refused on DeepSeek-V4.1 -> exit 2.
     let link = s.0.join("overlay_link.safetensors");

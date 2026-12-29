@@ -1400,5 +1400,28 @@ fn deepseek_v41_prepare_serve_validates_draft_overlay_preflight() {
         .expect_err("--mtp-window 0 with --draft-overlay must fail in zero_config");
     assert!(mtp0_err.contains("--mtp-window 0"), "{mtp0_err}");
 
+    // Exact mode allows DeepSeek-V4.1 overlay preflight while keeping NemoChonk exact refusal.
+    let dsv41_exact = crate::cli::run::validate_draft_overlay_preflight(
+        crate::cli::family::FamilyId::DeepseekV41,
+        &dir,
+        Some(&overlay),
+        true,
+        Some(sha),
+        Some(4096),
+        true,
+    );
+    assert!(dsv41_exact.is_ok(), "{dsv41_exact:?}");
+    let nemo_exact = crate::cli::run::validate_draft_overlay_preflight(
+        crate::cli::family::FamilyId::NemoChonk,
+        &dir,
+        Some(&overlay),
+        true,
+        Some(sha),
+        Some(4096),
+        true,
+    )
+    .expect_err("NemoChonk must keep exact-mode refusal");
+    assert!(nemo_exact.contains("exact"), "{nemo_exact}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

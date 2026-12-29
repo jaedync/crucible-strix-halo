@@ -94,11 +94,8 @@ pub(in crate::cli) fn validate_draft_overlay_preflight(
             let supported = format_family_list(|c| c.supports_draft_overlay);
             return Err(format!("--draft-overlay is only supported for {supported} checkpoints"));
         }
-        if exact {
+        if exact && !is_dsv41 {
             return Err("--draft-overlay is disabled in exact mode (CRUCIBLE_EXACT=1)".into());
-        }
-        if mtp_window == Some(0) {
-            return Err("--draft-overlay cannot be combined with --mtp-window 0".into());
         }
         if is_dsv41 {
             let cfg = formats::deepseekv41_config(ckpt)?;
@@ -107,6 +104,9 @@ pub(in crate::cli) fn validate_draft_overlay_preflight(
                     "--draft-overlay requires a DeepSeek-V4.1 checkpoint with num_nextn_predict_layers > 0".into(),
                 );
             }
+        }
+        if mtp_window == Some(0) {
+            return Err("--draft-overlay cannot be combined with --mtp-window 0".into());
         }
         if !overlay_raw_valid {
             return Err("--draft-overlay must be a valid file path".into());

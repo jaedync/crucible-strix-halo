@@ -1971,7 +1971,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
     if (config.dsv41_expert_cache_mib > 0 && !has_index)
       throw Failure(CRUCIBLE_E_CONFIG, "deepseekv41 gpu engine: --dsv41-expert-cache requires model.safetensors.index.json");
     if (!has_index && (!config.draft_overlay.empty() || !config.draft_overlay_sha256.empty())) {
-      try { (void)crucible::deepseekv41::Dsv41DraftOverlay(cfg_, crucible::NumericsExact(), config.mtp_window != 0, config.draft_overlay, config.draft_overlay_sha256); }
+      try { (void)crucible::deepseekv41::Dsv41DraftOverlay(cfg_, config.mtp_window != 0, config.draft_overlay, config.draft_overlay_sha256); }
       catch (const std::invalid_argument& e) { throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what()); }
       catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
     }
@@ -1988,7 +1988,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
         auto loaded = std::make_shared<crucible::deepseekv41::Dsv41DeviceWeights>(
             crucible::deepseekv41::LoadDeepseekV41GpuWeights(config.checkpoint, enable_dspark_,
                 crucible::deepseekv41::Dsv41StreamConfig{}, std::move(expert_stream),
-                config.draft_overlay, config.draft_overlay_sha256, crucible::NumericsExact()));
+                config.draft_overlay, config.draft_overlay_sha256));
         crucible::deepseekv41::Dsv41GpuModelPtr raw(crucible::deepseekv41::CreateDsv41GpuModelTu(
             loaded.get(), prefill_rows, req_ctx, /*simulate_act_quant=*/true));
         gpu_model_ = std::shared_ptr<crucible::deepseekv41::DeepseekV41GpuModel>(

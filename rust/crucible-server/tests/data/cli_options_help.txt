@@ -388,8 +388,9 @@ options:
   --trunk DIR           NemoChonk full-k54 trunk directory with trunk.safetensors and
                         trunk.safetensors.index.json (sets CRUCIBLE_NEMO_TRUNK).
   --draft-overlay PATH  Optional draft overlay safetensors file for NemoChonk (17 BF16 draft-layer
-                        tensors, plus optional FP32 router_biases) or DeepSeek-V4.1 (DSpark
-                        EXL3/dense overlay). Disabled in exact mode and with --mtp-window 0.
+                        tensors, plus optional FP32 router_biases; disabled in exact mode) or
+                        DeepSeek-V4.1 (DSpark EXL3/dense overlay; allowed in exact mode). Disabled
+                        with --mtp-window 0.
   --draft-overlay-sha256 HEX
                         Expected 64-hex SHA-256 digest for --draft-overlay (requires --draft-
                         overlay).

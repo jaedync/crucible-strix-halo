@@ -503,12 +503,11 @@ inline Dsv41DeviceWeights LoadDeepseekV41GpuWeights(const std::string& dir, bool
                                                     const Dsv41StreamConfig& stream_cfg = {},
                                                     Dsv41ExpertStreamSettings expert_stream = {},
                                                     const std::string& draft_overlay = {},
-                                                    const std::string& draft_overlay_sha256 = {},
-                                                    bool exact_mode = false) {
+                                                    const std::string& draft_overlay_sha256 = {}) {
   Dsv41DeviceWeights out;
   out.cfg = LoadDeepseekV41Config(dir);
   const DeepseekV41Geometry& g = out.cfg.geom;
-  Dsv41DraftOverlay overlay(out.cfg, exact_mode, include_mtp, draft_overlay, draft_overlay_sha256);
+  Dsv41DraftOverlay overlay(out.cfg, include_mtp, draft_overlay, draft_overlay_sha256);
   out.draft_overlay_sha256 = overlay.Sha256Hex();
   if (expert_stream.enabled) {
     expert_stream.checkpoint_dir = dir;

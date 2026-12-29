@@ -697,7 +697,7 @@
   default: None, default_is_str: false
   metavar: Some("PATH"), choices: None
   convert: ["7" => Str("7"), "-7" => Str("-7"), "-0" => Str("-0"), "1_000" => Str("1_000"), "65537" => Str("65537"), "1.5" => Str("1.5"), "nan" => Str("nan"), "unlimited" => Str("unlimited"), "a//b/./" => Str("a/b"), "::1" => Str("::1"), "fe80::1%lo" => Str("fe80::1%lo"), "" => Str(".")]
-  help: Some("Optional draft overlay safetensors file for NemoChonk (17 BF16 draft-layer tensors, plus optional FP32 router_biases) or DeepSeek-V4.1 (DSpark EXL3/dense overlay). Disabled in exact mode and with --mtp-window 0.")
+  help: Some("Optional draft overlay safetensors file for NemoChonk (17 BF16 draft-layer tensors, plus optional FP32 router_biases; disabled in exact mode) or DeepSeek-V4.1 (DSpark EXL3/dense overlay; allowed in exact mode). Disabled with --mtp-window 0.")
 [100] draft_overlay_sha256
   options: ["--draft-overlay-sha256"]
   kind: Store, required: false

@@ -167,10 +167,9 @@ inline HostDsparkWeights LoadHostDsparkWeightsFromOverlay(Dsv41DraftOverlay& ove
 
 inline HostDsparkWeights LoadHostDsparkWeightsFromDir(const std::string& dir, const DeepseekV41Config& cfg,
                                                       const std::string& draft_overlay = {},
-                                                      const std::string& draft_overlay_sha256 = {},
-                                                      bool exact = false) {
+                                                      const std::string& draft_overlay_sha256 = {}) {
   if (!draft_overlay.empty() || !draft_overlay_sha256.empty()) {
-    Dsv41DraftOverlay overlay(cfg, exact, /*mtp_enabled=*/true, draft_overlay, draft_overlay_sha256);
+    Dsv41DraftOverlay overlay(cfg, /*mtp_enabled=*/true, draft_overlay, draft_overlay_sha256);
     return LoadHostDsparkWeightsFromOverlay(overlay, cfg);
   }
   st::Checkpoint ck(dir);

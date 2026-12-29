@@ -56,8 +56,8 @@ inline std::string NormalizeDsv41OverlaySha256(std::string_view hex) {
   return out;
 }
 
-inline void ValidateDsv41OverlayOptions(const DeepseekV41Config& cfg, bool exact, bool mtp_enabled,
-                                        const std::string& path, const std::string& expected_sha256) {
+inline void ValidateDsv41OverlayOptions(const DeepseekV41Config& cfg, bool mtp_enabled, const std::string& path,
+                                        const std::string& expected_sha256) {
   if (!expected_sha256.empty() && path.empty()) {
     throw std::invalid_argument("deepseek_v41 draft overlay: --draft-overlay-sha256 requires --draft-overlay");
   }
@@ -66,16 +66,13 @@ inline void ValidateDsv41OverlayOptions(const DeepseekV41Config& cfg, bool exact
       std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 32u || c == 127u; })) {
     throw std::invalid_argument("deepseek_v41 draft overlay: invalid --draft-overlay path");
   }
-  if (exact) {
-    throw std::runtime_error("deepseek_v41 draft overlay: draft overlay is disabled in exact mode");
+  if (cfg.geom.num_nextn_predict_layers <= 0) {
+    throw std::runtime_error(
+        "deepseek_v41 draft overlay: checkpoint config has num_nextn_predict_layers == 0");
   }
   if (!mtp_enabled) {
     throw std::runtime_error(
         "deepseek_v41 draft overlay: --draft-overlay cannot be combined with --mtp-window 0");
-  }
-  if (cfg.geom.num_nextn_predict_layers <= 0) {
-    throw std::runtime_error(
-        "deepseek_v41 draft overlay: checkpoint config has num_nextn_predict_layers == 0");
   }
   if (!expected_sha256.empty()) (void)NormalizeDsv41OverlaySha256(expected_sha256);
 }
@@ -216,18 +213,23 @@ inline void ParseOverlayMetadata(st::Scanner& sc) {
 class Dsv41DraftOverlay {
  public:
   Dsv41DraftOverlay() = default;
+  Dsv41DraftOverlay(const Dsv41DraftOverlay&) = delete;
+  Dsv41DraftOverlay& operator=(const Dsv41DraftOverlay&) = delete;
+  Dsv41DraftOverlay(Dsv41DraftOverlay&&) noexcept = default;
+  Dsv41DraftOverlay& operator=(Dsv41DraftOverlay&&) noexcept = default;
 
-  Dsv41DraftOverlay(const DeepseekV41Config& cfg, bool exact, bool mtp_enabled, const std::string& path = {},
+  Dsv41DraftOverlay(const DeepseekV41Config& cfg, bool mtp_enabled, const std::string& path = {},
                     const std::string& expected_sha256 = {}) {
-    ValidateDsv41OverlayOptions(cfg, exact, mtp_enabled, path, expected_sha256);
+    ValidateDsv41OverlayOptions(cfg, mtp_enabled, path, expected_sha256);
     if (path.empty()) return;
     const std::string expected_norm =
         expected_sha256.empty() ? std::string{} : NormalizeDsv41OverlaySha256(expected_sha256);
     OpenPinned(path);
     crucible::Sha256 sha;
-    const uint64_t data0 = ParseAndCheckHeader(path, sha);
+    std::vector<OrderedTensor> ordered;
+    const uint64_t data0 = ParseAndCheckHeader(path, sha, ordered);
     ValidateSchema(cfg);
-    VerifyPayloadAndDigest(data0, sha, expected_norm);
+    VerifyPayloadAndDigest(data0, ordered, sha, expected_norm);
     std::fprintf(stderr, "deepseek_v41 draft overlay loaded: sha256=%s tensors=%zu\n", sha256_.c_str(),
                  tensors_.size());
   }
@@ -316,7 +318,13 @@ class Dsv41DraftOverlay {
     (void)::posix_fadvise(fd_owner_->fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   }
 
-  uint64_t ParseAndCheckHeader(const std::string& path, crucible::Sha256& sha) {
+  struct OrderedTensor {
+    const std::string* name = nullptr;
+    const st::TensorInfo* info = nullptr;
+  };
+
+  uint64_t ParseAndCheckHeader(const std::string& path, crucible::Sha256& sha,
+                               std::vector<OrderedTensor>& ordered) {
     const uint64_t file_size = static_cast<uint64_t>(shard_id_.size);
     uint8_t len_bytes[8]{};
     overlay_detail::PreadExact(fd_owner_->fd, len_bytes, 8u, 0u, "overlay_header_len");
@@ -361,14 +369,14 @@ class Dsv41DraftOverlay {
     }
 
     // Verify contiguous non-overlapping payload from data0 to file_size with zero gaps or trailing bytes.
-    ordered_.clear();
-    ordered_.reserve(tensors_.size());
-    for (const auto& [name, ti] : tensors_) ordered_.push_back({&name, &ti});
-    std::sort(ordered_.begin(), ordered_.end(), [](const OrderedTensor& a, const OrderedTensor& b) {
+    ordered.clear();
+    ordered.reserve(tensors_.size());
+    for (const auto& [name, ti] : tensors_) ordered.push_back({&name, &ti});
+    std::sort(ordered.begin(), ordered.end(), [](const OrderedTensor& a, const OrderedTensor& b) {
       return a.info->begin < b.info->begin || (a.info->begin == b.info->begin && a.info->end < b.info->end);
     });
     uint64_t cursor = data0;
-    for (const auto& item : ordered_) {
+    for (const auto& item : ordered) {
       if (item.info->begin != cursor) {
         throw std::runtime_error("deepseek_v41 draft overlay: non-contiguous or overlapping offsets on " + *item.name);
       }
@@ -541,9 +549,10 @@ class Dsv41DraftOverlay {
     }
   }
 
-  void VerifyPayloadAndDigest(uint64_t data0, crucible::Sha256& sha, const std::string& expected_norm) {
+  void VerifyPayloadAndDigest(uint64_t data0, const std::vector<OrderedTensor>& ordered, crucible::Sha256& sha,
+                              const std::string& expected_norm) {
     std::vector<uint8_t> buf(kDsv41OverlayStreamChunkBytes);
-    for (const auto& item : ordered_) {
+    for (const auto& item : ordered) {
       const std::string& name = *item.name;
       const st::TensorInfo& ti = *item.info;
       const size_t total = static_cast<size_t>(ti.end - ti.begin);
@@ -583,11 +592,6 @@ class Dsv41DraftOverlay {
     sha256_ = actual;
   }
 
-  struct OrderedTensor {
-    const std::string* name = nullptr;
-    const st::TensorInfo* info = nullptr;
-  };
-
   std::shared_ptr<const detail::ScopedFd> fd_owner_;
   Dsv41ShardIdentity shard_id_;
   timespec mtime_{};
@@ -595,7 +599,6 @@ class Dsv41DraftOverlay {
   std::string shard_key_;
   std::string sha256_;
   std::unordered_map<std::string, st::TensorInfo> tensors_;
-  std::vector<OrderedTensor> ordered_;
   std::unordered_map<std::string, uint32_t> markers_;
   std::vector<uint8_t> scratch_;
 };

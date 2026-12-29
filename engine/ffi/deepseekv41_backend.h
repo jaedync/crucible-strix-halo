@@ -1849,7 +1849,7 @@ class DeepseekV41HostEngine final : public EngineBackend {
     crucible::deepseekv41::Dsv41DraftOverlay overlay;
     if (!config.draft_overlay.empty() || !config.draft_overlay_sha256.empty()) {
       try {
-        overlay = crucible::deepseekv41::Dsv41DraftOverlay(cfg_, crucible::NumericsExact(), config.mtp_window != 0,
+        overlay = crucible::deepseekv41::Dsv41DraftOverlay(cfg_, config.mtp_window != 0,
                                                            config.draft_overlay, config.draft_overlay_sha256);
       } catch (const std::invalid_argument& e) { throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, e.what()); }
       catch (const std::exception& e) { throw Failure(CRUCIBLE_E_CONFIG, e.what()); }
@@ -2028,8 +2028,6 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
       refuse("--draft-overlay-sha256 requires --draft-overlay");
     if (!lc.draft_overlay.empty() && lc.mtp_window == 0)
       refuse("--draft-overlay cannot be combined with --mtp-window 0 or --no-mtp");
-    if (!lc.draft_overlay.empty() && crucible::NumericsExact())
-      refuse("--draft-overlay is disabled in exact mode");
     CheckPagedServeStart(kCaps.family, sc);
     if (sc.kv_pool_pages > 0 && sc.kv_pages_per_segment > 0)
       refuse("cannot specify both --kv-pool-pages and --kv-pages-per-segment");
