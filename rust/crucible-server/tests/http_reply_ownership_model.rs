@@ -37,6 +37,7 @@ enum Gate {
     Submitted,
     /// The output starts its text stream: the entry has the job (handler.rs:995).
     Joined,
+    SendingHead,
     Event,
     /// The text of a stop token (handler.rs:1084). The reply ends without the engine.
     Stopped,
@@ -73,6 +74,7 @@ struct State {
     refuse: bool,
     /// The client left, and the handler can see it.
     noticed: bool,
+    pause_head: bool,
     /// The next write fails.
     broken: bool,
     job: Option<Arc<Probe>>,
@@ -263,6 +265,9 @@ struct Client(Arc<Pad>, Vec<u8>);
 
 impl Conn for Client {
     fn send_response(&mut self, code: u16) {
+        if self.0.state(|s| s.pause_head) {
+            stop_at(Gate::SendingHead);
+        }
         self.0.state(|s| s.statuses.push(code));
     }
     fn send_header(&mut self, _: &str, _: &str) {}
@@ -364,6 +369,8 @@ const ERRORS: [(&str, &str); 6] = [
 struct Run {
     pad: Arc<Pad>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Older traces open a stream after the API cancelled the request.
+    cancelled_before_head: bool,
     /// The handler read this and did not go on yet: the model has the error in hand, and no call of the handler shows it.
     held: Option<Go>,
     tokens: usize,
@@ -371,6 +378,8 @@ struct Run {
 
 struct Replay {
     service: Arc<Service>,
+    /// For the second run of a race, cancel inside send_response, before the client sees the status.
+    cancel_at_send: Option<usize>,
     runs: [Run; 2],
 }
 
@@ -409,8 +418,8 @@ impl Replay {
         let fake = Arc::new(Fake { family: if implicit { "nemochonk" } else { "qwen4" } });
         let options = ServiceOptions { max_requests_per_client: places, ..Default::default() };
         let service = Arc::new(Service::new(fake.clone(), fake, options, None, None, Arc::new(Lines)));
-        let run = || Run { pad: Arc::default(), thread: None, held: None, tokens: 0 };
-        Replay { service, runs: [run(), run()] }
+        let run = || Run { pad: Arc::default(), thread: None, held: None, tokens: 0, cancelled_before_head: false };
+        Replay { service, cancel_at_send: None, runs: [run(), run()] }
     }
 
     fn admit(&mut self, r: usize, stream: bool, grammar: &str) -> Gate {
@@ -465,6 +474,14 @@ impl Replay {
             return;
         }
         if action == "apiCancel" {
+            if self.cancel_at_send == Some(r) {
+                let pad = &self.runs[r - 1].pad;
+                if text(last, "pc") == "submitted" {
+                    assert_eq!(pad.go(Go::On), Gate::Joined);
+                }
+                pad.state(|s| s.pause_head = true);
+                assert_eq!(pad.go(Go::On), Gate::SendingHead);
+            }
             assert!(self.service.active_requests.cancel(r as u64), "the entry is in the list");
             return;
         }
@@ -482,7 +499,15 @@ impl Replay {
                 pad.state(|s| s.refuse = text(next, "err") == "e503");
                 run.held = Some(Go::On);
             }
+            "join" if self.cancel_at_send == Some(r) && text(last, "reg") == "cancelled" => {
+                assert_eq!(pad.wait(), Gate::SendingHead);
+            }
             "join" => go(Go::On, Gate::Joined),
+            "openHead" if text(last, "reg") == "cancelled" && self.cancel_at_send != Some(r) => {
+                // The new check fails before the first read. Advance to the same failSettle or panic.
+                run.cancelled_before_head = true;
+                run.held = Some(Go::On);
+            }
             "openHead" => go(Go::On, Gate::Event),
             "keepalive" => go(Go::Event(None), Gate::Event),
             "leave" => {}
@@ -492,6 +517,9 @@ impl Replay {
             }
             // The replay gives the deadline error at the read (handler.rs:197-199).
             "timeout" => run.held = Some(Go::Fail(ApiError::status(BUSY, 503))),
+            "take" if run.cancelled_before_head => {
+                assert_eq!((pc, text(next, "err")), ("fail", "gone"));
+            }
             "take" => {
                 let kind = get(before.job(r), "events").as_list().unwrap()[0].as_str().unwrap();
                 let event = Go::Event(Some(event(kind, run.tokens, step.on("stop"))));
@@ -553,12 +581,18 @@ impl Replay {
             let has = |entry: &Value| matches!(entry.get("id"), Some(Value::Int(id)) if *id == r as i64);
             assert_eq!(listed.iter().any(has), text(model, "reg") == "listed", "request {r}: the list");
             run.pad.state(|s| {
-                assert_eq!(s.statuses.len(), number(get(model, "heads")), "request {r}: the heads {:?}", s.statuses);
-                assert_eq!(
-                    usize::from(s.statuses.first().copied().unwrap_or(0)),
-                    number(get(model, "status")),
-                    "request {r}"
-                );
+                let (heads, status) = if run.cancelled_before_head {
+                    // A pre-stream cancellation has no headers until the single JSON error reply.
+                    if yes(model, "body") {
+                        (1, 499)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (number(get(model, "heads")), number(get(model, "status")))
+                };
+                assert_eq!(s.statuses.len(), heads, "request {r}: the heads {:?}", s.statuses);
+                assert_eq!(usize::from(s.statuses.first().copied().unwrap_or(0)), status, "request {r}");
                 assert_eq!(!s.writes.is_empty(), yes(model, "body"), "request {r}: the body {:?}", s.writes);
                 let ends = s.writes.iter().filter(|text| ends_reply(text)).count();
                 assert_eq!(ends, number(get(model, "ends")), "request {r}: the ends {:?}", s.writes);
@@ -604,18 +638,29 @@ fn the_handler_follows_the_reply_ownership_model() {
     for (index, line) in BufReader::new(flate2::read::GzDecoder::new(&data[..])).lines().enumerate() {
         let doc = pyjson::loads(&line.unwrap()).unwrap();
         let steps: Vec<Step> = get(&doc, "states").as_list().unwrap().iter().cloned().map(Step).collect();
-        let mut replay = Replay::of(&steps);
-        for (n, pair) in steps.windows(2).enumerate() {
-            let check = std::panic::AssertUnwindSafe(|| {
-                replay.act(&pair[0], &pair[1]);
-                replay.compare(&pair[1]);
-            });
-            if std::panic::catch_unwind(check).is_err() {
-                panic!("trace {index}, step {}: {}", n + 1, pyjson::dumps(&pair[1].0));
+        let run = |cancel_at_send| {
+            let mut replay = Replay::of(&steps);
+            replay.cancel_at_send = cancel_at_send;
+            for (n, pair) in steps.windows(2).enumerate() {
+                let check = std::panic::AssertUnwindSafe(|| {
+                    replay.act(&pair[0], &pair[1]);
+                    replay.compare(&pair[1]);
+                });
+                if std::panic::catch_unwind(check).is_err() {
+                    panic!("trace {index}, step {}: {}", n + 1, pyjson::dumps(&pair[1].0));
+                }
             }
-            *actions.entry(pair[1].action().to_string()).or_default() += 1;
+            let early = replay.runs.iter().position(|run| run.cancelled_before_head);
+            replay.end();
+            early
+        };
+        // Exercise both sides of the check. The second run must match every original status and event read.
+        if let Some(index) = run(None) {
+            assert_eq!(run(Some(index + 1)), None);
         }
-        replay.end();
+        for step in steps.iter().skip(1) {
+            *actions.entry(step.action().to_string()).or_default() += 1;
+        }
         traces += 1;
     }
     println!("{traces} traces: {actions:?}");
@@ -693,6 +738,23 @@ fn a_late_job_joining_after_cancel_is_stopped_immediately() {
     replay.end();
 }
 
+#[test]
+fn cancelled_submission_during_stream_setup_sends_only_json() {
+    let mut replay = Replay::new(false, 1);
+    assert_eq!(replay.admit(1, true, "none"), Gate::Planned);
+    let pad = replay.runs[0].pad.clone();
+    assert_eq!((pad.go(Go::On), pad.go(Go::On)), (Gate::Submitted, Gate::Joined));
+    assert!(replay.service.active_requests.cancel(1));
+    assert_eq!(pad.go(Go::On), Gate::Reply);
+    assert_eq!(pad.go(Go::On), Gate::Written);
+    pad.state(|s| {
+        assert_eq!(s.statuses, [499]);
+        let body = pyjson::loads(&s.writes.concat()).unwrap();
+        assert_eq!(text(get(&body, "error"), "code"), "request_cancelled");
+    });
+    replay.end();
+}
+
 /// Finding 3 regression test on the real Handler: the client resets the connection while the head of the stream goes out.
 #[test]
 fn a_reset_in_the_head_of_a_cancelled_stream() {
@@ -700,6 +762,8 @@ fn a_reset_in_the_head_of_a_cancelled_stream() {
     assert_eq!(replay.admit(1, true, "none"), Gate::Planned);
     let pad = replay.runs[0].pad.clone();
     assert_eq!((pad.go(Go::On), pad.go(Go::On)), (Gate::Submitted, Gate::Joined));
+    pad.state(|s| s.pause_head = true);
+    assert_eq!(pad.go(Go::On), Gate::SendingHead);
     assert!(replay.service.active_requests.cancel(1));
     pad.state(|s| s.broken = true);
     // After the broken 200 head, end_cancelled logs and stops the job without writing a second 499 status line.

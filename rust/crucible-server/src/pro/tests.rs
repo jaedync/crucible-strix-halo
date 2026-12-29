@@ -30,6 +30,8 @@ struct State {
     agree: bool,
     missing_confidence: bool,
     constraint_starts: Mutex<Vec<Option<i64>>>,
+    cancel_on_submit: Option<std::sync::OnceLock<std::sync::Weak<Service>>>,
+    streams: AtomicUsize,
     fail_submit: bool,
     fail_grammar: bool,
     stop_at: usize,
@@ -77,6 +79,14 @@ impl Job for Trial {
 }
 
 impl Fake {
+    // Cancel after admission but before the handler can register the jobs.
+    fn cancelled_submission(&self, prompt: usize, count: usize) -> Vec<JobRef> {
+        let jobs = (0..count).map(|_| self.job(prompt, &[1])).collect();
+        let service = self.0.cancel_on_submit.as_ref().unwrap().get().unwrap().upgrade().unwrap();
+        assert!(service.active_requests.cancel(1));
+        jobs
+    }
+
     fn job(&self, prompt: usize, ids: &[i64]) -> JobRef {
         let mut events: VecDeque<_> =
             ids.iter().map(|&id| Value::Dict(dict! {"event" => "token", "id" => id})).collect();
@@ -115,8 +125,9 @@ impl Backend for Fake {
             ..Default::default()
         }
     }
-    fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
-        panic!("a wave must use one atomic submission")
+    fn submit(&self, ids: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
+        assert!(self.0.cancel_on_submit.is_some(), "a wave must use one atomic submission");
+        Ok(self.cancelled_submission(ids.len(), 1).pop().unwrap())
     }
     fn submit_choices(
         &self,
@@ -126,6 +137,9 @@ impl Backend for Fake {
         _: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
         assert_eq!(self.0.active.load(SeqCst), 0, "all earlier leases must be cancelled first");
+        if self.0.cancel_on_submit.is_some() {
+            return Ok(self.cancelled_submission(ids.len(), rows.len()));
+        }
         assert!(!opts.contains_key("thinking_dry"));
         assert!(matches!(opts.get("crucible_confidence"), Some(Value::Bool(true))));
         if self.0.fail_submit {
@@ -208,6 +222,7 @@ impl Tokenizer for Fake {
         unreachable!()
     }
     fn stream(&self) -> Res<StreamState> {
+        self.0.streams.fetch_add(1, SeqCst);
         Ok(Value::Null.into())
     }
     fn step(&self, _: &StreamState, id: i64) -> Res<String> {
@@ -292,7 +307,10 @@ fn exchange_while<E: Backend + Tokenizer + 'static>(
     other: impl FnOnce(&Service) + Send,
 ) -> Arc<State> {
     let opts = ServiceOptions { default_thinking: true, max_requests_per_client: 1, ..Default::default() };
-    let service = Service::new(engine.clone(), engine, opts, None, None, state.clone());
+    let service = Arc::new(Service::new(engine.clone(), engine, opts, None, None, state.clone()));
+    if let Some(slot) = &state.cancel_on_submit {
+        slot.set(Arc::downgrade(&service)).unwrap();
+    }
     let req = Incoming {
         command: "POST".into(),
         path: path.into(),
@@ -332,6 +350,38 @@ fn exchange_while<E: Backend + Tokenizer + 'static>(
 
 fn chat(extra: &str) -> String {
     format!(r#"{{"model":"crucible-pro-n16",{QUESTION},"seed":3,"max_tokens":16384{extra}}}"#)
+}
+
+fn check_cancelled_stream(body: String, jobs: usize) {
+    let state = http(State { cancel_on_submit: Some(Default::default()), ..Default::default() }, CHAT, body, true);
+    assert_eq!(state.issued.load(SeqCst), jobs);
+    assert_eq!(*state.status.lock().unwrap(), [499]);
+    let reply = pyjson::loads(&state.replies.lock().unwrap()).unwrap();
+    assert_eq!(reply.get("error").unwrap().get("code").and_then(Value::as_str), Some("request_cancelled"));
+    assert_eq!(state.calls.load(SeqCst), 0, "a cancelled job was polled");
+    assert!(state.streams.load(SeqCst) <= 1, "a worker opened a token stream");
+}
+
+#[test]
+fn cancelled_submission_single_stream() {
+    check_cancelled_stream(format!(r#"{{{QUESTION},"stream":true}}"#), 1);
+}
+
+#[test]
+fn cancelled_submission_choice_stream() {
+    check_cancelled_stream(format!(r#"{{{QUESTION},"stream":true,"n":2}}"#), 2);
+}
+
+#[test]
+fn cancelled_submission_pro_stream() {
+    check_cancelled_stream(chat(r#", "stream":true"#), 4);
+}
+
+#[test]
+fn cancelled_submission_before_grammar_ready_skips_workers() {
+    let extra = r#", "stream":true, "response_format":{"type":"json_object"}"#;
+    check_cancelled_stream(chat(extra), 4);
+    check_cancelled_stream(format!(r#"{{{QUESTION},"n":2{extra}}}"#), 2);
 }
 
 #[test]

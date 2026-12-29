@@ -157,6 +157,61 @@ fn a_checkpoint_with_no_end_token_never_arms_the_forced_close() {
     assert_eq!(s.think_cap(&request), None);
 }
 
+fn post(s: &Service, path: &str, body: Vec<u8>) -> Value {
+    let req = Incoming {
+        command: "POST".into(),
+        path: path.into(),
+        headers: Some(Headers::new(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), body.len().to_string()),
+        ])),
+    };
+    let reply = Arc::new(Mutex::new(Vec::new()));
+    let wire = Wire {
+        conn: Box::new(MemoryConn { body, reply: reply.clone() }),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: s.log.clone(),
+        canary: false,
+    };
+    Handler::new(s, wire, req).dispatch_raising().unwrap();
+    let bytes = reply.lock().unwrap();
+    e1_common::j(std::str::from_utf8(&bytes).unwrap())
+}
+
+fn check_planned_input_tokens(tokenizer: Arc<dyn Tokenizer>) {
+    let backend = Arc::new(Script { natural: false, prompts: Mutex::default() });
+    let options = ServiceOptions { default_thinking: true, min_thinking_tokens: 256, ..Default::default() };
+    let service = Service::new(backend.clone(), tokenizer, options, None, None, Arc::new(Lines::default()));
+    let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#;
+    let counted = post(&service, "/v1/messages/count_tokens", body.to_vec());
+    assert!(backend.prompts.lock().unwrap().is_empty());
+    let reply = post(&service, "/v1/messages", body.to_vec());
+    let prompts = backend.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].ends_with(&[154_841, CLOSE]));
+    let used = reply.get("usage").unwrap().get("input_tokens").unwrap();
+    assert!(matches!(used, Value::Int(3)));
+    e1_common::assert_py_eq(counted.get("input_tokens").unwrap(), used);
+}
+
+#[test]
+fn planned_input_tokens_for_glm_short_replies() {
+    check_planned_input_tokens(load_tokenizer("glm-count", |json| json));
+}
+
+#[test]
+fn planned_input_tokens_below_min_thinking_tokens() {
+    let mut tokenizer = FakeTokenizer::new(vec![3, 154_841]);
+    tokenizer.has.push("think_close_ids");
+    tokenizer.off_ids = Some(vec![3, 154_841, CLOSE]);
+    tokenizer.text = "OK".into();
+    check_planned_input_tokens(Arc::new(tokenizer));
+}
+
 #[test]
 fn glm5next_returns_visible_text_after_a_natural_or_forced_close() {
     let tok = tokenizer();
@@ -168,27 +223,7 @@ fn glm5next_returns_visible_text_after_a_natural_or_forced_close() {
                 let log = Arc::new(Lines::default());
                 let s = Service::new(backend.clone(), tok.clone(), options, None, None, log.clone());
                 let body = format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"reasoning_effort":"{effort}","max_tokens":{limit}}}"#).into_bytes();
-                let req = Incoming {
-                    command: "POST".into(),
-                    path: "/v1/chat/completions".into(),
-                    headers: Some(Headers::new(vec![
-                        ("Content-Type".into(), "application/json".into()),
-                        ("Content-Length".into(), body.len().to_string()),
-                    ])),
-                };
-                let reply = Arc::new(Mutex::new(Vec::new()));
-                let wire = Wire {
-                    conn: Box::new(MemoryConn { body, reply: reply.clone() }),
-                    response_started: false,
-                    close_connection: false,
-                    last_write: 0.0,
-                    jobs: vec![],
-                    client_request_id: None,
-                    log,
-                    canary: false,
-                };
-                Handler::new(&s, wire, req).dispatch_raising().unwrap();
-                let response = e1_common::j(std::str::from_utf8(&reply.lock().unwrap()).unwrap());
+                let response = post(&s, "/v1/chat/completions", body);
                 let choice = &response.get("choices").unwrap().as_list().unwrap()[0];
                 let text = choice.get("message").unwrap().get("content").unwrap().as_str().unwrap();
                 assert_eq!(text.trim(), "OK", "{effort} {limit} natural={natural}");

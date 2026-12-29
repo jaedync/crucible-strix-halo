@@ -17,7 +17,7 @@ use super::memory_fit::{self, MemoryFit};
 use super::prefill_adapt;
 use super::scheduler::{interleave_passes, INTERLEAVE_MIN_ROWS, MODEL_LAYERS};
 use super::sync::{lock, Event};
-use crate::error::{ApiError, Res};
+use crate::error::{ApiError, Fail, Res};
 use crate::request::{Request, MTP_WINDOW};
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
@@ -913,6 +913,27 @@ fn batched_request(request: &Request) -> SchedResult<Request> {
     Ok(request)
 }
 
+fn check_submission(gone: bool) -> SchedResult<()> {
+    if gone {
+        return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+    }
+    Ok(())
+}
+
+// Preparation can take time. Check again before the queue takes ownership of the jobs and their pixel files.
+fn enqueue_checked(
+    shared: &Shared,
+    job: &Arc<SchedJob>,
+    reservation: Reservation<'_>,
+    gone: &mut dyn FnMut() -> bool,
+) -> SchedResult<()> {
+    let ticket_closed = job.payload.fields.contains_key("pd_ticket") && shared.closed.is_set();
+    check_submission(ticket_closed || gone()).inspect_err(|_| super::fork::remove_pixels(job))?;
+    enqueue(shared, job, Some(reservation))?;
+    shared.work_ready.set();
+    Ok(())
+}
+
 fn batch_submit_checked(
     shared: &Shared,
     ids: &[i64],
@@ -920,6 +941,7 @@ fn batch_submit_checked(
     options: &SubmitOptions,
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Arc<SchedJob>> {
+    check_submission(gone())?;
     let request = batched_request(request)?;
     let reservation = if options.after.is_some() {
         Reservation::for_continuation(shared, ids.len() as i64)?
@@ -929,12 +951,8 @@ fn batch_submit_checked(
     let mut job = build_job(shared, ids, &request, options)?;
     if let Some(router) = &shared.pd {
         router.dispatch(&mut job, ids, &request, options, &mut || shared.closed.is_set() || gone())?;
-        if job.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-        }
     }
-    enqueue(shared, &job, Some(reservation))?;
-    shared.work_ready.set();
+    enqueue_checked(shared, &job, reservation, gone)?;
     Ok(job)
 }
 
@@ -947,6 +965,7 @@ pub fn batch_submit_choices(
     options: &SubmitOptions,
     gone: &mut dyn FnMut() -> bool,
 ) -> SchedResult<Vec<Arc<SchedJob>>> {
+    check_submission(gone())?;
     let requests = requests.iter().map(batched_request).collect::<SchedResult<Vec<_>>>()?;
     let (first, rest) = requests.split_first().ok_or_else(|| SchedError::value("no choices"))?;
     let reservation = Reservation::new(shared, ids.len() as i64)?;
@@ -954,9 +973,6 @@ pub fn batch_submit_choices(
     if let Some(router) = &shared.pd {
         // Only the leader can use a remote prefill. The dispatch can replace the job.
         router.dispatch(&mut leader, ids, first, options, &mut || shared.closed.is_set() || gone())?;
-        if leader.payload.fields.contains_key("pd_ticket") && (shared.closed.is_set() || gone()) {
-            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
-        }
     }
     // The ID of the request belongs to the leader. Each sibling gets its own at its open.
     let options = SubmitOptions { fork_of: Some(leader.clone()), request_id: None, ..options.clone() };
@@ -972,8 +988,7 @@ pub fn batch_submit_choices(
         }
     }
     leader.set_siblings(siblings.clone());
-    enqueue(shared, &leader, Some(reservation))?;
-    shared.work_ready.set();
+    enqueue_checked(shared, &leader, reservation, gone)?;
     siblings.insert(0, leader);
     Ok(siblings)
 }
@@ -1017,6 +1032,13 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer, worker
     lock(state).finish();
 }
 
+fn submission_error(error: SchedError) -> Fail {
+    match error {
+        SchedError::Os { kind: "BrokenPipeError", .. } => Fail::Gone("BrokenPipeError"),
+        other => other.into(),
+    }
+}
+
 impl Backend for BatchedEngineBackend {
     fn reserve_request_id(&self) -> Option<u64> {
         Some(self.shared.claim_request_id(1))
@@ -1032,7 +1054,8 @@ impl Backend for BatchedEngineBackend {
         options: &Dict,
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<JobRef> {
-        let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
+        let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)
+            .map_err(submission_error)?;
         Ok(job)
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
@@ -1046,7 +1069,8 @@ impl Backend for BatchedEngineBackend {
         options: &Dict,
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
-        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)?;
+        let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)
+            .map_err(submission_error)?;
         Ok(jobs.into_iter().map(|job| job as JobRef).collect())
     }
     fn has_continue_job(&self) -> bool {
@@ -1171,6 +1195,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_submission_never_enters_the_local_queue() {
+        use crate::sched::testkit::{request, scripted};
+
+        for choices in [1, 3] {
+            for cancel_at in [1, 2] {
+                let shared = scripted().batch.shared;
+                let opts = SubmitOptions::new();
+                let mut polls = 0;
+                let mut gone = || {
+                    polls += 1;
+                    polls >= cancel_at
+                };
+                let result = if choices == 1 {
+                    batch_submit_checked(&shared, &[42], &request(3), &opts, &mut gone).map(drop)
+                } else {
+                    batch_submit_choices(&shared, &[42], &vec![request(3); choices], &opts, &mut gone).map(drop)
+                };
+                assert_eq!(result.unwrap_err().type_name(), "BrokenPipeError");
+                assert_eq!(shared.jobs.qsize(), 0);
+                assert_eq!(shared.pending_tokens(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_submission_reports_a_disconnect_to_the_handler() {
+        use crate::sched::testkit::{fake_options, request, start};
+
+        let local = start(fake_options(&[]));
+        let opts = Dict::new();
+        let single = local.backend.submit_checked(&[42], &request(3), &opts, &mut || true);
+        let choices = local.backend.submit_choices(&[42], &[request(3), request(3)], &opts, &mut || true);
+        assert!(matches!(single, Err(crate::error::Fail::Gone(_))));
+        assert!(matches!(choices, Err(crate::error::Fail::Gone(_))));
+    }
+
+    #[test]
     fn pd_disabled_uses_local_path_without_router_resources() {
         use crate::sched::testkit::{collect, fake_options, request, start, Scratch};
 
@@ -1180,10 +1241,8 @@ mod tests {
         // None means the router (including its key, socket path and history) is
         // never allocated. No producer or receiver thread can be started here.
         assert!(local.shared.pd.is_none());
-        let job = batch_submit_checked(&local.shared, &[42], &request(3), &SubmitOptions::new(), &mut || {
-            panic!("local dispatch must not enter the remote preparation wait")
-        })
-        .unwrap();
+        let job =
+            batch_submit_checked(&local.shared, &[42], &request(3), &SubmitOptions::new(), &mut || false).unwrap();
         assert_eq!(collect(&job), [43, 44, 45]);
         let commands = scratch.read("commands");
         assert!(!commands.contains("pd_ticket"));

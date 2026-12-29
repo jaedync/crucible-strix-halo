@@ -248,8 +248,11 @@ impl Handler<'_> {
                     None
                 };
                 if let Some((close_cap, close_opts)) = close {
-                    let Some(prompt) = self.close_thinking(request, prompt_ids, &close_cap, &close_opts)? else {
-                        return self.end_early("length", Some(&cap), loop_guard_armed, prompt_ids);
+                    let prompt = match self.close_thinking(request, prompt_ids, &close_cap, &close_opts)? {
+                        ControlFlow::Break(reason) => {
+                            return self.end_early(reason, Some(&cap), loop_guard_armed, prompt_ids)
+                        }
+                        ControlFlow::Continue(prompt) => prompt,
                     };
                     prompt_count = prompt.len();
                     job = self.wire.jobs.last().expect("closed thought job").clone();
@@ -377,6 +380,7 @@ impl Handler<'_> {
 
     fn start_pro_stream(&mut self) -> Res<()> {
         if self.out().request.stream && !self.out().headers_sent {
+            self.tracked.check()?;
             self.with_output(|out, wire, _| out.headers(wire))?;
             self.wire.write_sse(b": keepalive\n\n")?;
         }
@@ -399,6 +403,7 @@ impl Handler<'_> {
             guard.group.add(job);
             self.tracked.add(job);
         }
+        self.tracked.check()?;
         if jobs.len() != wave.count {
             return Err(ApiError::status("The engine returned an incomplete pro wave.", 503).into());
         }
@@ -413,6 +418,7 @@ impl Handler<'_> {
             // Drop inside the scope so errors and disconnects cancel jobs BEFORE the implicit join.
             let wave_jobs = guard;
             for (i, job) in jobs.into_iter().enumerate() {
+                self.tracked.check()?;
                 let worker = self.pro_worker(&batch, &wave_jobs, i, job);
                 let tx = send.clone();
                 let spawn = std::thread::Builder::new().name(format!("pro-{i}")).spawn_scoped(scope, move || {
