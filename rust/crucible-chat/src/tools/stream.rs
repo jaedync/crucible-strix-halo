@@ -35,6 +35,7 @@ enum State {
     /// The value of a parameter that the call already has.
     Repeat,
     CallEnd,
+    Closed,
 }
 
 /// A buffered call must remain replaceable until it closes, including its ID and name.
@@ -141,6 +142,11 @@ impl ToolCallStream {
         }
     }
 
+    /// EOF closes the cursor without changing whether the live parse stopped early.
+    pub(super) fn close(&mut self) {
+        self.state = State::Closed;
+    }
+
     /// Deltas for the new part of text (everything from the first "<tool_call>").
     pub fn advance(&mut self, text: &str) -> ToolResult<Vec<Value>> {
         self.advance_marked(text, crate::deepseekv41::dsml::Markers::default())
@@ -158,6 +164,7 @@ impl ToolCallStream {
         loop {
             let (before, calls) = (deltas.len(), self.calls.len());
             let step = match self.state {
+                State::Closed => break,
                 // The Hy4 and Glm5Next streams have their own state steps; the flavor matches of the states below
                 // read them as Checkpoint only to stay exhaustive.
                 _ if self.flavor == Flavor::Hy4 => self.hy4_step(text, &mut deltas),
@@ -202,11 +209,10 @@ impl ToolCallStream {
     fn between(&mut self, text: &str) -> ToolResult<bool> {
         let rest = &text[self.pos..];
         let stripped = pystr::lstrip(rest);
-        if stripped.is_empty() {
-            return Ok(false);
-        }
+        // Keep the full transcript for validation, but revisit only a partial tag.
+        self.pos = text.len() - stripped.len();
         if stripped.starts_with(START) {
-            self.pos += rest.len() - stripped.len() + START.len();
+            self.pos += START.len();
             self.call_start = self.pos;
             self.state = State::Function;
             return Ok(true);
@@ -674,3 +680,7 @@ impl StreamCursor {
         *self = Self::default();
     }
 }
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod stream_tests;

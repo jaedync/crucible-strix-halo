@@ -8,7 +8,7 @@
 //!
 //! As vLLM hy_v4_tool_parser, the stream reads the tags as text, and it holds a partial tag.
 use super::super::frame::{find_counted, raw_string, Scan};
-use super::super::hy4::{parse_call, ARG_KEY, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END, TAGS};
+use super::super::hy4::{gap, parse_call, ARG_KEY, ARG_VALUE_END, CALL, CALLS, CALLS_END, CALL_END, TAGS};
 use super::super::output::{argument_value, tool_calls_delta, SentCall};
 use super::super::schema::resolve;
 use super::super::{dict_get, held_suffix, new_call_id, ToolError, ToolResult, EMPTY_DICT};
@@ -39,7 +39,7 @@ impl ToolCallStream {
             State::Key => self.hy4_key(text, deltas),
             State::Str => self.hy4_string(text, deltas),
             State::Val => self.hy4_value(text, deltas),
-            State::CallEnd | State::Repeat => unreachable!("the Hy4 stream has no call_end or repeat state"),
+            State::CallEnd | State::Repeat | State::Closed => unreachable!("not a live Hy4 state"),
         }
     }
 
@@ -53,13 +53,13 @@ impl ToolCallStream {
         Ok(true)
     }
 
-    /// Hy4CallStream.tag_ahead: (skip, tag) when the text at pos starts, after white space, with one of tags; None
-    /// while it can still grow into one. Other text stops the stream.
-    fn tag_ahead(&self, text: &str, tags: &[&'static str]) -> ToolResult<Option<(usize, &'static str)>> {
+    /// Whitespace is final even if the tag is incomplete. Only the tag needs another scan.
+    fn tag_ahead(&mut self, text: &str, tags: &[&'static str]) -> ToolResult<Option<&'static str>> {
         let rest = &text[self.pos..];
         let stripped = pystr::lstrip(rest);
+        self.pos = text.len() - stripped.len();
         if let Some(tag) = tags.iter().find(|tag| stripped.starts_with(**tag)) {
-            return Ok(Some((rest.len() - stripped.len(), tag)));
+            return Ok(Some(tag));
         }
         if stripped.is_empty() || tags.iter().any(|tag| tag.starts_with(stripped)) {
             return Ok(None);
@@ -69,8 +69,8 @@ impl ToolCallStream {
 
     /// Hy4CallStream._between.
     fn hy4_between(&mut self, text: &str) -> ToolResult<bool> {
-        let Some((skip, tag)) = self.tag_ahead(text, &[CALL, CALLS_END])? else { return Ok(false) };
-        self.pos += skip + tag.len();
+        let Some(tag) = self.tag_ahead(text, &[CALL, CALLS_END])? else { return Ok(false) };
+        self.pos += tag.len();
         self.call_start = self.pos;
         self.state = if tag == CALL { State::Function } else { State::Done };
         Ok(true)
@@ -87,16 +87,22 @@ impl ToolCallStream {
 
     /// Hy4CallStream._function.
     fn hy4_function(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
+        // parse_call trims the name. Skip new padding once and keep a possible tag for the next feed.
+        self.pos = gap(text, self.pos);
         let rest = &text[self.pos..];
         let Some((index, tag)) = first_tag(rest, &TAGS) else {
-            // No advertised name is this long: stop, so a long text is not read again for each piece.
-            let longest = self.definitions.keys().map(|name| pystr::len(name)).max().unwrap_or(0);
-            if pystr::len(pystr::lstrip(rest)) > longest + LONGEST {
-                return Err(ToolError::Stopped);
+            let end = text.len() - held_suffix(rest, &TAGS);
+            if end > self.pos {
+                let name = pystr::strip(&text[self.call_start..end]);
+                let longest = self.definitions.keys().map(|name| pystr::len(name)).max().unwrap_or(0);
+                if pystr::len(name) > longest {
+                    return Err(ToolError::Stopped);
+                }
+                self.pos = end;
             }
             return Ok(false);
         };
-        let name = pystr::strip(&rest[..index]);
+        let name = pystr::strip(&text[self.call_start..self.pos + index]);
         if !(tag == ARG_KEY || tag == CALL_END) || name.is_empty() {
             return Err(ToolError::Stopped);
         }
@@ -133,12 +139,12 @@ impl ToolCallStream {
 
     /// Hy4CallStream._parameters.
     fn hy4_parameters(&mut self, text: &str, deltas: &mut Vec<Value>) -> ToolResult<bool> {
-        let Some((skip, tag)) = self.tag_ahead(text, &[ARG_KEY, CALL_END])? else { return Ok(false) };
+        let Some(tag) = self.tag_ahead(text, &[ARG_KEY, CALL_END])? else { return Ok(false) };
         if tag == CALL_END {
-            self.end_call(text, self.pos + skip, deltas)?;
+            self.end_call(text, self.pos, deltas)?;
             return Ok(true);
         }
-        self.pos += skip + tag.len();
+        self.pos += tag.len();
         self.cursor.reset();
         self.state = State::Key;
         Ok(true)
