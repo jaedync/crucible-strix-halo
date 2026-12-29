@@ -1,10 +1,128 @@
+#include "../engine/gfx1151/limits.h"
+#include "../engine/model/flashnext/fixed_state.h"
+#include "../engine/model/flashnext/prefill_launch.h"
+#include "../engine/runtime/engine_start_switches.h"
+#include "../engine/runtime/retained_prefix.h"
 #include "../engine/runtime/slot_checkpoints.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <new>
 #include <numeric>
 #include <random>
 #include <span>
+#include <utility>
+#include <vector>
 using namespace crucible;
+
+// ASan-safe std::malloc-forwarding OOM injector (same pattern as tail_incr_test.cpp).
+static thread_local long allocations_left = -1;
+static thread_local long allocations_failed = 0;
+[[gnu::noinline]] void* operator new(size_t bytes) {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    throw std::bad_alloc();
+  }
+  if (allocations_left > 0) --allocations_left;
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+[[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
+  if (allocations_left == 0) {
+    ++allocations_failed;
+    return nullptr;
+  }
+  if (allocations_left > 0) --allocations_left;
+  return std::malloc(bytes ? bytes : 1);
+}
+[[gnu::noinline]] void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delete(p); }
+
+// Minimal host HIP stubs so tests/slot_checkpoints_test.cpp exercises production paged_slot_state.inc directly.
+struct DeviceSpan { const void* pointer; size_t bytes; };
+constexpr int hipMemcpyDeviceToHost = 0, hipMemcpyDeviceToDevice = 2;
+static int hip_d2d_copies = 0;
+static int hipMemcpyAsync(void* dst, const void* src, size_t bytes, int direction, int stream) {
+  assert(direction == hipMemcpyDeviceToDevice && stream == 0);
+  ++hip_d2d_copies;
+  std::memcpy(dst, src, bytes);
+  return 0;
+}
+static int hipMemcpy(void* dst, const void* src, size_t bytes, int direction) {
+  assert(direction == hipMemcpyDeviceToHost);
+  std::memcpy(dst, src, bytes);
+  return 0;
+}
+static int hipFree(void* ptr) {
+  std::free(ptr);
+  return 0;
+}
+#define HIP_OK(expr)                                                                         \
+  do {                                                                                       \
+    if ((expr) != 0) crucible::HipFailed("injected HIP failure", __FILE__, __LINE__, #expr); \
+  } while (0)
+#define HIP_OK_CLEANUP(expr) do { (void)(expr); } while (0)
+
+namespace crucible {
+template <typename T>
+T* Zeros(size_t count) {
+  void* ptr = std::calloc(count ? count : 1, sizeof(T));
+  if (!ptr) throw std::bad_alloc();
+  return static_cast<T*>(ptr);
+}
+struct QsaCache {
+  float* ik_raw = nullptr;
+  int raw_slots = 0;
+};
+struct QsaUnifiedKvSlab {
+  static int TrunkQsaIndex(int layer) noexcept {
+    return (layer >= 0 && layer < kLayers && IsQsa(layer)) ? (layer / kQsaPeriod) : -1;
+  }
+};
+struct SequenceState {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  std::map<int, QsaCache> qc;
+  std::map<int, float*> gstate, ghist, gpend;
+  std::vector<int> borrowed_qsa_layers, borrowed_gdn_layers;
+  bool gdn_lazy = false, gdn_bf16 = false, gdn_bf16_unknown = false;
+  float* ple_ring = nullptr;
+  ScopedFixedSlab fixed_slab_;
+  RopeMode rope_mode = RopeMode::Plain;
+  static void ReleaseFixedSlab(void* pointer) noexcept { HIP_OK_CLEANUP(hipFree(pointer)); }
+  const uint8_t* FixedSlabBase() const noexcept { return fixed_slab_.ptr; }
+  size_t FixedSlabBytes() const noexcept { return fixed_slab_.bytes; }
+  std::vector<DeviceSpan> FixedSpans() const {
+    return fixed_slab_.ptr ? std::vector<DeviceSpan>{{fixed_slab_.ptr, fixed_slab_.bytes}} : std::vector<DeviceSpan>{};
+  }
+};
+namespace prefill {
+static void LaunchGdnMaterialize(const std::vector<float*>& states) { assert(states.empty()); }
+}  // namespace prefill
+}  // namespace crucible
+
+struct Engine {
+  std::vector<std::unique_ptr<SequenceState>> sequences_;
+  SequenceState* sequence_ = nullptr;
+  std::vector<DeviceSpan> buffers_;
+  ScopedFixedSlab paged_cut_;
+  const SequenceState* paged_cut_owner_ = nullptr;
+  size_t paged_cut_pos_ = 0;
+  int pf_join_rows_ = 128;
+  bool CopyPagedSlotState(int dst_slot, int src_slot);
+  size_t PagedCutBytes() const;
+  void AllocatePagedCut();
+  bool PagedCutAvailable() const;
+  std::vector<PrefillCutCopy> PagedCutCopies(size_t token_pos);
+  bool SavePagedCut(int slot, uint8_t* host_buf, size_t token_pos);
+  void ReportMemory(const char*) const {}
+};
+#include "../engine/runtime/paged_slot_state.inc"
 
 static std::vector<int> Tokens(size_t count, int first = 1) {
   std::vector<int> ids(count); std::iota(ids.begin(), ids.end(), first); return ids;
@@ -296,7 +414,97 @@ static void BoundaryProperty() {
   std::printf("BoundaryProperty: %d saves, %d with a kept point\n", saves, kept_checks);
 }
 
+// Regression test for sync-fork-oom: CopyPagedSlotState must pre-allocate dst.hist before any
+// device write so a host std::bad_alloc leaves dst untouched and RecordedDeviceFailures() at zero.
+static void CopyPagedSlotStateHostOomStrongSafety() {
+  constexpr size_t kSlabBytes = 4096;
+  constexpr size_t kRingFloats = size_t(kQsaRawSlots) * kQsaRawDim;
+  const std::array<int, 2> kTrunkLayers{kQsaPeriod - 1, 2 * kQsaPeriod - 1};
+
+  for (const bool pre_reserve_dst : {false, true}) {
+    Engine engine;
+    std::array<std::vector<float>, 2> src_rings, dst_rings;
+    for (int slot = 0; slot < 2; ++slot) {
+      auto state = std::make_unique<SequenceState>();
+      uint8_t* slab = static_cast<uint8_t*>(std::malloc(kSlabBytes));
+      assert(slab != nullptr);
+      std::memset(slab, slot == 0 ? 0xA1 : 0x55, kSlabBytes);
+      state->fixed_slab_ = ScopedFixedSlab(slab, kSlabBytes, &std::free);
+      auto& rings = slot == 0 ? src_rings : dst_rings;
+      for (size_t i = 0; i < kTrunkLayers.size(); ++i) {
+        rings[i].assign(kRingFloats, slot == 0 ? float(100 + i) : float(20 + i));
+        state->qc[kTrunkLayers[i]] = QsaCache{rings[i].data(), kQsaRawSlots};
+      }
+      engine.sequences_.push_back(std::move(state));
+    }
+    SequenceState& src = *engine.sequences_[0];
+    SequenceState& dst = *engine.sequences_[1];
+    src.hist = Tokens(128, 1000);
+    assert(src.retained.Forward(128, 0, 128).empty());
+    src.gdn_lazy = true;
+    src.gdn_bf16 = false;
+    src.gdn_bf16_unknown = true;
+
+    dst.hist = Tokens(64, 2000);
+    if (pre_reserve_dst) dst.hist.reserve(256);
+    else dst.hist.shrink_to_fit();
+    assert(dst.retained.Forward(64, 0, 64).empty());
+    dst.gdn_lazy = false;
+    dst.gdn_bf16 = true;
+    dst.gdn_bf16_unknown = false;
+
+    const std::vector<uint8_t> src_slab_before(src.FixedSlabBase(), src.FixedSlabBase() + kSlabBytes);
+    const std::vector<uint8_t> dst_slab_before(dst.FixedSlabBase(), dst.FixedSlabBase() + kSlabBytes);
+    const auto src_rings_before = src_rings;
+    const auto dst_rings_before = dst_rings;
+    const auto src_hist_before = src.hist;
+    const auto dst_hist_before = dst.hist;
+    const auto src_retained_before = src.retained.Fields();
+    const auto dst_retained_before = dst.retained.Fields();
+    const uint64_t failures_before = crucible::RecordedDeviceFailures();
+
+    size_t oom_hits = 0;
+    for (long after = 0;; ++after) {
+      bool ok = false;
+      hip_d2d_copies = 0;
+      allocations_failed = 0;
+      allocations_left = after;
+      try {
+        ok = engine.CopyPagedSlotState(1, 0);
+      } catch (const std::bad_alloc&) {
+        ++oom_hits;
+      }
+      allocations_left = -1;
+      // Source slot must stay intact on both failure and success.
+      assert(std::memcmp(src.FixedSlabBase(), src_slab_before.data(), kSlabBytes) == 0);
+      assert(src_rings == src_rings_before && src.hist == src_hist_before);
+      assert(src.retained.Fields() == src_retained_before);
+      assert(crucible::RecordedDeviceFailures() == failures_before);
+      if (!ok) {
+        // Strong exception safety: zero device writes and dst untouched.
+        assert(hip_d2d_copies == 0);
+        assert(std::memcmp(dst.FixedSlabBase(), dst_slab_before.data(), kSlabBytes) == 0);
+        assert(dst_rings == dst_rings_before);
+        assert(dst.hist == dst_hist_before);
+        assert(dst.retained.Fields() == dst_retained_before);
+        assert(!dst.gdn_lazy && dst.gdn_bf16 && !dst.gdn_bf16_unknown);
+      } else {
+        assert(hip_d2d_copies == 1 + int(kTrunkLayers.size()));
+        assert(std::memcmp(dst.FixedSlabBase(), src_slab_before.data(), kSlabBytes) == 0);
+        assert(dst_rings == src_rings_before);
+        assert(dst.hist == src_hist_before);
+        assert(dst.retained.Fields() == src_retained_before);
+        assert(dst.gdn_lazy == src.gdn_lazy && dst.gdn_bf16 == src.gdn_bf16 &&
+               dst.gdn_bf16_unknown == src.gdn_bf16_unknown);
+        break;
+      }
+    }
+    assert(oom_hits >= 2);
+  }
+}
+
 int main() {
+  CopyPagedSlotStateHostOomStrongSafety();
   BoundaryKeepsTheClientsPoint();
   BoundaryProperty();
   TenantPoints();

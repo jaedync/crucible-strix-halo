@@ -1,6 +1,7 @@
-// Paths refer to engine/runtime at e4dc421 unless qualified. A page is 64 rows.
+// Paths refer to engine/runtime at 2d568a3 unless qualified. A page is 64 rows.
 module slotCheckpoints {
   pure val AT_SYNC = true
+  pure val COPY_FORK_HIST_BEFORE_MEMCPY = true
   pure val BANKS = Set(0, 1, 2) // slot_checkpoints.h:41-45
   pure val SLOTS = Set(0, 1)
   pure val MAX_PAGES = 4
@@ -36,7 +37,7 @@ module slotCheckpoints {
     { ...s, n: n, f: tag, r: tag, lazy: false,
       lo: if (n <= 2) tag else s.lo, hi: if (n > 2) tag else s.hi }
   }
-  // ../serve/batch_prefix_cache.h:74-84; paged_slot_state.inc:39-57.
+  // ../serve/batch_prefix_cache.h:74-84; paged_slot_state.inc:41-59.
   pure def begin(mode: str): World = {
     val populated = mode == "io" or mode == "paged"
     val slots = SLOTS.mapBy(i => if (populated) forward(emptySlot(i)) else emptySlot(i))
@@ -154,21 +155,22 @@ module slotCheckpoints {
     reply(withSlot(w, target, post), status, 0)
   }
 
-  // paged_slot_state.inc:4-30. A free sibling has room for one page of
-  // history. Assigning two pages can allocate *after* both device writes.
+  // paged_slot_state.inc:4-32. Pre-copying src.hist before the first
+  // hipMemcpyAsync leaves dst untouched when host history allocation fails.
   pure def sibling(w: World, c: Command): Result = {
     val target = 1 - c.id
     val src = w.slots.get(c.id)
     val dst = w.slots.get(target)
     val status = if (c.arg == -3) "reject" else if (c.arg == -2) "oom" else if (c.arg == -1) "ok" else "device"
-    val fixed = if (c.arg == 1 or c.arg == -2 or c.arg == -1) src.f else dst.f
-    val ring = if (c.arg == -2 or c.arg == -1) src.r else dst.r
+    val lateOom = c.arg == -2 and not(COPY_FORK_HIST_BEFORE_MEMCPY)
+    val fixed = if (c.arg == 1 or lateOom or c.arg == -1) src.f else dst.f
+    val ring = if (lateOom or c.arg == -1) src.r else dst.r
     val copied = { ...dst, f: fixed, r: ring }
     val post = if (status == "ok") { ...copied, n: src.n, origin: src.origin, lazy: src.lazy }
                else if (AT_SYNC) copied else dst
     reply(withSlot(w, target, post), status, -1)
   }
-  // paged_slot_state.inc:59-78,80-97. Model the launch with a cut at 64
+  // paged_slot_state.inc:61-80,82-100. Model the launch with a cut at 64
   // and a final position of 128. Each attempt, including refusal, consumes the seal.
   pure def paged(w: World, c: Command): Result = {
     val s = w.slots.get(c.id)
@@ -268,7 +270,7 @@ module slotCheckpoints {
     else (-7).to(2).map(a => cmd("restore", id, a))
       .union((-9).to(6).map(a => cmd("copy", id, a))).union(Set(cmd("overwrite", id, 0)))
   }
-  // paged_slot_state.inc:4-30,65-97. Try a second launch, wrong owner,
+  // paged_slot_state.inc:4-32,67-100. Try a second launch, wrong owner,
   // wrong position and repeated reads before or after consuming the seal.
   pure def pagedOps(w: World, id: int): Set[Command] = {
     val s = w.slots.get(id)
@@ -291,7 +293,7 @@ module slotCheckpoints {
     else if (op == "restore" or op == "copy") lookups(event.id).union(Set(cmd("reset", 1, 0)))
     else SLOTS.map(i => ioOps(now.slots.get(i), i)).flatten()
   }
-  // ../serve/batch_prefix_cache.h:74-84, paged_slot_state.inc:39-57.
+  // ../serve/batch_prefix_cache.h:74-84, paged_slot_state.inc:41-59.
   action init = {
     nondet scenario = MODES.oneOf()
     all { family' = scenario, prior' = VACANT, event' = cmd("begin", 0, 0),
@@ -397,7 +399,7 @@ module slotCheckpoints {
   val witnessRestoreFailure = restoreRollback
   val witnessCopyFailure = not(op == "copy" and arg == 6 and now != prior)
   val witnessForkFailure = forkRollback
-  val witnessForkOom = forkOomRollback
+  val witnessForkOom = not(op == "fork" and status == "oom")
   val witnessSeal = not(op == "read" and status == "ok")
   val witnessStale = not(op == "read" and prior.host != 0 and prior.seal == -1 and arg == 1)
   val witnessFork = not(op == "fork" and status == "ok")
