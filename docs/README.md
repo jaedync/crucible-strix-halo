@@ -80,7 +80,7 @@ Return to the [repository overview](../README.md).
 | [engine/README.md](../engine/README.md) | C++/HIP engine rank map and links to all module and model-family charters |
 | [rust/README.md](../rust/README.md) | Rust workspace crates (`crucible-server`, `crucible-ffi`, `crucible-chat`, `crucible-gen`) |
 | [tests/README.md](../tests/README.md) | CPU, GPU, Python, and ratchet test suites |
-| [tests/formal/README.md](../tests/formal/README.md) | Index of all 19 Quint formal verification suites (including `slot-lru`, `response-stream`, `chat-tool-stream`, and `conv-cache-disk-stage`) and conformance replays |
+| [tests/formal/README.md](../tests/formal/README.md) | Index of all 20 Quint formal verification suites (including `chat-tool-stream`, `conv-cache-disk-stage`, and `spec-decoder-mtp`) and conformance replays |
 | [tools/README.md](../tools/README.md) | Gate runner, layout map, CLI package, qualification, and benchmark reproduction tools |
 | [bench/README.md](../bench/README.md) | Microbenchmarks, probes, and the reproducible benchmark suite |
 | [deploy/README.md](../deploy/README.md) | Opt-in systemd user service and daily update timer templates |
