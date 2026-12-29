@@ -1717,7 +1717,9 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
         if (!ParseJsonIntField(lines[i], "\"spec_steps\":", steps)) continue;
         CHECK(steps > 0);
         CHECK(ParseJsonIntField(lines[i], "\"draft_proposed\":", proposed));
-        CHECK(adaptive && !exact ? proposed < fixed : proposed == fixed);
+        // The tiny drafter has only 7 and 3. One cold 3-wide probe saves
+        // at most four proposals. Require a replay after graph capture.
+        CHECK(adaptive && !exact ? fixed - proposed >= 8 : proposed == fixed);
         ++verified;
       }
       CHECK(verified == int(ids.size()));

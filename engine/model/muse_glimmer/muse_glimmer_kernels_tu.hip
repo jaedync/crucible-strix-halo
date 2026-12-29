@@ -24,6 +24,10 @@ void EvictMuseDFlashGraphsRingTu(MuseDFlashGraphs* g, const void* ring_base) {
   if (g) g->EvictRingArena(ring_base);
 }
 
+size_t MuseGraphCapturesTu(const MuseForwardGraphs& forward, const MuseDFlashGraphs& draft) {
+  return forward.cache.stats().captures + draft.cache.stats().captures;
+}
+
 std::vector<float> RunMuseForwardTu(
     const MuseDeviceWeights& dw, std::span<const int> tokens, MuseDeviceState& st, MuseDeviceWorkspace& ws,
     bool bf16_act, hipStream_t stream, ForwardLogitsMode logits_mode,

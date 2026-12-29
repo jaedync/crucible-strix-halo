@@ -586,6 +586,26 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   return run;
 }
 
+void TestMuseDraftFlags() {
+  using namespace ffi::muse_glimmer;
+  auto parse = [](std::vector<std::string> args) {
+    DraftMode mode = DraftMode::Linear;
+    MuseGlimmerHostServe serve({"model", args}, [](std::string_view) {},
+        [&](const ffi::LoadConfig&, const std::string& dir, DraftMode selected) {
+          CHECK_TEXT(dir, "draft");
+          mode = selected;
+          return std::make_unique<MockEngine<Family::kMuse>>();
+        });
+    return mode;
+  };
+  CHECK(parse({"--dflash", "draft"}) == DraftMode::Linear);
+  CHECK(parse({"--dflash-adaptive", "--dflash", "draft"}) == DraftMode::Adaptive);
+  CHECK(parse({"--dflash", "draft", "--dflash-tree"}) == DraftMode::Tree);
+  const char* error = "muse_glimmer serve: --dflash-adaptive requires --dflash without --dflash-tree";
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash-adaptive"}); }), error);
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);
+}
+
 struct Checkpoints {
   fs::path root;
   Checkpoints() {
@@ -828,6 +848,7 @@ int main() {
   TestLineFormats();
   TestEventLines();
   TestServeFlags();
+  TestMuseDraftFlags();
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);
