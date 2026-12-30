@@ -22,14 +22,14 @@ static __global__ void HalfProjection(float* y, const float* x, const __half* w,
 // workgroup and expose independent memory loads ahead of the FMA chain.
 static __global__ void __launch_bounds__(32) HalfWave(float* y,const float* x,const __half* w,int out) {
   const int col=blockIdx.x, lane=threadIdx.x;
-  x+=blockIdx.y*kDim;
-  w+=col*kDim;
+  x+=size_t(blockIdx.y)*kDim;
+  w+=size_t(col)*kDim;
   float sum=0;
 #pragma unroll 16
   for (int i=lane;i<kDim;i+=32) sum=fmaf(RoundBf(x[i]),__half2float(w[i]),sum);
 #pragma unroll
   for (int d=16;d;d/=2) sum+=__shfl_xor(sum,d,32);
-  if (!lane) y[blockIdx.y*out+col]=sum;
+  if (!lane) y[size_t(blockIdx.y)*out+col]=sum;
 }
 
 // Reuse each input across four outputs and each weight across eight
@@ -42,10 +42,10 @@ static __global__ void __launch_bounds__(128) HalfTile(float* y,const float* x,c
   for (int c=lane;c<in;c+=32) {
     float weights[4];
 #pragma unroll
-    for (int j=0;j<4;j++) weights[j]=__half2float(w[(col+j)*in+c]);
+    for (int j=0;j<4;j++) weights[j]=__half2float(w[size_t(col+j)*in+c]);
 #pragma unroll
     for (int r=0;r<8;r++) {
-      const float value=RoundBf(x[min(first+r,rows-1)*in+c]);
+      const float value=RoundBf(x[size_t(min(first+r,rows-1))*in+c]);
 #pragma unroll
       for (int j=0;j<4;j++) acc[r][j]=fmaf(value,weights[j],acc[r][j]);
     }
@@ -60,7 +60,7 @@ static __global__ void __launch_bounds__(128) HalfTile(float* y,const float* x,c
 #pragma unroll
     for (int r=0;r<8;r++) if (first+r<rows) {
 #pragma unroll
-      for (int j=0;j<4;j++) y[(first+r)*out+col+j]=acc[r][j];
+      for (int j=0;j<4;j++) y[size_t(first+r)*out+col+j]=acc[r][j];
     }
   }
 }

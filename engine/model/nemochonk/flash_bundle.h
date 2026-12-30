@@ -20,7 +20,7 @@ static __global__ void __launch_bounds__(kThreads) Combined(Bundle b,const float
   const int id=col<kQWidth ? 0 : col<v ? 1 : col<gate ? 2 : 3;
   const int first=id==0 ? 0 : id==1 ? kQWidth : id==2 ? v : gate;
   const auto w=b.views[id];
-  const int row=blockIdx.y*R;
+  const size_t row=size_t(blockIdx.y)*R;
   ProjectBlock<K,R>(b.outputs[id]+row*w.out,x+row*kDim,w.tiles,reinterpret_cast<const __half*>(w.su),
                     reinterpret_cast<const __half*>(w.sv),kDim,w.out,lds,col-first);
 }
@@ -31,8 +31,8 @@ inline void LaunchBundle(Bundle b,const float* x,int n) {
     HIP_OK(hipGetLastError());
     const int done=n/R*R;
     if (done==n) return;
-    for (int i=0;i<4;i++) b.outputs[i]+=done*b.views[i].out;
-    x+=done*kDim;
+    for (int i=0;i<4;i++) b.outputs[i]+=size_t(done)*b.views[i].out;
+    x+=size_t(done)*kDim;
     n-=done;
   }
   if constexpr (R>1) LaunchBundle<K,R-1>(b,x,n);

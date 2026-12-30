@@ -26,6 +26,7 @@ struct Batch {
     for (size_t i=0;i<inputs.size();i++) {
       const auto& r=inputs[i];
       Require(r.slot>=0 && r.slot<kMaxSlots && !used[r.slot],"invalid Flash batch slot");
+      Require(r.depth>=0,"invalid Flash batch depth");
       used[r.slot]=true;
       windows[i].ids[0]=r.token;
       windows[i].depth=BatchProposeDepth(r.depth,int(inputs.size()),false);

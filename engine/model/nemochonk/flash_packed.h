@@ -13,14 +13,14 @@ static __global__ void Pack(uint32_t* out,const float* x,const uint16_t* su,int 
   const int src=min(row,rows-1);
   float v[4];
 #pragma unroll
-  for (int i=0;i<4;i++) v[i]=x[src*in+c+i];
+  for (int i=0;i<4;i++) v[i]=x[size_t(src)*in+c+i];
   uint16_t encoded[4];
   exl3::TransformIn(v,su+c,encoded);
 #pragma unroll
   for (int j=0;j<2;j++) {
     uint32_t word;
     __builtin_memcpy(&word,encoded+2*j,sizeof(word));
-    out[(blockIdx.y*in/2+c/2+j)*8+r]=word;
+    out[(size_t(blockIdx.y)*(in/2)+c/2+j)*8+r]=word;
   }
 }
 
@@ -33,7 +33,7 @@ static __global__ void __launch_bounds__(256) Product(float* y,const uint32_t* x
   const int col=blockIdx.x*128, b=col/16+wave, blocks=in/16;
   const LaneWindow<K> win(lane);
   const auto rs=StreamRsrc(tiles+size_t(b)*blocks*T,blocks*T*4);
-  const auto* packed=reinterpret_cast<const U4*>(x+blockIdx.y*in*4);
+  const auto* packed=reinterpret_cast<const U4*>(x+size_t(blockIdx.y)*in*4);
   float lo[8][2]={},hi[8][2]={};
   uint32_t words[PF][3];
   auto load=[&](int a,int f) {
@@ -84,7 +84,7 @@ static __global__ void __launch_bounds__(256) Product(float* y,const uint32_t* x
   float v[4];
   LinOutLane<false>(partial[wave]+4*lane,reinterpret_cast<const __half*>(sv+col+4*lane),v);
 #pragma unroll
-  for (int j=0;j<4;j++) y[(blockIdx.y*8+wave)*out+col+4*lane+j]=v[j];
+  for (int j=0;j<4;j++) y[(size_t(blockIdx.y)*8+wave)*out+col+4*lane+j]=v[j];
 }
 
 // One-row and narrow matrices already fit in one LDS pass. For a short

@@ -33,7 +33,7 @@ __device__ __forceinline__ float Max(float x) {
   return x;
 }
 
-static __global__ void Prepare(Cache cache,Query* scratch,const float* k,const float* v,const float* iq,
+static __global__ void __launch_bounds__(13*32) Prepare(Cache cache,Query* scratch,const float* k,const float* v,const float* iq,
                                const float* ik,const float* iw,int pos) {
   const int r=blockIdx.x, lane=threadIdx.x%32, wave=threadIdx.x/32;
   if (pos+r<topk && wave>=5) return;
@@ -61,7 +61,7 @@ static __global__ void Prepare(Cache cache,Query* scratch,const float* k,const f
   }
 }
 
-static __global__ void Score(Cache cache,Query* scratch,int pos) {
+static __global__ void __launch_bounds__(kThreads) Score(Cache cache,Query* scratch,int pos) {
   const int r=blockIdx.y, t=threadIdx.x, lane=t%32;
   if (pos+r<topk) return;
   __shared__ float lut[256];
@@ -109,7 +109,7 @@ __device__ __forceinline__ uint32_t Prefix(uint32_t x,uint32_t* sums) {
   for (int j=0;j<7;j++) if (j<wave) s+=sums[j];
   return s-x;
 }
-static __global__ void Select(Query* scratch,int pos) {
+static __global__ void __launch_bounds__(kThreads) Select(Query* scratch,int pos) {
   auto& q=scratch[blockIdx.x];
   const int n=pos+blockIdx.x+1, t=threadIdx.x;
   if (n<=topk) {
@@ -146,7 +146,7 @@ static __global__ void Select(Query* scratch,int pos) {
 
 // Each wave reuses both the decoded keys and the queries. Every dot and
 // its lane-XOR tree still run in the same order as the one-row kernel.
-static __global__ void Logits(Cache cache,Query* scratch,const float* q,int pos) {
+static __global__ void __launch_bounds__(kThreads) Logits(Cache cache,Query* scratch,const float* q,int pos) {
   const int t=threadIdx.x, lane=t%32, r=blockIdx.z, h=blockIdx.y*4;
   const int first=blockIdx.x*32+(t/32)*4, last=min(pos+r,topk-1);
   if (first>last) return;
@@ -176,7 +176,7 @@ static __global__ void Logits(Cache cache,Query* scratch,const float* q,int pos)
     }
   }
 }
-static __global__ void Normalize(Query* scratch,int pos) {
+static __global__ void __launch_bounds__(kThreads) Normalize(Query* scratch,int pos) {
   const int r=blockIdx.y, h=blockIdx.x, t=threadIdx.x, n=min(topk,pos+r+1);
   auto& query=scratch[r];
   float a[8], peak=-INFINITY;
@@ -212,7 +212,7 @@ static __global__ void Normalize(Query* scratch,int pos) {
   }
 }
 
-static __global__ void Values(float* y,Cache cache,const Query* scratch,int pos) {
+static __global__ void __launch_bounds__(kThreads) Values(float* y,Cache cache,const Query* scratch,int pos) {
   const int t=threadIdx.x, lane=t%32, wave=t/32, r=blockIdx.z;
   const int d=blockIdx.x*128+lane*4, h=blockIdx.y*4, n=min(topk,pos+r+1);
   const auto& query=scratch[r];

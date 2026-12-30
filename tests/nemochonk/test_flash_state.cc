@@ -577,6 +577,9 @@ void PackedWindows() {
   CHECK(worst.extra==flash::Batch::kExtra && worst.count==20);
   full[1].slot=full[0].slot;
   CHECK(Throws([&]{flash::Batch duplicate(full);}));
+  full[1].slot=1;
+  full[1].depth=-1;
+  CHECK(Throws([&]{flash::Batch negative(full);}));
   std::mt19937 rng(422);
   for (int trial=0;trial<2000;trial++) {
     std::array<int,kMaxSlots> order;

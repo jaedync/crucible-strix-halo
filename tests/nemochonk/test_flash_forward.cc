@@ -77,8 +77,77 @@ static void TestPixtralCache() {
   }
 }
 
+static void TestPixtralCacheBind() {
+  struct BindEncoder {
+    bool flash = true;
+    int calls = 0;
+    bool IsFlash() const { return flash; }
+    std::string SpillIdentityKey(bool) const { return "bind-fixture"; }
+    std::vector<float> EncodeVisionImage(const uint8_t* p, int h, int w) {
+      ++calls;
+      return std::vector<float>(size_t(h / 28) * (w / 28) * f::kDim, float(p[0]) + 0.25f);
+    }
+  };
+  struct Req { crucible::VisionTokenKey::Digest tenant{}; std::string cache_control = "auto"; };
+  struct Slot {
+    int cursor = 0;
+    Req request;
+    std::vector<ImageInput> images;
+    std::vector<StagedImage> staged_images;
+    std::vector<EncodedImageSpan> encoded_images;
+  };
+  auto make_slot = [](int cursor, int offset, uint8_t px, uint8_t tenant, std::string ctrl) {
+    Slot s;
+    s.cursor = cursor;
+    s.request.tenant[0] = tenant;
+    s.request.cache_control = std::move(ctrl);
+    ImageInput img{offset, 28, 56, {}, {}};
+    StagedImage st;
+    st.rgb.assign(img.Bytes(), px);
+    st.verified = true;
+    s.images.push_back(img);
+    s.staged_images.push_back(std::move(st));
+    s.encoded_images.resize(1);
+    return s;
+  };
+  f::VisionCache cache;
+  BindEncoder enc;
+  // Image beyond end is skipped.
+  auto future = make_slot(0, 10, 7, 1, "auto");
+  cache.Bind(enc, future, 10);
+  assert(future.encoded_images[0].embeds.empty() && enc.calls == 0);
+  // Image ending at or before cursor is skipped.
+  auto past = make_slot(3, 0, 7, 1, "auto");
+  cache.Bind(enc, past, 10);
+  assert(past.encoded_images[0].embeds.empty() && enc.calls == 0);
+  // First Flash bind encodes and populates span metadata.
+  auto s1 = make_slot(0, 2, 42, 1, "auto");
+  cache.Bind(enc, s1, 5);
+  assert(enc.calls == 1);
+  assert(s1.encoded_images[0].offset == 2 && s1.encoded_images[0].end == 5);
+  assert(s1.encoded_images[0].grid_h == 1 && s1.encoded_images[0].grid_w == 2);
+  assert(s1.encoded_images[0].embeds.size() == 2 * f::kDim && s1.encoded_images[0].embeds[0] == 42.25f);
+  // Calling Bind again on an already populated span is a no-op.
+  cache.Bind(enc, s1, 5);
+  assert(enc.calls == 1);
+  // Second slot with identical pixels and tenant hits the cache.
+  auto s2 = make_slot(0, 4, 42, 1, "auto");
+  cache.Bind(enc, s2, 7);
+  assert(enc.calls == 1 && s2.encoded_images[0].embeds == s1.encoded_images[0].embeds);
+  // Different tenant misses the cache.
+  auto s3 = make_slot(0, 4, 42, 2, "auto");
+  cache.Bind(enc, s3, 7);
+  assert(enc.calls == 2 && s3.encoded_images[0].embeds == s1.encoded_images[0].embeds);
+  // Non-Flash encoder bypasses the cache directly.
+  enc.flash = false;
+  auto s4 = make_slot(0, 4, 42, 1, "auto");
+  cache.Bind(enc, s4, 7);
+  assert(enc.calls == 3 && s4.encoded_images[0].embeds == s1.encoded_images[0].embeds);
+}
+
 int main(int argc, char** argv) {
   TestPixtralCache();
+  TestPixtralCacheBind();
   assert(argc == 1 || argc == 3);
   std::vector<float> expected;
   for (bool hf : {false,true}) {
