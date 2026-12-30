@@ -20,6 +20,7 @@ pub struct SubmitOptions {
     pub cache_prefix_tokens: Option<Value>,
     pub shared_prefix_tokens: Option<Value>,
     pub cache_breakpoints: Option<Value>,
+    pub cache_breakpoint_s: Option<f64>,
     pub log_turn: bool,
     pub crucible_confidence: bool,
     pub image_offsets: Vec<Value>,
@@ -57,6 +58,7 @@ impl SubmitOptions {
             cache_prefix_tokens: some("cache_prefix_tokens"),
             shared_prefix_tokens: some("shared_prefix_tokens"),
             cache_breakpoints: some("cache_breakpoints"),
+            cache_breakpoint_s: crate::pyval::as_f64(options.get("cache_breakpoint_s")),
             log_turn: options.get("log_turn").is_none_or(Value::truthy),
             crucible_confidence: matches!(options.get("crucible_confidence"), Some(Value::Bool(true))),
             image_offsets: options
@@ -605,6 +607,9 @@ fn build_turn_dict(
     );
     if let Some(crid) = lines::client_request_id(options.client_request_id.as_ref()) {
         turn.insert("client_request_id".into(), Value::str(crid));
+    }
+    if let Some(seconds) = options.cache_breakpoint_s {
+        turn.insert("cache_breakpoint_s".into(), Value::Float(seconds));
     }
     turn.insert("speculative".into(), Value::Bool(flags.speculates));
     if config.counts_stall {
