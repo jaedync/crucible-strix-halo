@@ -50,7 +50,23 @@ def wal(db, writer):
     with patch.object(watchdog, '_settled', join_before_pending_query):
         assert watchdog.window(db, 'demo', 0) == (50, None)
     assert watchdog.window(db, 'demo', 0) == (50, 1 + Fraction(147, 1080))
-    print('Stable WAL snapshot and later join: pass')
+    writer.execute("INSERT INTO requests VALUES ('demo', 51, 51, 'engine_pending', 20, 60, 60, 0)")
+    writer.commit()
+
+    def settle_baseline(*args):
+        writer.execute("UPDATE requests SET source='direct', series_done=1 WHERE ts_end=51")
+        writer.commit()
+        return settled(*args)
+
+    with patch.object(watchdog, '_settled', settle_baseline):
+        try:
+            watchdog.window(db, 'demo')
+        except ValueError as error:
+            assert 'Unsettled baseline' in str(error)
+        else:
+            raise AssertionError('Baseline mixed two WAL snapshots')
+    assert watchdog.window(db, 'demo') == (50, 1 + Fraction(207, 1000))
+    print('Stable live and baseline WAL snapshots and later joins: pass')
 
 
 if __name__ == '__main__':

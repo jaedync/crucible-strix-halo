@@ -1,7 +1,7 @@
 {
   "spec": "torchspecPromoteWatchdog.qnt",
   "quint": "0.33.1",
-  "syncCommit": "50afecd511dbd76834d238bdb6681bad641d8627",
+  "syncCommit": "ff8897efd3fda38700bae79d549938c626ef233a",
   "covers": [
     {
       "path": "tools/spec_train/drafts.py",
@@ -52,95 +52,161 @@
   "checks": [
     {
       "name": "at-sync",
-      "invariants": [
-        "gateClosed",
-        "writeAhead",
-        "freshInvocation",
-        "guarded",
-        "liveWindow",
-        "exactBoundary",
-        "waitBound",
-        "restored",
-        "noWake",
-        "finalStable",
-        "checkEarly",
-        "protectArm"
-      ],
       "expect": "pass"
     },
     {
-      "name": "sync-temperature",
-      "why": "Malformed JSON boolean temperature passes greedy parity.",
+      "name": "mutant-temperature",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/serving.py:77 or type(result.get('temperature')) not in (int, float) -> (removed)",
+      "replace": [
+        {
+          "from": "f != \"temperature\"",
+          "to": "true"
+        }
+      ],
       "expect": {
         "violates": "numericTemperature"
       }
     },
     {
-      "name": "sync-baseline",
-      "why": "A pending baseline row can change the reference after promotion.",
+      "name": "mutant-baseline",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:113 if not _settled(conn, profile, baseline_since, rows[-1][4], cutoff): -> if False:",
+      "replace": [
+        {
+          "from": "f != \"pendingBase\"",
+          "to": "true"
+        }
+      ],
       "expect": {
         "violates": "stableBaseline"
       }
     },
     {
-      "name": "sync-duplicate",
-      "why": "A retry can repeat a successful rollback switch, with or without a crash.",
-      "expect": {
-        "violates": "noThrash"
-      }
-    },
-    {
-      "name": "sync-crash",
-      "why": "A crash after the switch but before the final rename causes another successful reload.",
-      "expect": {
-        "violates": "noDuplicate"
-      }
-    },
-    {
-      "name": "sync-prior-run",
-      "why": "A second promotion can measure its baseline on a rejected draft.",
+      "name": "mutant-prior-run",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:156 None, _baseline_since(store, previous) -> None, 0",
+      "replace": [
+        {
+          "from": "f != \"priorRun\"",
+          "to": "true"
+        }
+      ],
       "expect": {
         "violates": "baselineOwner"
       }
     },
     {
-      "name": "sync-restart-race",
-      "why": "ExecStart can read the rejected draft after a stop but before the rollback rename.",
+      "name": "mutant-restart-race",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if state['stopped'] or _clean_stop(phase, state, current):",
+      "replace": [
+        {
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) or s.stopped"
+        }
+      ],
       "expect": {
         "violates": "stopRace"
       }
     },
     {
-      "name": "sync-lost-reply",
-      "why": "Failure of the invocation check after a successful switch can repeat the switch.",
+      "name": "mutant-crash",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:220 publish(store.watch, pending) -> publish(store.watch, state)",
+      "replace": [
+        {
+          "from": "s.fenced and s.fresh",
+          "to": "s.fenced and s.fresh and not(s.cutAfterEffect)"
+        }
+      ],
+      "expect": {
+        "violates": "noThrash"
+      }
+    },
+    {
+      "name": "mutant-lost-reply",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:222 elif current.phase == 'active' and current.identifier != state['rollback_from'] and phase in (None, 'ready'): -> elif False:",
+      "replace": [
+        {
+          "from": "s.fenced and s.fresh",
+          "to": "false"
+        }
+      ],
       "expect": {
         "violates": "lostOnce"
       }
     },
     {
-      "name": "sync-stopped",
-      "why": "A stop during activation can leave a refused rollback parked until the profile is available again.",
+      "name": "mutant-stopped",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if state['stopped'] and _clean_stop(phase, state, current):",
+      "replace": [
+        {
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) and s.stopped"
+        }
+      ],
       "expect": {
         "violates": "stopProgress"
       }
     },
     {
-      "name": "sync-stop-timeout",
-      "why": "Unlike a cancelled switch, a successful command can reach the inactive observation at the reload deadline.",
+      "name": "mutant-stale-stop",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:219 rollback_from=current.identifier, stopped=False -> rollback_from=current.identifier",
+      "replace": [
+        {
+          "from": "fenced: true, stopped: false",
+          "to": "fenced: true"
+        }
+      ],
       "expect": {
-        "violates": "noRefusal"
+        "violates": "restored"
       }
     },
     {
-      "name": "fixed",
-      "why": "Require numeric temperature, settled baseline turns from the current draft, a durable restore receipt and a coordinated check of the stopped unit after rename.",
+      "name": "mutant-manual-stop",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:204 (phase != 'failed' or state['stopped']) -> phase != 'failed'",
       "replace": [
         {
-          "from": "pure val AT_SYNC = true",
-          "to": "pure val AT_SYNC = false"
+          "from": "(s.kiln != \"failed\" or s.stopped)",
+          "to": "s.kiln != \"failed\""
         }
       ],
-      "expect": "pass"
+      "expect": {
+        "violates": "noWake"
+      }
+    },
+    {
+      "name": "mutant-kiln-profile",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:162 if kiln_state is not None and _kiln_phase(kiln_state, store.profile) != 'ready': -> if False:",
+      "replace": [
+        {
+          "from": "f != \"wrongProfile\"",
+          "to": "true"
+        }
+      ],
+      "expect": {
+        "violates": "gateClosed"
+      }
+    },
+    {
+      "name": "mutant-readiness",
+      "base": "at-sync",
+      "mirrors": "tools/spec_train/watchdog.py:186 if phase in ('starting', 'stopping'): -> if phase == 'starting':\n        return 'ready'\n    if phase == 'stopping':",
+      "replace": [
+        {
+          "from": "Set(\"starting\", \"stopping\", \"unowned\")",
+          "to": "Set(\"stopping\", \"unowned\")"
+        }
+      ],
+      "expect": {
+        "violates": "restored"
+      }
     },
     {
       "name": "mutant-gain",
@@ -187,7 +253,7 @@
     {
       "name": "mutant-parity",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:90 {(0, 1), (spec, 1)} <= seen -> {(0, 1)} <= seen",
+      "mirrors": "tools/spec_train/serving.py:91 {(0, 1), (spec, 1)} <= seen -> {(0, 1)} <= seen",
       "replace": [
         {
           "from": "f != \"parity\"",
@@ -201,7 +267,7 @@
     {
       "name": "mutant-kl",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:97 result['mean_kl'] != 0 -> result['mean_kl'] < 0",
+      "mirrors": "tools/spec_train/serving.py:98 result['mean_kl'] != 0 -> result['mean_kl'] < 0",
       "replace": [
         {
           "from": "f != \"kl\"",
@@ -215,7 +281,7 @@
     {
       "name": "mutant-wave",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:107 or row['index'] != index -> (removed)",
+      "mirrors": "tools/spec_train/serving.py:108 or row['index'] != index -> (removed)",
       "replace": [
         {
           "from": "f != \"wave\"",
@@ -229,7 +295,7 @@
     {
       "name": "mutant-al",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:141 sum(deltas) < len(deltas) * MIN_GAIN or -> (removed)",
+      "mirrors": "tools/spec_train/serving.py:142 sum(deltas) < len(deltas) * MIN_GAIN or -> (removed)",
       "replace": [
         {
           "from": "f != \"al\"",
@@ -243,7 +309,7 @@
     {
       "name": "mutant-confidence",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:141 or low <= 0 -> (removed)",
+      "mirrors": "tools/spec_train/serving.py:142 or low <= 0 -> (removed)",
       "replace": [
         {
           "from": "lower > 0",
@@ -257,7 +323,7 @@
     {
       "name": "mutant-speed",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:143 active['tok_s'] * 1.01 -> active['tok_s'] * 0.9",
+      "mirrors": "tools/spec_train/serving.py:144 active['tok_s'] * 1.01 -> active['tok_s'] * 0.9",
       "replace": [
         {
           "from": "speed >= 101",
@@ -271,7 +337,7 @@
     {
       "name": "mutant-tail",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/serving.py:145 active['p95_step_ms'] * 1.05 -> active['p95_step_ms'] * 1.1",
+      "mirrors": "tools/spec_train/serving.py:146 active['p95_step_ms'] * 1.05 -> active['p95_step_ms'] * 1.1",
       "replace": [
         {
           "from": "p95 <= 1050",
@@ -285,7 +351,7 @@
     {
       "name": "mutant-snapshot",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/gate.py:46 if replay.snapshot() != snapshot: -> if False:",
+      "mirrors": "tools/spec_train/gate.py:47 if replay.snapshot() != snapshot: -> if False:",
       "replace": [
         {
           "from": "f != \"dataset\"",
@@ -341,7 +407,7 @@
     {
       "name": "mutant-short",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:127 if count != TURNS: -> if count > TURNS:",
+      "mirrors": "tools/spec_train/watchdog.py:157 if count != TURNS: -> if count > TURNS:",
       "replace": [
         {
           "from": "f != \"short\"",
@@ -355,7 +421,7 @@
     {
       "name": "mutant-journal",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:136 publish(store.watch, state)\n    try: -> try:",
+      "mirrors": "tools/spec_train/watchdog.py:168 publish(store.watch, state)\n    try: -> try:",
       "replace": [
         {
           "from": "pc: \"prepared\", status: \"prepared\"",
@@ -369,7 +435,7 @@
     {
       "name": "mutant-old-id",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:65 current.phase == 'active' and current.identifier != old -> current.phase == 'active'",
+      "mirrors": "tools/spec_train/watchdog.py:72 current.phase == 'active' and current.identifier != old -> current.phase == 'active'",
       "replace": [
         {
           "from": "running and unit != \"old\"",
@@ -383,7 +449,7 @@
     {
       "name": "mutant-run",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:177 run_id is not None and candidate['run_id'] != run_id -> False",
+      "mirrors": "tools/spec_train/watchdog.py:256 run_id is not None and candidate['run_id'] != run_id -> False",
       "replace": [
         {
           "from": "handle != B",
@@ -397,7 +463,7 @@
     {
       "name": "mutant-pending",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:81 return pending is None -> return True",
+      "mirrors": "tools/spec_train/watchdog.py:86 return pending is None -> return True",
       "replace": [
         {
           "from": "not(pending) and w.seconds",
@@ -425,7 +491,7 @@
     {
       "name": "mutant-deadline",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:200 state['settling'] >= MAX_SETTLE_SECONDS -> state['settling'] > MAX_SETTLE_SECONDS",
+      "mirrors": "tools/spec_train/watchdog.py:279 state['settling'] >= MAX_SETTLE_SECONDS -> state['settling'] > MAX_SETTLE_SECONDS",
       "replace": [
         {
           "from": "w.age >= DEADLINE",
@@ -439,7 +505,7 @@
     {
       "name": "mutant-restart",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:191 or current.identifier != state['invocation'] -> (removed)",
+      "mirrors": "tools/spec_train/watchdog.py:270 or current.identifier != state['invocation'] -> (removed)",
       "replace": [
         {
           "from": "Set(\"restart\", \"failed\").contains(w.sample)",
@@ -453,7 +519,7 @@
     {
       "name": "mutant-boundary",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:205 if live < Fraction( -> if live <= Fraction(",
+      "mirrors": "tools/spec_train/watchdog.py:284 if live < Fraction( -> if live <= Fraction(",
       "replace": [
         {
           "from": "w.hits * 100 < 15",
@@ -481,7 +547,7 @@
     {
       "name": "mutant-restore",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:161 if active == candidate or state['status'] == 'rolling_back': -> if active == candidate:",
+      "mirrors": "tools/spec_train/watchdog.py:241 if active == candidate or state['status'] == 'rolling_back': -> if active == candidate:",
       "replace": [
         {
           "from": "s.active == B or s.status == \"rolling_back\"",
@@ -495,11 +561,11 @@
     {
       "name": "mutant-wake",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:166 if not state['stopped']: -> if True:",
+      "mirrors": "tools/spec_train/watchdog.py:213 if _clean_stop(phase, state, current): -> if not state['stopped'] and _clean_stop(phase, state, current):",
       "replace": [
         {
-          "from": "(not(s.stopped) or (not(AT_SYNC) and s.started))",
-          "to": "true"
+          "from": "val cleanStop = s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)",
+          "to": "val cleanStop = (s.stoppedUnit and (s.kiln != \"failed\" or s.stopped)) and not(s.stopped)"
         }
       ],
       "expect": {
@@ -509,7 +575,7 @@
     {
       "name": "mutant-final",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:179 if state['status'] in FINAL: -> if False:",
+      "mirrors": "tools/spec_train/watchdog.py:258 if state['status'] in FINAL: -> if False:",
       "replace": [
         {
           "from": "if (cached) \"done\"",
@@ -523,7 +589,7 @@
     {
       "name": "mutant-early",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "mirrors": "tools/spec_train/watchdog.py:270 if current.phase != 'active' or current.identifier != state['invocation']: -> if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):",
       "replace": [
         {
           "from": "(not(enough) and w.count > 0) or ",
@@ -537,7 +603,7 @@
     {
       "name": "mutant-unsettled",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "mirrors": "tools/spec_train/watchdog.py:270 if current.phase != 'active' or current.identifier != state['invocation']: -> if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):",
       "replace": [
         {
           "from": " or (enough and not(settled))",
@@ -551,7 +617,7 @@
     {
       "name": "mutant-arm",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:144 _restore(store, state, 'activation failed') -> if state['status'] != 'watching':\n            _restore(store, state, 'activation failed')",
+      "mirrors": "tools/spec_train/watchdog.py:176 _restore(store, state, 'activation failed') -> if state['status'] != 'watching':\n            _restore(store, state, 'activation failed')",
       "replace": [
         {
           "from": "pc: \"undo\", served: B, input: \"publish\"",
@@ -570,6 +636,7 @@
     "steps": 24,
     "seed": "0x5eed",
     "witnesses": [
+      "noTemperature",
       "noCrossRun",
       "noStartRace",
       "noLostReply",
@@ -600,11 +667,22 @@
       "noBoundary",
       "noLateJoin",
       "noDeadline",
-      "noDuplicate",
+      "noCrashReceipt",
       "noRetry",
       "noCut",
       "noDelay",
-      "noTimeout"
+      "noTimeout",
+      "noFenceCut",
+      "noMissingState",
+      "noWrongProfile",
+      "noManualStop",
+      "noStarting",
+      "noStopping",
+      "noUnowned",
+      "noFailedStart",
+      "noReadyResume",
+      "noSwitchedAway",
+      "noFailedProbe"
     ]
   }
 }

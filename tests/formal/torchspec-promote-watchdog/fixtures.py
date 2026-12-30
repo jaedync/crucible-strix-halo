@@ -3,6 +3,7 @@ import ast
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -55,6 +56,11 @@ def production(change=None):
             if name == 'offline':
                 tree = cpu_screen(tree)
             exec(compile(tree, str(path), 'exec'), vars(module))
+        # Replay tests process exits, not power loss. Keep real opens, locks,
+        # renames and WAL snapshots without flushing each synthetic file.
+        local_os = SimpleNamespace(**vars(os))
+        local_os.fsync = lambda fd: None
+        package.files.os = package.drafts.os = local_os
         yield package
     finally:
         for name in tuple(sys.modules):
@@ -77,7 +83,8 @@ class Evidence:
         self.old = export(root / 'old', b'A')
         self.new = export(root / 'new', b'A' if fault == 'same' else b'B')
         self.args = SimpleNamespace(draft=self.new.path.parent, replay=root, device='cpu',
-                                    runner='adapter', target='target', kiln_db=root / 'db', unit=UNIT)
+                                    runner='adapter', target='target', kiln_db=root / 'db', unit=UNIT,
+                                    kiln_state=root / 'kiln.json')
         self.calls = []
         self.identity = 'held'
         self.folder = root
@@ -136,6 +143,8 @@ class Evidence:
 class Telemetry:
     def __init__(self, conn, fault):
         self.conn = conn
+        # Switching the database to WAL also flushes the journal by default.
+        conn.execute('PRAGMA synchronous=OFF')
         assert conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
         conn.execute('CREATE TABLE requests (profile, ts_start, ts_end, source, spec_rounds, '
                      'draft_accepted, draft_proposed, series_done)')

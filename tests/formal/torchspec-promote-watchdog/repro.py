@@ -48,6 +48,8 @@ class Profile:
         self.store = drafts.Drafts('demo', folder)
         self.a, self.b, self.c = (pointer(self.store, tag) for tag in 'abc')
         drafts.publish(self.store.root / 'active.json', self.a)
+        self.kiln_state = folder / 'kiln.json'
+        drafts.publish(self.kiln_state, dict(state='ready', profile=self.store.profile))
         self.conn, self.db = conn, folder / 'db'
         assert conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
         conn.execute('CREATE TABLE requests (profile, ts_start, ts_end, source, spec_rounds, '
@@ -61,6 +63,7 @@ class Profile:
     def start(self):
         self.served = self.store.pointer()['run_id'][0]
         self.generation += 1
+        drafts.publish(self.kiln_state, dict(state='ready', profile=self.store.profile))
 
     def switch(self, profile):
         assert profile == self.store.profile
@@ -74,33 +77,44 @@ class Profile:
 
     def activate(self, candidate):
         with self.store.lock():
-            watchdog.activate(self.store, self.a, candidate, self.db, 'demo.service')
+            watchdog.activate(self.store, self.a, candidate, self.db, 'demo.service', kiln_state=self.kiln_state)
 
     def turns(self, hits):
         insert(self.conn, self.now + 1, 50, hits)
         self.now += 100
 
+    def require_baseline_refusal(self, candidate):
+        before = len(self.switches)
+        try:
+            self.activate(candidate)
+        except ValueError as error:
+            assert 'baseline' in str(error)
+            assert self.store.pointer() == self.a and len(self.switches) == before
+            return
+        raise AssertionError('Unsafe baseline admitted')
+
     def baseline(self):
         self.conn.execute("INSERT INTO requests VALUES ('demo', 60, 60, 'engine_pending', 20, 60, 60, 0)")
         self.conn.commit()
-        self.activate(self.b)
-        before = drafts.read(self.store.watch)['baseline']
+        self.require_baseline_refusal(self.b)
         self.conn.execute("UPDATE requests SET source='direct', series_done=1 WHERE source='engine_pending'")
         self.conn.commit()
-        after = float(watchdog.window(self.db, 'demo')[1])
+        self.activate(self.b)
+        assert drafts.read(self.store.watch)['baseline'] == 1.354
         self.turns(3)
-        state = watchdog.poll(self.store)
-        if state['status'] == 'accepted' and state['live'] < after - .15:
-            raise AssertionError(f"baseline {before} -> {after} after join; accepted {state['live']}")
+        assert watchdog.poll(self.store)['status'] == 'rolled_back'
 
     def prior(self):
         self.activate(self.b)
         self.turns(2)
         assert watchdog.poll(self.store)['status'] == 'rolled_back'
+        self.require_baseline_refusal(self.c)
+        self.turns(6)
         self.activate(self.c)
+        assert drafts.read(self.store.watch)['baseline'] == 1.3
         self.turns(1)
         state = watchdog.poll(self.store)
-        assert state['status'] != 'accepted', f"baseline {state['baseline']}; accepted {state['live']} on C"
+        assert state['status'] == 'rolled_back' and state['live'] == 1.05 and self.served == 'a'
 
     def interrupt(self, status, action):
         def cut(path, doc):
@@ -129,17 +143,18 @@ class Profile:
         with patch.object(watchdog, 'reload_draft', fail_once):
             self.interrupt('rolled_back', lambda: self.activate(self.b))
         assert drafts.read(self.store.watch)['status'] == 'rolling_back'
-        watchdog.poll(self.store)
+        assert watchdog.poll(self.store)['status'] == 'rolled_back' and self.served == 'a'
         assert self.switches == ['b', 'a'], f'reload commands {self.switches}'
 
     def restart(self):
         self.activate(self.b)
         self.served = ''
+        drafts.publish(self.kiln_state, dict(state='failed', profile=self.store.profile))
         self.interrupt('rolling_back', lambda: watchdog.poll(self.store))
         self.start()
         state = watchdog.poll(self.store)
         active = self.store.pointer()['run_id'][0]
-        assert active == self.served, f"{state['status']}, pointer {active}, serving {self.served}"
+        assert state['status'] == 'rolled_back' and active == self.served == 'a'
 
     def lost(self):
         self.activate(self.b)
@@ -153,6 +168,7 @@ class Profile:
 
         with patch.object(watchdog, '_new_invocation', timeout_once):
             state = watchdog.poll(self.store)
+        assert state['status'] == 'rolled_back' and self.served == 'a'
         assert self.switches == ['b', 'a'], f"{state['status']}, reload commands {self.switches}"
 
     def cancelled(self):
@@ -162,6 +178,7 @@ class Profile:
         def operator_stop(profile):
             self.switch(profile)
             self.served = ''
+            drafts.publish(self.kiln_state, dict(state='stopped', profile=None))
             self.refuse = True
             if cancelled:
                 raise subprocess.CalledProcessError(1, 'kiln')
@@ -173,9 +190,12 @@ class Profile:
                 try:
                     action()
                 except subprocess.CalledProcessError as error:
-                    assert error.cmd == 'kiln'
+                    assert cancelled and error.cmd == 'kiln'
+                except TimeoutError:
+                    assert not cancelled
         state = drafts.read(self.store.watch)
-        assert state['status'] in watchdog.FINAL, f"{state['status']}, {self.switches.count('a')} refused reloads"
+        assert state['status'] == 'rolled_back' and self.store.pointer() == self.a
+        assert self.switches == ['b'] and not self.served
 
     def run(self, name):
         with (patch.object(watchdog, 'reload_draft', self.switch), patch.object(watchdog, 'invocation', self.show),
