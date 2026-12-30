@@ -751,9 +751,12 @@ impl NativeTokenizer {
             return PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, segs, has_surrogate);
         };
         let mut text_items: Vec<(&str, bool)> = Vec::new();
+        let mut controls: Vec<(usize, i64)> = Vec::new();
         for seg in segs {
             match seg {
-                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => {}
+                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => {
+                    controls.push((text_items.len(), i64::from(*id)));
+                }
                 nemochonk::Segment::Control(_) => {
                     return Err(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
                 }
@@ -767,17 +770,25 @@ impl NativeTokenizer {
                 }
             }
         }
-        // Pre-warm all text pieces with work-stealing memoization, then assemble in segment order.
-        let _ = memo.encode_segments(&text_items, |t, _| tokenizer.encode(t), crucible_chat::Error::Tokenizer)?;
         let mut ids = Vec::new();
-        for seg in segs {
-            match seg {
-                nemochonk::Segment::Control(id) => ids.push(i64::from(*id)),
-                nemochonk::Segment::Text(text) => {
-                    let parts: Vec<(&str, bool)> = pieces::nano_pieces(text).map(|p| (p, false)).collect();
-                    ids.extend(memo.encode_segments(&parts, |t, _| tokenizer.encode(t), crucible_chat::Error::Tokenizer)?);
+        let mut ctrl_cursor = 0usize;
+        memo.encode_segments_with(
+            &text_items,
+            |t, _| tokenizer.encode(t),
+            crucible_chat::Error::Tokenizer,
+            |piece_idx, part| {
+                while let Some(&(pos, ctrl_id)) = controls.get(ctrl_cursor) {
+                    if pos > piece_idx {
+                        break;
+                    }
+                    ids.push(ctrl_id);
+                    ctrl_cursor += 1;
                 }
-            }
+                ids.extend(part.iter().copied().map(i64::from));
+            },
+        )?;
+        for &(_, ctrl_id) in &controls[ctrl_cursor..] {
+            ids.push(ctrl_id);
         }
         Ok(ids)
     }

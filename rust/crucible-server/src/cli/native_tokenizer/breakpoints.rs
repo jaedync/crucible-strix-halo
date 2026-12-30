@@ -109,34 +109,43 @@ impl<'a> ProbePieceMemo<'a> {
         maps[usize::from(special)].get(text).and_then(|e| e.completed())
     }
 
-    /// Encode a sequence of (text, special) segments with two-pass work stealing:
-    /// Pass 1 tokenizes unclaimed segments so concurrent probe threads never stall in lockstep on
-    /// shared prefix segments; Pass 2 collects token IDs in exact original order.
-    pub(super) fn encode_segments<E>(
+    /// Encode a sequence of (text, special) segments with two-pass work stealing and emit each
+    /// segment's token IDs in exact original order via on_segment.
+    /// Pass 1 retains global or local memo hits directly and claims unclaimed segments so
+    /// concurrent probe threads never stall in lockstep on shared prefix segments.
+    pub(super) fn encode_segments_with<E>(
         &self,
         items: &[(&str, bool)],
         encode_one: impl Fn(&str, bool) -> Result<Vec<u32>, E> + Sync,
         map_err: impl Fn(String) -> E,
-    ) -> Result<Vec<i64>, E>
+        mut on_segment: impl FnMut(usize, &[u32]),
+    ) -> Result<(), E>
     where
         E: ToString,
     {
-        let mut entries: Vec<Option<Arc<MemoEntry>>> = Vec::with_capacity(items.len());
+        enum SegmentSlot {
+            Hit(Arc<[u32]>),
+            Pending(Arc<MemoEntry>),
+            Direct,
+        }
+
+        let mut slots: Vec<SegmentSlot> = Vec::with_capacity(items.len());
         let mut unclaimed: Vec<(&str, bool, Arc<MemoEntry>)> = Vec::new();
         let mut unclaimed_bytes = 0usize;
         for &(text, special) in items {
-            if self.lookup_global_or_done(text, special).is_some() {
-                entries.push(None);
+            if let Some(hit) = self.lookup_global_or_done(text, special) {
+                slots.push(SegmentSlot::Hit(hit));
                 continue;
             }
-            let entry = self.entry_for(text, special);
-            if let Some(ref e) = entry {
+            if let Some(e) = self.entry_for(text, special) {
                 if !e.claimed.swap(true, Ordering::AcqRel) {
                     unclaimed_bytes = unclaimed_bytes.saturating_add(text.len());
-                    unclaimed.push((text, special, Arc::clone(e)));
+                    unclaimed.push((text, special, Arc::clone(&e)));
                 }
+                slots.push(SegmentSlot::Pending(e));
+            } else {
+                slots.push(SegmentSlot::Direct);
             }
-            entries.push(entry);
         }
 
         let fill_one = |idx: usize| {
@@ -168,35 +177,52 @@ impl<'a> ProbePieceMemo<'a> {
             }
         }
 
-        let mut out = Vec::new();
-        for (&(text, special), entry) in items.iter().zip(entries) {
-            if let Some(hit) = self.global.and_then(|c| c.get(text, special)) {
-                out.extend(hit.iter().copied().map(i64::from));
-                continue;
-            }
-            if let Some(e) = entry {
-                let res = e.value.get_or_init(|| {
-                    encode_one(text, special)
-                        .map(|ids| {
-                            if let Some(g) = self.global {
-                                g.insert(text, special, &ids);
-                            }
-                            Arc::<[u32]>::from(ids)
-                        })
-                        .map_err(|err| err.to_string())
-                });
-                match res {
-                    Ok(ids) => out.extend(ids.iter().copied().map(i64::from)),
-                    Err(msg) => return Err(map_err(msg.clone())),
+        for (idx, (&(text, special), slot)) in items.iter().zip(slots).enumerate() {
+            match slot {
+                SegmentSlot::Hit(ids) => on_segment(idx, &ids),
+                SegmentSlot::Pending(e) => {
+                    let res = e.value.get_or_init(|| {
+                        encode_one(text, special)
+                            .map(|ids| {
+                                if let Some(g) = self.global {
+                                    g.insert(text, special, &ids);
+                                }
+                                Arc::<[u32]>::from(ids)
+                            })
+                            .map_err(|err| err.to_string())
+                    });
+                    match res {
+                        Ok(ids) => on_segment(idx, ids),
+                        Err(msg) => return Err(map_err(msg.clone())),
+                    }
                 }
-            } else {
-                let ids = encode_one(text, special)?;
-                if let Some(g) = self.global {
-                    g.insert(text, special, &ids);
+                SegmentSlot::Direct => {
+                    let ids = encode_one(text, special)?;
+                    if let Some(g) = self.global {
+                        g.insert(text, special, &ids);
+                    }
+                    on_segment(idx, &ids);
                 }
-                out.extend(ids.into_iter().map(i64::from));
             }
         }
+        Ok(())
+    }
+
+    /// Encode a sequence of (text, special) segments with two-pass work stealing and concatenate
+    /// token IDs in exact original order.
+    pub(super) fn encode_segments<E>(
+        &self,
+        items: &[(&str, bool)],
+        encode_one: impl Fn(&str, bool) -> Result<Vec<u32>, E> + Sync,
+        map_err: impl Fn(String) -> E,
+    ) -> Result<Vec<i64>, E>
+    where
+        E: ToString,
+    {
+        let mut out = Vec::new();
+        self.encode_segments_with(items, encode_one, map_err, |_, ids| {
+            out.extend(ids.iter().copied().map(i64::from));
+        })?;
         Ok(out)
     }
 }
@@ -458,6 +484,86 @@ mod tests {
         memo.remember(&key, true, &[7, 8, 9]);
         assert_eq!(memo.lookup(&key, true).unwrap().as_ref(), &[7, 8, 9]);
         assert!(memo.lookup(&key, false).is_none());
+    }
+
+    #[test]
+    fn probe_piece_memo_reuses_local_hits_without_global_cache() {
+        let memo = ProbePieceMemo::new(None, 4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let segs: Vec<String> = (0..8).map(|i| format!("cold_seg_{i:02}_").repeat(16)).collect();
+        let items: Vec<(&str, bool)> = segs.iter().map(|s| (s.as_str(), false)).collect();
+        let expected: Vec<i64> = segs.iter().map(|s| s.len() as i64).collect();
+
+        let first = memo
+            .encode_segments(
+                &items,
+                |text, _| -> Result<Vec<u32>, String> {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![text.len() as u32])
+                },
+                |e| e,
+            )
+            .unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(calls.load(Ordering::Relaxed), segs.len());
+
+        // Second pass (sequential and parallel) must reuse local memo hits without re-encoding.
+        let second = memo
+            .encode_segments(
+                &items,
+                |text, _| -> Result<Vec<u32>, String> {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![text.len() as u32])
+                },
+                |e| e,
+            )
+            .unwrap();
+        assert_eq!(second, expected);
+        assert_eq!(calls.load(Ordering::Relaxed), segs.len());
+
+        run_parallel_tasks(4, &|_| {
+            let par = memo
+                .encode_segments(
+                    &items,
+                    |text, _| -> Result<Vec<u32>, String> {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(vec![text.len() as u32])
+                    },
+                    |e| e,
+                )
+                .unwrap();
+            assert_eq!(par, expected);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), segs.len());
+    }
+
+    #[test]
+    fn probe_piece_memo_reuses_64_to_127_byte_segments_with_global_cache() {
+        let global = PieceCache::default();
+        let memo = ProbePieceMemo::new(Some(&global), 4);
+        let calls = Arc::new(AtomicUsize::new(0));
+        // 80 bytes: >= PROBE_MEMO_MIN_BYTES (64) and < global PieceCache min (128).
+        let segs: Vec<String> = (0..6).map(|i| format!("mid_{i:02}_").repeat(10) + "0123456789").collect();
+        for s in &segs {
+            assert!((64..128).contains(&s.len()), "expected 64..127 bytes, got {}", s.len());
+        }
+        let items: Vec<(&str, bool)> = segs.iter().map(|s| (s.as_str(), true)).collect();
+        let expected: Vec<i64> = segs.iter().map(|s| s.len() as i64).collect();
+
+        for _ in 0..3 {
+            let ids = memo
+                .encode_segments(
+                    &items,
+                    |text, _| -> Result<Vec<u32>, String> {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(vec![text.len() as u32])
+                    },
+                    |e| e,
+                )
+                .unwrap();
+            assert_eq!(ids, expected);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), segs.len());
     }
 }
 

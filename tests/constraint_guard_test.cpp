@@ -658,6 +658,18 @@ void CompileDfaAndReuseDeterminism() {
       R"({"type":"object","additionalProperties":false,"required":["host","date","mode"],"properties":{"host":{"type":"string","pattern":"^[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,15}[a-z0-9])?){0,3}$"},"date":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},"mode":{"type":"string","enum":["alpha","beta","gamma","delta"]}}})";
   xgrammar::GrammarCompiler c1(info, 1, false);
   xgrammar::GrammarCompiler c8(info, 8, false);
+  // Empty grammars have total_states == 0; multi-threaded compilation must not divide by zero.
+  {
+    const auto empty_ebnf = xgrammar::Grammar::FromEBNF(R"(root ::= "")");
+    const auto e1 = c1.CompileGrammar(empty_ebnf);
+    const auto e8 = c8.CompileGrammar(empty_ebnf);
+    assert(e1.SerializeJSON() == e8.SerializeJSON());
+    const std::string empty_tag = R"({"type":"structural_tag","format":{"type":"const_string","value":""}})";
+    const auto t1 = c1.CompileStructuralTag(empty_tag);
+    const auto t8 = c8.CompileStructuralTag(empty_tag);
+    assert(t1.SerializeJSON() == t8.SerializeJSON());
+  }
+
   const auto g1 = c1.CompileJSONSchema(schema, true, std::nullopt, std::nullopt, true, 16);
   const auto g8 = c8.CompileJSONSchema(schema, true, std::nullopt, std::nullopt, true, 16);
   assert(g1.SerializeJSON() == g8.SerializeJSON());
@@ -716,9 +728,14 @@ void ParallelBatchMaskParity(ConstraintVocab& vocab) {
           if (c) c->SetLastFillUs(120.0);
         }
       }
-      std::vector<std::vector<uint32_t>> seq_masks(static_cast<size_t>(C)), par_masks;
+      std::vector<std::vector<uint32_t>> seq_masks(static_cast<size_t>(C)), par_masks(static_cast<size_t>(C));
       for (int i = 0; i < C; ++i) {
-        if (seq_p[size_t(i)]) seq_p[size_t(i)]->FillMask(seq_masks[size_t(i)]);
+        if (seq_p[size_t(i)]) {
+          seq_p[size_t(i)]->FillMask(seq_masks[size_t(i)]);
+        } else {
+          // Pre-populate stale bits to verify FillConstraintMasks clears null slots on reused vectors.
+          par_masks[size_t(i)] = {0xDEADBEEFu};
+        }
       }
       FillConstraintMasks(par_p, par_masks);
       assert(par_masks.size() == size_t(C));

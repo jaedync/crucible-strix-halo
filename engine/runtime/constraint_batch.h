@@ -170,11 +170,14 @@ class ConstraintBatchPool {
   ConstraintBatchPool& operator=(const ConstraintBatchPool&) = delete;
 
   void EnsureWorkers(size_t needed) {
+    if (workers_.size() >= needed) return;
+    slots_.reserve(needed);
+    workers_.reserve(needed);
     while (workers_.size() < needed) {
       auto slot = std::make_unique<WorkerSlot>();
       WorkerSlot* raw = slot.get();
-      slots_.push_back(std::move(slot));
       workers_.emplace_back([this, raw] { WorkerLoop(raw); });
+      slots_.push_back(std::move(slot));
     }
   }
 
@@ -327,7 +330,11 @@ inline void FillConstraintMasks(std::span<Constraint* const> constraints,
   std::vector<size_t> active;
   active.reserve(constraints.size());
   for (size_t i = 0; i < constraints.size(); ++i) {
-    if (constraints[i]) active.push_back(i);
+    if (constraints[i]) {
+      active.push_back(i);
+    } else {
+      masks[i].clear();
+    }
   }
   if (active.empty()) return;
   auto work = [&](size_t idx) {
