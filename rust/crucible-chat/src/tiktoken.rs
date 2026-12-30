@@ -1,9 +1,11 @@
 //! The BPE of the tiktoken library (tiktoken/src/lib.rs, MIT license), for a vocab.tiktoken file: split the text
 //! with the pattern, take a piece whole when the vocabulary holds it (Qwen4's ignore_merges), else merge its byte
 //! pairs by rank. Special tokens split the text first when they are allowed.
+use crate::parallel::MAX_WORKERS;
 use base64::Engine as _;
 use fancy_regex::Regex;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub type Rank = u32;
 
@@ -12,8 +14,16 @@ pub struct Tiktoken {
     decoder: HashMap<Rank, Vec<u8>>,
     specials: HashMap<String, Rank>,
     special_decoder: HashMap<Rank, String>,
-    pattern: Regex,
-    special_pattern: Option<Regex>,
+    patterns: Patterns,
+    /// The patterns of the workers from 1 up (crate::parallel). A regex keeps its match state in a pool, and threads
+    /// that share one regex wait for each other at every match.
+    worker_patterns: [OnceLock<Patterns>; MAX_WORKERS - 1],
+}
+
+#[derive(Clone)]
+struct Patterns {
+    ordinary: Regex,
+    special: Option<Regex>,
 }
 
 #[derive(Debug)]
@@ -68,7 +78,15 @@ impl Tiktoken {
         };
         let decoder = encoder.iter().map(|(k, v)| (*v, k.clone())).collect();
         let special_decoder = specials.iter().map(|(k, v)| (*v, k.clone())).collect();
-        Ok(Tiktoken { encoder, decoder, specials, special_decoder, pattern, special_pattern })
+        let patterns = Patterns { ordinary: pattern, special: special_pattern };
+        Ok(Tiktoken { encoder, decoder, specials, special_decoder, patterns, worker_patterns: Default::default() })
+    }
+
+    fn patterns_of(&self, worker: usize) -> &Patterns {
+        match worker.checked_sub(1).and_then(|at| self.worker_patterns.get(at)) {
+            Some(own) => own.get_or_init(|| self.patterns.clone()),
+            None => &self.patterns,
+        }
     }
 
     pub fn special(&self, text: &str) -> Option<Rank> {
@@ -82,15 +100,20 @@ impl Tiktoken {
     /// encode(text, allowed_special="all") when allow_special, else encode(text, allowed_special=set(),
     /// disallowed_special=()): every special string is plain text.
     pub fn encode(&self, text: &str, allow_special: bool) -> Result<Vec<Rank>, TiktokenError> {
+        self.encode_on(0, text, allow_special)
+    }
+
+    /// encode on a worker of crate::parallel::map_ordered.
+    pub fn encode_on(&self, worker: usize, text: &str, allow_special: bool) -> Result<Vec<Rank>, TiktokenError> {
         let mut out = Vec::new();
         let mut start = 0;
         loop {
-            let next = match (&self.special_pattern, allow_special) {
+            let next = match (&self.patterns_of(worker).special, allow_special) {
                 (Some(re), true) => re.find_from_pos(text, start).map_err(|e| TiktokenError(e.to_string()))?,
                 _ => None,
             };
             let end = next.as_ref().map_or(text.len(), |m| m.start());
-            self.encode_ordinary(&text[start..end], &mut out, false)?;
+            self.encode_ordinary(worker, &text[start..end], &mut out, false)?;
             match next {
                 Some(m) => {
                     if m.end() <= start || m.end() <= m.start() {
@@ -119,11 +142,12 @@ impl Tiktoken {
 
     pub(crate) fn encode_ordinary(
         &self,
+        worker: usize,
         text: &str,
         out: &mut Vec<Rank>,
         group_digits: bool,
     ) -> Result<(), TiktokenError> {
-        for piece in self.pattern.find_iter(text) {
+        for piece in self.patterns_of(worker).ordinary.find_iter(text) {
             let piece = piece.map_err(|e| TiktokenError(e.to_string()))?.as_str();
             let mut start = 0;
             if group_digits && piece.chars().next().is_some_and(char::is_numeric) {
@@ -339,8 +363,8 @@ mod tests {
             decoder: HashMap::new(),
             specials,
             special_decoder: HashMap::new(),
-            pattern: Regex::new(r".").unwrap(),
-            special_pattern: Some(Regex::new("").unwrap()),
+            patterns: Patterns { ordinary: Regex::new(r".").unwrap(), special: Some(Regex::new("").unwrap()) },
+            worker_patterns: Default::default(),
         };
         let err = tok.encode("abc", true).expect_err("zero-width match must fail instead of looping");
         assert!(err.0.contains("forward progress"), "{err}");

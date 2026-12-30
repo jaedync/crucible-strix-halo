@@ -403,13 +403,20 @@ impl Qwen4ChatEncoder {
             }
         }
         if options.add_generation_prompt {
-            sp(&mut segs, &format!("{IM_START}assistant\n"), "gen", false);
-            sp(&mut segs, THINK_OPEN, "gen", false);
-            if effort == "off" {
-                sp(&mut segs, THINK_CLOSE, "gen", false);
-            }
+            segs.extend(Self::generation_segments(effort));
         }
         Ok(segs)
+    }
+
+    /// The segments that add_generation_prompt appends to a conversation. effort: a word of template_effort.
+    pub fn generation_segments(effort: &str) -> Vec<Segment> {
+        let mut segs = Vec::new();
+        sp(&mut segs, &format!("{IM_START}assistant\n"), "gen", false);
+        sp(&mut segs, THINK_OPEN, "gen", false);
+        if effort == "off" {
+            sp(&mut segs, THINK_CLOSE, "gen", false);
+        }
+        segs
     }
 
     pub fn render_string(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<String> {
@@ -554,11 +561,8 @@ impl Qwen4ChatEncoder {
     }
 
     pub fn to_tokens(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for s in segments {
-            ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
-        }
-        Ok(ids)
+        let segments: Vec<(&str, bool)> = segments.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        Ok(tok.tokenize_segments(&segments)?.concat())
     }
 
     pub fn to_tokens_and_labels(&self, tok: &SegmentTokenizer, segments: &[Segment]) -> Result<(Vec<u32>, Vec<i64>)> {
