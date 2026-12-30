@@ -2,6 +2,7 @@
 #pragma once
 #include <iostream>
 #include <bit>
+#include "../model/flashnext/vision_slices.h"
 #include "../runtime/gen_options.h"
 #include "../runtime/generation.h"
 #include "../runtime/prefill_rows.h"
@@ -195,7 +196,8 @@ inline void ServeRunRequest(Engine& eng, const ServeSettings& settings, int ctx,
   double vision_s = 0;
   if (!request.images.empty()) {
     bound = &eng.ActiveSequence();
-    vision_s = eng.BindImages(*bound, request.images, cached_tokens);
+    const auto images = BindVisionInputs(request.images, request.wire_tenant, request.cache_control, cached_tokens);
+    vision_s = eng.BindImages(*bound, images, cached_tokens);
   }
   const auto result = RunGen(eng, options, draft_selection);
   if (bound) { eng.ClearImages(*bound); bound = nullptr; }

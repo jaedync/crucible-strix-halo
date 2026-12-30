@@ -221,6 +221,31 @@ void RunCase(const std::string& tag, bool use_exl3_vision, bool emit_dup, bool m
                         nullptr, true, crucible::HeadScreenHint::kExact, static_cast<int>(ids.size()), {}, &gpu_vis_ws,
                         &ov_rows, &gpu_span);
 
+  // Use a fresh KV state for each arm. Compare every bit, including signed zero.
+  crucible::VisionTokenCache cache(1u << 20);
+  const auto key = crucible::VisionTokenKey::FromRgb(tag, "dsv41-exact", 16, 20, rgb);
+  int calls = 0;
+  auto encode = [&] {
+    ++calls;
+    std::vector<float> fresh(gpu_span.size());
+    RunDsv41VisionEncodeSpanTu(gpu_vis_w, gpu_vis_ws, rgb.data(), 16, 20, true, true, fresh.data(), stream);
+    return fresh;
+  };
+  cache.GetOrEncode(key, gpu_span.size(), encode);
+  const auto hit = cache.GetOrEncode(key, gpu_span.size(), encode);
+  assert(calls == 1 && hit->Bf16().size() == gpu_span.size());
+  std::vector<float> replay;
+  hit->AppendTo(replay, 0, hit->Size());
+  assert(std::memcmp(replay.data(), gpu_span.data(), gpu_span.size() * sizeof(float)) == 0);
+  Dsv41DeviceState replay_st;
+  replay_st.Init(cfg, 128, true, gpu_w.engram_token_map, true);
+  const auto replay_logits = RunDsv41ForwardTu(*gpu_model.p, ids, replay_st, true, true, stream, &img_mask, false,
+                                               nullptr, true, crucible::HeadScreenHint::kExact, int(ids.size()), {},
+                                               &gpu_vis_ws, &ov_rows, &replay);
+  assert(!gpu_logits.empty() && replay_logits.size() == gpu_logits.size());
+  assert(std::memcmp(replay_logits.data(), gpu_logits.data(), gpu_logits.size() * sizeof(float)) == 0);
+  std::printf("[GPU-CACHE %s] bf16=%zu logit_floats=%zu identical\n", tag.c_str(), hit->Size(), gpu_logits.size());
+
   const double logit_diff = MaxAbsDiff(cpu_logits, gpu_logits);
   const double logit_cos = CosineSim(cpu_logits, gpu_logits);
   std::printf("[GPU-FWD %s] logit_max_abs=%.3e cos=%.7f\n", tag.c_str(), logit_diff, logit_cos);

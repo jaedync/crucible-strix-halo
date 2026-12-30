@@ -5,7 +5,8 @@
 #include <map>
 #include <utility>
 #include "model.h"
-#include "multimodal.h"
+#include "vision_slices.h"
+#include "../../runtime/checkpoint_digest.h"
 #include "../../exl3/prefill_linear.h"
 #include "../../layers/kernels/vision.h"
 
@@ -22,7 +23,7 @@ class VisionEncoder {
   // partial and xh are the engine's GEMM workspaces. Encoding runs on the engine stream between
   // forwards, so it never overlaps another reader of them.
   VisionEncoder(const std::string& dir, float* partial, size_t partial_cap, __half* xh, size_t xh_cap)
-      : partial_(partial), partial_cap_(partial_cap), xh_(xh), xh_cap_(xh_cap) {
+      : tokens_(CheckpointSha256(dir)), partial_(partial), partial_cap_(partial_cap), xh_(xh), xh_cap_(xh_cap) {
     const auto t0 = std::chrono::steady_clock::now();
     Loader(dir, true).LoadVision(w_);
     std::fprintf(stderr, "vision tower %.2f GB loaded in %.1f s\n", w_.bytes / 1e9,
@@ -96,13 +97,39 @@ class VisionEncoder {
     for (int b = first; b < std::min(first + per, vision::kDepth); ++b) Block(x, b, n, gw, npad);
   }
 
-  // Writes image.Tokens() bf16 rows of 2560 to out: every slice in order, with the encoder's own residual.
+  // Bound slots retain separate device allocations so the prompt cursor can release them independently.
+  void EncodeSlice(BoundVisionImage& image, const uint8_t* rgb, float* x, int slice, uint16_t* out) {
+    const size_t elements = size_t(image.Tokens()) * vision::kOut;
+    tokens_.Step(image, rgb, x, slice, Slices(image), elements,
+                 [&] { EncodeSlice(static_cast<const ImageInput&>(image), rgb, x, slice, out); },
+                 [&](float* to, const float* from) {
+                   HIP_OK(hipMemcpyAsync(to, from, ResidualFloats(image) * sizeof(float), hipMemcpyDeviceToDevice, 0));
+                 },
+                 [&] { return Download(out, elements); },
+                 [&](std::span<const uint16_t> rows) {
+                   HIP_OK(hipMemcpy(out, rows.data(), rows.size_bytes(), hipMemcpyHostToDevice));
+                 });
+  }
+
   void Encode(const ImageInput& image, const uint8_t* rgb, uint16_t* out) {
-    Reserve(Patches(image), image.Bytes());
-    for (int slice = 0; slice < Slices(image); ++slice) EncodeSlice(image, rgb, x_, slice, out);
+    const size_t elements = size_t(image.Tokens()) * vision::kOut;
+    bool encoded = false;
+    const auto rows = tokens_.Encode(image, rgb, elements, [&] {
+      Reserve(Patches(image), image.Bytes());
+      for (int slice = 0; slice < Slices(image); ++slice) EncodeSlice(image, rgb, x_, slice, out);
+      encoded = true;
+      return Download(out, elements);
+    });
+    if (!encoded) HIP_OK(hipMemcpy(out, rows->Bf16().data(), elements * sizeof(uint16_t), hipMemcpyHostToDevice));
   }
 
  private:
+  static std::vector<uint16_t> Download(const uint16_t* out, size_t elements) {
+    std::vector<uint16_t> host(elements);
+    HIP_OK(hipMemcpy(host.data(), out, elements * sizeof(uint16_t), hipMemcpyDeviceToHost));
+    return host;
+  }
+
   struct Group {
     PrefillLinear base;                       // built with block 0
     std::vector<std::pair<LinJob*, Exl3GemmJob*>> per;  // job arrays of every block
@@ -301,6 +328,7 @@ class VisionEncoder {
     std::fprintf(stderr, "vision scratch for %d patches: %.1f MiB\n", capacity_, scratch_bytes_ / 1048576.0);
   }
 
+  FlashVisionCache tokens_;
   VisionW w_;
   float* partial_;
   size_t partial_cap_;

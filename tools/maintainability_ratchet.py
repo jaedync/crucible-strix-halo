@@ -128,9 +128,9 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
 }
 
 FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
-    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 1001,
+    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 932,
     ('engine/ffi/deepseekv41_paged_kv.h', 'engine/ffi/glm5next_paged_kv.h'): 25,
-    ('engine/ffi/glm5next_backend.h', 'engine/ffi/glm5next_ffi.hip'): 138,
+    ('engine/ffi/glm5next_backend.h', 'engine/ffi/glm5next_ffi.hip'): 81,
     ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/inkling2_ffi.hip'): 34,
     ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 27,
     ('engine/ffi/inkling2_backend.h', 'engine/ffi/inkling2_ffi.hip'): 68,

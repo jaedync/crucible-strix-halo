@@ -227,6 +227,7 @@
     "build/tests/uma_ring_test": 3.94,
     "build/tests/verify16_dispatch_test": 3.61,
     "build/tests/vision_bf16_test": 16.92,
+    "build/tests/vision_token_cache_test": 7.63,
     "build/tests/vision_tower_test": 17.0,
     "build/tests/wide_dense_validate_test": 2.45,
     "build/tests/wide_projection_layout_test": 2.17

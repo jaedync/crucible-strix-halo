@@ -19,6 +19,7 @@
 #include <memory>
 #include <new>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -583,6 +584,27 @@ void TestMultimodalSessionCases(bool slot_checkpoints) {
     return ids;
   };
 
+  // Separate chunks must share one encode even if cross-request reuse is off.
+  {
+    OpenRequest twice;
+    twice.tenant[0] = 0xd1;
+    twice.ids = make_prompt_imgA({});
+    twice.max_tokens = 1;
+    auto later = imgA;
+    later.offset = 12;
+    std::fill_n(twice.ids.begin() + later.offset, 4, img_tok);
+    const auto first = RunSessionTurn(sess, 80, twice, {imgA, later});
+    CHECK(first.images_encoded == 1);
+    twice.ids.front() = 41;
+    const auto hit = RunSessionTurn(sess, 81, twice, {imgA, later});
+    CHECK(hit.opened_cached == 0 && hit.images_encoded == 0);
+    AssertBitExact(hit, run_cold(twice, {imgA, later}));
+    twice.cache_control = "bypass";
+    CHECK(RunSessionTurn(sess, 82, twice, {imgA, later}).images_encoded == 1);
+    twice.cache_control = "refresh";
+    CHECK(RunSessionTurn(sess, 83, twice, {imgA, later}).images_encoded == 1);
+  }
+
   // 1. Follow-up turn reuse past image A -> images_encoded == 0, 0-ULP logits vs cold!
   OpenRequest r1;
   r1.ids = make_prompt_imgA({});  // len=20 -> frontier at 16 (past imgA [2, 6))
@@ -693,13 +715,13 @@ void TestMultimodalSessionCases(bool slot_checkpoints) {
     CHECK(pt.opened_cached == 0 && pt.images_encoded == 1);
     AssertBitExact(pt, run_cold(other_t, {imgA}));
 
-    // Different MoE thinking route phase: never hits stock route.
+    // Changing the text route invalidates the KV prefix but not the image rows.
     OpenRequest phased = iso;
     phased.phases.in_thinking = true;
     phased.phases.think_end_id = 5;
     phased.phases.think_moe_top_k = 4;
     const auto pp = RunSessionTurn(sess, 14, phased, {imgA});
-    CHECK(pp.opened_cached == 0 && pp.images_encoded == 1);
+    CHECK(pp.opened_cached == 0 && pp.images_encoded == 0);
     AssertBitExact(pp, run_cold(phased, {imgA}));
     // Follow-up on same phase DOES hit!
     phased.ids.push_back(49);
@@ -715,7 +737,7 @@ void TestMultimodalSessionCases(bool slot_checkpoints) {
     CHECK(s0.opened_cached == 0);
     spec_req.spec = 2;
     const auto s2_miss = RunSessionTurn(sess, 17, spec_req, {imgA});
-    CHECK(s2_miss.opened_cached == 0 && s2_miss.images_encoded == 1);  // AR producer lacked MTP state!
+    CHECK(s2_miss.opened_cached == 0 && s2_miss.images_encoded == 0);  // Only the text needs MTP state.
     spec_req.ids.push_back(50);
     const auto s2_hit = RunSessionTurn(sess, 18, spec_req, {imgA});
     CHECK(s2_hit.opened_cached == 24 && s2_hit.images_encoded == 0);
@@ -808,7 +830,7 @@ void TestBoundaryMidImageClamping() {
     CHECK(t1.opened_cached == 0 && t1.images_encoded == 1);
     AssertBitExact(t1, run_cold(r1, {img_wide}));
 
-    // Turn 2: len=28 with same wide image at [12, 20). Must hit at 8 (NEVER 16!), encode image once, save at 24!
+    // Turn 2: len=28 with same wide image at [12, 20). Reuse text at 8, image rows at 12, and save at 24.
     OpenRequest r2 = r1;
     r2.shared_prefix_tokens = 0;
     r2.ids.insert(r2.ids.end(), {19, 20, 21, 22, 23, 24});
@@ -816,7 +838,7 @@ void TestBoundaryMidImageClamping() {
     CHECK(t2.opened_cached == 8 && t2.done_cached == 8);
     const std::vector<Glm5NextImageInput> wide_vec = {img_wide};
     CHECK(ClampGlm5NextCachedTokens(t2.opened_cached, wide_vec, cfg.vision) == t2.opened_cached);
-    CHECK(t2.images_encoded == 1);
+    CHECK(t2.images_encoded == 0);
     AssertBitExact(t2, run_cold(r2, {img_wide}));
 
     // Turn 3: len=32 with same wide image at [12, 20). Now hits at 24 (past image!), images_encoded == 0!
@@ -1058,6 +1080,7 @@ void TestRandomizedMultimodalPrefixFuzz() {
     };
 
     std::vector<int> conv_ids;
+    std::set<std::pair<StateTenant, std::string>> resident;
     std::vector<Glm5NextImageInput> conv_imgs;
     uint64_t next_id = 1;
 
@@ -1143,7 +1166,15 @@ void TestRandomizedMultimodalPrefixFuzz() {
       const auto cold = run_cold(req, turn_imgs);
       AssertBitExact(res, cold);
       CHECK(ClampGlm5NextCachedTokens(res.opened_cached, turn_imgs, vg) == res.opened_cached);
-      const size_t expected_enc = Glm5NextImagesToEncode(turn_imgs, vg, res.opened_cached).size();
+      // This small pool fits in the LRU. Count unique misses independently of the implementation.
+      std::set<std::string> seen;
+      size_t expected_enc = 0;
+      for (const auto& img : turn_imgs) {
+        if (size_t(img.End(vg)) <= res.opened_cached || !seen.insert(img.digest).second) continue;
+        const auto key = std::pair{req.tenant, img.digest};
+        if (req.cache_control != "auto" || !resident.contains(key)) ++expected_enc;
+        if (req.cache_control != "bypass") resident.insert(key);
+      }
       CHECK(res.images_encoded == expected_enc);
       if (res.opened_cached > 0) ++total_hits;
       if (turn_imgs.size() > expected_enc) {
@@ -1256,7 +1287,7 @@ void TestReviewRegressions() {
     // A failure after the yield must also discard the first pass's reserved cut.
     const auto restored = WriteImageFile(dir.path, "retry.rgb", 10, 16, 16, 802);
     const auto retry = RunSessionTurn(sess, 3, req1, {img0, restored});
-    CHECK(retry.opened_cached == 0 && retry.images_encoded == 2);
+    CHECK(retry.opened_cached == 0 && retry.images_encoded == 1);  // Only the second image needs a retry.
 
     // Request 2 on Slot 2 must still finish cleanly with exact cold-matched logits.
     std::optional<size_t> cursor;

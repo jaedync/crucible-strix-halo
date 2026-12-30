@@ -110,9 +110,43 @@ static crucible::ServeRequest TextRequest() {
   return r;
 }
 
+static void TestWireTenantReuse(const std::string& dir) {
+  using namespace crucible;
+  const auto image = ImageRequest(dir, 1).images.front();
+  auto parse = [&](char tenant, int width) {
+    const auto line = R"({"ids":[1,2,)" + std::to_string(kImagePad) + R"(,3],"max_tokens":1,"spec":0,)"
+                      R"("in_thinking":1,"think_end_id":14,"think_moe_top_k":)" + std::to_string(width) +
+                      R"(,"tenant":")" + std::string(64, tenant) + R"(","images":[{"offset":2,"height":32,"width":32,)"
+                      R"("digest":")" + image.digest + R"(","path":")" + image.path + R"("}]})";
+    return ParseServeRequest(line, 64);
+  };
+  const auto first = parse('a', 12), second = parse('a', 16), other = parse('b', 16);
+  assert(first.tenant != second.tenant && first.wire_tenant == second.wire_tenant);
+  assert(other.wire_tenant != second.wire_tenant);
+  VisionEngine engine;
+  BatchSession<VisionEngine> session(engine, 1);
+  FlashVisionCache cache("pack");
+  int calls = 0;
+  auto encode = [&](const ServeRequest& request) {
+    session.Open(1, request, true);
+    auto& slot = engine.ActiveSequence();
+    engine.PrepareVisionPixels(slot);
+    auto rows = cache.Encode(slot.pending.at(0), slot.rgb.data(), 1, [&] {
+      ++calls;
+      return std::vector<uint16_t>{42};
+    });
+    session.Close(1);
+    return rows;
+  };
+  const auto initial = encode(first);
+  assert(encode(second) == initial && calls == 1);
+  assert(encode(other) != initial && calls == 2);
+}
+
 int main() {
   char pattern[] = "/tmp/crucible-bv-XXXXXX";
   const std::string dir = mkdtemp(pattern);
+  TestWireTenantReuse(dir);
 
   VisionEngine engine;
   crucible::BatchSession<VisionEngine> session(engine, 2);
