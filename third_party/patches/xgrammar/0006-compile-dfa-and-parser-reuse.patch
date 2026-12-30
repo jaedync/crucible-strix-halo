@@ -1,0 +1,603 @@
+Crucible patch 6 for xgrammar v0.2.9: combine batched parser-state reuse (xgrammar PR #1231)
+with a per-batch configuration DFA (xgrammar PR #1084) during eager token-mask compilation.
+Test: tests/constraint_guard_test.cpp.
+
+--- a/third_party/xgrammar/cpp/grammar_compiler.cc
++++ b/third_party/xgrammar/cpp/grammar_compiler.cc
+@@ -6,6 +6,7 @@
+ #include <xgrammar/compiler.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bitset>
+ #include <cctype>
+ #include <cstddef>
+@@ -15,6 +16,7 @@
+ #include <string>
+ #include <tuple>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
+ #include <variant>
+ #include <vector>
+@@ -38,6 +40,211 @@
+ 
+ /************** AdaptiveTokenMaskCache Generator **************/
+ 
++namespace {
++
++/*!
++ * \brief A DFA whose states are Earley parser configurations and whose transitions are bytes.
++ * Adapted from xgrammar PR #1084 to live inside grammar_compiler.cc without patching headers.
++ */
++class ConfigurationDfa {
++ public:
++  static constexpr int32_t kUnknown = -2;
++  static constexpr int32_t kRejected = -1;
++  static constexpr int32_t kMaxConfigurationRows = 16;
++  static constexpr size_t kMaxConfigurationStates = 128;
++
++  explicit ConfigurationDfa(int32_t max_states) : max_states_(max_states) {}
++
++  static bool Supports(const Grammar& grammar) {
++    using GrammarExprType = Grammar::Impl::GrammarExprType;
++    if (grammar->has_token_edges) return false;
++    for (int32_t rule_id = 0; rule_id < grammar->NumRules(); ++rule_id) {
++      const auto& rule = grammar->GetRule(rule_id);
++      if (rule.max_tokens >= 0 || rule.max_chars >= 0 || rule.is_lazy ||
++          !rule.capture_name.empty() || grammar->GetSuffixStopInfo(rule_id) != nullptr ||
++          grammar->GetGrammarExpr(rule.body_expr_id).type == GrammarExprType::kTagDispatch) {
++        return false;
++      }
++      if (rule.lookahead_assertion_id == -1) continue;
++      for (int32_t element_id : grammar->GetGrammarExpr(rule.lookahead_assertion_id)) {
++        const auto element_type = grammar->GetGrammarExpr(element_id).type;
++        if (element_type == GrammarExprType::kToken ||
++            element_type == GrammarExprType::kExcludeToken) {
++          return false;
++        }
++      }
++    }
++    return true;
++  }
++
++  int32_t NumStates() const { return static_cast<int32_t>(is_completed_.size()); }
++  int32_t MaxStates() const { return max_states_; }
++
++  void Clear() {
++    state_ids_.clear();
++    transitions_.clear();
++    is_completed_.clear();
++    lookahead_states_.clear();
++  }
++
++  template <class Parser>
++  int32_t FindOrAddState(const Parser& parser) {
++    if (!parser.SerializeConfiguration(&key_)) return kUnknown;
++    auto it = state_ids_.find(key_);
++    if (it != state_ids_.end()) return it->second;
++    if (NumStates() >= max_states_) return kUnknown;
++    const int32_t state = NumStates();
++    state_ids_.emplace(key_, state);
++    transitions_.resize(transitions_.size() + 256, kUnknown);
++    is_completed_.push_back(parser.IsCompleted());
++    return state;
++  }
++
++  bool IsCompleted(int32_t state) const { return is_completed_[state]; }
++
++  int32_t GetTransition(int32_t state, uint8_t byte) const {
++    return transitions_[state * 256 + byte];
++  }
++
++  void SetTransition(int32_t state, uint8_t byte, int32_t next_state) {
++    transitions_[state * 256 + byte] = next_state;
++  }
++
++  int32_t GetLookaheadState(int32_t lookahead_assertion_id) const {
++    auto it = lookahead_states_.find(lookahead_assertion_id);
++    return it == lookahead_states_.end() ? kUnknown : it->second;
++  }
++
++  void SetLookaheadState(int32_t lookahead_assertion_id, int32_t state) {
++    lookahead_states_[lookahead_assertion_id] = state;
++  }
++
++ private:
++  int32_t max_states_;
++  std::unordered_map<std::string, int32_t> state_ids_;
++  std::vector<int32_t> transitions_;
++  std::vector<uint8_t> is_completed_;
++  std::unordered_map<int32_t, int32_t> lookahead_states_;
++  std::string key_;
++};
++
++template <class Parser>
++class ConfigurationDfaCursor {
++ public:
++  void Start(Parser* parser, ConfigurationDfa* dfa) {
++    parser_ = parser;
++    dfa_ = nullptr;
++    states_.clear();
++    operations_.clear();
++    num_parser_operations_ = 0;
++    if (dfa == nullptr) return;
++    if (dfa->NumStates() > dfa->MaxStates() / 2) dfa->Clear();
++    const int32_t start_state = dfa->FindOrAddState(*parser);
++    if (start_state == ConfigurationDfa::kUnknown) return;
++    dfa_ = dfa;
++    states_.push_back(start_state);
++  }
++
++  bool IsUsingDfa() const { return dfa_ != nullptr; }
++
++  bool Advance(uint8_t byte) {
++    if (dfa_ == nullptr) return parser_->Advance(byte);
++    int32_t next_state = dfa_->GetTransition(states_.back(), byte);
++    if (next_state == ConfigurationDfa::kUnknown) {
++      SyncParser();
++      if (!parser_->Advance(byte)) {
++        next_state = ConfigurationDfa::kRejected;
++      } else {
++        next_state = dfa_->FindOrAddState(*parser_);
++        if (next_state == ConfigurationDfa::kUnknown) {
++          dfa_ = nullptr;
++          return true;
++        }
++        ++num_parser_operations_;
++      }
++      dfa_->SetTransition(states_.back(), byte, next_state);
++    }
++    if (next_state == ConfigurationDfa::kRejected) return false;
++    states_.push_back(next_state);
++    operations_.push_back(byte);
++    return true;
++  }
++
++  void PushLookahead(const ParserState& lookahead_state) {
++    if (dfa_ == nullptr) {
++      parser_->PushStateAndExpand(lookahead_state);
++      return;
++    }
++    XGRAMMAR_DCHECK(
++        lookahead_state.rule_id == -1 &&
++        lookahead_state.rule_start_pos == ParserState::kNoPrevInputPos
++    );
++    lookahead_state_ = lookahead_state;
++    int32_t next_state = dfa_->GetLookaheadState(lookahead_state.sequence_id);
++    if (next_state == ConfigurationDfa::kUnknown) {
++      SyncParser();
++      parser_->PushStateAndExpand(lookahead_state);
++      next_state = dfa_->FindOrAddState(*parser_);
++      if (next_state == ConfigurationDfa::kUnknown) {
++        dfa_ = nullptr;
++        return;
++      }
++      ++num_parser_operations_;
++      dfa_->SetLookaheadState(lookahead_state.sequence_id, next_state);
++    }
++    states_.push_back(next_state);
++    operations_.push_back(kPushLookahead);
++  }
++
++  void Pop(int32_t count) {
++    if (dfa_ == nullptr) {
++      parser_->PopLastStates(count);
++      return;
++    }
++    XGRAMMAR_DCHECK(count >= 0 && count <= static_cast<int32_t>(operations_.size()));
++    states_.resize(states_.size() - count);
++    operations_.resize(operations_.size() - count);
++    if (num_parser_operations_ > operations_.size()) {
++      parser_->PopLastStates(static_cast<int32_t>(num_parser_operations_ - operations_.size()));
++      num_parser_operations_ = operations_.size();
++    }
++  }
++
++  bool IsCompleted() const {
++    return dfa_ == nullptr ? parser_->IsCompleted() : dfa_->IsCompleted(states_.back());
++  }
++
++ private:
++  void SyncParser() {
++    for (; num_parser_operations_ < operations_.size(); ++num_parser_operations_) {
++      const int16_t operation = operations_[num_parser_operations_];
++      if (operation == kPushLookahead) {
++        parser_->PushStateAndExpand(lookahead_state_);
++      } else {
++        [[maybe_unused]] const bool accepted = parser_->Advance(static_cast<uint8_t>(operation));
++        XGRAMMAR_DCHECK(accepted);
++      }
++    }
++  }
++
++  static constexpr int16_t kPushLookahead = 256;
++
++  Parser* parser_ = nullptr;
++  ConfigurationDfa* dfa_ = nullptr;
++  std::vector<int32_t> states_;
++  std::vector<int16_t> operations_;
++  size_t num_parser_operations_ = 0;
++  ParserState lookahead_state_;
++};
++
++struct CompilationDfa {
++  static constexpr int32_t kMaxStates = 8192;
++  ConfigurationDfa dfa{kMaxStates};
++  std::unordered_set<int32_t> unsupported_rules;
++};
++
++}  // namespace
++
+ /*! \brief The concrete implementation of GrammarMatcherNode. */
+ class GrammarMatcherForTokenMaskCache : public EarleyParser {
+  public:
+@@ -47,7 +254,8 @@
+       const std::unordered_map<int32_t, DynamicBitset>&
+           tag_dispatch_rule_id_to_second_slicing_bitset,
+       const TokenizerInfo& tokenizer_info,
+-      std::optional<RuleLevelCache>& rule_level_cache
++      std::optional<RuleLevelCache>& rule_level_cache,
++      CompilationDfa* compilation_dfa = nullptr
+   )
+       : EarleyParser(grammar, init_state),
+         init_rule_id_(init_state.rule_id),
+@@ -55,7 +263,98 @@
+         tag_dispatch_rule_id_to_second_slicing_bitset_(tag_dispatch_rule_id_to_second_slicing_bitset
+         ),
+         tokenizer_info_(tokenizer_info),
+-        rule_level_cache_(rule_level_cache) {}
++        rule_level_cache_(rule_level_cache),
++        compilation_dfa_(compilation_dfa) {
++    cursor_.Start(this, nullptr);
++  }
++
++  GrammarMatcherForTokenMaskCache(const GrammarMatcherForTokenMaskCache&) = delete;
++  GrammarMatcherForTokenMaskCache& operator=(const GrammarMatcherForTokenMaskCache&) = delete;
++
++  // Reset per-state parse history while retaining grammar metadata, FSM flags, and DFA pointer.
++  void Reset(const ParserState& init_state) {
++    initial_state_ = init_state;
++    init_rule_id_ = init_state.rule_id;
++    rule_id_to_completable_states_.PopBack(rule_id_to_completable_states_.size());
++    is_completed_.clear();
++    scanable_state_history_.PopBack(scanable_state_history_.size());
++    if (capture_tracking_) {
++      capture_event_history_.PopBack(capture_event_history_.size());
++    }
++    char_count_history_.clear();
++    char_budget_entry_history_.clear();
++    current_token_index_ = -1;
++    skip_expired_states_ = false;
++    tmp_states_to_be_added_.clear();
++    tmp_process_state_queue_ = {};
++    tmp_states_visited_in_queue_.Clear();
++    tmp_completed_lazy_occurrences_.clear();
++    tmp_accept_stop_token_ = false;
++    capture_recording_ = false;
++    lookahead_reached_exclude_token_ = false;
++    stop_token_is_accepted_ = false;
++    tmp_char_budget_entered_ = false;
++    cursor_.Start(this, nullptr);
++    PushStateAndExpand(init_state);
++  }
++
++  bool SerializeConfiguration(std::string* key) const {
++    const auto latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
++    if (static_cast<size_t>(latest_states.size()) > ConfigurationDfa::kMaxConfigurationStates) {
++      return false;
++    }
++    key->clear();
++    key->reserve(512);
++    auto append = [&](int32_t value) {
++      key->append(reinterpret_cast<const char*>(&value), sizeof(value));
++    };
++    int32_t rows[ConfigurationDfa::kMaxConfigurationRows];
++    int32_t num_rows = 1;
++    rows[0] = static_cast<int32_t>(scanable_state_history_.size() - 1);
++    bool too_many_rows = false;
++    auto renamed_row = [&](int32_t row) {
++      if (row == ParserState::kNoPrevInputPos) return int32_t{-1};
++      for (int32_t i = 0; i < num_rows; ++i) {
++        if (rows[i] == row) return i;
++      }
++      if (num_rows == ConfigurationDfa::kMaxConfigurationRows) {
++        too_many_rows = true;
++        return int32_t{-1};
++      }
++      rows[num_rows] = row;
++      return num_rows++;
++    };
++    auto append_state = [&](const ParserState& state) {
++      const int32_t fields[] = {
++          state.rule_id,
++          state.sequence_id,
++          state.element_id,
++          renamed_row(state.rule_start_pos),
++          state.budget_deadline,
++          state.sub_element_id,
++          state.repeat_count,
++          state.partial_codepoint,
++          state.active_temperature_rule_id,
++          state.char_budget_deadline
++      };
++      key->append(reinterpret_cast<const char*>(fields), sizeof(fields));
++    };
++    append(IsCompleted());
++    append(static_cast<int32_t>(latest_states.size()));
++    for (const auto& state : latest_states) append_state(state);
++    size_t num_states = latest_states.size();
++    for (int32_t i = 0; i < num_rows && !too_many_rows; ++i) {
++      const auto completable_states = rule_id_to_completable_states_[rows[i]];
++      num_states += completable_states.size();
++      if (num_states > ConfigurationDfa::kMaxConfigurationStates) return false;
++      append(static_cast<int32_t>(completable_states.size()));
++      for (const auto& [rule_id, state] : completable_states) {
++        append(rule_id);
++        append_state(state);
++      }
++    }
++    return !too_many_rows;
++  }
+   /*!
+    * \brief Get the adaptive token mask for the given ParserState.
+    * \param is_root_rule Whether to consider the parent rule. If false, there will be
+@@ -144,6 +443,9 @@
+   // Temporary data for GetTokenEdgeAcceptedIndices.
+   std::vector<int32_t> tmp_token_edge_accepted_;
+   std::vector<int32_t> tmp_token_edge_excluded_;
++
++  CompilationDfa* compilation_dfa_ = nullptr;
++  ConfigurationDfaCursor<GrammarMatcherForTokenMaskCache> cursor_;
+ };
+ 
+ void GrammarMatcherForTokenMaskCache::AdaptCacheWithLookahead(
+@@ -322,11 +624,11 @@
+   auto lookahead_state =
+       ParserState(/*rule_id*/ -1, lookahead_assertion_id, 0, ParserState::kNoPrevInputPos, 0);
+   lookahead_reached_exclude_token_ = false;
+-  PushStateAndExpand(lookahead_state);
++  cursor_.PushLookahead(lookahead_state);
+   int token_len = token.size();
+-  if (IsCompleted()) {
++  if (cursor_.IsCompleted()) {
+     // If the lookahead assertion is already completed, we can accept the token.
+-    PopLastStates(1);
++    cursor_.Pop(1);
+     return {accepted, can_reach_end};
+   }
+ 
+@@ -338,21 +640,21 @@
+     }
+     int last_accept_pos = i - 1;
+     for (int pos = i; pos < token_len; ++pos) {
+-      if (!Advance(token[pos])) {
++      if (!cursor_.Advance(token[pos])) {
+         break;
+       }
+       last_accept_pos = pos;
+       // Case 1. The whole rule is finished.
+-      if (IsCompleted()) {
++      if (cursor_.IsCompleted()) {
+         // accepted chars: pos - i + 1
+         // we need to rollback the pushed initial state as well
+-        PopLastStates(pos - i + 2);
++        cursor_.Pop(pos - i + 2);
+         return {accepted, can_reach_end};
+       }
+     }
+     // Case 2. The whole token is accepted
+     if (last_accept_pos == token_len - 1) {
+-      PopLastStates(last_accept_pos - i + 2);
++      cursor_.Pop(last_accept_pos - i + 2);
+       can_reach_end = false;
+       return {accepted, can_reach_end};
+     }
+@@ -360,14 +662,14 @@
+     // take it whole from the middle; then the parent decides.
+     if (lookahead_reached_exclude_token_ ||
+         (!has_char_budget_rules_ && FindMidTokenExcludeEdgeRow(last_accept_pos - i + 2, -1))) {
+-      PopLastStates(last_accept_pos - i + 2);
++      cursor_.Pop(last_accept_pos - i + 2);
+       return {accepted, can_reach_end};
+     }
+     // Check the next position.
+-    PopLastStates(last_accept_pos - i + 1);
+-  }
+-
+-  PopLastStates(1);
++    cursor_.Pop(last_accept_pos - i + 1);
++  }
++
++  cursor_.Pop(1);
+   can_reach_end = false;
+   accepted = false;
+   return {accepted, can_reach_end};
+@@ -515,6 +817,10 @@
+   std::vector<std::pair<int32_t, int32_t>> possible_intervals;
+   int possible_token_num =
+       GetPossibleTokenIntervals(sorted_decoded_vocab, first_char_mask, possible_intervals);
++
++  const bool try_dfa = compilation_dfa_ != nullptr && possible_token_num >= 1024 &&
++                       compilation_dfa_->unsupported_rules.count(init_rule_id_) == 0;
++  cursor_.Start(this, try_dfa ? &compilation_dfa_->dfa : nullptr);
+ 
+   // Check if the type of the mask can be rejected.
+   tmp_accepted_indices_.reserve(possible_token_num);
+@@ -621,7 +927,7 @@
+         } else if (lcp_len < prev_matched_size) {
+           // Case 2. The common prefix is shorter than the previous matched size. Rollback
+           // the non-common part.
+-          PopLastStates(prev_matched_size - lcp_len);
++          cursor_.Pop(prev_matched_size - lcp_len);
+           tmp_can_reach_end_stack_.erase(
+               tmp_can_reach_end_stack_.end() - (prev_matched_size - lcp_len),
+               tmp_can_reach_end_stack_.end()
+@@ -639,11 +945,11 @@
+       if (accepted) {
+         // Accept the rest chars one by one.
+         for (int j = prev_matched_size; j < static_cast<int>(token.size()); ++j) {
+-          if (!Advance(token[j])) {
++          if (!cursor_.Advance(token[j])) {
+             accepted = false;
+             break;
+           }
+-          tmp_can_reach_end_stack_.push_back(IsCompleted());
++          tmp_can_reach_end_stack_.push_back(cursor_.IsCompleted());
+           tmp_can_reach_end_prefix_or_stack_.push_back(
+               tmp_can_reach_end_stack_.back() || tmp_can_reach_end_prefix_or_stack_.back()
+           );
+@@ -709,7 +1015,11 @@
+   }
+ 
+   // Rollback the last matched part.
+-  PopLastStates(prev_matched_size);
++  cursor_.Pop(prev_matched_size);
++  if (try_dfa && !cursor_.IsUsingDfa()) {
++    compilation_dfa_->unsupported_rules.insert(init_rule_id_);
++  }
++  cursor_.Start(this, nullptr);
+ 
+   if (possible_intervals.back().second != static_cast<int>(sorted_decoded_vocab.size()) &&
+       fill_reject_indices) {
+@@ -1217,46 +1527,12 @@
+   // 2. All byte strings (with element_in_string=0, 1, 2, ...)
+   // since other positions will be expanded to the above positions
+ 
+-  // TODO(Charlie): Figure out how to support ThreadPool and std::mutex in WebAssembly.
+-  // Only declare ThreadPool and mutex if max_threads > 1, so when max_threads = 1, we do
+-  // not need ThreadPool or std::mutex, which throws error in runtime in WebAssembly.
+-  std::optional<ThreadPool> thread_pool;
+-  std::optional<std::mutex> adaptive_token_mask_cache_mutex;
+-  if (max_threads_ > 1) {
+-    thread_pool.emplace(max_threads_);
+-    adaptive_token_mask_cache_mutex.emplace();
+-  }
+-
+-  auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
+-    auto grammar_matcher = GrammarMatcherForTokenMaskCache(
+-        compiled_grammar_impl->grammar,
+-        state,
+-        tag_dispatch_rule_id_to_second_slicing_bitset,
+-        tokenizer_info_,
+-        rule_level_cache_
+-    );
+-    auto cur_adaptive_token_mask_cache = grammar_matcher.GetAdaptiveTokenMask(is_root_rule);
+-    if (max_threads_ > 1) {
+-      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
+-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
+-    } else {
+-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
+-    }
+-  };
+-
+-  auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule) {
+-    // Execute depending on whether we use thread_pool
+-    if (max_threads_ > 1) {
+-      thread_pool->Execute([add_adaptive_token_mask, state, is_root_rule]() {
+-        add_adaptive_token_mask(state, is_root_rule);
+-      });
+-    } else {
+-      add_adaptive_token_mask(state, is_root_rule);
+-    }
+-  };
+-
++  // Combine parser-state reuse (PR #1231) with a shared configuration DFA (PR #1084) per
++  // batch of scanable states on both single-threaded and multi-threaded compilations.
++  const bool use_dfa = ConfigurationDfa::Supports(compiled_grammar_impl->grammar);
+   auto root_rule_id = compiled_grammar_impl->grammar->GetRootRuleId();
+ 
++  std::vector<std::pair<ParserState, bool>> all_scanable_states;
+   for (int32_t rule_id = 0; rule_id < static_cast<int>(compiled_grammar_impl->grammar->NumRules());
+        ++rule_id) {
+     auto rule = compiled_grammar_impl->grammar->GetRule(rule_id);
+@@ -1271,12 +1547,83 @@
+       if (!rule_fsm->GetFsm().IsScanableState(i)) {
+         continue;
+       }
+-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+-    }
+-  }
+-
+-  if (max_threads_ > 1) {
+-    thread_pool->Join();
++      all_scanable_states.emplace_back(cur_stack_element, rule_id == root_rule_id);
++    }
++  }
++
++  // Rule-locality dynamic work-stealing: each worker pulls small contiguous chunks of states
++  // (keeping same-rule states on the same ConfigurationDfa) while owning one reused parser.
++  const size_t total_states = all_scanable_states.size();
++  if (total_states > 0) {
++    compiled_grammar_impl->adaptive_token_mask_cache.reserve(total_states);
++    const size_t workers =
++        max_threads_ <= 1
++            ? 1
++            : std::max<size_t>(
++                  1,
++                  std::min<size_t>(static_cast<size_t>(max_threads_), (total_states + 3) / 4)
++              );
++    const size_t chunk_size =
++        workers <= 1 ? total_states : std::clamp<size_t>(total_states / (workers * 8), 1, 8);
++    std::atomic<size_t> next_state{0};
++    std::optional<std::mutex> adaptive_token_mask_cache_mutex;
++    if (workers > 1) {
++      adaptive_token_mask_cache_mutex.emplace();
++    }
++
++    auto run_worker = [&]() {
++      std::optional<CompilationDfa> worker_dfa;
++      if (use_dfa) worker_dfa.emplace();
++      std::optional<GrammarMatcherForTokenMaskCache> grammar_matcher;
++      std::vector<std::pair<ParserState, AdaptiveTokenMask>> local_masks;
++      if (workers > 1) {
++        local_masks.reserve((total_states + workers - 1) / workers);
++      }
++      for (;;) {
++        const size_t begin = next_state.fetch_add(chunk_size, std::memory_order_relaxed);
++        if (begin >= total_states) break;
++        const size_t end = std::min(begin + chunk_size, total_states);
++        for (size_t idx = begin; idx < end; ++idx) {
++          const auto& [state, is_root_rule] = all_scanable_states[idx];
++          if (!grammar_matcher.has_value()) {
++            grammar_matcher.emplace(
++                compiled_grammar_impl->grammar,
++                state,
++                tag_dispatch_rule_id_to_second_slicing_bitset,
++                tokenizer_info_,
++                rule_level_cache_,
++                use_dfa ? &worker_dfa.value() : nullptr
++            );
++          } else {
++            grammar_matcher->Reset(state);
++          }
++          auto cur_mask = grammar_matcher->GetAdaptiveTokenMask(is_root_rule);
++          if (workers > 1) {
++            local_masks.emplace_back(state, std::move(cur_mask));
++          } else {
++            compiled_grammar_impl->adaptive_token_mask_cache.emplace(state, std::move(cur_mask));
++          }
++        }
++      }
++      if (workers > 1 && !local_masks.empty()) {
++        std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
++        for (auto& [state, mask] : local_masks) {
++          compiled_grammar_impl->adaptive_token_mask_cache.emplace(state, std::move(mask));
++        }
++      }
++    };
++
++    if (workers <= 1) {
++      run_worker();
++    } else {
++      // Declare ThreadPool after every local referenced by run_worker so ~ThreadPool() joins
++      // workers before run_worker, next_state, all_scanable_states, or the mutex unwind.
++      ThreadPool thread_pool(workers);
++      for (size_t w = 0; w < workers; ++w) {
++        thread_pool.Execute([&run_worker]() { run_worker(); });
++      }
++      thread_pool.Join();
++    }
+   }
+ 
+   PopulateRepeatInteriorBitsets(

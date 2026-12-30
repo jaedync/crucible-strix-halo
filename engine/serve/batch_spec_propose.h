@@ -1,17 +1,18 @@
 // BatchSpecDecoderT: the drafts of a step, for one request or for a group.
 #pragma once
 #include "batch_spec_decoder.h"
+#include "../runtime/constraint_batch.h"
 
 // Bound forced inputs by the same temporal, stop and routing limits as neural proposals.
 template <class E>
-void BatchSpecDecoderT<E>::PlanTargets(State& s, Proposal& p, int cap, size_t remaining,
-                                       crucible::ConstraintRow first) {
+void BatchSpecDecoderT<E>::PlanTargetsWithContext(State& s, Proposal& p, int cap, size_t remaining, int context_limit,
+                                                  crucible::ConstraintRow first) {
   if (!s.grammar) return;
   std::vector<int> drafts(p.input.begin() + 1, p.input.end());
   if (s.grammar->Free() || s.phases.HasMultiTokenToolDelimiters()) {
     crucible::CutDrafts(*s.grammar, drafts);
   } else {
-    const int room = std::min({cap, crucible::DraftRoom(remaining), engine_.Context() - int(p.base) - 1});
+    const int room = std::min({cap, crucible::DraftRoom(remaining), context_limit - int(p.base) - 1});
     p.masks = crucible::PlanConstraint(*s.grammar, drafts, room, s.stops, std::move(first));
     // A forced replacement cannot calibrate a rejected neural prediction.
     if (!p.lookup && !std::equal(drafts.begin(), drafts.end(), p.input.begin() + 1, p.input.end())) s.buckets.clear();
@@ -23,11 +24,18 @@ void BatchSpecDecoderT<E>::PlanTargets(State& s, Proposal& p, int cap, size_t re
   p.input.insert(p.input.end(), drafts.begin(), drafts.end());
 }
 
+template <class E>
+void BatchSpecDecoderT<E>::PlanTargets(State& s, Proposal& p, int cap, size_t remaining,
+                                       crucible::ConstraintRow first) {
+  PlanTargetsWithContext(s, p, cap, remaining, engine_.Context(), std::move(first));
+}
+
 // Drafts up to `cap` tokens (bounded as serial generation bounds them) and returns the verify rows: the
 // last emitted token, then the drafts. Mirrors one greedy RunGen iteration (lookup, overlap, and head_auto
 // off) or SampledGeneration::Serial and Step (without lookup or snapshots).
 template <class E>
-std::vector<int> BatchSpecDecoderT<E>::Propose(State& s, int last, size_t remaining, uint64_t next, int cap) {
+std::vector<int> BatchSpecDecoderT<E>::Propose(State& s, int last, size_t remaining, uint64_t next, int cap,
+                                               crucible::ConstraintRow prefilled_first) {
   Pending(s, last);
   if (cap > 0) EnsureMtpReady(s);
   if (!s.mtp_needs_reset) Trim(s, kMaxRows);
@@ -37,8 +45,8 @@ std::vector<int> BatchSpecDecoderT<E>::Propose(State& s, int last, size_t remain
   p.base = engine_.Length();
   p.next = next;
   s.ar_skip_flush = false;
-  crucible::ConstraintRow first;
-  if (s.grammar && s.grammar->Armed() && !s.phases.HasMultiTokenToolDelimiters())
+  crucible::ConstraintRow first = std::move(prefilled_first);
+  if (first.mask.empty() && s.grammar && s.grammar->Armed() && !s.phases.HasMultiTokenToolDelimiters())
     first = crucible::LegalRow(*s.grammar);
 #ifdef QWEN4_MODEL_TARGET
   if (s.dflash && first.Forced()) s.paired.reset();
@@ -100,20 +108,38 @@ std::vector<crucible::VerifySpan> BatchSpecDecoderT<E>::ProposeAll(
   if (engine_.HasDFlash2()) PackDFlash(ids, last, remaining, cap);
 #endif
   const bool group_draws = ids.size() >= size_t(crucible::kWideDecoders);
+  const int context_limit = engine_.Context();
+  // Pre-fill row-0 masks in parallel for independent requests that will take the Propose path.
+  std::vector<crucible::Constraint*> propose_grammars(ids.size(), nullptr);
+  size_t propose_grammar_count = 0;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    State& s = states_.at(ids[i]);
+    const bool direct_propose =
+        (!group_draws && !s.ActiveSampling().GreedyProposal()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1;
+    if (direct_propose && s.grammar && s.grammar->Armed() && !s.phases.HasMultiTokenToolDelimiters()) {
+      propose_grammars[i] = s.grammar.get();
+      ++propose_grammar_count;
+    }
+  }
+  std::vector<crucible::ConstraintRow> prefilled_firsts;
+  if (propose_grammar_count >= 2) prefilled_firsts = crucible::LegalRowsBatch(propose_grammars);
+
   std::vector<crucible::VerifySpan> out(ids.size());
   std::vector<Chain> chains;
   for (size_t i = 0; i < ids.size(); ++i) {
     State& s = states_.at(ids[i]);
     engine_.SelectStream(s.slot);
     if ((!group_draws && !s.ActiveSampling().GreedyProposal()) || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
-      out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1, s.proposal.masks};
+      crucible::ConstraintRow first = prefilled_firsts.empty() ? crucible::ConstraintRow{} : std::move(prefilled_firsts[i]);
+      out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i], std::move(first)), s.replay, 1,
+                s.proposal.masks};
       continue;
     }
     if (auto chain = OpenChain(s, last[i], remaining[i], position[i], cap[i], group_draws)) {
       chain->index = i;
       chains.push_back(std::move(*chain));
     } else {
-      PlanTargets(s, s.proposal, cap[i], remaining[i]);
+      PlanTargetsWithContext(s, s.proposal, cap[i], remaining[i], context_limit);
       out[i] = {s.slot, s.proposal.input, s.replay, 1, s.proposal.masks};
     }
   }
@@ -124,12 +150,22 @@ std::vector<crucible::VerifySpan> BatchSpecDecoderT<E>::ProposeAll(
   const bool wide_batch = chains.size() >= size_t(crucible::kArDecoders);
   for (Chain& c : chains) FirstDraft(c, wide_batch);
   for (int k = 1; ChainLevel(chains, k, wide_batch);) ++k;
-  for (Chain& c : chains) {
+  std::vector<crucible::Constraint*> chain_grammars(chains.size(), nullptr);
+  for (size_t k = 0; k < chains.size(); ++k) {
+    Chain& c = chains[k];
     State& s = *c.s;
     Proposal& p = s.proposal;
     s.phases.LimitDrafts(c.drafts, s.phase, kTopK, s.buckets);
     p.input.insert(p.input.end(), c.drafts.begin(), c.drafts.end());
-    PlanTargets(s, p, cap[c.index], remaining[c.index]);
+    if (s.grammar) chain_grammars[k] = s.grammar.get();
+  }
+  crucible::RunConstraintBatchAdaptive(chain_grammars, [&](size_t k) {
+    Chain& c = chains[k];
+    PlanTargetsWithContext(*c.s, c.s->proposal, cap[c.index], remaining[c.index], context_limit);
+  });
+  for (Chain& c : chains) {
+    State& s = *c.s;
+    Proposal& p = s.proposal;
     p.consumed = true;
     ++s.steps;
     if (p.lookup) { ++s.lookup_steps; s.lookup_proposed += int(p.input.size()) - 1; }
@@ -143,7 +179,10 @@ template <class E>
 std::vector<crucible::VerifySpan> BatchSpecDecoderT<E>::SkipDrafts(const std::vector<uint64_t>& ids,
                                                                    const std::vector<int>& last,
                                                                    const std::vector<uint64_t>& position) {
-  std::vector<crucible::VerifySpan> out(ids.size());
+  const int context_limit = engine_.Context();
+  std::vector<State*> states_vec;
+  states_vec.reserve(ids.size());
+  std::vector<crucible::Constraint*> skip_grammars(ids.size(), nullptr);
   for (size_t i = 0; i < ids.size(); ++i) {
     State& s = states_.at(ids[i]);
     engine_.SelectStream(s.slot);
@@ -154,10 +193,19 @@ std::vector<crucible::VerifySpan> BatchSpecDecoderT<E>::SkipDrafts(const std::ve
     p.base = engine_.Length();
     p.next = position[i];
     p.consumed = false;
-    PlanTargets(s, p, 0, 1);
     s.proposal = std::move(p);
     s.ar_skip_flush = true;
     ++s.steps;
+    states_vec.push_back(&s);
+    if (s.grammar) skip_grammars[i] = s.grammar.get();
+  }
+  crucible::RunConstraintBatchAdaptive(skip_grammars, [&](size_t i) {
+    State& s = *states_vec[i];
+    PlanTargetsWithContext(s, s.proposal, 0, 1, context_limit);
+  });
+  std::vector<crucible::VerifySpan> out(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    State& s = *states_vec[i];
     out[i] = {s.slot, s.proposal.input, s.replay, 1, s.proposal.masks};
   }
   return out;

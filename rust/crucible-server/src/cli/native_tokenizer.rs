@@ -6,12 +6,16 @@ mod head;
 mod system_prompt;
 pub(super) mod pieces;
 mod replies;
-use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start, BREAKPOINT_SENTINEL};
+#[cfg(test)]
+use breakpoints::{first_later_result, splice_breakpoint_in_place, splice_sentinel_at_start};
+use breakpoints::{ProbePieceMemo, BREAKPOINT_SENTINEL};
 use super::mtp_fetch::MAX_TOKENIZER_JSON_BYTES;
 use super::native::NativeObj;
 use super::startup::{Call, Raised, A, R};
 use crate::error::{ApiError, Fail, Res};
-use crate::request::{CacheBreakpoint, Request, MAX_CACHE_BREAKPOINTS};
+#[cfg(test)]
+use crate::request::CacheBreakpoint;
+use crate::request::{Request, MAX_CACHE_BREAKPOINTS};
 use crate::sched::prefix_marks::PrefixMarks;
 use crate::traits::{RenderedPrompt, StreamState, Tokenizer};
 use crate::vision::{expand_pads, VisionFamily, VisionLayout, DEEPSEEKV41_VISION, NEMOCHONK_VISION, QWEN_VISION};
@@ -432,12 +436,16 @@ impl NativeTokenizer {
         })
     }
 
-    fn enable_piece_cache(&mut self) {
+    fn is_deterministic_tokenizer(&self) -> bool {
         use crucible_chat::tokenizers::ModelWrapper;
         // Never memoize a tokenizer that samples its merges.
-        let deterministic = self.hf_tokenizer().is_none_or(
+        self.hf_tokenizer().is_none_or(
             |tok| matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.unwrap_or_default() == 0.0),
-        );
+        )
+    }
+
+    fn enable_piece_cache(&mut self) {
+        let deterministic = self.is_deterministic_tokenizer();
         // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
         let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
         self.pieces = (deterministic && (self.qwen4 || self.deepseekv41 || split)).then(PieceCache::default);
@@ -653,6 +661,15 @@ impl NativeTokenizer {
     }
 
     fn encode_pieces(&self, text: &str, restore: &Restore, cache: Option<&PieceCache>) -> Result<Vec<i64>, String> {
+        self.encode_pieces_with(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
+    }
+
+    fn encode_pieces_with(
+        &self,
+        text: &str,
+        restore: &Restore,
+        cache: Option<&dyn crucible_chat::content::EncodingCache>,
+    ) -> Result<Vec<i64>, String> {
         if has_surrogate(text) || restore_has_surrogate(restore) {
             return Err("lone surrogate in prompt".into());
         }
@@ -663,10 +680,7 @@ impl NativeTokenizer {
                 tokenizer.tokenize_segment(text, true).map(to_i64).map_err(|e| e.to_string())
             }
             Kind::Hf { tokenizer, content, .. } => match content {
-                Some(c) => c
-                    .encode_with_cache(text, restore, cache.map(|c| c as &dyn crucible_chat::content::EncodingCache))
-                    .map(to_i64)
-                    .map_err(|e| e.to_string()),
+                Some(c) => c.encode_with_cache(text, restore, cache).map(to_i64).map_err(|e| e.to_string()),
                 None => tokenizer.encode(text, false).map(|e| to_i64(e.get_ids().to_vec())).map_err(|e| e.to_string()),
             },
         }
@@ -732,6 +746,7 @@ impl NativeTokenizer {
         request: &Request,
         probe_msgs: &[Value],
         probe_tools: Option<&[Value]>,
+        memo: Option<&ProbePieceMemo<'_>>,
     ) -> Option<Vec<i64>> {
         let owned;
         let req = match probe_tools {
@@ -744,7 +759,33 @@ impl NativeTokenizer {
             }
             None => request,
         };
-        let raw = self.encode_chat_ids(req, false, Some(probe_msgs)).ok()?;
+        let raw = match &self.kind {
+            Kind::NemoChonk { tokenizer, replies } => {
+                let segs = self.nemochonk_prompt_segments(replies, req, false, Some(probe_msgs)).ok()?;
+                self.encode_nemochonk_probe(req, tokenizer, &segs, memo).ok()?
+            }
+            Kind::Qwen4 { .. } => {
+                let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;
+                if segments_have_surrogate(&segs) {
+                    return None;
+                }
+                self.encode_qwen4_probe(req, &segs, memo).ok()?
+            }
+            Kind::DeepseekV41 { .. } => {
+                let segs = self.deepseekv41_segments(req, false, Some(probe_msgs)).ok()?;
+                if segs.iter().any(|s| has_surrogate(&s.text)) {
+                    return None;
+                }
+                self.encode_deepseekv41_probe(req, &segs, memo).ok()?
+            }
+            Kind::Hf { .. } => {
+                let (text, restore) = self.render_prompt_parts(req, false, Some(probe_msgs)).ok()?;
+                let cache = memo
+                    .map(|m| m as &dyn crucible_chat::content::EncodingCache)
+                    .or_else(|| self.chat_cache(req).map(|c| c as &dyn crucible_chat::content::EncodingCache));
+                self.encode_pieces_with(&text, &restore, cache).ok()?
+            }
+        };
         self.expand_prefix_images(request, raw)
     }
 
@@ -754,6 +795,7 @@ impl NativeTokenizer {
         probe_msgs: &[Value],
         probe_tools: Option<&[Value]>,
         sentinel: &str,
+        memo: Option<&ProbePieceMemo<'_>>,
     ) -> Option<Vec<i64>> {
         let owned;
         let req = match probe_tools {
@@ -793,7 +835,7 @@ impl NativeTokenizer {
                         prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
                     }
                 }
-                PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, &prefix_segs, has_surrogate).ok()?
+                self.encode_nemochonk_probe(req, tokenizer, &prefix_segs, memo).ok()?
             }
             Kind::Qwen4 { .. } => {
                 let segs = self.qwen4_segments(req, false, Some(probe_msgs)).ok()?;
@@ -817,7 +859,7 @@ impl NativeTokenizer {
                 if segments_have_surrogate(&prefix_segs) {
                     return None;
                 }
-                self.qwen4_ids(req, &prefix_segs).ok()?
+                self.encode_qwen4_probe(req, &prefix_segs, memo).ok()?
             }
             Kind::DeepseekV41 { .. } => {
                 let segs = self.deepseekv41_segments(req, false, Some(probe_msgs)).ok()?;
@@ -841,7 +883,7 @@ impl NativeTokenizer {
                 if prefix_segs.iter().any(|s| has_surrogate(&s.text)) {
                     return None;
                 }
-                self.deepseekv41_ids(req, &prefix_segs).ok()?
+                self.encode_deepseekv41_probe(req, &prefix_segs, memo).ok()?
             }
             Kind::Hf { .. } => {
                 let (text, restore) = self.render_prompt_parts(req, false, Some(probe_msgs)).ok()?;
@@ -849,120 +891,16 @@ impl NativeTokenizer {
                 if text[pos + sentinel.len()..].contains(sentinel) {
                     return None;
                 }
-                self.encode_pieces(&text[..pos], &restore, self.chat_cache(req)).ok()?
+                let cache = memo
+                    .map(|m| m as &dyn crucible_chat::content::EncodingCache)
+                    .or_else(|| self.chat_cache(req).map(|c| c as &dyn crucible_chat::content::EncodingCache));
+                self.encode_pieces_with(&text[..pos], &restore, cache).ok()?
             }
         };
         self.expand_prefix_images(request, raw)
     }
 
-    /// Verified prefix length for a message or message-part breakpoint, falling back to trailing-whitespace
-    /// trimming at message boundaries for templates that trim content (ANTHROPIC-02).
-    fn verified_breakpoint_common(&self, request: &Request, ids: &[i64], bp: &CacheBreakpoint) -> Option<usize> {
-        let messages = &request.messages;
-        let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
-            return None;
-        };
-        let verify = |probe: Vec<Value>| -> Option<usize> {
-            let prefix = self.encode_prefix_before_sentinel(request, &probe, None, BREAKPOINT_SENTINEL)?;
-            let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
-            (common >= prefix.len().saturating_sub(1)).then_some(common)
-        };
-        let in_place = splice_breakpoint_in_place(messages, bp, false)
-            .and_then(verify)
-            .or_else(|| splice_breakpoint_in_place(messages, bp, true).and_then(verify));
-        let later = first_later_result(messages, msg_idx)
-            .and_then(|at| splice_sentinel_at_start(messages, at))
-            .and_then(verify);
-        [in_place, later].into_iter().flatten().min()
-    }
 
-    fn resolve_cache_breakpoint(
-        &self,
-        request: &Request,
-        ids: &[i64],
-        bp: &CacheBreakpoint,
-        image_spans: &[(usize, usize)],
-    ) -> Option<i64> {
-        let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        match *bp {
-            CacheBreakpoint::Tool(tool_idx) => {
-                if request.tool_choice.as_str() == Some("none") {
-                    return None;
-                }
-                let tools = Self::tools_of(request);
-                if tool_idx >= tools.len() {
-                    return None;
-                }
-                let base_tools = &tools[..=tool_idx];
-                let mut probe_tools = base_tools.to_vec();
-                probe_tools.push(Value::Dict(crate::dict! {
-                    "type" => "function",
-                    "function" => crate::dict! {
-                        "name" => BREAKPOINT_TOOL_NAME,
-                        "description" => "",
-                        "parameters" => crate::dict! {"type" => "object", "properties" => Dict::new()},
-                    }
-                }));
-                let mut probe_msgs = Vec::with_capacity(2);
-                if let Some(first) = request.messages.first() {
-                    let role = first.get("role").and_then(Value::as_str);
-                    if role == Some("system") || (self.deepseekv41 && role == Some("developer")) {
-                        probe_msgs.push(first.clone());
-                    }
-                }
-                probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => SHARED_SENTINEL}));
-                let base_ids = self.encode_probe_full(request, &probe_msgs, Some(base_tools))?;
-                let probe_ids = self.encode_probe_full(request, &probe_msgs, Some(&probe_tools))?;
-                if base_ids == probe_ids {
-                    return None;
-                }
-                // Exact token end of tools[tool_idx]: neither overshoots into tools[tool_idx + 1]
-                // nor depends on sentinel wrapper token length (ANTHROPIC-01).
-                let tool_end = lcp(&base_ids, &probe_ids);
-                if tool_end == 0 || !ids.starts_with(&base_ids[..tool_end]) {
-                    return None;
-                }
-                clamp_breakpoint_pos(tool_end, ids.len(), image_spans)
-            }
-            CacheBreakpoint::MessagePart { .. } => {
-                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
-            }
-            CacheBreakpoint::Message(msg_idx) => {
-                if msg_idx >= request.messages.len() {
-                    return None;
-                }
-                if msg_idx + 1 == request.messages.len() {
-                    let prefix = self.encode_probe_full(request, &request.messages, None)?;
-                    if ids.starts_with(&prefix) {
-                        return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
-                    }
-                    if let Some((last, history)) = prefix.split_last() {
-                        if self.stop_ids.contains(last) && ids.starts_with(history) {
-                            return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
-                        }
-                    }
-                    return None;
-                }
-                let has_tool_calls = request.messages[msg_idx]
-                    .get("tool_calls")
-                    .and_then(Value::as_list)
-                    .is_some_and(|l| !l.is_empty());
-                if has_tool_calls {
-                    if let Some(prefix) = self.encode_probe_full(request, &request.messages[..=msg_idx], None) {
-                        if ids.starts_with(&prefix) {
-                            return clamp_breakpoint_pos(prefix.len(), ids.len(), image_spans);
-                        }
-                        if let Some((last, history)) = prefix.split_last() {
-                            if self.stop_ids.contains(last) && ids.starts_with(history) {
-                                return clamp_breakpoint_pos(history.len(), ids.len(), image_spans);
-                            }
-                        }
-                    }
-                }
-                clamp_breakpoint_pos(self.verified_breakpoint_common(request, ids, bp)?, ids.len(), image_spans)
-            }
-        }
-    }
 }
 
 fn count_image_placeholders(ids: &[i64], vision: &VisionFamily) -> usize {
@@ -1514,16 +1452,7 @@ impl Tokenizer for NativeTokenizer {
             return Ok(Vec::new());
         }
         let image_spans = find_image_spans(ids, &request.images, &self.vision);
-        let mut out: Vec<i64> = Vec::new();
-        for bp in request.cache_breakpoints.iter().take(MAX_CACHE_BREAKPOINTS) {
-            if let Some(tok_pos) = self.resolve_cache_breakpoint(request, ids, bp, &image_spans) {
-                out.push(tok_pos);
-            }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out.truncate(MAX_CACHE_BREAKPOINTS);
-        Ok(out)
+        Ok(self.resolve_cache_breakpoints_parallel(request, ids, &image_spans))
     }
 
     fn prefix_marks(&self, request: &Request, ids: &[i64], shared: &Value) -> Res<Value> {

@@ -49,7 +49,7 @@ struct State {
 /// Tekken v15 applies BPE separately to each regex match. A punctuation match can continue
 /// through LF and '/', and a whitespace match can cross blank lines. Split only where both
 /// must end so breakpoint prefixes can reuse whole pieces of the prompt.
-fn nano_pieces(mut text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn nano_pieces(mut text: &str) -> impl Iterator<Item = &str> {
     const TARGET: usize = 16 * 1024;
     std::iter::from_fn(move || {
         if text.is_empty() {

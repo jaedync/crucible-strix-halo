@@ -316,6 +316,7 @@ engine/exl3/dense_rows.h	engine/exl3/dense_rows.h	exl3	Dense fp16 rows of chosen
 engine/model/flashnext/draft_chain_switch.h	engine/model/flashnext/draft_chain_switch.h	model/flashnext	Resolution of CRUCIBLE_DRAFT_CHAIN (MTP-only int8 HC, lead pass, chain prior); host only.	New file; tests/draft_chain_switch_test.cpp.
 engine/model/flashnext/bf16_half.h	engine/model/flashnext/bf16_half.h	model/flashnext	BF16 to F16 conversion of vision tensors at load (host only).	New file; tests/vision_bf16_test.cpp
 engine/runtime/constraint.h	engine/runtime/constraint.h	runtime	Structured output: the grammar phases, masked targets and the draft cut.	
+engine/runtime/constraint_batch.h	engine/runtime/constraint_batch.h	runtime	Run parallel mask fill and target planning across independent request constraints.	Host CPU only.
 engine/runtime/constraint_forced.h	engine/runtime/constraint_forced.h	runtime	Plan legal tokens and verify compact draws.	Token masks only.
 engine/runtime/constraint_head_gpu.h	engine/runtime/constraint_head_gpu.h	runtime	Project exact EXL3 blocks for constrained verification.	Use native split order.
 engine/runtime/constraint_repeat.h	engine/runtime/constraint_repeat.h	runtime	Group tokens by the number of regex repetitions they consume.	Only for the xgrammar backend.

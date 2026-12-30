@@ -1,6 +1,7 @@
 // BatchSession: decode steps, packed verification and the token choice.
 #pragma once
 #include "batch_session.h"
+#include "../runtime/constraint_batch.h"
 #include "../runtime/head_support.h"
 
 namespace crucible {
@@ -156,8 +157,33 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
     sampled.push_back(id ? *id : sampling::Draw(engine_.CopyLogits(1, 0), options, single.penalties, position));
   } else {
     const auto packets = CollectBatchShortlistPackets(ids);
-    for (size_t row = 0; row < ids.size(); ++row)
-      sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets));
+    // Pre-fill guaranteed armed filtered grammar masks in parallel across independent requests.
+    std::vector<Constraint*> batch_grammars(ids.size(), nullptr);
+    size_t batch_grammar_count = 0;
+    const bool screen_active = HeadScreenFromEnv();
+    for (size_t row = 0; row < ids.size(); ++row) {
+      Request& st = *active_.at(ids[row]);
+      if (!st.options.grammar || st.options.grammar->Free()) continue;
+      const sampling::Options& opt = st.ActiveSampling();
+      const bool needs_mask = opt.temperature > 0 &&
+          (opt.top_k == 0 || opt.top_k > constraint_detail::kFastTopKMax) &&
+          (opt.top_k > 0 || opt.top_p < 1 || opt.min_p > 0);
+      const bool may_screen = screen_active && !st.options.top_logprobs && sampling::CanScreenSupport(opt);
+      if (needs_mask && !may_screen) {
+        batch_grammars[row] = st.options.grammar.get();
+        ++batch_grammar_count;
+      }
+    }
+    std::vector<std::vector<uint32_t>> batch_masks;
+    if (batch_grammar_count >= 2) {
+      batch_masks.resize(ids.size());
+      FillConstraintMasks(batch_grammars, batch_masks);
+    }
+    for (size_t row = 0; row < ids.size(); ++row) {
+      const std::span<const uint32_t> prefilled =
+          batch_masks.empty() ? std::span<const uint32_t>{} : std::span<const uint32_t>(batch_masks[row]);
+      sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets, prefilled));
+    }
   }
   // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
   std::vector<uint64_t> spec_ids;
@@ -450,7 +476,7 @@ sampling::ShortlistPackets BatchSession<E>::CollectVerifyShortlistPackets(const 
 // resume runs no row, so the engine's buffer then holds a later step's logits: the saved row is the only source.
 template <class E>
 int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved,
-                            sampling::ShortlistPackets packets) {
+                            sampling::ShortlistPackets packets, std::span<const uint32_t> prefilled_mask) {
   if constexpr (requires { engine_.TokenConfidence(row); }) {
     // A fork uses the donor's retained score. The mapped buffer may already contain a later pass.
     if (state.options.crucible_confidence && !(state.forked && !state.count))
@@ -468,7 +494,7 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
       }
     }
   }
-  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
+  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved, prefilled_mask);
   if (!active.HostDraw() || state.penalties.DryKeepsGreedy(active, greedy)) {
     CheckToken(greedy);
     if (state.options.top_logprobs) {
@@ -492,20 +518,21 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
 // Structured output: the masked target (constraint.h), committed to the request's grammar.
 template <class E>
 int BatchSession<E>::ConstrainedSample(Request& state, int greedy, int row,
-                                       const std::shared_ptr<const std::vector<float>>& saved) {
+                                       const std::shared_ptr<const std::vector<float>>& saved,
+                                       std::span<const uint32_t> prefilled_mask) {
   Constraint& grammar = *state.options.grammar;
   const sampling::Options& active = state.ActiveSampling();
   const auto copy = [&] { return saved ? *saved : engine_.CopyLogits(1, row); };
   // Penalized: the penalties first, then the grammar's choice (ChoosePenalized); neutral phases skip this.
   if (active.Penalized() && !state.penalties.DryKeepsGreedy(active, greedy))
     return ChoosePenalized(grammar, copy(), active, state.penalties,
-                           state.options.ids.size() + state.count);
+                           state.options.ids.size() + state.count, prefilled_mask);
   if (active.temperature == 0) {
     CheckToken(greedy);
     return ChooseGreedy(grammar, greedy, copy);
   }
   const auto logits = copy();
   return ChooseKeyed(grammar, logits, active, active.seed,
-                     state.options.ids.size() + state.count);
+                     state.options.ids.size() + state.count, prefilled_mask);
 }
 }  // namespace crucible
