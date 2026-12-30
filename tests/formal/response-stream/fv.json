@@ -1,7 +1,7 @@
 {
   "spec": "responseStream.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b42f2b2e08f84eaf3a14c1e9fcc10b5e4dc7dafe",
+  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
   "covers": [
     {
       "path": "rust/crucible-server/src/response.rs",
