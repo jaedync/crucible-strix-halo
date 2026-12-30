@@ -513,7 +513,7 @@ __device__ __forceinline__ void rescale_sum(float scale, float& sum, float& resi
 // logit through LDS. Only the first exchange crosses a 16-lane row.
 __device__ __forceinline__ float prefill_sum(float x) {
   int bits=__float_as_int(x);
-  x+=__int_as_float(__builtin_amdgcn_permlanex16(bits,bits,0x76543210u,0xfedcba98u,false,false));
+  x+=__int_as_float(__builtin_amdgcn_permlanex16(0u,bits,0x76543210u,0xfedcba98u,true,true));
   x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x168,15,15,true));
   x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x164,15,15,true));
   x+=__int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),0x162,15,15,true));

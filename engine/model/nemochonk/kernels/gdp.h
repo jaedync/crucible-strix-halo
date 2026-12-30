@@ -171,7 +171,7 @@ __device__ __forceinline__ float wave_sum(float x) {
   x += row_peer<4>(x);
   x += row_peer<8>(x);
   int bits = __float_as_int(x);
-  return x + __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
+  return x + __int_as_float(__builtin_amdgcn_permlanex16(0u, bits, 0x76543210u, 0xfedcba98u, true, true));
 }
 
 // Each lane owns four entries of a 128-wide row, at offsets lane + 32*i.
