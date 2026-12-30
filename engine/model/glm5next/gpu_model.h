@@ -1235,7 +1235,10 @@ inline SparsePrefillBuffers SparseBuffers(const Glm5NextGeometry& g, Glm5NextDev
   // Only change the pitch of temporary scores, never the logical number of keys.
   const auto plan = PlanDsaPrefill(g, ws.max_r, rows, keys, fast_flash);
   if (plan.batch == kGlm5NextDsaScoreBatch) {
-    return {plan.batch, std::min(plan.stride, ws.dsa_score_stride), ws.dsa_sel_stride,
+    const size_t cap = static_cast<size_t>(kGlm5NextDsaScoreBatch) * ws.dsa_score_stride;
+    const size_t stride = (plan.stride > 0u && plan.stride <= cap) ? plan.stride : ws.dsa_score_stride;
+    const int batch = std::max(1, std::min(plan.batch, static_cast<int>(cap / std::max<size_t>(1u, stride))));
+    return {batch, stride, ws.dsa_sel_stride,
             ws.dsa_block_scores, ws.dsa_sel_indices_batch, ws.dsa_n_sel_batch, nullptr};
   }
   int* ids = reinterpret_cast<int*>(ws.kda_qkv_conv + plan.batch * plan.stride);
@@ -1266,14 +1269,94 @@ inline void LaunchDsaIndexProjections(const float* x, int T, int H, const Glm5Ne
   }
 }
 
-// Decode uses one score row at a time. Keep its launch bound and the radix passes on the same plan.
+// Persistent batched DSA scorer with query register caching for qb <= 8 (W2-21 + W5-31).
+inline void LaunchDsaScoreBatchPersistent(const float* q_idx, const float* weights, const uint16_t* kpool_ptr,
+                                          int qb, int pos0, int kpool, int max_n_blocks, size_t score_stride,
+                                          int idx_h, int idx_d, float* out_scores, const int* pos0_dev,
+                                          uint16_t* const* kpool_segs, const int32_t* page_ids, int blk_shift,
+                                          hipStream_t stream) {
+  const unsigned grid_x = pos0_dev ? 80u : static_cast<unsigned>(std::max(1, std::min(max_n_blocks, 80)));
+  if (idx_h == 32 && idx_d == 128 && qb >= 1 && qb <= 8) {
+    if (qb == 1) {
+      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchRegBf16Kernel<1>, dim3(grid_x), dim3(256), 0, stream, q_idx,
+                         weights, kpool_ptr, qb, pos0, kpool, max_n_blocks, score_stride, out_scores, pos0_dev,
+                         kpool_segs, page_ids, blk_shift);
+    } else if (qb <= 4) {
+      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchRegBf16Kernel<4>, dim3(grid_x), dim3(256), 0, stream, q_idx,
+                         weights, kpool_ptr, qb, pos0, kpool, max_n_blocks, score_stride, out_scores, pos0_dev,
+                         kpool_segs, page_ids, blk_shift);
+    } else {
+      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchRegBf16Kernel<8>, dim3(grid_x), dim3(256), 0, stream, q_idx,
+                         weights, kpool_ptr, qb, pos0, kpool, max_n_blocks, score_stride, out_scores, pos0_dev,
+                         kpool_segs, page_ids, blk_shift);
+    }
+    return;
+  }
+  hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(grid_x), dim3(256), 0, stream, q_idx, weights,
+                     kpool_ptr, qb, pos0, kpool, max_n_blocks, score_stride, idx_h, idx_d, out_scores, pos0_dev,
+                     kpool_segs, page_ids, blk_shift);
+}
+
+// Compute 4 KiB bank-cliff-free score pitch inside ws.dsa_block_scores capacity (W5-40).
+inline size_t PaddedDsaBatchScoreStride(size_t base_blocks, int qb, size_t ws_stride) {
+  const size_t cap = static_cast<size_t>(kGlm5NextDsaScoreBatch) * ws_stride;
+  const size_t pitch = DsaScorePitch(base_blocks);
+  if (qb > 0 && pitch > 0u && static_cast<size_t>(qb) * pitch <= cap) return pitch;
+  return ws_stride;
+}
+
+// Exact sampled-threshold persistent decode scorer + filter (abs-7 Rank 1 + W2-21 + W5-31).
+// Uses rows 1+ of ws.dsa_block_scores for scratch (disjoint from row 0 dense fallback scores).
+inline void LaunchDsaSampledDecodeRow(const float* q_idx, const float* weights, const uint16_t* kpool_ptr,
+                                      uint16_t* const* kpool_segs, const int32_t* page_ids, int blk_shift,
+                                      int n_blocks, int kpool, int k_blocks, int tail, bool always_select_tail,
+                                      Glm5NextDeviceWorkspace& ws, int* ids, int* count, const int* pos0_dev,
+                                      hipStream_t stream) {
+  float* sample_scores = ws.dsa_block_scores + ws.dsa_score_stride;
+  auto* cand_keys = reinterpret_cast<uint32_t*>(sample_scores + kDsaSampleBlocks);
+  auto* cand_ids = reinterpret_cast<int*>(cand_keys + kDsaFilterMaxSurvivors);
+  hipLaunchKernelGGL(Glm5NextDsaSampleScoreBf16Kernel, dim3(64u), dim3(256), 0, stream, q_idx, weights, kpool_ptr,
+                     n_blocks, kpool, sample_scores, kpool_segs, page_ids, blk_shift, pos0_dev);
+  hipLaunchKernelGGL(Glm5NextDsaSampleThreshKernel, dim3(1u), dim3(256), 0, stream, sample_scores, n_blocks, kpool,
+                     k_blocks, ws.dsa_radix, pos0_dev);
+  hipLaunchKernelGGL(Glm5NextDsaScoreFilterPersistentBf16Kernel, dim3(80u), dim3(256), 0, stream, q_idx, weights,
+                     kpool_ptr, n_blocks, kpool, ws.dsa_radix, cand_keys, cand_ids, kpool_segs, page_ids, blk_shift,
+                     pos0_dev);
+  hipLaunchKernelGGL(Glm5NextDsaFilteredTopKKernel, dim3(1u), dim3(256), 0, stream, cand_keys, cand_ids, n_blocks,
+                     kpool, k_blocks, tail, always_select_tail ? 1 : 0, ws.dsa_radix, ids, count, pos0_dev);
+  // Zero-sync gated dense fallback: returns immediately when scratch->sample_overflow == 0.
+  hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(80u), dim3(256), 0, stream, q_idx, weights, kpool_ptr,
+                     nullptr, -1, n_blocks, 32, 128, ws.dsa_block_scores, kpool_segs, page_ids, kpool, blk_shift,
+                     &ws.dsa_radix->sample_overflow, pos0_dev);
+  hipLaunchKernelGGL(Glm5NextDsaTopKOverflowFallbackKernel, dim3(1u), dim3(256), 0, stream, ws.dsa_block_scores,
+                     n_blocks, kpool, k_blocks, tail, always_select_tail ? 1 : 0, ws.dsa_radix, ids, count, pos0_dev);
+}
+
+// Decode uses one score row at a time. Uses sampled-threshold filtering at >= 4096 blocks (abs-7 Rank 1)
+// and persistent 80-block register-cached scoring everywhere else (W2-21 + W5-31).
 inline void SelectDsaDecodeRow(const Glm5NextGeometry& g, const Glm5NextMlaSlotState& idx, int visible, int indexed,
                                int row, Glm5NextDeviceWorkspace& ws, int* ids, int* count, hipStream_t stream) {
   const auto plan = PlanDsaPools(visible, indexed, g.index_kpool, g.index_topk, g.index_kpool_always_select_tail);
-  if (plan.ranked > 0 && plan.complete > std::min(plan.ranked, kDsaMaxSelectedBlocks)) {
-    hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(plan.complete), dim3(256), 0, stream,
-                       ws.dsa_q_idx + size_t(row) * g.IndexerQWidth(), ws.dsa_weights + size_t(row) * g.index_n_heads,
-                       idx.idx_kpool_bf16, nullptr, -1, plan.complete, g.index_n_heads, g.index_head_dim,
+  if (!plan.Fits()) throw std::invalid_argument("glm5next: mandatory draft pools exceed the selection budget");
+  const int k_blocks = std::min(plan.ranked, kDsaMaxSelectedBlocks);
+  const float* q_ptr = ws.dsa_q_idx + size_t(row) * g.IndexerQWidth();
+  const float* w_ptr = ws.dsa_weights + size_t(row) * g.index_n_heads;
+  const size_t scratch_tail_cap =
+      (kGlm5NextDsaScoreBatch > 1) ? (static_cast<size_t>(kGlm5NextDsaScoreBatch - 1) * ws.dsa_score_stride) : 0u;
+  constexpr size_t kSampleScratchFloats =
+      static_cast<size_t>(kDsaSampleBlocks) + 2u * static_cast<size_t>(kDsaFilterMaxSurvivors);
+  if (plan.complete >= kDsaSampleMinBlocks && k_blocks > 0 && plan.complete > k_blocks &&
+      g.index_n_heads == 32 && g.index_head_dim == 128 &&
+      ws.dsa_score_stride >= static_cast<size_t>(plan.complete) && scratch_tail_cap >= kSampleScratchFloats) {
+    LaunchDsaSampledDecodeRow(q_ptr, w_ptr, idx.idx_kpool_bf16, idx.idx_kpool_bf16_segs, idx.page_ids, idx.pos_shift,
+                              plan.complete, g.index_kpool, k_blocks, plan.tail, g.index_kpool_always_select_tail,
+                              ws, ids, count, nullptr, stream);
+    return;
+  }
+  if (plan.ranked > 0 && plan.complete > k_blocks) {
+    const unsigned grid_x = static_cast<unsigned>(std::min(plan.complete, 80));
+    hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(grid_x), dim3(256), 0, stream,
+                       q_ptr, w_ptr, idx.idx_kpool_bf16, nullptr, -1, plan.complete, g.index_n_heads, g.index_head_dim,
                        ws.dsa_block_scores, idx.idx_kpool_bf16_segs, idx.page_ids, g.index_kpool, idx.pos_shift);
   }
   LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, plan, g.index_kpool, ws.dsa_radix, ids, count, stream);
@@ -1474,13 +1557,11 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
                                  qb, bpos0, kpool, max_n_blocks, sparse.stride, sparse.scores, active_kpool_segs,
                                  active_kpool_pages, active_kpool_blk_shift);
             } else {
-              hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(static_cast<unsigned>(max_n_blocks)),
-                                 dim3(256), 0, stream,
-                                 ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
-                                 ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
-                                 qb, bpos0, kpool, max_n_blocks, sparse.stride, idx_h, idx_d,
-                                 sparse.scores, nullptr, active_kpool_segs, active_kpool_pages,
-                                 active_kpool_blk_shift);
+              LaunchDsaScoreBatchPersistent(
+                  ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
+                  ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
+                  qb, bpos0, kpool, max_n_blocks, sparse.stride, idx_h, idx_d, sparse.scores, nullptr,
+                  active_kpool_segs, active_kpool_pages, active_kpool_blk_shift, stream);
             }
             LaunchGlm5NextDsaPrefillSelect(sparse.scores, sparse.stride, qb, bpos0, kpool, g.index_topk,
                                           g.index_kpool_always_select_tail, sparse.sel_stride, sparse.ids,
@@ -1542,14 +1623,14 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
             }
             const int max_seq = bpos0 + qb;
             const int max_n_blocks = (max_seq + kpool - 1) / kpool;
-            hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(static_cast<unsigned>(max_n_blocks)),
-                               dim3(256), 0, stream,
-                               ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
-                               ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
-                               qb, bpos0, kpool, max_n_blocks, ws.dsa_score_stride, idx_h, idx_d, ws.dsa_block_scores,
-                               nullptr, active_kpool_segs, active_kpool_pages, active_kpool_blk_shift);
+            const size_t sc_stride = PaddedDsaBatchScoreStride(static_cast<size_t>(max_n_blocks), qb, ws.dsa_score_stride);
+            LaunchDsaScoreBatchPersistent(
+                ws.dsa_q_idx + static_cast<size_t>(c0 + q0) * static_cast<size_t>(g.IndexerQWidth()),
+                ws.dsa_weights + static_cast<size_t>(c0 + q0) * static_cast<size_t>(idx_h), active_kpool,
+                qb, bpos0, kpool, max_n_blocks, sc_stride, idx_h, idx_d, ws.dsa_block_scores, nullptr,
+                active_kpool_segs, active_kpool_pages, active_kpool_blk_shift, stream);
             hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(static_cast<unsigned>(qb)), dim3(256), 0, stream,
-                               ws.dsa_block_scores, ws.dsa_score_stride, qb, bpos0, kpool, g.index_topk,
+                               ws.dsa_block_scores, sc_stride, qb, bpos0, kpool, g.index_topk,
                                g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
                                ws.dsa_n_sel_batch);
             if (R == 512 && (nh % 16) == 0) {
@@ -1665,14 +1746,28 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
     Glm5NextMlaDecodeBatchArgs bargs{};
     const bool any_sparse = dev_pos_sparse || (!use_dev_pos && (pos0 + T > g.index_topk));
     if (dev_pos_sparse) {
-      hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(80u), dim3(256), 0, stream, ws.dsa_q_idx,
-                         ws.dsa_weights, active_kpool, T, 0, kpool, 0, ws.dsa_score_stride, idx_h, idx_d,
-                         ws.dsa_block_scores, ws.d_positions, active_kpool_segs, active_kpool_pages,
-                         active_kpool_blk_shift);
-      hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
-                         ws.dsa_block_scores, ws.dsa_score_stride, T, 0, kpool, g.index_topk,
-                         g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
-                         ws.dsa_n_sel_batch, ws.d_positions);
+      const int k_blocks_dev = std::min(g.index_topk / kpool, kDsaMaxSelectedBlocks);
+      const size_t scratch_tail_cap =
+          (kGlm5NextDsaScoreBatch > 1) ? (static_cast<size_t>(kGlm5NextDsaScoreBatch - 1) * ws.dsa_score_stride) : 0u;
+      constexpr size_t kSampleScratchFloats =
+          static_cast<size_t>(kDsaSampleBlocks) + 2u * static_cast<size_t>(kDsaFilterMaxSurvivors);
+      if (T == 1 && idx_h == 32 && idx_d == 128 && k_blocks_dev > 0 &&
+          ws.dsa_score_stride >= static_cast<size_t>(kDsaSampleMinBlocks) &&
+          scratch_tail_cap >= kSampleScratchFloats) {
+        LaunchDsaSampledDecodeRow(ws.dsa_q_idx, ws.dsa_weights, active_kpool, active_kpool_segs, active_kpool_pages,
+                                  active_kpool_blk_shift, 0, kpool, k_blocks_dev, 0,
+                                  g.index_kpool_always_select_tail, ws, ws.dsa_sel_indices_batch,
+                                  ws.dsa_n_sel_batch, ws.d_positions, stream);
+      } else {
+        const size_t sc_stride = PaddedDsaBatchScoreStride(ws.dsa_score_stride, T, ws.dsa_score_stride);
+        LaunchDsaScoreBatchPersistent(ws.dsa_q_idx, ws.dsa_weights, active_kpool, T, 0, kpool, 0, sc_stride,
+                                      idx_h, idx_d, ws.dsa_block_scores, ws.d_positions, active_kpool_segs,
+                                      active_kpool_pages, active_kpool_blk_shift, stream);
+        hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
+                           ws.dsa_block_scores, sc_stride, T, 0, kpool, g.index_topk,
+                           g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
+                           ws.dsa_n_sel_batch, ws.d_positions);
+      }
       for (int t = 0; t < T; ++t) {
         bargs.kv_fp8[t] = slot.latent_kv_fp8;
         bargs.kv_scale[t] = slot.latent_kv_scale;
@@ -1699,12 +1794,12 @@ inline void RunMlaDsaSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDevice
         bargs.fixed_n_sel[0] = 0;
       } else {
         const int max_n_blocks = (pos0 + T + kpool - 1) / kpool;
-        hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBatchBf16Kernel, dim3(static_cast<unsigned>(max_n_blocks)), dim3(256),
-                           0, stream, ws.dsa_q_idx, ws.dsa_weights, active_kpool, T, pos0, kpool, max_n_blocks,
-                           ws.dsa_score_stride, idx_h, idx_d, ws.dsa_block_scores, nullptr, active_kpool_segs,
-                           active_kpool_pages, active_kpool_blk_shift);
+        const size_t sc_stride = PaddedDsaBatchScoreStride(static_cast<size_t>(max_n_blocks), T, ws.dsa_score_stride);
+        LaunchDsaScoreBatchPersistent(ws.dsa_q_idx, ws.dsa_weights, active_kpool, T, pos0, kpool, max_n_blocks,
+                                      sc_stride, idx_h, idx_d, ws.dsa_block_scores, nullptr, active_kpool_segs,
+                                      active_kpool_pages, active_kpool_blk_shift, stream);
         hipLaunchKernelGGL(Glm5NextDsaTopKSelectBatchKernel, dim3(static_cast<unsigned>(T)), dim3(256), 0, stream,
-                           ws.dsa_block_scores, ws.dsa_score_stride, T, pos0, kpool, g.index_topk,
+                           ws.dsa_block_scores, sc_stride, T, pos0, kpool, g.index_topk,
                            g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
                            ws.dsa_n_sel_batch);
         for (int t = 0; t < T; ++t) {
@@ -3107,16 +3202,9 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
           cargs.page_ids[b] = st_mla.page_ids;
           cargs.pos_shift[b] = st_mla.pos_shift;
           if (seq_len > g.index_topk) {
-            const int n_blocks = (seq_len + kpool - 1) / kpool;
             int* sel_b = ws.dsa_sel_indices_batch + static_cast<size_t>(b) * ws.dsa_sel_stride;
             int* nsel_b = ws.dsa_n_sel_batch + b;
-            hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256), 0,
-                               stream, ws.dsa_q_idx + static_cast<size_t>(b) * static_cast<size_t>(g.IndexerQWidth()),
-                               ws.dsa_weights + static_cast<size_t>(b) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
-                               n_blocks, idx_h, idx_d, ws.dsa_block_scores, st_mla.idx_kpool_bf16_segs, st_mla.page_ids,
-                               kpool);
-            LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
-                                            g.index_kpool_always_select_tail, ws.dsa_radix, sel_b, nsel_b, stream);
+            detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, b, ws, sel_b, nsel_b, stream);
             cargs.sel[b] = sel_b;
             cargs.n_sel_dev[b] = nsel_b;
             cargs.fixed_n_sel[b] = 0;
@@ -3126,17 +3214,7 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
             cargs.fixed_n_sel[b] = g.DsaDenseKeys(seq_len);
           }
         } else {
-          if (seq_len > g.index_topk) {
-            const int n_blocks = (seq_len + kpool - 1) / kpool;
-            hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256), 0,
-                               stream, ws.dsa_q_idx + static_cast<size_t>(b) * static_cast<size_t>(g.IndexerQWidth()),
-                               ws.dsa_weights + static_cast<size_t>(b) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
-                               n_blocks, idx_h, idx_d, ws.dsa_block_scores, st_mla.idx_kpool_bf16_segs, st_mla.page_ids,
-                               kpool);
-          }
-          LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
-                                          g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices,
-                                          ws.dsa_n_sel, stream);
+          detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, b, ws, ws.dsa_sel_indices, ws.dsa_n_sel, stream);
           hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeF16Kernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0, stream,
                              ws.mla_q + static_cast<size_t>(b) * static_cast<size_t>(g.MlaQWidth()), nullptr,
                              st_mla.latent_kv_fp8, st_mla.latent_kv_scale, mla.w_uk_f16, mla.w_uv_f16,
@@ -3501,17 +3579,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
             if (vs && t < vs->max_drafts_cap && t + 1 < tc) {
               vs->CaptureVerifyMlaStep(t, static_cast<size_t>(l), st, stream);
             }
-            if (seq_len > g.index_topk) {
-              const int n_blocks = (seq_len + kpool - 1) / kpool;
-              hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256), 0,
-                                 stream, ws.dsa_q_idx + static_cast<size_t>(r) * g.IndexerQWidth(),
-                                 ws.dsa_weights + static_cast<size_t>(r) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
-                                 n_blocks, idx_h, idx_d, ws.dsa_block_scores, st_mla.idx_kpool_bf16_segs,
-                                 st_mla.page_ids, kpool);
-            }
-            LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
-                                            g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices,
-                                            ws.dsa_n_sel, stream);
+            detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, r, ws, ws.dsa_sel_indices, ws.dsa_n_sel, stream);
             hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeF16Kernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0,
                                stream, ws.mla_q + static_cast<size_t>(r) * g.MlaQWidth(), nullptr, st_mla.latent_kv_fp8,
                                st_mla.latent_kv_scale, mla.w_uk_f16, mla.w_uv_f16, ws.dsa_sel_indices, 0, nh, Dq, Dv, R,
@@ -3638,16 +3706,8 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
               bargs.pos_shift[i] = st_mla.pos_shift;
               if (seq_len > g.index_topk) {
                 chunk_sparse = true;
-                const int n_blocks = (seq_len + kpool - 1) / kpool;
-                hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256),
-                                   0, stream, ws.dsa_q_idx + static_cast<size_t>(r) * g.IndexerQWidth(),
-                                   ws.dsa_weights + static_cast<size_t>(r) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
-                                   n_blocks, idx_h, idx_d, ws.dsa_block_scores, st_mla.idx_kpool_bf16_segs,
-                                   st_mla.page_ids, kpool);
                 int* sel_dst = ws.dsa_sel_indices_batch + static_cast<size_t>(i) * ws.dsa_sel_stride;
-                LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
-                                                g.index_kpool_always_select_tail, ws.dsa_radix, sel_dst,
-                                                ws.dsa_n_sel_batch + i, stream);
+                detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, r, ws, sel_dst, ws.dsa_n_sel_batch + i, stream);
                 bargs.sel[i] = sel_dst;
                 bargs.n_sel_dev[i] = ws.dsa_n_sel_batch + i;
                 bargs.fixed_n_sel[i] = 0;
@@ -3670,17 +3730,7 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
             const int b = row_slot[static_cast<size_t>(r0)];
             const int seq_len = row_qpos[static_cast<size_t>(r0)] + 1;
             auto& st_mla = states[static_cast<size_t>(b)]->mla[static_cast<size_t>(l)];
-            if (seq_len > g.index_topk) {
-              const int n_blocks = (seq_len + kpool - 1) / kpool;
-              hipLaunchKernelGGL(Glm5NextDsaScoreBlocksBf16Kernel, dim3(static_cast<unsigned>(n_blocks)), dim3(256), 0,
-                                 stream, ws.dsa_q_idx + static_cast<size_t>(r0) * g.IndexerQWidth(),
-                                 ws.dsa_weights + static_cast<size_t>(r0) * idx_h, st_mla.idx_kpool_bf16, nullptr, -1,
-                                 n_blocks, idx_h, idx_d, ws.dsa_block_scores, st_mla.idx_kpool_bf16_segs,
-                                 st_mla.page_ids, kpool);
-            }
-            LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, seq_len, kpool, g.index_topk,
-                                            g.index_kpool_always_select_tail, ws.dsa_radix, ws.dsa_sel_indices,
-                                            ws.dsa_n_sel, stream);
+            detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, r0, ws, ws.dsa_sel_indices, ws.dsa_n_sel, stream);
             hipLaunchKernelGGL(Glm5NextMlaAbsorbedDecodeF16Kernel, dim3(static_cast<unsigned>(nh)), dim3(256), 0,
                                stream, ws.mla_q + static_cast<size_t>(r0) * g.MlaQWidth(), nullptr,
                                st_mla.latent_kv_fp8, st_mla.latent_kv_scale, mla.w_uk_f16, mla.w_uv_f16,
