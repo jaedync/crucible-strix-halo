@@ -186,6 +186,60 @@ void RoutedPair() {
   if (!std::equal(first.begin(),first.end(),output.begin()) ||
       !std::equal(second.begin(),second.end(),output.begin()+256) || output[128]!=-99.f)
     throw std::runtime_error("Compacted expert rows differ from dense launches");
+
+  // Verify pre-transformed GpuLinear(xh_scratch) matches direct GpuLinear bit-for-bit.
+  {
+    Matrix lm(5632, 1024, 35, rng);
+    DeviceMatrix dl(lm);
+    std::vector<float> lx(5632);
+    for (float& v : lx) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    Device<float> dx(lx), y0(std::vector<float>(1024)), y1(std::vector<float>(1024));
+    Device<uint8_t> scratch(std::vector<uint8_t>(5632 * 4));
+    flash::GpuLinear(y0.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, 1, 5632, 1024, 35, nullptr);
+    flash::GpuLinear(y1.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, 1, 5632, 1024, 35, scratch.p);
+    std::vector<float> h0(1024), h1(1024);
+    Check(hipMemcpy(h0.data(), y0.p, 1024 * 4, hipMemcpyDeviceToHost));
+    Check(hipMemcpy(h1.data(), y1.p, 1024 * 4, hipMemcpyDeviceToHost));
+    if (std::memcmp(h0.data(), h1.data(), 1024 * 4))
+      throw std::runtime_error("GpuLinear pre-transformed scratch differs from direct");
+  }
+  // Verify persistent C=1 GpuExpertPair matches reference dense W1+Activate+W2 bit-for-bit.
+  {
+    constexpr int rank = flash::kRank, kTop = 10;
+    const std::array widths{1664, 2304, 5248, 7168, 3072, 1664, 4096, 2560, 5632, 2048};
+    const std::array codes{1, 15, 2, 25};
+    std::vector<std::unique_ptr<DeviceMatrix>> wm;
+    std::vector<flash::ExpertView> w1v(kTop), w2v(kTop);
+    for (int i = 0; i < kTop; ++i) {
+      Matrix m1(rank, widths[i], codes[i % 4], rng), m2(widths[i], rank, codes[(i + 1) % 4], rng);
+      auto& d1m = *wm.emplace_back(std::make_unique<DeviceMatrix>(m1));
+      auto& d2m = *wm.emplace_back(std::make_unique<DeviceMatrix>(m2));
+      w1v[i] = {d1m.tiles.p, d1m.suh.p, d1m.svh.p, rank, widths[i], codes[i % 4]};
+      w2v[i] = {d2m.tiles.p, d2m.suh.p, d2m.svh.p, widths[i], rank, codes[(i + 1) % 4]};
+    }
+    Device<flash::ExpertView> dw1(w1v), dw2(w2v);
+    std::vector<int> hids{9, 2, 5, 0, 7, 1, 8, 3, 6, 4};
+    Device<int> dids(hids);
+    std::vector<float> hx(rank);
+    for (float& v : hx) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    Device<float> dx(hx), dy{std::vector<float>(kTop * rank, -99.f)}, mid{std::vector<float>(7168)};
+    Device<uint16_t> xh_w2{std::vector<uint16_t>(kTop * flash::kExpert)};
+    Device<uint8_t> scratch{std::vector<uint8_t>(65536)};
+    flash::GpuExpertPair(dy.p, dx.p, dw1.p, dw2.p, dids.p, kTop, xh_w2.p, scratch.p);
+    std::vector<float> got(kTop * rank);
+    Check(hipMemcpy(got.data(), dy.p, got.size() * 4, hipMemcpyDeviceToHost));
+    for (int s = 0; s < kTop; ++s) {
+      const int id = hids[s];
+      Device<float> ref{std::vector<float>(rank)};
+      flash::GpuLinear(mid.p, dx.p, w1v[id].tiles, w1v[id].su, w1v[id].sv, 1, rank, w1v[id].out, w1v[id].k, nullptr);
+      GpuOps::Activate(mid.p, w1v[id].out, true);
+      flash::GpuLinear(ref.p, mid.p, w2v[id].tiles, w2v[id].su, w2v[id].sv, 1, w2v[id].in, rank, w2v[id].k, nullptr);
+      std::vector<float> href(rank);
+      Check(hipMemcpy(href.data(), ref.p, rank * 4, hipMemcpyDeviceToHost));
+      if (std::memcmp(href.data(), got.data() + s * rank, rank * 4))
+        throw std::runtime_error("GpuExpertPair persistent C=1 differs from reference");
+    }
+  }
 }
 
 // Compare each routed pair with the old dense launches, including the
@@ -267,8 +321,9 @@ void Combined() {
       bundle.views[i]={w.tiles.p,w.suh.p,w.svh.p,in,widths[i],k};
       bundle.outputs[i]=out.p;
     }
+    Device<uint32_t> scratch(std::vector<uint32_t>(size_t(4) * 8 * (in / 2)));
     for (int n : {1,2,3,4,5}) {
-      flash::linear_gpu::RunBundle(bundle,inputs.p,n);
+      flash::linear_gpu::RunBundle(bundle,inputs.p,n,scratch.p);
       for (int i=0;i<4;i++) {
         const auto& m=bundle.views[i];
         std::vector<float> expected(n*m.out),got(n*m.out);
@@ -290,7 +345,7 @@ void PackedProjection() {
     constexpr int out=1536;
     const Matrix m(in,out,k,rng);
     const DeviceMatrix w(m);
-    for (int rows : {1,3,4,5,6,7,8,9,11,13,15,16,21,32}) {
+    for (int rows : {1,2,3,4,5,6,7,8,9,11,13,15,16,21,32}) {
       std::vector<float> values(rows*in);
       for (float& v:values) v=std::uniform_real_distribution<float>(-1,1)(rng);
       Device<float> x(values);

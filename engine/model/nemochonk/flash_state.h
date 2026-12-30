@@ -78,8 +78,15 @@ class State : public Model {
   float* ReservePrefix() {
     auto& slot=Current();
     Require(!slot.saved_valid,"active Flash rollback window");
-    if (!slot.saved) slot.saved=NewBytes(kGdpBankBytes);
+    if (!slot.saved) slot.saved=NewBytes(kCheckpointBytes);
     return reinterpret_cast<float*>(slot.saved.get());
+  }
+  // O(1) rollback when the kept prefix is already captured in slot.saved.
+  bool TrySwapPrefix(const float* snapshot) {
+    auto& slot=Current();
+    if (slot.saved_valid || !slot.saved || reinterpret_cast<const float*>(slot.saved.get())!=snapshot) return false;
+    std::swap(slot.live,slot.saved);
+    return true;
   }
   // The row of one DSA position. Draft position p uses storage row p+1; callers pass p.
   // Rows of one page are contiguous. Rows after the bound pages are in the overflow page of the slot.
@@ -136,7 +143,7 @@ class State : public Model {
 
   void Save() override {
     auto& s = Current();
-    if (!s.saved) s.saved = NewBytes(kGdpBankBytes);
+    if (!s.saved) s.saved = NewBytes(kCheckpointBytes);
     Synchronize();
     CloseWindow();
     logit_rows_ = 0;

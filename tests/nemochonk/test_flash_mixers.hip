@@ -29,6 +29,22 @@ void CheckHalfPanel() {
       Require(!std::memcmp(expected.Get().data(),actual.Get().data(),n*out*4),"Flash half projection bits differ");
     }
   }
+  // Verify fused decay+beta pair matches independent HalfProjection bit for bit.
+  std::vector<uint16_t> w0(in * 40), w1(in * 120);
+  for (auto& v : w0) v = crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-1, 1)(rng));
+  for (auto& v : w1) v = crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-1, 1)(rng));
+  Buffer<uint16_t> dw0(w0), dw1(w1);
+  auto* p0 = reinterpret_cast<const __half*>(dw0.ptr);
+  auto* p1 = reinterpret_cast<const __half*>(dw1.ptr);
+  for (int n : {1, 2, 3, 4, 5, 7, 8, 12}) {
+    Buffer<float> e0(n * 40), e1(n * 120), a0(n * 40), a1(n * 120);
+    flash::HalfProjection<<<dim3((40 + 3) / 4, n), 128>>>(e0.ptr, input.ptr, p0, in, 40);
+    flash::HalfProjection<<<dim3((120 + 3) / 4, n), 128>>>(e1.ptr, input.ptr, p1, in, 120);
+    NK_CHECK(hipGetLastError());
+    flash::ProjectHalfPair(a0.ptr, p0, 40, a1.ptr, p1, 120, input.ptr, n);
+    Require(!std::memcmp(e0.Get().data(), a0.Get().data(), n * 40 * 4), "Flash half pair decay differs");
+    Require(!std::memcmp(e1.Get().data(), a1.Get().data(), n * 120 * 4), "Flash half pair beta differs");
+  }
 }
 
 void CheckScan() {
@@ -49,6 +65,31 @@ void CheckScan() {
   flash::scan::Run(y.ptr,p,p,p,p,p,p,w,w,w,w,w,w,bank.ptr,n);
   Require(!std::memcmp(want.Get().data(),y.Get().data(),y.n*4),"Flash GDP panel output differs");
   Require(!std::memcmp(ref.Get().data(),bank.Get().data(),size*4),"Flash GDP panel state differs");
+  // Verify multi-slot RunBatch with non-temporal prefix snapshots.
+  Buffer<float> bank0(initial), bank1(initial), snap0(size), snap1(size), ref0(initial), ref1(initial);
+  Buffer<float> ybatch(5 * flash::kGateWidth), yref(5 * flash::kGateWidth);
+  for (int j = 0; j < 3; j++) {
+    gpu_flash_gdp(yref.ptr + j * flash::kGateWidth, p + j * flash::kQWidth, p + j * flash::kKWidth,
+                  p + j * flash::kVWidth, p + j * flash::kGateWidth, p + j * 40, p + j * 120,
+                  w, w, w, w, w, w, ref0.ptr);
+    if (j == 0) NK_CHECK(hipMemcpy(snap0.ptr, ref0.ptr, size * 4, hipMemcpyDeviceToDevice));
+    if (j == 1) NK_CHECK(hipMemcpy(snap1.ptr, ref0.ptr, size * 4, hipMemcpyDeviceToDevice));
+  }
+  for (int j = 3; j < 5; j++) {
+    gpu_flash_gdp(yref.ptr + j * flash::kGateWidth, p + j * flash::kQWidth, p + j * flash::kKWidth,
+                  p + j * flash::kVWidth, p + j * flash::kGateWidth, p + j * 40, p + j * 120,
+                  w, w, w, w, w, w, ref1.ptr);
+  }
+  Buffer<float> got_s0(size), got_s1(size);
+  flash::scan::BatchArgs bargs{};
+  bargs.slots[0] = {0, 3, bank0.ptr, {got_s0.ptr, got_s1.ptr, nullptr}};
+  bargs.slots[1] = {3, 2, bank1.ptr, {nullptr, nullptr, nullptr}};
+  flash::scan::RunBatch(ybatch.ptr, p, p, p, p, p, p, w, w, w, w, w, w, bargs, 0, 2);
+  Require(!std::memcmp(yref.Get().data(), ybatch.Get().data(), yref.n * 4), "Flash GDP batch output differs");
+  Require(!std::memcmp(ref0.Get().data(), bank0.Get().data(), size * 4), "Flash GDP batch bank0 differs");
+  Require(!std::memcmp(ref1.Get().data(), bank1.Get().data(), size * 4), "Flash GDP batch bank1 differs");
+  Require(!std::memcmp(snap0.Get().data(), got_s0.Get().data(), size * 4), "Flash GDP batch snap0 differs");
+  Require(!std::memcmp(snap1.Get().data(), got_s1.Get().data(), size * 4), "Flash GDP batch snap1 differs");
 }
 
 void CheckGdp() {
@@ -147,10 +188,110 @@ void CheckTeacher() {
 }
 }  // namespace
 
+
+void CheckScanFast() {
+  std::mt19937 rng(707);
+  auto random = [&](int n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = float(int(rng() % 255) - 127) / 64.f;
+    return v;
+  };
+  auto bf = [&](int n) {
+    std::vector<uint16_t> v(n);
+    for (auto& x : v) x = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, float(int(rng() % 127) - 63) / 64.f) >> 16);
+    return v;
+  };
+  for (int count : {16, 137}) {
+    auto q_v = random(count * flash::kQWidth), k_v = random(count * flash::kKWidth);
+    auto v_v = random(count * flash::kVWidth), g_v = random(count * flash::kGateWidth);
+    auto d_v = random(count * 40), b_v = random(count * 120);
+    auto qc_v = bf(4 * flash::kQWidth), kc_v = bf(4 * flash::kKWidth), vc_v = bf(4 * flash::kVWidth);
+    auto al_v = bf(40), dt_v = bf(40), nm_v = bf(flash::kGateWidth);
+    auto init = random(flash::scan::kLayerFloats);
+    Buffer<float> q(q_v), k(k_v), v(v_v), g(g_v), d(d_v), b(b_v);
+    Buffer<uint16_t> qc(qc_v), kc(kc_v), vc(vc_v), al(al_v), dt(dt_v), nm(nm_v);
+    Buffer<float> s_ref(init), s_fast(init), y_ref(size_t(count) * flash::kGateWidth), y_fast(size_t(count) * flash::kGateWidth);
+    Buffer<float> scratch(flash::scan::kScanScratchBytes / sizeof(float) + 256);
+    flash::scan::Run(y_ref.ptr, q.ptr, k.ptr, v.ptr, g.ptr, d.ptr, b.ptr, qc.ptr, kc.ptr, vc.ptr, al.ptr, dt.ptr, nm.ptr, s_ref.ptr, count, nullptr);
+    flash::scan::Run(y_fast.ptr, q.ptr, k.ptr, v.ptr, g.ptr, d.ptr, b.ptr, qc.ptr, kc.ptr, vc.ptr, al.ptr, dt.ptr, nm.ptr, s_fast.ptr, count, scratch.ptr);
+    Require(y_ref.Get() == y_fast.Get(), "Flash fast tiled GDP scan output differs");
+    Require(s_ref.Get() == s_fast.Get(), "Flash fast tiled GDP scan state differs");
+  }
+}
+
+void CheckHalfWmma() {
+  std::mt19937 rng(808);
+  const int in = flash::kDim;
+  for (int out : {40, 120, 512}) {
+    std::vector<uint16_t> w(size_t(out) * in);
+    for (auto& v : w) v = crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));
+    Buffer<uint16_t> weight(w);
+    const auto* data = reinterpret_cast<const __half*>(weight.ptr);
+    for (int n : {32, 140}) {
+      std::vector<float> x(size_t(n) * in);
+      for (float& v : x) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
+      Buffer<float> input(x), expected(size_t(n) * out), actual(size_t(n) * out);
+      flash::HalfProjection<<<dim3((out + 3) / 4, n), 128>>>(expected.ptr, input.ptr, data, in, out);
+      HIP_OK(hipGetLastError());
+      flash::ProjectHalf(actual.ptr, input.ptr, data, in, out, n, true);
+      auto e = expected.Get(), a = actual.Get();
+      double err2 = 0, ref2 = 0;
+      for (size_t i = 0; i < e.size(); ++i) {
+        double d = double(e[i]) - double(a[i]);
+        err2 += d * d;
+        ref2 += double(e[i]) * double(e[i]);
+      }
+      Require(std::sqrt(err2 / (ref2 + 1e-12)) < 5e-4, "Flash HalfWmma relative error too high");
+    }
+  }
+}
+
+void CheckAttentionPanelFast(int pos, int n) {
+  using Row = dsa_detail::Row<false>;
+  std::mt19937 rng(909 + pos);
+  auto random = [&](int count) {
+    std::vector<float> v(count);
+    for (float& x : v) x = float(int(rng() % 511) - 255) / 128.f;
+    return v;
+  };
+  const int pages = (pos + n + 63) / 64;
+  std::vector<Row> init(size_t(pages) * 64);
+  for (int i = 0; i < pos; ++i) {
+    for (int m = 0; m < 2; ++m) {
+      init[i].scales[m][0] = 0.25f; init[i].scales[m][1] = 0.5f;
+      for (int d = 0; d < 256; ++d) init[i].kv[m][d] = uint8_t((i * 13 + d * 7 + m * 3) & 0x77);
+    }
+    init[i].index.scale = 0.5f;
+    for (int d = 0; d < 128; ++d) init[i].index.codes[d] = uint8_t((i * 5 + d * 11) & 0x77);
+  }
+  Buffer<Row> kv_ref(init), kv_fast(init);
+  std::vector<void*> seg_ref = {kv_ref.ptr}, seg_fast = {kv_fast.ptr};
+  Buffer<void*> s_ref(seg_ref), s_fast(seg_fast);
+  std::vector<int32_t> pids(pages);
+  std::iota(pids.begin(), pids.end(), 0);
+  Buffer<int32_t> table(pids);
+  Buffer<float> q(random(n * 8192)), k(random(n * 256)), v(random(n * 256));
+  Buffer<float> iq(random(n * 1024)), ik(random(n * 128)), iw(random(n * 8));
+  Buffer<float> y_ref(n * 8192), y_fast(n * 8192);
+  Buffer<flash::attention::Query> scratch(flash::attention::kBlock);
+  flash::attention::Panel(y_ref.ptr, q.ptr, k.ptr, v.ptr, iq.ptr, ik.ptr, iw.ptr, s_ref.ptr, table.ptr, scratch.ptr, pos, n, false);
+  flash::attention::Panel(y_fast.ptr, q.ptr, k.ptr, v.ptr, iq.ptr, ik.ptr, iw.ptr, s_fast.ptr, table.ptr, scratch.ptr, pos, n, true);
+  auto e = y_ref.Get(), a = y_fast.Get();
+  double err2 = 0, ref2 = 0;
+  for (size_t i = 0; i < e.size(); ++i) {
+    double d = double(e[i]) - double(a[i]);
+    err2 += d * d;
+    ref2 += double(e[i]) * double(e[i]);
+  }
+  Require(std::sqrt(err2 / (ref2 + 1e-12)) < 2e-3, "Flash WMMA attention panel relative error too high");
+}
+
 int main() {
   CheckGdp();
   CheckScan();
+  CheckScanFast();
   CheckHalfPanel();
+  CheckHalfWmma();
   CheckDsa<false>();
   CheckDsa<true>();
   CheckTeacher();
@@ -158,5 +299,8 @@ int main() {
   CheckAttentionPanel(2045,70,false);
   CheckAttentionPanel(3137,7,true);
   CheckAttentionPanel(16310,74,false);
+  CheckAttentionPanelFast(0,73);
+  CheckAttentionPanelFast(2045,70);
+  CheckAttentionPanelFast(16310,74);
   std::puts("Flash GDP, sparse attention and MTP: PASS");
 }

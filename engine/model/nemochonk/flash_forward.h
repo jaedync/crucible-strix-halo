@@ -130,13 +130,25 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
         logit_rows_ = rows;
         return;
       }
+
     }
 #endif
     for (int i=0;i<int(tokens.size());++i) {
       float* h = exec_.Hidden()+size_t(i)*kDim;
-      Embed(a_->wide,tokens[i],i);
-      exec_.Copy(a_->wide+kDim,a_->wide,kDim);
-      exec_.Copy(a_->wide+2*kDim,a_->wide,kDim);
+      if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+        if (overrides_.empty() || !overrides_.at(i)) {
+          Require(tokens[i]>=0 && tokens[i]<kVocab, "invalid Flash token");
+          w_.EmbedWide1(a_->wide,tokens[i]);
+        } else {
+          Embed(a_->wide,tokens[i],i);
+          exec_.Copy(a_->wide+kDim,a_->wide,kDim);
+          exec_.Copy(a_->wide+2*kDim,a_->wide,kDim);
+        }
+      } else {
+        Embed(a_->wide,tokens[i],i);
+        exec_.Copy(a_->wide+kDim,a_->wide,kDim);
+        exec_.Copy(a_->wide+2*kDim,a_->wide,kDim);
+      }
       TargetRow(h,pos+i,RouteAt(i));
       if (i >= first) Head(h,scores_.data()+size_t(i-first)*kVocab);
     }
@@ -211,19 +223,26 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
       batch.DraftStep(step);
       if (!batch.count) break;
       w_.DraftRows(exec_,*this,batch);
-      constexpr int vocab=Projections::kProposalRows;
-      if (scores_.size()<size_t(batch.count)*vocab) scores_.resize(size_t(batch.count)*vocab);
-      w_.ProposeHead(exec_.Scores(),exec_.Hidden(),batch.count);
-      exec_.Fetch(scores_.data(),exec_.Scores(),batch.count*vocab);
-      for (int i=0;i<batch.count;i++) {
-        const auto* p=scores_.data()+size_t(i)*vocab;
-        int top=0;
-        float second=-INFINITY;
-        for (int t=1;t<vocab;t++) {
-          if (p[t]>p[top]) { second=p[top]; top=t; }
-          else second=std::max(second,p[t]);
+      if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+        std::array<int,kMaxSlots> tops{};
+        std::array<float,kMaxSlots> leads{};
+        w_.ProposeTop2(tops.data(),leads.data(),exec_.Hidden(),exec_.Scores(),batch.count);
+        for (int i=0;i<batch.count;i++) batch.Append(batch.rows[i].window,tops[i],leads[i]);
+      } else {
+        constexpr int vocab=Projections::kProposalRows;
+        if (scores_.size()<size_t(batch.count)*vocab) scores_.resize(size_t(batch.count)*vocab);
+        w_.ProposeHead(exec_.Scores(),exec_.Hidden(),batch.count);
+        exec_.Fetch(scores_.data(),exec_.Scores(),batch.count*vocab);
+        for (int i=0;i<batch.count;i++) {
+          const auto* p=scores_.data()+size_t(i)*vocab;
+          int top=0;
+          float second=-INFINITY;
+          for (int t=1;t<vocab;t++) {
+            if (p[t]>p[top]) { second=p[top]; top=t; }
+            else second=std::max(second,p[t]);
+          }
+          batch.Append(batch.rows[i].window,top,p[top]-second);
         }
-        batch.Append(batch.rows[i].window,top,p[top]-second);
       }
     }
     logit_rows_=0;
@@ -235,8 +254,11 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
       const auto& w=batch.windows[i];
       const int last=w.first+w.kept-1;
       Select(r.slot);
-      if (w.kept<w.size) exec_.Copy(w.bank,batch.rows[last].snapshot,State::kGdpBankBytes/sizeof(float));
-      exec_.Copy(w.anchor,exec_.Hidden()+last*kDim,kDim);
+      if (w.kept<w.size) {
+        const float* snap=batch.rows[last].snapshot;
+        if (!TrySwapPrefix(snap)) exec_.Copy(w.bank,snap,State::kGdpBankBytes/sizeof(float));
+      }
+      exec_.Copy(Anchor(),exec_.Hidden()+size_t(last)*kDim,kDim);
     }
     Synchronize();
     // Match the scalar API: only the final slot's committed logits remain.
@@ -279,6 +301,60 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void TargetRow(float* h, int pos, MoeRoute route) {
     int gdp = 0, dsa = 0;
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      const auto layers = Layers();
+      struct LayerNames { std::string p, stem, conn; };
+      auto layer_names = [](const auto& l) {
+        const auto p = l.Prefix(false);
+        const auto stem = p + (l.kind=='E' || l.kind=='-' ? "ffn" : "attention");
+        return LayerNames{p, stem, stem + "_connection."};
+      };
+      {
+        const auto [p0, stem0, conn0] = layer_names(layers[0]);
+        if (kLayers.size() > 1 && kLayers[1] == 'E') {
+          exec_.ReadNormPair(a_->x, w_.Vector(conn0+"reader.read_logit"), w_.Vector(stem0+"_norm.weight"),
+                             a_->shortcut, w_.Vector(p0+"shortcut_moe_reader.read_logit"),
+                             w_.Vector(p0+"shortcut_moe_pre_norm.weight"), a_->wide, 1);
+        } else {
+          exec_.ReadNorm(a_->x, a_->wide, w_.Vector(conn0+"reader.read_logit"), w_.Vector(stem0+"_norm.weight"), 1);
+        }
+      }
+      for (size_t idx = 0; idx < kLayers.size(); ++idx) {
+        const auto l = layers[idx];
+        const auto [p, stem, conn] = layer_names(l);
+        switch (l.kind) {
+          case 'M': Recurrent(p+"attention.",gdp++,false); break;
+          case '*': Attention<false>(p+"attention.",dsa++,pos,false); break;
+          case '-': Dense(p+"ffn.",kDense,false); break;
+          case 'E': Mixture(p,route,false,false); break;
+        }
+        const uint16_t* wl = w_.Vector(conn+"writer.write_logit");
+        const uint16_t* rl = w_.Vector(conn+"writer.retention_logit");
+        const bool routed_add = (l.kind == 'E');
+        if (idx + 1 < kLayers.size()) {
+          const auto nl = layers[idx + 1];
+          const auto [np, nstem, nconn] = layer_names(nl);
+          const uint16_t* r0 = w_.Vector(nconn+"reader.read_logit");
+          const uint16_t* n0 = w_.Vector(nstem+"_norm.weight");
+          const bool pair = (idx + 2 < kLayers.size() && kLayers[idx + 2] == 'E');
+          const uint16_t* r1 = pair ? w_.Vector(np+"shortcut_moe_reader.read_logit") : nullptr;
+          const uint16_t* n1 = pair ? w_.Vector(np+"shortcut_moe_pre_norm.weight") : nullptr;
+          if (routed_add) {
+            if (pair) exec_.template StepResidualNorm<true,true>(a_->wide,a_->update,a_->routed,wl,rl,a_->x,r0,n0,a_->shortcut,r1,n1,1);
+            else      exec_.template StepResidualNorm<true,false>(a_->wide,a_->update,a_->routed,wl,rl,a_->x,r0,n0,nullptr,nullptr,nullptr,1);
+          } else {
+            if (pair) exec_.template StepResidualNorm<false,true>(a_->wide,a_->update,nullptr,wl,rl,a_->x,r0,n0,a_->shortcut,r1,n1,1);
+            else      exec_.template StepResidualNorm<false,false>(a_->wide,a_->update,nullptr,wl,rl,a_->x,r0,n0,nullptr,nullptr,nullptr,1);
+          }
+        } else {
+          const uint16_t* r0 = w_.Vector("wide_residual_readout.read_logit");
+          const uint16_t* n0 = w_.Vector("norm.weight");
+          if (routed_add) exec_.template StepResidualNorm<true,false>(a_->wide,a_->update,a_->routed,wl,rl,h,r0,n0,nullptr,nullptr,nullptr,1);
+          else            exec_.template StepResidualNorm<false,false>(a_->wide,a_->update,nullptr,wl,rl,h,r0,n0,nullptr,nullptr,nullptr,1);
+        }
+      }
+      return;
+    }
     for (const auto l : Layers()) {
       const auto p = l.Prefix(false);
       const auto stem = p+(l.kind=='E' || l.kind=='-' ? "ffn" : "attention");
@@ -297,7 +373,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
     }
     Wide(h,"wide_residual_readout.read_logit","norm.weight");
   }
-  void Recurrent(const std::string& p, int layer) {
+  void Recurrent(const std::string& p, int layer, bool round_out = true) {
     auto& a = *a_;
     if constexpr (std::is_same_v<Exec,CpuExecution>) {
       w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
@@ -305,26 +381,43 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
       w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
       w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
     } else w_.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,1);
-    w_.Apply(p+"w_decay",a.x,a.decay,kDim,40);
-    w_.Apply(p+"w_beta",a.x,a.beta,kDim,120);
-    exec_.Gdp(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),
-        w_.Vector(p+"kc"),w_.Vector(p+"vc"),w_.Vector(p+"A_log"),w_.Vector(p+"dt_bias"),
-        w_.Vector(p+"o_norm"),Gdp(layer));
+    if constexpr (std::is_same_v<Exec,CpuExecution>) {
+      w_.Apply(p+"w_decay",a.x,a.decay,kDim,40);
+      w_.Apply(p+"w_beta",a.x,a.beta,kDim,120);
+    } else w_.RecurrentHalfInputs(p,a.x,a.decay,a.beta,1,true);
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      w_.GdpScalar(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),
+          w_.Vector(p+"kc"),w_.Vector(p+"vc"),w_.Vector(p+"A_log"),w_.Vector(p+"dt_bias"),
+          w_.Vector(p+"o_norm"),Gdp(layer));
+    } else {
+      exec_.Gdp(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),
+          w_.Vector(p+"kc"),w_.Vector(p+"vc"),w_.Vector(p+"A_log"),w_.Vector(p+"dt_bias"),
+          w_.Vector(p+"o_norm"),Gdp(layer));
+    }
     w_.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim);
-    Ops::Round(a.update,kDim);
+    if (round_out) Ops::Round(a.update,kDim);
   }
-  template<bool IsDraft> void Attention(const std::string& p, int layer, int pos) {
+  template<bool IsDraft> void Attention(const std::string& p, int layer, int pos, bool round_out = true) {
     auto& a = *a_;
-    w_.Apply(p+"wq",a.x,a.q,kDim,8192);
-    w_.Apply(p+"wk",a.x,a.k,kDim,256);
-    w_.Apply(p+"wv",a.x,a.v,kDim,256);
-    Ops::Round(a.q,8192);
-    Ops::Round(a.k,256);
-    Ops::Round(a.v,256);
+    if constexpr (!std::is_same_v<Exec,CpuExecution> && !IsDraft) {
+      w_.DsaInputs(p,a.x,a.q,a.k,a.v,1);
+      exec_.RoundQkv(a.q,a.k,a.v,1);
+    } else {
+      w_.Apply(p+"wq",a.x,a.q,kDim,8192);
+      w_.Apply(p+"wk",a.x,a.k,kDim,256);
+      w_.Apply(p+"wv",a.x,a.v,kDim,256);
+      Ops::Round(a.q,8192);
+      Ops::Round(a.k,256);
+      Ops::Round(a.v,256);
+    }
     const auto idx = p+"indexer.";
     w_.Apply(idx+"wk",a.x,a.ik,kDim,128);
-    Ops::Round(a.ik,128);
-    Ops::Norm(a.ik,a.ik,w_.Vector(idx+"k_norm.weight"),w_.Vector(idx+"k_norm.bias"),1,128);
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      exec_.RoundLayerNorm128(a.ik,w_.Vector(idx+"k_norm.weight"),w_.Vector(idx+"k_norm.bias"),1);
+    } else {
+      Ops::Round(a.ik,128);
+      Ops::Norm(a.ik,a.ik,w_.Vector(idx+"k_norm.weight"),w_.Vector(idx+"k_norm.bias"),1,128);
+    }
     if (pos >= dsa_detail::topk) {
       Ops::Norm(a.temp,a.x,w_.Vector(idx+"q_input_norm.weight"),w_.Vector(idx+"q_input_norm.bias"),1,kDim);
       w_.Apply(idx+"wq_b",a.temp,a.iq,kDim,1024);
@@ -333,21 +426,50 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
       Ops::Round(a.iw,8);
     }
     (void)Row(layer,pos);
-    exec_.template Dsa<IsDraft>(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,*this,layer,pos);
+    if constexpr (!std::is_same_v<Exec,CpuExecution> && !IsDraft) {
+      if (pos < dsa_detail::topk) {
+        w_.DsaScalar(exec_,layer,pos,a.heads,a.q,a.k,a.v,a.ik);
+      } else {
+        exec_.template Dsa<IsDraft>(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,*this,layer,pos);
+      }
+    } else {
+      exec_.template Dsa<IsDraft>(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,*this,layer,pos);
+    }
     w_.Apply(p+"wo",a.heads,a.update,8192,kDim);
-    Ops::Round(a.update,kDim);
+    if (round_out) Ops::Round(a.update,kDim);
   }
-  void Dense(const std::string& p, int width) {
+  void Dense(const std::string& p, int width, bool round_out = true) {
     w_.Apply(p+"w1",a_->x,a_->inner,kDim,width);
-    Ops::Activate(a_->inner,width);
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) exec_.Activate(a_->inner,width,false);
+    else Ops::Activate(a_->inner,width);
     w_.Apply(p+"w2",a_->inner,a_->update,width,kDim);
-    Ops::Round(a_->update,kDim);
+    if (round_out) Ops::Round(a_->update,kDim);
   }
-  void Mixture(const std::string& p, MoeRoute route, bool draft) {
+  void Mixture(const std::string& p, MoeRoute route, bool draft, bool combine_out = true) {
     auto& a = *a_;
     // Flash MTP has no shortcut norm. Both branches use the post-attention input.
     const float* src = draft ? a.x : a.shortcut;
     w_.Apply(p+"gate",src,a.logits,kDim,kExperts);
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      if (!draft) {
+        w_.MoePreInputs(p,a.x,src,a.inner,a.down,1);
+        exec_.Activate(a.inner,kExpert,false);
+        const int* ids = exec_.Select(a.mix,a.logits,w_.Bias(p),route);
+        w_.Experts(p,ids,route.top_k,a.down,a.experts,false);
+        if (route.top_k == kTop) exec_.MixNorm(a.mixture,a.experts,a.mix,w_.Vector(p+"routed_expert_norm.weight"),1);
+        else {
+          Ops::Mix(a.mixture,a.experts,a.mix,kRank,1,route.top_k);
+          Ops::Norm(a.mixture,a.mixture,w_.Vector(p+"routed_expert_norm.weight"),nullptr,1,kRank,true);
+        }
+        w_.MoePostInputs(p,a.inner,a.mixture,a.update,a.routed,1);
+        if (combine_out) {
+          Ops::Round(a.routed,kDim);
+          Ops::Round(a.update,kDim);
+          Ops::Add(a.update,a.update,a.routed,kDim,false);
+        }
+        return;
+      }
+    }
     w_.Apply(p+"routed_expert_down_proj",src,a.down,kDim,kRank);
     if constexpr (std::is_same_v<Exec,CpuExecution>) {
       int selected[kMaxRouteK];
