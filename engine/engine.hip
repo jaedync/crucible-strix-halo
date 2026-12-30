@@ -3913,6 +3913,12 @@ class Engine {
                    int R, bool x_in_xh = false) {
     if (DenseUsesBulkPrefill(in_prefill_, R)) {
       if (I != kHidden || ldx != kHidden) std::abort();
+#ifndef QWEN4_MODEL_TARGET
+      if (!x_in_xh && O == kPleKvWidth && PrefillPleHalfStride(kHidden, R) != kHidden) {
+        LaunchPaddedPle(W, x, xh_, y, ldy, R);
+        return;
+      }
+#endif
       if (!x_in_xh) LaunchPrefillPack(x, xh_, nullptr, R * kHidden);
       // Measured (bench/prefill_dense.hip, us at R4096 / R1024): a/b O=96
       // tile 116 / 32, big 98 / 51; router O=513 big 557 / 113, fast 410 /
