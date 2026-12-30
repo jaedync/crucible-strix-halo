@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "../runtime/fatal.h"
-#include "../runtime/run_on_threads.h"
+#include "run_on_threads.h"
 
 namespace st {
 

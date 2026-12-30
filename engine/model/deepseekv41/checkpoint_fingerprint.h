@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "../../exl3/safetensors.h"
-#include "../../runtime/run_on_threads.h"
+#include "../../exl3/run_on_threads.h"
 #include "../../runtime/sha256.h"
 #include "config.h"
 

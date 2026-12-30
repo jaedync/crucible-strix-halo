@@ -282,7 +282,7 @@ engine/cli/README.md	engine/cli/README.md	cli	Module charter; the move puts it i
 engine/serve/draft_tally.h	engine/serve/draft_tally.h	serve	Per-position and per-token draft acceptance counters of batched serve.	
 engine/runtime/prefix_links.h	engine/runtime/prefix_links.h	runtime	Links from each cached state to its longest cached prefix, for the RAM cache and the NVMe index.	New file; tests/prefix_links_test.cpp.
 engine/runtime/charge_group.h	engine/runtime/charge_group.h	runtime	Group commit of the daily write ledger: concurrent writer threads share one synced update.	New file; tests/state_blocks_test.cpp.
-engine/runtime/run_on_threads.h	engine/runtime/run_on_threads.h	runtime	One loop on several threads for host startup work: file hashes, header reads and folder scans.	New file; tests/kv_spill_store_test.cpp.
+engine/exl3/run_on_threads.h	engine/exl3/run_on_threads.h	exl3	One loop on several threads for host startup work: file hashes, header reads and folder scans.	New file; tests/kv_spill_store_test.cpp.
 engine/runtime/state_blocks.h	engine/runtime/state_blocks.h	runtime	Block plan, range copies and block digests of the NVMe tier.	New file (ssd-blocks); tests/state_blocks_test.cpp.
 engine/runtime/lazy_snapshot.h	engine/runtime/lazy_snapshot.h	runtime	Lazy save plan: the full blocks of a slot tail stay on the device for the disk writer.	New file (cache-direct); tests/lazy_snapshot_test.cpp.
 engine/runtime/ablate_request.h	engine/runtime/ablate_request.h	runtime	Per-request ablation: the start switch read and the ablated state tenant (CRUCIBLE_ABLATE_MODE=request).	New file; tests/ablate_request_test.cpp.

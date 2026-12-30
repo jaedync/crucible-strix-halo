@@ -3,6 +3,7 @@
 // runtime-identity scoping, and SHA-256 verification.
 #pragma once
 
+#include "../exl3/run_on_threads.h"
 #include "../switches.h"
 #include "batch_admission.h"
 #include "kv_page_pool.h"
@@ -10,7 +11,6 @@
 #include "kv_reload_buffer.h"
 #include "kv_thermal_reader.h"
 #include "kv_write_ledger.h"
-#include "run_on_threads.h"
 #include "sha256.h"
 #include "state_private_dir.h"
 #include "state_siblings.h"
