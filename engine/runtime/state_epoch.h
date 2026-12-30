@@ -38,9 +38,21 @@ inline std::string StateEpochFromSlot(std::string_view digits, const std::string
   if (stamped) *stamped = use;
   return use ? std::string(digits) : binary_sha;
 }
-inline std::string StateEpoch(const std::string& binary_sha, bool* stamped = nullptr) {
+inline std::string StateEpochSlotDigits() {
   std::string digits(kStateEpochDigits, '0');
   for (size_t i = 0; i < kStateEpochDigits; ++i) digits[i] = kStateEpochSlot[kStateEpochPrefix + i];
-  return StateEpochFromSlot(digits, binary_sha, stamped);
+  return digits;
+}
+inline std::string StateEpoch(const std::string& binary_sha, bool* stamped = nullptr) {
+  return StateEpochFromSlot(StateEpochSlotDigits(), binary_sha, stamped);
+}
+// The same epoch, but `hash_binary()` runs only for a binary without a stamp: the hash of a full engine binary takes
+// longer than the rest of the start of the disk tier.
+template<class HashBinary>
+std::string StateEpochOrHash(std::string_view digits, HashBinary&& hash_binary, bool* stamped = nullptr) {
+  bool use = false;
+  std::string epoch = StateEpochFromSlot(digits, std::string(), &use);
+  if (stamped) *stamped = use;
+  return use ? epoch : hash_binary();
 }
 }  // namespace crucible

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -110,10 +111,11 @@ inline std::string Dsv41FileSha256(const std::string& path) {
   if (::fstat(file.fd, &sb) != 0) fail(std::system_category().message(errno));
   if (!S_ISREG(sb.st_mode) || sb.st_size < 0) fail("not a regular file");
   crucible::Sha256 hash;
-  uint8_t buf[65536];
+  std::vector<uint8_t> storage(std::min<uint64_t>(std::max<uint64_t>(static_cast<uint64_t>(sb.st_size), 1), 1u << 20));
+  uint8_t* const buf = storage.data();
   const uint64_t size = static_cast<uint64_t>(sb.st_size);
   for (uint64_t off = 0; off < size;) {
-    const ssize_t got = ::pread(file.fd, buf, std::min<uint64_t>(sizeof(buf), size - off), static_cast<off_t>(off));
+    const ssize_t got = ::pread(file.fd, buf, std::min<uint64_t>(storage.size(), size - off), static_cast<off_t>(off));
     if (got < 0 && errno == EINTR) continue;
     if (got < 0) fail(std::system_category().message(errno));
     if (got == 0) fail("the file became shorter during the read");
@@ -155,6 +157,46 @@ inline std::vector<std::string> Dsv41SourceWeightNames(const std::string& dir_pa
   return names;
 }
 
+// The digest of each file, hashed on up to 8 threads. The checkpoint shards are independent files of several GiB, and one
+// core hashes slower than an NVMe drive reads. The first error in the order of `paths` is the one that a loop over the
+// files would throw: the threads take the files in order, and a file that is taken always runs to its end.
+inline std::vector<std::string> Dsv41FileSha256All(const std::vector<std::string>& paths) {
+  constexpr size_t kThreads = 8;
+  std::vector<std::string> digests(paths.size());
+  std::vector<std::exception_ptr> errors(paths.size());
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  const auto run = [&]() noexcept {
+    while (!failed.load(std::memory_order_relaxed)) {
+      const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+      if (i >= paths.size()) return;
+      try {
+        digests[i] = Dsv41FileSha256(paths[i]);
+        if (digests[i] == "-") failed.store(true, std::memory_order_relaxed);  // the caller refuses a missing shard
+      } catch (...) {
+        errors[i] = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+  };
+  {
+    std::vector<std::jthread> pool;
+    const size_t helpers = std::min(kThreads, paths.size());
+    try {
+      pool.reserve(helpers);
+      while (pool.size() + 1 < helpers) pool.emplace_back(run);
+    } catch (const std::exception&) {
+      // Without more threads, this thread hashes the rest.
+    }
+    run();
+  }
+  for (size_t i = 0; i < paths.size(); ++i) {
+    if (errors[i]) std::rethrow_exception(errors[i]);
+    if (digests[i] == "-") break;  // the files after it can be without a digest
+  }
+  return digests;
+}
+
 // The sidecar is bound to the checkpoint metadata and source weight content that determined its
 // geometry and packing. This is the same digest tools/build_dsv41_expert_sidecar.py writes into
 // manifest.tsv. The source weight lines cover every direct *.safetensors file except the Engram
@@ -167,10 +209,14 @@ inline std::string Dsv41CheckpointFingerprint(const std::string& checkpoint_dir)
   for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
     text += std::string(name) + ":" + Dsv41FileSha256(base + name) + "\n";
   }
-  for (const auto& name : Dsv41SourceWeightNames(base)) {
-    const std::string digest = Dsv41FileSha256(base + name);
-    if (digest == "-") throw std::runtime_error("deepseek_v41 expert_store: source weight disappeared: " + name);
-    text += name + ":" + digest + "\n";
+  const std::vector<std::string> names = Dsv41SourceWeightNames(base);
+  std::vector<std::string> paths;
+  paths.reserve(names.size());
+  for (const auto& name : names) paths.push_back(base + name);
+  const std::vector<std::string> digests = Dsv41FileSha256All(paths);
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (digests[i] == "-") throw std::runtime_error("deepseek_v41 expert_store: source weight disappeared: " + names[i]);
+    text += names[i] + ":" + digests[i] + "\n";
   }
   crucible::Sha256 hash;
   hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());

@@ -847,6 +847,39 @@ void TestFingerprintReadErrors() {
   CHECK(ThrowsContaining([&] { (void)fingerprint(); }, "not a regular file"));
 }
 
+// The threads give the text that one loop over the sorted names gives, and the error of the first bad name.
+void TestFingerprintParallelShards() {
+  TempDir dir("fingerprint-parallel");
+  const fs::path ckpt = dir.path / "ckpt";
+  WriteCheckpoint(ckpt);
+  const auto shard = [&](int i) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "model-%05d.safetensors", i);
+    return ckpt / name;
+  };
+  for (int i = 0; i < 21; ++i)
+    std::ofstream(shard(i), std::ios::binary) << std::string(size_t(i) * 98765, char('a' + i));
+  const auto serial = [&] {
+    std::string text;
+    const std::string base = ckpt.string() + "/";
+    for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"})
+      text += std::string(name) + ":" + Dsv41FileSha256(base + name) + "\n";
+    for (const auto& name : Dsv41SourceWeightNames(base)) text += name + ":" + Dsv41FileSha256(base + name) + "\n";
+    crucible::Sha256 hash;
+    hash.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+    return hash.HexDigest();
+  };
+  for (int round = 0; round < 8; ++round) CHECK(Dsv41CheckpointFingerprint(ckpt.string()) == serial());
+  CHECK(Dsv41FileSha256All({}).empty());
+  if (::geteuid() == 0) return;
+  for (const int bad : {17, 9, 4}) fs::permissions(shard(bad), fs::perms::none);
+  for (int round = 0; round < 32; ++round)
+    CHECK(ThrowsContaining([&] { (void)Dsv41CheckpointFingerprint(ckpt.string()); }, "model-00004.safetensors"));
+  // A missing file before a bad one: the caller gets the "-" and names it.
+  const auto digests = Dsv41FileSha256All({shard(1).string(), (ckpt / "gone").string(), shard(4).string()});
+  CHECK(digests[0] == Dsv41FileSha256(shard(1).string()) && digests[1] == "-");
+}
+
 // EXPERT-OVF-05: geometry is checked before the first allocation, and the arena size does not wrap to zero.
 void TestGeometryAndSizeOverflow() {
   TempDir dir("geometry");
@@ -1245,6 +1278,7 @@ int main() {
   TestLeastStale();
   CHECK(g_registered_arena == nullptr);
   TestFingerprintReadErrors();
+  TestFingerprintParallelShards();
   TestGeometryAndSizeOverflow();
   TestPinnedHostBufFallbackConsumesHipError();
   TestStandaloneHeaderAndBasicMetadata();

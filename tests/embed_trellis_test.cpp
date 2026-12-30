@@ -176,6 +176,43 @@ void CheckAllWidths() {
   }
 }
 
+// The AVX2 path and the plain path give the same bytes for every K, each width of the last group, and scales and signs
+// that are zero, subnormal, infinite or NaN. Bytes after the output stay as they were.
+void CheckVectorMatchesPlain() {
+  struct Restore {
+    ~Restore() { crucible::EmbedTrellisHost::UseVector() = true; }
+  } restore;
+  if (!crucible::EmbedTrellisHost::Vectorized()) {
+    std::printf("embed_trellis: this host has no AVX2, only the plain path ran\n");
+    return;
+  }
+  std::mt19937 rng(20261230);
+  constexpr uint16_t kScales[] = {0x0000, 0x8000, 0x0001, 0x83ff, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e01, 0xfd23};
+  for (int k = 1; k <= 8; ++k) {
+    for (const int hidden : {1, 7, 8, 255, 256, 257, 300, 511, 2048}) {
+      const int rows = 24, groups = crucible::EmbedTrellisGroups(hidden), gw = 1 + 16 * k;
+      std::vector<uint16_t> trellis(size_t(rows) * groups * gw), signs(size_t(groups) * 256);
+      for (auto& word : trellis) word = uint16_t(rng());
+      for (auto& sign : signs) sign = rng() % 64 ? (rng() % 2 ? 0x3c00 : 0xbc00) : uint16_t(rng() % 0x7c00);
+      for (int r = 0; r < rows; ++r)
+        for (int g = 0; g < groups; ++g)
+          trellis[(size_t(r) * groups + g) * gw] =
+              r < int(std::size(kScales)) ? kScales[r] : uint16_t((rng() % 0x7c00) | (rng() % 2 ? 0x8000 : 0));
+      const size_t count = size_t(rows) * hidden;
+      std::vector<uint16_t> plain(count + 256, 0x5a5a), vector(count + 256, 0x5a5a);
+      const auto decode = [&](bool use, std::vector<uint16_t>& out) {
+        crucible::EmbedTrellisHost::UseVector() = use;
+        crucible::DecodeEmbedTrellisRowsBf16(reinterpret_cast<const uint8_t*>(trellis.data()),
+                                             reinterpret_cast<const uint8_t*>(signs.data()), rows, hidden, k, out.data());
+      };
+      decode(false, plain);
+      decode(true, vector);
+      assert(plain == vector);
+      for (size_t i = count; i < plain.size(); ++i) assert(plain[i] == 0x5a5a);
+    }
+  }
+}
+
 // Golden fixture from real turboderp/Qwen4-35B-A3B-exl3 (3.17bpw_h4_ng8, K=6, group 0):
 // token 0 and token 248319 decoded with ExLlamaV3 v1.6.9 ngram_codec.dequant_rows -> bfloat16.
 // Rounding note (I1): ExLlamaV3's runtime keeps decoded embeddings in fp16 (.half()), while
@@ -297,6 +334,7 @@ int main() {
   CheckCodebookAndBf16Rounding();
   CheckGoldenRealTurboderpRows();
   CheckAllWidths();
+  CheckVectorMatchesPlain();
   std::puts("embed_trellis_test: PASS (K1..K8, golden 2 real rows + mutant, hidden=2048/2560/300, unaligned offsets)");
   return 0;
 }

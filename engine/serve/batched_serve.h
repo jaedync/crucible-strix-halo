@@ -32,10 +32,12 @@ inline crucible::StateDiskOptions BatchStateDiskOptions(const std::string& check
                                                         const std::string& lora_sha256 = {},
                                                         bool peft_trunk_lora = false) {
   // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
-  const std::string binary = crucible::FileSha256("/proc/self/exe");
-  if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
   bool stamped = false;
-  const std::string epoch = crucible::StateEpoch(binary, &stamped);
+  const std::string epoch = crucible::StateEpochOrHash(crucible::StateEpochSlotDigits(), [] {
+    std::string binary = crucible::FileSha256("/proc/self/exe");
+    if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
+    return binary;
+  }, &stamped);
   auto settings = crucible::BatchStateDiskSettings(checkpoint, prefill_rows, vision, mtp_rows,
                                                    crucible::SwitchEnvironment(),
                                                    crucible::QsaKvLayoutFromEnv());
