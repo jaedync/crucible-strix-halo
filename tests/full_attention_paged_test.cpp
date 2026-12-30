@@ -259,11 +259,52 @@ void DraftReuse(const fs::path& path) {
   }
 }
 
+void CancelAndTelemetry(auto make) {
+  auto done_event = [](const auto& evs) -> const auto& {
+    assert(!evs.empty() && evs.back().kind == CRUCIBLE_EVENT_DONE);
+    return evs.back();
+  };
+  auto s = make(Config());
+  auto r1 = Prompt(40, 3);
+  r1.max_tokens = 1;
+  s->Open(1, r1);
+  auto ev1 = s->Prefill(1, {}, 0, {});
+  const auto& done1 = done_event(ev1);
+  const size_t saved_bytes = s->Paged().Checkpoints().TotalBytes();
+  assert(saved_bytes > 0 && done1.cache_bytes == saved_bytes);
+
+  // A bypass miss must still report live checkpoint pool bytes, never 0.
+  auto r2 = Prompt(30, 17);
+  r2.max_tokens = 1;
+  r2.cache_control = "bypass";
+  s->Open(2, r2);
+  auto ev2 = s->Prefill(2, {}, 0, {});
+  assert(done_event(ev2).cache_bytes == saved_bytes);
+
+  // Mid-stream cancellation before finish must leave caching healthy on subsequent turns.
+  auto r3 = Prompt(50, 9);
+  s->Open(3, r3);
+  s->Prefill(3, {}, 0, {});
+  s->Close(3);
+  assert(!s->Poisoned());
+
+  auto r4 = r3;
+  r4.ids.push_back(11);
+  r4.max_tokens = 1;
+  auto open4 = s->Open(4, r4);
+  assert(open4.at(0).cached_tokens == 50);
+  auto ev4 = s->Prefill(4, {}, 0, {});
+  assert(done_event(ev4).cache_bytes == s->Paged().Checkpoints().TotalBytes() &&
+         done_event(ev4).cache_bytes > 0);
+  s->Paged().Pool().CheckInvariants();
+}
+
 void Check(auto make, std::vector<float>& logits) {
   Pressure(make, logits);
   Spill(make, logits);
   Pause(make);
   Ceiling(make);
+  CancelAndTelemetry(make);
   Rotation(make, logits);
 }
 }  // namespace
@@ -271,6 +312,7 @@ void Check(auto make, std::vector<float>& logits) {
 int main() {
   CheckFullPageViews();
   CheckDraftAdmission();
+  CheckReserveEviction();
   Scratch scratch;
   inkling2_test::WriteSyntheticTinyCheckpoint(scratch.root);
   st::Checkpoint ck(scratch.root);

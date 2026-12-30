@@ -253,6 +253,7 @@ class FullKvSession : public Base {
     r.state.pos = int(n);
     r.kv_tokens.assign(keys.begin(), keys.begin() + n);
     r.lease.captured = r.cached_tokens = n;
+    r.cache_bytes = paged_->Checkpoints().TotalBytes();
     r.restore_seconds = SteadyNowSeconds() - start;
   }
   void CaptureState(Request& r) {
@@ -269,14 +270,14 @@ class FullKvSession : public Base {
     const auto id = r.id;
     try {
       if (r.prefilled) CaptureState(r);
+      if (pause) paged_->PauseSequence(r.lease.slot, r.slot_generation, r.lease.cache);
+      else paged_->ReleaseSequence(r.lease.slot, r.slot_generation, r.lease.cache);
       if (done) {
         done->cached_tokens = r.cached_tokens;
-        done->cache_bytes = r.cache_bytes;
+        done->cache_bytes = paged_->Checkpoints().TotalBytes();
         done->restore_seconds = r.restore_seconds;
         done->capture_seconds = r.capture_seconds;
       }
-      if (pause) paged_->PauseSequence(r.lease.slot, r.slot_generation, r.lease.cache);
-      else paged_->ReleaseSequence(r.lease.slot, r.slot_generation, r.lease.cache);
       DropGraphs(r);
       requests_.erase(id);
     } catch (...) {

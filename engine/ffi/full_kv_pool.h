@@ -156,8 +156,11 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
     if (!lease.cache || !n || n != WrittenTokens(seq)) return;
     const size_t charge = rem ? sizeof(FullKvTail) + layout_.FixedBytes(n) + layout_.PageBytes(rem) + rem * sizeof(int)
                               : checkpoints_.GridEntryBytes();
-    if (charge > checkpoints_.CacheBudgetBytes() || !storage_.HasRoom(charge, config_.reserve_bytes)) return;
+    const size_t budget = checkpoints_.CacheBudgetBytes();
+    if (charge > budget) return;
     PruneOrphans();
+    // Sample available host memory once before eviction so OS frees are never double-counted with reclaimed bytes.
+    const auto host_avail = config_.reserve_bytes ? storage_.AvailableHostBytes() : std::nullopt;
     if (rem) {
       const auto parent = blocks ? pool_.SequenceBlockKey(seq, blocks - 1) : std::nullopt;
       if (blocks && !parent) return;
@@ -167,18 +170,32 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
         checkpoints_.TouchOffGrid(*prior);
         return;
       }
-      if (prior) checkpoints_.EraseOffGrid(*prior);
+      const size_t prior_bytes = prior ? (*prior)->charge : 0;
+      const auto* prior_ptr = prior ? &**prior : nullptr;
+      const auto place = checkpoints_.PlaceAfter(parent, keys);
       const auto suffix = keys.last(rem);
       FullKvTail entry{parent, lease.tenant, n, charge, {suffix.begin(), suffix.end()}, {}};
       const auto draft = planes.Draft(n, planes.DraftRows(), false);
       size_t extra = 0;
       for (const auto& part : draft) extra += part.Bytes();
-      if (extra && extra <= checkpoints_.CacheBudgetBytes() - charge &&
-          storage_.HasRoom(charge + extra, config_.reserve_bytes)) {
-        entry.charge += extra;
-        entry.draft_rows = planes.DraftRows();
+      bool admitted = false;
+      if (extra && extra <= budget - charge) {
+        admitted = EvictForHost(charge + extra, charge + extra, budget, place, host_avail,
+                                prior_bytes, prior_bytes, {}, prior_ptr);
+        if (admitted) {
+          entry.charge += extra;
+          entry.draft_rows = planes.DraftRows();
+        }
       }
-      checkpoints_.EvictFor(entry.charge, checkpoints_.CacheBudgetBytes(), checkpoints_.PlaceAfter(parent, keys));
+      if (!admitted) {
+        if (prior && !refresh) {
+          checkpoints_.TouchOffGrid(*prior);
+          return;
+        }
+        if (!EvictForHost(charge, charge, budget, place, host_avail, prior_bytes, prior_bytes, {}, prior_ptr))
+          return;
+      }
+      if (prior) checkpoints_.EraseOffGrid(*prior);
       Capture(seq, n, entry.state, planes);
       if (entry.draft_rows) {
         entry.draft.resize(extra);
@@ -187,10 +204,17 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
       checkpoints_.InsertOffGrid(std::move(entry));
     } else {
       auto previous = pool_.GetGdpCheckpoint(seq, blocks - 1);
-      if (!refresh && previous && checkpoints_.FindGrid(previous->checkpoint_id)) return;
+      const auto* prev_data = previous ? checkpoints_.FindGrid(previous->checkpoint_id) : nullptr;
+      if (!refresh && prev_data) return;
       const auto node = pool_.SequenceBlockNode(seq, blocks - 1);
       if (node == kInvalidTreeNode) return;
-      MakeRoom(node, n);
+      const size_t host_need = layout_.FixedBytes(n);
+      const size_t prev_budget = prev_data ? charge : 0;
+      const size_t prev_host = prev_data ? prev_data->size() : 0;
+      const uint64_t pinned_id = prev_data ? previous->checkpoint_id : 0;
+      const std::span<const uint64_t> pinned = prev_data ? std::span(&pinned_id, 1) : std::span<const uint64_t>{};
+      if (!EvictForHost(charge, host_need, budget, {node, n}, host_avail, prev_budget, prev_host, pinned)) return;
+      if (prev_data) checkpoints_.EraseGrid(previous->checkpoint_id);
       std::vector<uint8_t> bytes;
       Capture(seq, n, bytes, planes);
       const auto id = checkpoints_.NextGridId();
@@ -199,7 +223,6 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
         checkpoints_.EraseGrid(id);
         return;
       }
-      if (previous) checkpoints_.EraseGrid(previous->checkpoint_id);
       if (refresh && SpillStore()) checkpoints_.Upgraded().insert(id);
     }
     ++epoch_;
@@ -211,9 +234,66 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
       : PagedKvCoordinator(FullKvStorage(layout, c, std::move(memory)), c, layout.FixedBytes(layout.window),
                            size_t(std::max(0, sc.cache_mib)) << 20), layout_(layout), resume_(sc.slot_resume) {}
 
-  void MakeRoom(uint32_t node, size_t n) {
-    checkpoints_.EvictFor(checkpoints_.GridEntryBytes(), checkpoints_.CacheBudgetBytes(), {node, n});
+  bool HostHasRoom(std::optional<uint64_t> host_avail, size_t need, size_t reclaimed) const {
+    if (!config_.reserve_bytes || !host_avail) return true;
+    const uint64_t total = *host_avail > UINT64_MAX - reclaimed ? UINT64_MAX : *host_avail + reclaimed;
+    return total >= config_.reserve_bytes && need <= total - config_.reserve_bytes;
   }
+
+  // Evicts checkpoints until both `budget` and the host reserve hold for the incoming payload.
+  // Evicts nothing when even removing every evictable entry cannot satisfy both bounds.
+  bool EvictForHost(size_t budget_need, size_t host_need, size_t budget, const CheckpointPlace& incoming,
+                    std::optional<uint64_t> host_avail, size_t budget_credit = 0, size_t host_credit = 0,
+                    std::span<const uint64_t> pinned = {}, const FullKvTail* protected_off = nullptr) {
+    const auto eff_budget = [&]() {
+      const size_t total = checkpoints_.TotalBytes();
+      return total >= budget_credit ? total - budget_credit : 0;
+    };
+    if (eff_budget() + budget_need <= budget && HostHasRoom(host_avail, host_need, host_credit)) return true;
+    size_t evictable_budget = 0;
+    size_t evictable_host = 0;
+    for (const auto& [id, entry] : checkpoints_.Grid()) {
+      if (std::find(pinned.begin(), pinned.end(), id) != pinned.end()) continue;
+      evictable_budget += checkpoints_.GridEntryBytes();
+      evictable_host += entry.data.size();
+    }
+    for (const auto& entry : checkpoints_.OffGrid()) {
+      if (&entry == protected_off) continue;
+      evictable_budget += entry.charge;
+      evictable_host += entry.charge;
+    }
+    const size_t eff = eff_budget();
+    const size_t min_budget = eff >= evictable_budget ? eff - evictable_budget : 0;
+    const size_t max_reclaim = host_credit > SIZE_MAX - evictable_host ? SIZE_MAX : host_credit + evictable_host;
+    if (min_budget + budget_need > budget || !HostHasRoom(host_avail, host_need, max_reclaim)) return false;
+    size_t reclaimed = host_credit;
+    while (eff_budget() + budget_need > budget || !HostHasRoom(host_avail, host_need, reclaimed)) {
+      const auto ranked = checkpoints_.Rank(incoming);
+      using Ranked = std::remove_cvref_t<decltype(ranked.front())>;
+      const Ranked* victim = nullptr;
+      for (const Ranked& c : ranked) {
+        const bool keeps = c.off_grid ? &**c.off_grid == protected_off
+                                      : !c.grid_id || std::find(pinned.begin(), pinned.end(), c.grid_id) != pinned.end();
+        if (keeps) continue;
+        const bool cheaper = !victim || c.cost < victim->cost ||
+                             (c.cost == victim->cost && c.use.order < victim->use.order);
+        if (cheaper) victim = &c;
+      }
+      if (!victim) return false;
+      size_t freed = 0;
+      if (victim->off_grid) {
+        freed = (*victim->off_grid)->charge;
+        checkpoints_.EraseOffGrid(*victim->off_grid);
+      } else {
+        const auto* data = checkpoints_.FindGrid(victim->grid_id);
+        freed = data ? data->size() : 0;
+        checkpoints_.EraseGrid(victim->grid_id);
+      }
+      reclaimed = reclaimed > SIZE_MAX - freed ? SIZE_MAX : reclaimed + freed;
+    }
+    return true;
+  }
+
   std::optional<Tail> FindTail(const StateTenant& tenant, const std::optional<PageKey>& parent,
                                Tokens ids, size_t blocks) {
     std::optional<Tail> best;
@@ -262,15 +342,15 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
       const PageKey key{tenant, plan.matched_hashes[b - 1], {}};
       if (!disk || !SpillStore() || !SpillStore()->HasGdpCheckpoint(key) ||
           checkpoints_.GridEntryBytes() > checkpoints_.CacheBudgetBytes()) continue;
-      std::vector<uint8_t> bytes;
-      if (!storage_.HasRoom(2 * layout_.FixedBytes(n), config_.reserve_bytes) ||
-          !SpillStore()->TryReloadGdpCheckpoint(key, bytes, layout_.FixedBytes(n))) continue;
-      const auto id = checkpoints_.NextGridId();
       const auto* keep = best.tail ? &**best.tail : nullptr;
       const auto charge = checkpoints_.GridEntryBytes();
       const auto budget = checkpoints_.CacheBudgetBytes();
-      checkpoints_.EvictFor(charge, budget, {node, n}, {}, keep);
-      if (checkpoints_.TotalBytes() + charge > budget) continue;
+      const size_t reload_peak = 2 * layout_.FixedBytes(n);
+      const auto host_avail = config_.reserve_bytes ? storage_.AvailableHostBytes() : std::nullopt;
+      if (!EvictForHost(charge, reload_peak, budget, {node, n}, host_avail, 0, 0, {}, keep)) continue;
+      std::vector<uint8_t> bytes;
+      if (!SpillStore()->TryReloadGdpCheckpoint(key, bytes, layout_.FixedBytes(n))) continue;
+      const auto id = checkpoints_.NextGridId();
       checkpoints_.StoreGrid(id, std::move(bytes), node, n, {}, false, keep);
       if (pool_.AttachGdpCheckpointByKey(key, uint32_t(n), id, charge)) return {n, id, {}};
       checkpoints_.EraseGrid(id);
