@@ -14,8 +14,16 @@
     "noOrphanStaging",
     "stopFinishesJobs"
   ],
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "0cbe6052af62a696a42c3f6b0b68032a93902a1b",
   "covers": [
+    {
+      "path": "engine/runtime/kv_reload_buffer.h",
+      "what": "Lease isolation, fixed read outcome and same-inode retry before SHA-256 verification"
+    },
+    {
+      "path": "engine/gfx1151/fixed_read.h",
+      "what": "Read completion, exact logical byte count and terminal failure before buffer reuse"
+    },
     {
       "path": "engine/runtime/kv_spill_io.h",
       "what": "KvPageSpillStore: constructor, destructor, Enqueue, DrainCompleted, HasPending, HasPage, TryReloadPage, ReloadFile, ReadVerifiedFile, RemoveDiskEntry, TouchDiskEntry, WriteVerifiedFile, RecordDiskEntryLocked, EnforceDiskCapLocked, WorkerLoop"

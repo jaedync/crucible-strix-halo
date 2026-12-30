@@ -11,7 +11,7 @@ That part checks the shared byte budget, eviction order, and links between check
 TLC checks every reachable order of events inside the bounds of each configuration.
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
-**State:** The model is synced to commit `e4dc421` (including `#297`, `#375`, `#477`, `#491`, `#523`, `#590`, and `#597`). `#590` and `#597` added in-flight upgrade ticket tracking and exception-safe `CompleteSpills` while preserving all modeled invariants.
+**State:** The model follows `syncCommit` in `fv.json`. The earlier review covered `e4dc421` (including `#297`, `#375`, `#477`, `#491`, `#523`, `#590`, and `#597`). `#590` and `#597` added in-flight upgrade ticket tracking and exception-safe `CompleteSpills` while preserving all modeled invariants.
 Checked on 2026-12-27 and 2026-12-28 with Quint 0.33.1 and TLC (CPU-only).
 Only a part of the TLC checks ran on this model. The table in Results names the model of each run.
 #492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
@@ -287,7 +287,7 @@ Every safety invariant was broken by at least one model mutant or defect check t
 - **Trace invariants:** All 20 invariants hold in all 11033 states of the 231 traces. The simulator checked them while it made the committed file, and each witness trace broke only its own witness. `check_traces.py` did not run on this file.
 - **Code mutants (`code_mutants.py`):** The file has 84 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_segments.h`, `kv_segment_controller.h`, and `kv_spill_policy.h`. On 2026-12-27, 19 of them ran on this harness: 18 failed as expected, and `pool-reload-keeps-use` survived. `tests/kv_eviction_property_test.cpp` catches that change. The other 65 did not run then. On 2026-12-28 `pool-shrink-expired-last` ran at `7810208` and failed as expected in trace 224. It has the pressure half of the rule that `mutant-expired-pages-last` checks for an idle contraction.
 - **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift:** In sync with commit `e4dc421` (all covered files in `fv.json` match `syncCommit`).
+- **Model drift:** At `0cbe605`, both reload paths still verify the payload before copying it. The sanitizer replay matched 231 traces and 14 direct checks.
 
 ## How to run
 

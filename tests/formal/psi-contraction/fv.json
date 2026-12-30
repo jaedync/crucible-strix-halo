@@ -1,7 +1,7 @@
 {
   "spec": "psiContraction.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b42f2b2e08f84eaf3a14c1e9fcc10b5e4dc7dafe",
+  "syncCommit": "0cbe6052af62a696a42c3f6b0b68032a93902a1b",
   "invariants": [
     "floorKept",
     "activeKept",
