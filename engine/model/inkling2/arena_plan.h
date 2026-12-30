@@ -464,6 +464,22 @@ inline AttentionRun AttentionSpan(int pk, int pos0, int end, int cap, bool full,
   return {offset, 1 + (left - 1) / 8, chunk};
 }
 
+// Pack each group independently. The final group uses its actual row count
+// as the fragment stride so its last store stays inside the FP16 workspace.
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr size_t WmmaPackedOffset(int row, int column, int rows) {
+  return (size_t(column / 16) * rows + row) * 16 + column % 16;
+}
+
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+inline constexpr int WmmaGroupRows(int rows) {
+  return rows <= 32 ? 32 : rows <= 64 ? 64 : 128;
+}
+
 struct ExpertGroup {
   int expert, first, rows;
 };

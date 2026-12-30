@@ -139,6 +139,56 @@ struct FlashSmem {
   }
 };
 
+// Redistribute adjacent eight-channel vectors across the LDS banks of the
+// transposed value tile. A 40-half row otherwise maps them to the same bank.
+__host__ __device__ inline constexpr int PackedValueRow(int d) { return d ^ (d >> 3); }
+
+// K and V use the same cache row. Fetch both before QK and retain V in
+// registers until the other waves finish reading K from the shared tile.
+template <int G>
+struct PackedFlashPanel {
+  static constexpr int kThreads = 32 * G;
+  static constexpr int kChunks = kFlashHd / 8;
+  static constexpr int kLoads = (kFlashBn * kChunks + kThreads - 1) / kThreads;
+  FlashU4 values[kLoads];
+
+  template <class Smem>
+  __device__ __forceinline__ void Load(
+      Smem& sm, const uint16_t* k, const uint16_t* v, const uint16_t* chunk_k, const uint16_t* chunk_v,
+      int first, int last, int pos, int capacity, bool full, int width, int pitch, int head) {
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+      const int index = i * kThreads + int(threadIdx.x);
+      const int key = index / kChunks, col = index % kChunks;
+      if (key >= kFlashBn) continue;
+      FlashU4 packed = {};
+      values[i] = {};
+      if (first + key <= last) {
+        bool staged = false;
+        const int64_t row = FlashKvRow(first + key, pos, capacity, full, chunk_k != nullptr, &staged);
+        const int64_t off = row * (staged && pitch ? pitch : width) + int64_t(head) * kFlashHd + col * 8;
+        __builtin_memcpy(&packed, (staged ? chunk_k : k) + off, sizeof(packed));
+        __builtin_memcpy(&values[i], (staged ? chunk_v : v) + off, sizeof(packed));
+      }
+      *reinterpret_cast<FlashU4*>(&sm.k[key][(col ^ (key & 7)) * 8]) = packed;
+    }
+  }
+
+  template <class Smem>
+  __device__ __forceinline__ void Transpose(Smem& sm) const {
+#pragma unroll
+    for (int i = 0; i < kLoads; ++i) {
+      const int index = i * kThreads + int(threadIdx.x);
+      const int key = index / kChunks, col = index % kChunks;
+      if (key >= kFlashBn) continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        sm.VtRow(PackedValueRow(col * 8 + e))[key] = uint16_t(values[i][e / 2] >> ((e & 1) * 16));
+      }
+    }
+  }
+};
+
 inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0, bool verifying = false) {
   // A small prefill remainder is not a speculative pass.
   if (!verifying && pos0 < kSplitStart - 1) return 0;
@@ -147,7 +197,7 @@ inline int SplitCount(const Inkling2DeviceWorkspace& ws, int n, int pos0, bool v
 // Grid: (kv_heads, ceil(n_tokens / 16)). Block: 32 * G (wave w owns query head kvh * G + w).
 // rel: [n_tokens, q_heads, DR] clipped and tau-scaled rel vectors. rel_proj: [DR, rel_ext].
 // Kv = uint16_t reads packed BF16 rows. Their bits are the high parts, and the low parts are +0.0.
-template <int G, int DR, int Prec, bool Bf16, bool Split, class Kv>
+template <int G, int DR, int Prec, bool Bf16, bool Split, bool PackedPanel = false, class Kv>
 __device__ __forceinline__ void FlashAttentionTile(
     const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
     const std::type_identity_t<Kv>* __restrict__ k_chunk, const std::type_identity_t<Kv>* __restrict__ v_chunk,
@@ -165,6 +215,7 @@ __device__ __forceinline__ void FlashAttentionTile(
   constexpr bool kPacked = std::is_same_v<Kv, uint16_t>;
   static_assert(!kPacked || (Bf16 && Prec == kFlashRounded), "packed rows hold rounded BF16 values");
   static_assert(DR == 16, "FlashSmem::rel holds 16 rel channels");
+  static_assert(!PackedPanel || (kPacked && !Split));
   const int kvh = blockIdx.x;
   // Late query tiles see the most keys. Start them first so the short tiles fill the tail.
   // The last tile is private to each query. In WMMA, a zero probability
@@ -181,7 +232,10 @@ __device__ __forceinline__ void FlashAttentionTile(
   const float inv_sqrt_hd = rsqrtf(float(HD));
 
   __shared__ __align__(16) FlashSmem<G, Prec, Bf16> sm;
-  __shared__ __align__(16) float s_rp[SLOTS][DR];  // 3,072 B for DR = 16, rel_proj by distance slot
+  // A 20-float stride rotates the bank group for consecutive distance slots.
+  constexpr int bias_stride = DR + (PackedPanel ? 4 : 0);
+  __shared__ __align__(16) float s_rp[SLOTS][bias_stride];
+  static_assert(!PackedPanel || sizeof(sm) + sizeof(s_rp) <= 32 * 1024);
 
   // Query row r of head h as 8 B fragments (dims 16c..16c+15), unscaled. Lanes r and r + 16 match.
   const int t = q_row0 + r;
@@ -246,6 +300,12 @@ __device__ __forceinline__ void FlashAttentionTile(
   }
   const int key_stride = Split ? (parts - 1) * BN : BN;
 
+  // All lanes participate, including the masked tail. Exchange even and odd
+  // keys without using the LDS crossbar on the packed prefill path.
+  auto other_half = [](uint32_t x) {
+    if constexpr (PackedPanel) return uint32_t(__builtin_amdgcn_permlanex16(0u, x, 0x76543210u, 0xfedcba98u, true, true));
+    else return uint32_t(__shfl_xor(int(x), 16));
+  };
   float m_run = -INFINITY, l_run = 0.0f;
   crucible::GemmF8 o_acc[HD / 16] = {};
 
@@ -254,56 +314,63 @@ __device__ __forceinline__ void FlashAttentionTile(
     const int dlo = pos_min - k0 - (BN - 1);
     const bool need_bias = dlo < rel_ext;
     // Stage K (swizzled) and V^T for 32 keys, and rel_proj columns for the 47 distances of this tile.
+    PackedFlashPanel<G> panel;
+    if constexpr (PackedPanel) {
+      panel.Load(sm, kv_k, kv_v, k_chunk, v_chunk, k0, range.k_max, pos0, kv_cap, is_full,
+                 kv_dim, chunk_pitch, kvh);
+    } else {
 #pragma clang loop unroll_count(1)
-    for (int i = tid; i < BN * (HD / 4); i += NT) {
-      const int kk = i >> 5, c4 = i & 31;
-      const int pk = k0 + kk;
-      float4 kv = make_float4(0, 0, 0, 0), vv = make_float4(0, 0, 0, 0);
-      uint2 packed = make_uint2(0, 0);
-      if (pk <= range.k_max) {
-        bool from_chunk = false;
-        // Split decode reads only the full cache. Keep ring and staged addresses out of VGPRs.
-        const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
-        const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
-        if constexpr (kPacked) {
-          packed = *reinterpret_cast<const uint2*>((from_chunk ? k_chunk : kv_k) + off);
-        } else {
-          kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
-          if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
-            vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+      for (int i = tid; i < BN * (HD / 4); i += NT) {
+        const int kk = i >> 5, c4 = i & 31;
+        const int pk = k0 + kk;
+        float4 kv = make_float4(0, 0, 0, 0), vv = make_float4(0, 0, 0, 0);
+        uint2 packed = make_uint2(0, 0);
+        if (pk <= range.k_max) {
+          bool from_chunk = false;
+          // Split decode reads only the full cache. Keep ring and staged addresses out of VGPRs.
+          const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
+          const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
+          if constexpr (kPacked) {
+            packed = *reinterpret_cast<const uint2*>((from_chunk ? k_chunk : kv_k) + off);
+          } else {
+            kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
+            if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+              vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+            }
           }
         }
-      }
-      uint16_t kh[4], kl[4];
-      const int sc = (c4 >> 1) ^ (kk & 7);
-      if constexpr (!kPacked) {
-        FlashSplit<Bf16>(kv.x, kh[0], kl[0]);
-        FlashSplit<Bf16>(kv.y, kh[1], kl[1]);
-        FlashSplit<Bf16>(kv.z, kh[2], kl[2]);
-        FlashSplit<Bf16>(kv.w, kh[3], kl[3]);
-        packed = make_uint2(FlashPack(kh[0], kh[1]), FlashPack(kh[2], kh[3]));
-      }
-      *reinterpret_cast<uint2*>(&sm.k[kk][sc * 8 + (c4 & 1) * 4]) = packed;
-      if constexpr (kScoreLo) {
-        *reinterpret_cast<uint2*>(&sm.k_lo[kk][sc * 8 + (c4 & 1) * 4]) =
-            make_uint2(FlashPack(kl[0], kl[1]), FlashPack(kl[2], kl[3]));
-      }
-      if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
-        uint16_t vh[4], vl[4];
-        FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
-        FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
-        FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
-        FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
+        uint16_t kh[4], kl[4];
+        const int sc = (c4 >> 1) ^ (kk & 7);
+        if constexpr (!kPacked) {
+          FlashSplit<Bf16>(kv.x, kh[0], kl[0]);
+          FlashSplit<Bf16>(kv.y, kh[1], kl[1]);
+          FlashSplit<Bf16>(kv.z, kh[2], kl[2]);
+          FlashSplit<Bf16>(kv.w, kh[3], kl[3]);
+          packed = make_uint2(FlashPack(kh[0], kh[1]), FlashPack(kh[2], kh[3]));
+        }
+        *reinterpret_cast<uint2*>(&sm.k[kk][sc * 8 + (c4 & 1) * 4]) = packed;
+        if constexpr (kScoreLo) {
+          *reinterpret_cast<uint2*>(&sm.k_lo[kk][sc * 8 + (c4 & 1) * 4]) =
+              make_uint2(FlashPack(kl[0], kl[1]), FlashPack(kl[2], kl[3]));
+        }
+        if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
+          uint16_t vh[4], vl[4];
+          FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
+          FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
+          FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
+          FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          sm.VtRow(c4 * 4 + e)[kk] = vh[e];
-          if constexpr (kValueLo) sm.vt_lo[c4 * 4 + e][kk] = vl[e];
+          for (int e = 0; e < 4; ++e) {
+            sm.VtRow(c4 * 4 + e)[kk] = vh[e];
+            if constexpr (kValueLo) sm.vt_lo[c4 * 4 + e][kk] = vl[e];
+          }
         }
       }
     }
     if (need_bias) {
       for (int i = tid; i < SLOTS * DR; i += NT) {
-        const int j = i / DR, rr = i % DR;
+        const int j = PackedPanel ? i % SLOTS : i / DR;
+        const int rr = PackedPanel ? i / SLOTS : i % DR;
         const int dist = dlo + j;
         s_rp[j][rr] = (j < SLOTS - 1 && dist >= 0 && dist < rel_ext)
                           ? rel_proj[int64_t(rr) * rel_ext + dist] : 0.0f;
@@ -366,7 +433,7 @@ __device__ __forceinline__ void FlashAttentionTile(
         tile_max = fmaxf(tile_max, s);
       }
     }
-    tile_max = fmaxf(tile_max, __shfl_xor(tile_max, 16));
+    tile_max = fmaxf(tile_max, __uint_as_float(other_half(__float_as_uint(tile_max))));
     const float m_new = fmaxf(m_run, tile_max);
     const float alpha = m_run == -INFINITY ? 0.0f : __expf(m_run - m_new);
     __builtin_amdgcn_sched_barrier(0);
@@ -390,13 +457,13 @@ __device__ __forceinline__ void FlashAttentionTile(
       // Lane r holds even keys (hi = 0) or odd keys (hi = 1). Join with lane r ^ 16 to get all 16 keys in order.
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const uint32_t other = uint32_t(__shfl_xor(int(mine[i]), 16));
+        const uint32_t other = other_half(mine[i]);
         const uint32_t ev = hi ? other : mine[i];
         const uint32_t od = hi ? mine[i] : other;
         pf[mt][2 * i] = (ev & 0xffffu) | (od << 16);
         pf[mt][2 * i + 1] = (ev >> 16) | (od & 0xffff0000u);
         if constexpr (kProbLo) {
-          const uint32_t other_lo = uint32_t(__shfl_xor(int(mine_lo[i]), 16));
+          const uint32_t other_lo = other_half(mine_lo[i]);
           const uint32_t el = hi ? other_lo : mine_lo[i];
           const uint32_t ol = hi ? mine_lo[i] : other_lo;
           pl[mt][2 * i] = (el & 0xffffu) | (ol << 16);
@@ -404,39 +471,43 @@ __device__ __forceinline__ void FlashAttentionTile(
         }
       }
     }
-    p_sum += __shfl_xor(p_sum, 16);
+    p_sum += __uint_as_float(other_half(__float_as_uint(p_sum)));
     l_run = l_run * alpha + p_sum;
     m_run = m_new;
 
     if constexpr (FlashSmem<G, Prec, Bf16>::kOverlapKv) {
       __syncthreads();  // sm.k is dead after S = K Q^T; reuse its LDS for V^T.
+      if constexpr (PackedPanel) {
+        panel.Transpose(sm);
+      } else {
 #pragma clang loop unroll_count(1)
-      for (int i = tid; i < BN * (HD / 4); i += NT) {
-        const int kk = i >> 5, c4 = i & 31;
-        const int pk = k0 + kk;
-        float4 vv = make_float4(0, 0, 0, 0);
-        uint2 packed = make_uint2(0, 0);
-        if (pk <= range.k_max) {
-          bool from_chunk = false;
-          const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
-          const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
-          if constexpr (kPacked) packed = *reinterpret_cast<const uint2*>((from_chunk ? v_chunk : kv_v) + off);
-          else vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
-        }
-        uint16_t vh[4], vl[4];
-        if constexpr (kPacked) {
-          vh[0] = uint16_t(packed.x);
-          vh[1] = uint16_t(packed.x >> 16);
-          vh[2] = uint16_t(packed.y);
-          vh[3] = uint16_t(packed.y >> 16);
-        } else {
-          FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
-          FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
-          FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
-          FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
-        }
+        for (int i = tid; i < BN * (HD / 4); i += NT) {
+          const int kk = i >> 5, c4 = i & 31;
+          const int pk = k0 + kk;
+          float4 vv = make_float4(0, 0, 0, 0);
+          uint2 packed = make_uint2(0, 0);
+          if (pk <= range.k_max) {
+            bool from_chunk = false;
+            const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
+            const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
+            if constexpr (kPacked) packed = *reinterpret_cast<const uint2*>((from_chunk ? v_chunk : kv_v) + off);
+            else vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+          }
+          uint16_t vh[4], vl[4];
+          if constexpr (kPacked) {
+            vh[0] = uint16_t(packed.x);
+            vh[1] = uint16_t(packed.x >> 16);
+            vh[2] = uint16_t(packed.y);
+            vh[3] = uint16_t(packed.y >> 16);
+          } else {
+            FlashSplit<kPvBf16>(vv.x, vh[0], vl[0]);
+            FlashSplit<kPvBf16>(vv.y, vh[1], vl[1]);
+            FlashSplit<kPvBf16>(vv.z, vh[2], vl[2]);
+            FlashSplit<kPvBf16>(vv.w, vh[3], vl[3]);
+          }
 #pragma unroll
-        for (int e = 0; e < 4; ++e) sm.VtRow(c4 * 4 + e)[kk] = vh[e];
+          for (int e = 0; e < 4; ++e) sm.VtRow(c4 * 4 + e)[kk] = vh[e];
+        }
       }
       __syncthreads();
     }
@@ -452,7 +523,7 @@ __device__ __forceinline__ void FlashAttentionTile(
 #pragma unroll
       for (int mt = 0; mt < 2; ++mt) {
         __builtin_amdgcn_sched_barrier(0);
-        const FlashU8 vf = FlashLoad16(&sm.VtRow(d)[mt * 16]);
+        const FlashU8 vf = FlashLoad16(&sm.VtRow(PackedPanel ? PackedValueRow(d) : d)[mt * 16]);
         if constexpr (kProbLo) tile = FlashMma<kPvBf16>(vf, pl[mt], tile);
         if constexpr (kValueLo) {
           tile = FlashMma<kPvBf16>(FlashLoad16(&sm.vt_lo[d][mt * 16]), pf[mt], tile);
@@ -511,7 +582,8 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
     bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0) {
   const int parts = Split ? int(gridDim.z) - n_tokens + 1 : 1;
-  FlashAttentionTile<G, DR, Prec, Bf16, Split>(q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks,
+  constexpr bool packed_panel = !Split && std::is_same_v<Kv, uint16_t>;
+  FlashAttentionTile<G, DR, Prec, Bf16, Split, packed_panel>(q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks,
       gate_lin, n_tokens, Split ? DevicePosition(pos_arg, pos_dev) : pos_arg, q_heads, rel_ext, sliding_window,
       kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, gridDim.y - 1 - blockIdx.y, parts, blockIdx.z);
 }

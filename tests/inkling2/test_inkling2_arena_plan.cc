@@ -439,7 +439,30 @@ static void TestAttentionSpans() {
   }
 }
 
+// A producer stores four adjacent halves. The GEMM reads each 16-column fragment
+// from consecutive rows. A short final group has no room for padded rows.
+static void TestWmmaPackedRows() {
+  for (int rows = 1; rows <= 128; ++rows) {
+    const int tile = WmmaGroupRows(rows);
+    assert((tile == 32 || tile == 64 || tile == 128) && rows <= tile);
+    assert(tile == 32 || rows > tile / 2);
+    for (int width : {128, 1152, 2304, 3072}) {
+      for (int column = 0; column < width; column += 16) {
+        size_t next = size_t(column) * rows;
+        for (int row = 0; row < rows; ++row) {
+          for (int lane = 0; lane < 4; ++lane) {
+            assert(WmmaPackedOffset(row, column + 4 * lane, rows) == next);
+            next += 4;
+          }
+        }
+        assert(next <= size_t(rows) * width);
+      }
+    }
+  }
+}
+
 int main() {
+  TestWmmaPackedRows();
   // Two padded planes must fit in the idle gate/up allocation, including a partial batch.
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088) == 1088);
   static_assert(SwaChunkPitch(1024, 65, 65 * 1088 - 1) == 1024);
