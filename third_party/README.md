@@ -36,6 +36,7 @@ Local patches live in `third_party/patches/xgrammar/`.
 The copy compiles with `-iquote` and `-fmacro-prefix-map=build/patched/=`.
 
 1. `0001-bounded-string-control-characters.patch` (`cpp/json_schema_converter.cc`): excludes raw control characters (`U+0000` to `U+001F`) from length-bounded strings (`maxLength`, `minLength`) so `json.loads` accepts the output. Tested by `tests/constraint_test.cpp` (rejects raw TAB).
+2. `0002-single-leaf-replay.patch` (`cpp/grammar_matcher.cc`): reuses the last mask for a single parser state with the same continuation. Test: `tests/constraint_guard_test.cpp`.
 
 Logging: the wrapper sets `XGRAMMAR_LOG_CUSTOMIZE=1`, drops warnings so schema text never enters logs, and converts fatal checks into `std::runtime_error` mapped to fixed error codes.
 

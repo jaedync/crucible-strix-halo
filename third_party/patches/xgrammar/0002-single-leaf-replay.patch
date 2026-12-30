@@ -1,0 +1,68 @@
+Crucible patch 2 for xgrammar v0.2.9: reuse the last mask for one equivalent Earley leaf
+and one unchanged continuation. Test: tests/constraint_guard_test.cpp.
+
+--- a/third_party/xgrammar/cpp/grammar_matcher.cc
++++ b/third_party/xgrammar/cpp/grammar_matcher.cc
+@@ -530,1 +530,2 @@
++    replay_key_.reset();
+     token_length_history.clear();
+@@ -760,1 +761,31 @@
++  // Crucible patch 2: only one scannable leaf with one strictly older parent can reuse the scratch mask.
++  // A right-recursive string gets a fresh leaf position after each byte. Completion
++  // reads only this parent's state there. Its absolute start fixes the entire remaining
++  // chain, because earlier rows are immutable until rollback or reset. There is no
++  // position-dependent budget, and all predictions during replay get newer positions.
++  struct ReplayKey {
++    ParserState leaf;
++    ParserState parent;
++    bool completed;
++  };
++  std::optional<ReplayKey> replay_key_;
++
++  std::optional<ReplayKey> ReplayContext(const ParserState& state) const {
++    if (state.rule_start_pos < 0 || has_budget_rules_ || has_char_budget_rules_ ||
++        capture_tracking_) {
++      return std::nullopt;
++    }
++    // Bound the extra work even for a cheap static mask under an ambiguous rule.
++    const auto parents = rule_id_to_completable_states_[state.rule_start_pos];
++    if (parents.size() > 16) return std::nullopt;
++    std::optional<ReplayKey> key;
++    for (const auto& [id, parent] : parents) {
++      if (id != state.rule_id) continue;
++      if (key || parent.rule_start_pos >= state.rule_start_pos) return std::nullopt;
++      key = ReplayKey{state, parent, IsCompleted()};
++      key->leaf.rule_start_pos = ParserState::kNoPrevInputPos;
++    }
++    return key;
++  }
++
+   // Temporary data for FillNextTokenBitmask. They are stored here to avoid repeated allocation.
+@@ -1965,1 +1996,14 @@
++  std::optional<ReplayKey> key;
++  if (latest_states.size() == 1 && !debug_print && !skip_expired) {
++    key = ReplayContext(latest_states.front());
++    if (key && replay_key_ && key->completed == replay_key_->completed &&
++        StateEqualForParsing()(key->leaf, replay_key_->leaf) &&
++        StateEqualForParsing()(key->parent, replay_key_->parent)) {
++      SetTokenBitmask(
++          bitmask_data_ptr, tmp_accepted_bitset_, tmp_rejected_indices_, IsCompleted(), false
++      );
++      return;
++    }
++  }
++  replay_key_.reset();
+   tmp_accepted_bitset_.Reset();
+@@ -1989,1 +2033,5 @@
+-    latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
++    // An explicit mask with no uncertain tokens needs no parser row or replay.
++    if (!adaptive_token_mask.uncertain_indices.empty() ||
++        adaptive_token_mask.store_type == StoreType::kRejected || debug_print) {
++      latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
++    }
+@@ -2219,1 +2267,2 @@
++  replay_key_ = key;
+   // Finally update the rejected_ids bitset
+@@ -2379,1 +2428,2 @@
++  replay_key_.reset();
+   XGRAMMAR_CHECK(num_tokens <= static_cast<int>(token_length_history.size()))

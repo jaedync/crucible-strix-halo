@@ -308,6 +308,99 @@ void RoundTrip(ConstraintVocab& vocab) {
   std::printf("PASS: loaded grammars give the masks of an in-process compile (%d masks, character vocabulary)\n", compared);
 }
 
+// A compiled reference keeps every repeat token in the original replay list. Exercise the
+// boundary at every byte, including tokens that leave the repeat and consume part of its caller.
+void RepeatMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"", "ab", "a\"", "b\"}", "ab\",", "aa_", "b\"aa", "\xe2", "\x82\xac", "\xff"});
+  for (int i = 2; i <= 160; ++i) tokens.emplace_back(i, 'a');
+  const int rows = int(tokens.size());
+  auto vocab = MakeConstraintVocab(tokens, kStop);
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  xgrammar::GrammarCompiler compiler(info, 1, false);
+  std::mt19937 rng(891);
+  for (const std::string pattern : {"^[ab]{159}$", "^[ab]{2,156}$", "^[ab]{145}ab$", "^(ab){150}$"}) {
+    const ConstraintSpec spec{"json_schema", R"({"type":"string","pattern":")" + pattern + R"("})"};
+    auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                     kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(compiler.CompileGrammar(grammar));
+    auto loaded = MakeConstraint(*vocab, spec);
+    std::vector<uint32_t> words;
+    for (int i = 0; i < 165; ++i) {
+      loaded->FillMask(words);
+      original.Rollback(0);
+      assert(words == MatcherMask(original, rows));
+      const int token = Id(i == 0 ? '"' : pattern[1] == '(' && i % 2 == 0 ? 'b' : 'a');
+      if (!MaskAllows(words, token)) break;
+      if (rng() % 3 == 0) {
+        const int candidate = int(rng() % tokens.size());
+        if (loaded->Accept(candidate)) loaded->Rollback(1);
+        loaded->FillMask(words);
+        assert(words == MatcherMask(original, rows));
+      }
+      assert(original.AcceptToken(token) && loaded->Accept(token));
+    }
+  }
+}
+
+// The tokenizer's rejection range can include a substring that is not a prefix.
+// A rejected a! can skip a token that consumes the closing quote and part of the next key.
+void SubstringRange() {
+  const ConstraintSpec spec{"json_schema",
+      R"({"type":"object","properties":{"k":{"type":"string","pattern":"^[ab]{129}$"},)"
+      R"("a!":{"type":"integer"}},"required":["k","a!"]})"};
+  for (const std::string neighbor : {"a!", "a$"}) {
+    auto tokens = CharTokens();
+    tokens.insert(tokens.end(), {"aa", neighbor, "a\",\"a!"});
+    const int rows = int(tokens.size());
+    auto vocab = MakeConstraintVocab(tokens, kStop);
+    auto c = MakeConstraint(*vocab, spec);
+    xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+    const auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                           kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar));
+    for (char ch : std::string(R"({"k":")") + std::string(128, 'a')) {
+      assert(original.AcceptToken(Id(ch)) && c->Accept(Id(ch)));
+    }
+    std::vector<uint32_t> words;
+    c->FillMask(words);
+    assert(words == MatcherMask(original, rows));
+    assert(MaskAllows(words, rows - 1) == (neighbor == "a$"));
+  }
+}
+
+// Force a fresh replay in the reference. Equal string bytes can have different legal
+// continuations in an object key, an object value, or a nested collection.
+void ReplayMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"\":", "\",", "\"}", "\"]", "\"],", "\"}}", "\"],\"", "\xe2", "\x82", "\xac"});
+  const int rows = int(tokens.size());
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  auto grammar = xgrammar::Grammar::FromJSONSchema(R"({"type":"object"})", true, std::nullopt, std::nullopt, true,
+                                                   kConstraintMaxWhitespace);
+  auto compiled = xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar);
+  xgrammar::GrammarMatcher live(compiled), fresh(compiled);
+  std::mt19937 rng(937);
+  for (const std::string text : {R"({"a":["same","bb"],"nested":{"key":"same"}})", R"({"a":{"same":"same"}})"}) {
+    live.Reset();
+    fresh.Reset();
+    for (size_t i = 0; i < text.size();) {
+      fresh.Rollback(0);
+      assert(MatcherMask(live, rows) == MatcherMask(fresh, rows));
+      if (i && rng() % 6 == 0) {
+        int n = 1 + int(rng() % std::min<size_t>(i, 4));
+        live.Rollback(n);
+        fresh.Rollback(n);
+        i -= size_t(n);
+      } else {
+        const int id = Id(text[i++]);
+        assert(live.AcceptToken(id) && fresh.AcceptToken(id));
+      }
+    }
+    assert(live.AcceptToken(kStop) && fresh.AcceptToken(kStop));
+  }
+}
+
 std::string RealTokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_TOKENIZER_JSON")) return path;
   const char* home = std::getenv("HOME");
@@ -434,6 +527,9 @@ int main(int argc, char** argv) {
   Works(*vocab);
   Nested40000(*vocab);
   RoundTrip(*vocab);
+  RepeatMasks();
+  SubstringRange();
+  ReplayMasks();
   RefusalCache();
   UnrelatedLoaderError();
   OutstandingFailures();

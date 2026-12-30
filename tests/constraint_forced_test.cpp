@@ -88,6 +88,29 @@ void Boundaries() {
   assert(MaskAllows(threshold[1].mask, 4096));
 }
 
+void WideMasks() {
+  std::mt19937 random(7281);
+  for (int n : {1, 31, 32, 33, 255, 256, 257, 4097, 248320, 262143}) {
+    for (int count : {0, 1, 23, kSparseLegalLimit, kSparseLegalLimit + 1}) {
+      std::vector<int> ids(n);
+      std::iota(ids.begin(), ids.end(), 0);
+      std::shuffle(ids.begin(), ids.end(), random);
+      ids.resize(std::min(n, count));
+      std::sort(ids.begin(), ids.end());
+      Constraint c(std::make_unique<Trace>(Rows{ids}), n, n - 1, false);
+      const auto row = LegalRow(c);
+      assert(row.ids == (ids.size() > kSparseLegalLimit ? std::vector<int>() : ids));
+      for (const int id : ids) assert(MaskAllows(row.mask, id));
+    }
+    for (int first : {0, 1, 31, 32, 33, n}) {
+      Constraint c(std::make_unique<Trace>(Rows{{0}}), n, n - 1, true, 0, -1, first);
+      const auto row = LegalRow(c);
+      for (int id = 0; id < int(row.mask.size()) * 32; ++id)
+        assert(MaskAllows(row.mask, id) == (id == 0 || (id >= first && id < n)));
+    }
+  }
+}
+
 void PromotedDraft() {
   sampling::PenaltyHistory history({}, 0, V);
   sampling::Options o;
@@ -209,6 +232,7 @@ void Differential() {
 int main() {
   Walk();
   Boundaries();
+  WideMasks();
   PromotedDraft();
   PromotionProperty();
   Differential();

@@ -17,7 +17,7 @@
 #include <xgrammar/xgrammar.h>
 #include <picojson.h>
 // xgrammar internals (third_party/xgrammar/cpp, not changed): the mask cache of a compiled grammar.
-#include <compiled_grammar_impl.h>
+#include "constraint_repeat.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -260,6 +260,7 @@ xgrammar::CompiledGrammar DecodeGrammar(std::string_view data, const xgrammar::T
   }
   if (!in.Done()) throw std::runtime_error("grammar has extra bytes");
   xgrammar::PopulateRepeatInteriorBitsets(impl->grammar, info, &impl->adaptive_token_mask_cache);
+  constraint_detail::repeat_mask::Populate(*impl);
   return xgrammar::CompiledGrammar(std::move(impl));
 }
 
