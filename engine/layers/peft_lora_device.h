@@ -75,6 +75,7 @@ struct PeftLoraDev {
   int out_dim = 0;
   int rank = 0;
   float scale = 0.f;
+  bool a_bf16_wmma_safe = false;  // true only after load-time check confirms every BF16 A weight has |f| <= 65280.f
 
   bool Valid() const noexcept {
     const int a_cnt = int(a_f32 != nullptr) + int(a_bf16 != nullptr) + int(a_hilo != nullptr);
@@ -136,6 +137,17 @@ inline uint16_t F32ToF16RnBits(float v) noexcept {
   uint32_t hm = full >> shift;
   if (rem > half || (rem == half && (hm & 1u))) ++hm;
   return static_cast<uint16_t>(sign | hm);
+}
+
+// Checks whether every BF16 weight in A converts to finite FP16 without overflow (|f| <= 65280.f,
+// the largest finite BF16 representable as finite FP16; next BF16 is 65536.f -> FP16 Inf).
+inline bool Bf16FitsF16Wmma(const uint16_t* src, size_t n) noexcept {
+  if (src == nullptr) return false;
+  for (size_t i = 0; i < n; ++i) {
+    const float f = peft_lora_detail::Bf16ToF32(src[i]);
+    if (!std::isfinite(f) || std::fabs(f) > 65280.f) return false;
+  }
+  return true;
 }
 
 // Pre-packs FP32 A [rank, in_dim] into [rank, in_dim/16, 2, 16] FP16 hi/lo pairs (same 4 B/elem footprint)
@@ -266,21 +278,24 @@ class PeftLoraModuleStorage {
   }
 
   void Upload(const PeftLoraModule& mod, const float* a_f32_override = nullptr,
-              PeftLoraHipAllocOps ops = PeftLoraHipAllocOps::Default()) {
+              PeftLoraHipAllocOps ops = PeftLoraHipAllocOps::Default(), bool allow_hilo_pack = true) {
     Free();
     if (!mod.Active()) return;
     ops_ = ops;
     const size_t na = static_cast<size_t>(mod.rank) * static_cast<size_t>(mod.in_dim);
     const size_t nb = static_cast<size_t>(mod.rank) * static_cast<size_t>(mod.out_dim);
+    bool a_bf16_wmma_safe = false;
     try {
       bool ok = true;
       const float* const f32_src = (a_f32_override != nullptr) ? a_f32_override : (mod.a_is_bf16 ? nullptr : mod.a_f32.data());
       std::vector<uint16_t> hilo;
-      if (f32_src != nullptr && peft_lora_device_detail::PackAF32ToHiLo(f32_src, mod.rank, mod.in_dim, hilo)) {
+      if (allow_hilo_pack && f32_src != nullptr &&
+          peft_lora_device_detail::PackAF32ToHiLo(f32_src, mod.rank, mod.in_dim, hilo)) {
         ok = peft_lora_device_detail::AllocAndCopy(ops_, a_hilo_, hilo.data(), hilo.size());
       } else if (f32_src != nullptr) {
         ok = peft_lora_device_detail::AllocAndCopy(ops_, a_f32_, f32_src, na);
       } else {
+        a_bf16_wmma_safe = peft_lora_device_detail::Bf16FitsF16Wmma(mod.a_bf16.data(), na);
         ok = peft_lora_device_detail::AllocAndCopy(ops_, a_bf16_, mod.a_bf16.data(), na);
       }
       if (ok) {
@@ -307,6 +322,7 @@ class PeftLoraModuleStorage {
     dev_.out_dim = mod.out_dim;
     dev_.rank = mod.rank;
     dev_.scale = mod.scale;
+    dev_.a_bf16_wmma_safe = a_bf16_wmma_safe;
   }
 
  private:
@@ -356,7 +372,8 @@ class PeftLoraGpuStorage {
   void Load(const PeftLoraHost& host, int max_mid_rows,
             const std::vector<std::vector<float>>* rotated_trunk_a = nullptr,
             const std::vector<float>* rotated_lm_head_a = nullptr,
-            PeftLoraHipAllocOps ops = PeftLoraHipAllocOps::Default()) {
+            PeftLoraHipAllocOps ops = PeftLoraHipAllocOps::Default(),
+            bool allow_hilo_pack = true) {
     Free();
     if (!host.Valid()) return;
     if (rotated_trunk_a != nullptr && rotated_trunk_a->size() != host.trunk.size()) {
@@ -373,6 +390,7 @@ class PeftLoraGpuStorage {
       const void* a_src = nullptr;
       std::vector<uint16_t> a_hilo_buf;
       int a_mode = 0;  // 0=f32, 1=bf16, 2=hilo_fp16
+      bool a_bf16_wmma_safe = false;
       size_t b_off = 0;
       size_t b_bytes = 0;
       const void* b_src = nullptr;
@@ -397,7 +415,8 @@ class PeftLoraGpuStorage {
       const size_t na = static_cast<size_t>(mod.rank) * static_cast<size_t>(mod.in_dim);
       const size_t nb = static_cast<size_t>(mod.rank) * static_cast<size_t>(mod.out_dim);
       const float* const f32_src = (a_ov != nullptr) ? a_ov : (mod.a_is_bf16 ? nullptr : mod.a_f32.data());
-      if (f32_src != nullptr && peft_lora_device_detail::PackAF32ToHiLo(f32_src, mod.rank, mod.in_dim, mp.a_hilo_buf)) {
+      if (allow_hilo_pack && f32_src != nullptr &&
+          peft_lora_device_detail::PackAF32ToHiLo(f32_src, mod.rank, mod.in_dim, mp.a_hilo_buf)) {
         mp.a_mode = 2;
         mp.a_bytes = mp.a_hilo_buf.size() * sizeof(uint16_t);
       } else if (f32_src != nullptr) {
@@ -408,6 +427,7 @@ class PeftLoraGpuStorage {
         mp.a_mode = 1;
         mp.a_src = mod.a_bf16.data();
         mp.a_bytes = na * sizeof(uint16_t);
+        mp.a_bf16_wmma_safe = peft_lora_device_detail::Bf16FitsF16Wmma(mod.a_bf16.data(), na);
       }
       if (mod.b_is_bf16) {
         mp.b_is_bf16 = true;
@@ -491,7 +511,10 @@ class PeftLoraGpuStorage {
           PeftLoraDev dev{};
           if (mp.a_mode == 2) dev.a_hilo = reinterpret_cast<const uint16_t*>(base + mp.a_off);
           else if (mp.a_mode == 0) dev.a_f32 = reinterpret_cast<const float*>(base + mp.a_off);
-          else dev.a_bf16 = reinterpret_cast<const uint16_t*>(base + mp.a_off);
+          else {
+            dev.a_bf16 = reinterpret_cast<const uint16_t*>(base + mp.a_off);
+            dev.a_bf16_wmma_safe = mp.a_bf16_wmma_safe;
+          }
           if (mp.b_is_bf16) dev.b_bf16_t = reinterpret_cast<const uint16_t*>(base + mp.b_off);
           else dev.b_f32_t = reinterpret_cast<const float*>(base + mp.b_off);
           dev.in_dim = mp.in_dim;
@@ -825,6 +848,7 @@ template <int kAMode, bool kPacked>
 __global__ void __launch_bounds__(128) PeftLoraProjAWmmaKernel(
     const void* __restrict__ x, int x_ld, const void* __restrict__ a, float* __restrict__ mid,
     float scale, int R, int in_dim, int rank, int packed_rows, int packed_row_off) {
+  static_assert(kAMode == 1 || kAMode == 2, "kAMode == 0 must stay on PeftLoraProjATiledKernel");
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   using H16 = _Float16 __attribute__((ext_vector_type(16)));
   using F8 = float __attribute__((ext_vector_type(8)));
@@ -923,54 +947,39 @@ __global__ void __launch_bounds__(128) PeftLoraProjAWmmaKernel(
       if (block_full) __builtin_amdgcn_s_barrier();
     }
     for (; kb < k_blocks; ++kb) {
-      if (kb + 1 < k_blocks) fetch1(kb + 1);
+      const bool has_next = (kb + 1 < k_blocks);
+      if (has_next) fetch1(kb + 1);
       __builtin_amdgcn_sched_barrier(0);
       mma(x0_0, x0_1, a0_0, a0_1, a0_2, a0_3);
       __builtin_amdgcn_sched_barrier(0);
-      x0_0 = x1_0; x0_1 = x1_1;
-      a0_0 = a1_0; a0_1 = a1_1; a0_2 = a1_2; a0_3 = a1_3;
+      if (has_next) {
+        x0_0 = x1_0; x0_1 = x1_1;
+        a0_0 = a1_0; a0_1 = a1_1; a0_2 = a1_2; a0_3 = a1_3;
+      }
     }
     acc_hi += hi_c;
   } else {
-    auto load_a = [&](uint32_t soff, U4 dst[4]) {
+    auto load_a = [&](uint32_t soff, U4 dst[2]) {
       dst[0] = __builtin_amdgcn_raw_buffer_load_b128(ars, ao, soff, 0);
       dst[1] = __builtin_amdgcn_raw_buffer_load_b128(ars, ao, soff + 16u, 0);
-      if constexpr (kAMode == 0) {
-        dst[2] = __builtin_amdgcn_raw_buffer_load_b128(ars, ao, soff + 32u, 0);
-        dst[3] = __builtin_amdgcn_raw_buffer_load_b128(ars, ao, soff + 48u, 0);
-      }
     };
-    auto convert_a = [&](const U4 src[4], H16& b_hi, H16& b_lo) {
-      if constexpr (kAMode == 1) {
+    auto convert_a = [&](const U4 src[2], H16& b_hi, H16& b_lo) {
 #pragma unroll
-        for (int q = 0; q < 2; ++q) {
-          const uint32_t words[4] = {src[q][0], src[q][1], src[q][2], src[q][3]};
+      for (int q = 0; q < 2; ++q) {
+        const uint32_t words[4] = {src[q][0], src[q][1], src[q][2], src[q][3]};
 #pragma unroll
-          for (int w = 0; w < 4; ++w) {
-            const float f0 = Bf16(static_cast<uint16_t>(words[w] & 0xFFFFu));
-            const float f1 = Bf16(static_cast<uint16_t>(words[w] >> 16));
-            const _Float16 h0 = static_cast<_Float16>(f0), h1 = static_cast<_Float16>(f1);
-            b_hi[q * 8 + w * 2 + 0] = h0;
-            b_lo[q * 8 + w * 2 + 0] = static_cast<_Float16>((f0 - static_cast<float>(h0)) * kResScale);
-            b_hi[q * 8 + w * 2 + 1] = h1;
-            b_lo[q * 8 + w * 2 + 1] = static_cast<_Float16>((f1 - static_cast<float>(h1)) * kResScale);
-          }
-        }
-      } else {
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          const float* fp = reinterpret_cast<const float*>(&src[q]);
-#pragma unroll
-          for (int w = 0; w < 4; ++w) {
-            const float f = fp[w];
-            const _Float16 h = static_cast<_Float16>(f);
-            b_hi[q * 4 + w] = h;
-            b_lo[q * 4 + w] = static_cast<_Float16>((f - static_cast<float>(h)) * kResScale);
-          }
+        for (int w = 0; w < 4; ++w) {
+          const float f0 = Bf16(static_cast<uint16_t>(words[w] & 0xFFFFu));
+          const float f1 = Bf16(static_cast<uint16_t>(words[w] >> 16));
+          const _Float16 h0 = static_cast<_Float16>(f0), h1 = static_cast<_Float16>(f1);
+          b_hi[q * 8 + w * 2 + 0] = h0;
+          b_lo[q * 8 + w * 2 + 0] = static_cast<_Float16>((f0 - static_cast<float>(h0)) * kResScale);
+          b_hi[q * 8 + w * 2 + 1] = h1;
+          b_lo[q * 8 + w * 2 + 1] = static_cast<_Float16>((f1 - static_cast<float>(h1)) * kResScale);
         }
       }
     };
-    U4 x_cur[2], a_cur[4];
+    U4 x_cur[2], a_cur[2];
     x_cur[0] = __builtin_amdgcn_raw_buffer_load_b128(xrs, xo, 0u, 0);
     x_cur[1] = __builtin_amdgcn_raw_buffer_load_b128(xrs, xo, 16u, 0);
     load_a(0u, a_cur);
@@ -1258,13 +1267,15 @@ inline void DispatchProjA(const PeftLoraDev& lora, const void* x, int x_ld, floa
     constexpr int kM = decltype(mode_tag)::value;
     if (use_tiled) {
       const dim3 grid(static_cast<unsigned>((lora.rank + 31) / 32), static_cast<unsigned>((R + 31) / 32));
-      if constexpr (kHalfX) {
+      if constexpr (kHalfX && (kM == 2 || kM == 1)) {
+        const bool a_wmma_safe = (kM == 2) || lora.a_bf16_wmma_safe;
         const size_t x_bytes =
             kPacked ? (static_cast<size_t>(packed_rows) * static_cast<size_t>(lora.in_dim) * sizeof(__half))
                     : (static_cast<size_t>(R) * static_cast<size_t>(x_ld) * sizeof(__half));
         const size_t a_bytes = static_cast<size_t>(lora.rank) * static_cast<size_t>(lora.in_dim) *
                                ((kM == 1) ? sizeof(uint16_t) : sizeof(float));
-        const bool wmma_ok = ((lora.in_dim & 15) == 0) && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        const bool wmma_ok = a_wmma_safe && ((lora.in_dim & 15) == 0) &&
+                             ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(a_ptr) & 15u) == 0u) && (kPacked || ((x_ld & 7) == 0)) &&
                              (x_bytes < (1ull << 30)) && (a_bytes < (1ull << 30));
         if (wmma_ok) {

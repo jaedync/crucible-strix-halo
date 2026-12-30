@@ -145,6 +145,31 @@ class PeftLoraPathsTest(unittest.TestCase):
         moe_gate = _slice(batch_fwd, "PeftPrefillShDownFusedDev(", "LaunchPrefillMoeCombineLoraStep(")
         self.assertIn("NumericsExact()", moe_gate)
 
+    def test_peft_lora_wmma_overflow_exact_hilo_tail_and_bench_guards(self):
+        # H1: kAMode == 0 stays on PeftLoraProjATiledKernel; kAMode == 1 WMMA checks |A| <= 65280.f at load time.
+        dev = (ROOT / "engine/layers/peft_lora_device.h").read_text()
+        self.assertIn("bool a_bf16_wmma_safe = false;", dev)
+        self.assertIn("65280.f", _slice(dev, "Bf16FitsF16Wmma(", "PackAF32ToHiLo("))
+        wmma = _slice(dev, "PeftLoraProjAWmmaKernel(", "PeftLoraProjATiledKernel(")
+        self.assertIn("static_assert(kAMode == 1 || kAMode == 2", wmma)
+        # L1: k_blocks == 1 tail loop must not read uninitialized x1/a1 registers.
+        tail = _slice(wmma, "for (; kb < k_blocks; ++kb)", "acc_hi += hi_c;")
+        self.assertIn("if (has_next) {", tail)
+        dispatch_a = _slice(dev, "DispatchProjA(", "DispatchProjBEpilogue(")
+        self.assertIn("kM == 2 || kM == 1", dispatch_a)
+        self.assertIn("lora.a_bf16_wmma_safe", dispatch_a)
+
+        # H2: NumericsExact() disables a_hilo packing in PeftLoraGpuStorage::Load.
+        self.assertIn("bool allow_hilo_pack = true", _slice(dev, "void Upload(", "class PeftLoraGpuStorage"))
+        self.assertIn("bool allow_hilo_pack = true", _slice(dev, "void Load(const PeftLoraHost& host,", "const PeftLoraDev* Find("))
+        batch_fwd = (ROOT / "engine/runtime/batch_forward.h").read_text()
+        load_fn = _slice(batch_fwd, "void LoadPeftLora(const crucible::PeftLoraHost& host)", "void LoadPeftLora(const std::string& dir)")
+        self.assertIn("!NumericsExact()", _slice(load_fn, "peft_lora_.Load(", ");"))
+
+        # M1: bench/prefill_dense_gemm.hip passes the updated HalfGemmOutBody template/runtime parameters.
+        bench = (ROOT / "bench/prefill_dense_gemm.hip").read_text()
+        self.assertIn("HalfGemmOutBody<DG, EP, PP, false, 0>(lin, jobs, items, n, nullptr, nullptr, 0, epi...);", bench)
+
 
 if __name__ == "__main__":
     unittest.main()

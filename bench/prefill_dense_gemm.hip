@@ -177,7 +177,7 @@ template <int MR, int DG, int EP, int PP, class... EPI>
 __global__ void __launch_bounds__(128) HalfGemmVar(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(MR == 128);
-  HalfGemmOutBody<DG, EP, PP>(lin, jobs, items, n, epi...);
+  HalfGemmOutBody<DG, EP, PP, false, 0>(lin, jobs, items, n, nullptr, nullptr, 0, epi...);
 }
 }  // namespace crucible
 using namespace prefill_bench;

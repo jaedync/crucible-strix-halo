@@ -533,7 +533,8 @@
       }
     }
     try {
-      peft_lora_.Load(host, max_mid_rows, any_rotated ? &rotated_trunk_a : nullptr, nullptr);
+      peft_lora_.Load(host, max_mid_rows, any_rotated ? &rotated_trunk_a : nullptr, nullptr,
+                      crucible::PeftLoraHipAllocOps::Default(), !NumericsExact());
       if (any_gdn_ab) peft_ab_delta_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * (2 * kGdnHeads));
       if (any_exl3_sh_fallback && !loop_loaded_) {
         peft_sh_x_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * kHidden);

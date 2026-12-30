@@ -213,8 +213,9 @@ hipError_t hipMalloc(void** ptr, size_t bytes) {
       return hipSuccess;
     }
   }
-  p = std::calloc(1, bytes ? bytes : 1);
-  if (!p) return hipErrorOutOfMemory;
+  const size_t alloc_bytes = bytes ? bytes : 1;
+  if (posix_memalign(&p, 256, alloc_bytes) != 0 || !p) return hipErrorOutOfMemory;
+  std::memset(p, 0, alloc_bytes);
   {
     std::lock_guard<std::mutex> lk(mock_hip::mu);
     mock_hip::live_dev[p] = bytes;
@@ -1556,8 +1557,20 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
   }
 
   // Case 2b: Only peft_lora_ present (no other GPU resources) -> allocates 1 contiguous 64-byte-aligned arena
-  // and syncs before freeing it. Also check OOM and H2D copy failure rollback with zero leaks.
+  // and syncs before freeing it. Also verify mock_hip::hipMalloc 64B alignment across varied small sizes (M2),
+  // arena-relative offsets, and OOM / H2D copy failure rollback with zero leaks.
   mock_hip::ResetFaults();
+  {
+    std::vector<void*> probe_ptrs;
+    for (size_t sz : {size_t(16), size_t(24), size_t(32), size_t(48), size_t(64), size_t(80), size_t(96)}) {
+      void* p = nullptr;
+      CHECK(hipMalloc(&p, sz) == hipSuccess && p != nullptr);
+      CHECK((reinterpret_cast<uintptr_t>(p) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+      probe_ptrs.push_back(p);
+    }
+    for (void* p : probe_ptrs) CHECK(hipFree(p) == hipSuccess);
+    CHECK(mock_hip::LiveDevCount() == 0);
+  }
   {
     EngineCleanupHarness eng;
     eng.peft_lora_.Load(active_peft, 8);
@@ -1565,9 +1578,18 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::LiveDevCount() == 1);
     const crucible::PeftLoraDev* d = eng.peft_lora_.Find(0, crucible::PeftLoraTarget::kGdnOut);
     CHECK(d != nullptr && d->a_hilo != nullptr && d->b_f32_t != nullptr && eng.peft_lora_.Mid() != nullptr);
-    CHECK((reinterpret_cast<uintptr_t>(d->a_hilo) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
-    CHECK((reinterpret_cast<uintptr_t>(d->b_f32_t) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
-    CHECK((reinterpret_cast<uintptr_t>(eng.peft_lora_.Mid()) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    const uintptr_t a_addr = reinterpret_cast<uintptr_t>(d->a_hilo);
+    const uintptr_t b_addr = reinterpret_cast<uintptr_t>(d->b_f32_t);
+    const uintptr_t m_addr = reinterpret_cast<uintptr_t>(eng.peft_lora_.Mid());
+    CHECK((a_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((b_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((m_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK(((b_addr - a_addr) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK(((m_addr - a_addr) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    // Exact mode (allow_hilo_pack = false) must retain exact FP32 a_f32 instead of packing a_hilo.
+    eng.peft_lora_.Load(active_peft, 8, nullptr, nullptr, crucible::PeftLoraHipAllocOps::Default(), false);
+    const crucible::PeftLoraDev* d_exact = eng.peft_lora_.Find(0, crucible::PeftLoraTarget::kGdnOut);
+    CHECK(d_exact != nullptr && d_exact->a_f32 != nullptr && d_exact->a_hilo == nullptr);
     mock_hip::ClearCallLog(true);
   }
   {

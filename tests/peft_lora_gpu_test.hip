@@ -286,7 +286,7 @@ void RunCase(const CaseSpec& c) {
   const PeftLoraModule mod =
       MakeSyntheticModule(c.in_dim, c.out_dim, c.rank, c.alpha, c.use_rslora, c.a_bf16, c.b_bf16, c.seed);
   PeftLoraModuleStorage storage;
-  storage.Upload(mod);
+  storage.Upload(mod, nullptr, PeftLoraHipAllocOps::Default(), !c.force_exact);
   assert(storage.Valid() && storage.HasGpuAllocations());
 
   int max_R = 1;
@@ -729,7 +729,7 @@ void RunDevValidationAndFailClosedTests() {
   float dummy_f = 0.f;
   uint16_t dummy_u = 0u;
   PeftLoraDev ok_dev{&dummy_f, nullptr, nullptr, &dummy_u, nullptr, 64, 64, 8, 1.f};
-  assert(ok_dev.Valid() && ok_dev.HasAnyPointer());
+  assert(ok_dev.Valid() && ok_dev.HasAnyPointer() && !ok_dev.a_bf16_wmma_safe);
   {
     PeftLoraDev d = ok_dev;
     d.a_f32 = nullptr;
@@ -1192,8 +1192,231 @@ void RunFusedHalfGemmOutLoraTest() {
   HIP_OK(hipFree(dljob));
   HIP_OK(hipFree(dH_f32));
   HIP_OK(hipFree(dH_f16));
-  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, r={32,48}, F32/BF16)\n", "fused_half_gemm_out_lora",
+  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, r={13,32,48}, F32/BF16)\n", "fused_half_gemm_out_lora",
               worst_f32, worst_f16_ulp, R);
+}
+
+// Regression tests for R1 H1 (WMMA FP16 overflow on kAMode==0 f=32784.f and kAMode==1 f=65536.f) and
+// R1 H2 (exact FP32 preservation on 0.1f and 1e-12f without a_hilo truncation).
+void RunWmmaOverflowAndExactPrecisionTests() {
+  constexpr int R = 64;
+  constexpr int I = 64;
+  constexpr int O = 64;
+  constexpr int kRank = 4;
+
+  // H1a: kAMode == 0 (FP32 A with |f| = 32784.f > 32000.f, so PackAF32ToHiLo falls back to a_f32).
+  // Must stay on PeftLoraProjATiledKernel and avoid FP16 residual overflow (0 * inf = NaN).
+  {
+    PeftLoraModule mod = MakeSyntheticModule(I, O, kRank, double(kRank), false, false, false, 901u);
+    mod.a_f32.assign(static_cast<size_t>(kRank) * I, 0.f);
+    for (int k = 0; k < kRank; ++k) mod.a_f32[static_cast<size_t>(k) * I + 1] = 0.25f;
+    mod.a_f32[0 * I + 0] = 32784.f;
+    mod.a_f32[1 * I + 0] = -32784.f;
+
+    PeftLoraModuleStorage storage;
+    storage.Upload(mod);
+    assert(storage.Dev().a_f32 != nullptr && storage.Dev().a_hilo == nullptr);
+
+    for (bool packed : {false, true}) {
+      std::vector<__half> x_h(static_cast<size_t>(R) * I, U16ToHalf(0u));
+      for (int t = 0; t < R; ++t) {
+        const uint16_t x0 = F32ToF16Rn((t & 1) ? 1.f : 0.f);
+        const uint16_t x1 = F32ToF16Rn(1.f);
+        if (packed) {
+          x_h[PeftLoraPackedIndex(t, 0, R)] = U16ToHalf(x0);
+          x_h[PeftLoraPackedIndex(t, 1, R)] = U16ToHalf(x1);
+        } else {
+          x_h[static_cast<size_t>(t) * I + 0] = U16ToHalf(x0);
+          x_h[static_cast<size_t>(t) * I + 1] = U16ToHalf(x1);
+        }
+      }
+      __half* dx = ToDevice(x_h);
+      float* dmid = nullptr;
+      HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * kRank * sizeof(float)));
+      LaunchPeftLoraProjAF16(storage.Dev(), dx, I, dmid, R, 0, false, packed ? R : 0, 0);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> mid(static_cast<size_t>(R) * kRank);
+      HIP_OK(hipMemcpy(mid.data(), dmid, mid.size() * sizeof(float), hipMemcpyDeviceToHost));
+      for (int t = 0; t < R; ++t) {
+        const float exp0 = (t & 1) ? 32784.25f : 0.25f;
+        const float exp1 = (t & 1) ? -32783.75f : 0.25f;
+        const float got0 = mid[static_cast<size_t>(t) * kRank + 0];
+        const float got1 = mid[static_cast<size_t>(t) * kRank + 1];
+        if (!std::isfinite(got0) || !std::isfinite(got1) || std::fabs(got0 - exp0) > 1e-3f ||
+            std::fabs(got1 - exp1) > 1e-3f) {
+          std::fprintf(stderr, "FAIL: H1a kAMode==0 overflow packed=%d t=%d got=(%.6g, %.6g) exp=(%.6g, %.6g)\n",
+                       int(packed), t, got0, got1, exp0, exp1);
+          std::exit(1);
+        }
+      }
+      HIP_OK(hipFree(dx));
+      HIP_OK(hipFree(dmid));
+    }
+  }
+
+  // H1b: kAMode == 1 (BF16 A with |f| = 65536.f > 65280.f -> must fall back from WMMA; |f| = 65280.f -> safe WMMA).
+  for (float peak : {65536.f, 65280.f}) {
+    PeftLoraModule mod = MakeSyntheticModule(I, O, kRank, double(kRank), false, true, false, 902u);
+    mod.a_bf16.assign(static_cast<size_t>(kRank) * I, F32ToBf16(0.f));
+    mod.a_bf16[0 * I + 0] = F32ToBf16(peak);
+    mod.a_bf16[0 * I + 1] = F32ToBf16(-peak);
+    mod.a_bf16[0 * I + 2] = F32ToBf16(0.25f);
+    mod.a_bf16[1 * I + 2] = F32ToBf16(1e-6f);
+    for (size_t i = 0; i < mod.a_bf16.size(); ++i) mod.a_f32[i] = peft_lora_detail::Bf16ToF32(mod.a_bf16[i]);
+
+    PeftLoraModuleStorage storage;
+    storage.Upload(mod);
+    assert(storage.Dev().a_bf16 != nullptr && storage.Dev().a_bf16_wmma_safe == (peak <= 65280.f));
+
+    // Also confirm PeftLoraGpuStorage::Load sets the identical load-time a_bf16_wmma_safe flag.
+    {
+      PeftLoraHost host;
+      host.cfg.r = kRank;
+      host.cfg.scale = 1.f;
+      host.geom = {1, 1, I, O, I, 4, O, 64, I, 16, 32, O};
+      host.sha256 = std::string(64, 'b');
+      host.trunk.resize(kPeftLoraTrunkTargetCount);
+      host.layer_active_mask.assign(1, 1u << static_cast<int>(PeftLoraTarget::kGdnOut));
+      host.trunk[static_cast<size_t>(PeftLoraTarget::kGdnOut)] = mod;
+      host.registered_modules = 1;
+      host.active_modules = 1;
+      host.has_trunk_targets = true;
+      PeftLoraGpuStorage gpu;
+      gpu.Load(host, R);
+      const PeftLoraDev* gd = gpu.Find(0, PeftLoraTarget::kGdnOut);
+      assert(gd != nullptr && gd->a_bf16 != nullptr && gd->a_bf16_wmma_safe == (peak <= 65280.f));
+    }
+
+    for (bool packed : {false, true}) {
+      std::vector<__half> x_h(static_cast<size_t>(R) * I, U16ToHalf(0u));
+      for (int t = 0; t < R; ++t) {
+        const uint16_t x01 = F32ToF16Rn((t & 1) ? 0.f : 1.f);
+        const uint16_t x2 = F32ToF16Rn(1.f);
+        if (packed) {
+          x_h[PeftLoraPackedIndex(t, 0, R)] = U16ToHalf(x01);
+          x_h[PeftLoraPackedIndex(t, 1, R)] = U16ToHalf(x01);
+          x_h[PeftLoraPackedIndex(t, 2, R)] = U16ToHalf(x2);
+        } else {
+          x_h[static_cast<size_t>(t) * I + 0] = U16ToHalf(x01);
+          x_h[static_cast<size_t>(t) * I + 1] = U16ToHalf(x01);
+          x_h[static_cast<size_t>(t) * I + 2] = U16ToHalf(x2);
+        }
+      }
+      __half* dx = ToDevice(x_h);
+      float* dmid = nullptr;
+      HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * kRank * sizeof(float)));
+      LaunchPeftLoraProjAF16(storage.Dev(), dx, I, dmid, R, 0, false, packed ? R : 0, 0);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> mid(static_cast<size_t>(R) * kRank);
+      HIP_OK(hipMemcpy(mid.data(), dmid, mid.size() * sizeof(float), hipMemcpyDeviceToHost));
+      const float exp1 = peft_lora_detail::Bf16ToF32(F32ToBf16(1e-6f));
+      // When peak <= 65280.f, WMMA executes (+65280 - 65280 + 0.25) in FP32 RTZ with 1 ULP at 65280 = 2^-8 = 3.91e-3.
+      const float tol0 = (peak <= 65280.f) ? 4e-3f : 1e-3f;
+      for (int t = 0; t < R; ++t) {
+        const float got0 = mid[static_cast<size_t>(t) * kRank + 0];
+        const float got1 = mid[static_cast<size_t>(t) * kRank + 1];
+        if (!std::isfinite(got0) || !std::isfinite(got1) || std::fabs(got0 - 0.25f) > tol0 ||
+            std::fabs(got1 - exp1) > 1e-8f) {
+          std::fprintf(stderr, "FAIL: H1b kAMode==1 peak=%.1f packed=%d t=%d got=(%.6g, %.6g) exp=(0.25, %.6g)\n",
+                       peak, int(packed), t, got0, got1, exp1);
+          std::exit(1);
+        }
+      }
+      HIP_OK(hipFree(dx));
+      HIP_OK(hipFree(dmid));
+    }
+  }
+
+  // H2: Exact mode must preserve 0.1f to 0 ULP and must not flush 1e-12f (< 2^-37) to 0.
+  {
+    PeftLoraModule mod = MakeSyntheticModule(I, O, kRank, double(kRank), false, false, false, 903u);
+    mod.a_f32.assign(static_cast<size_t>(kRank) * I, 0.f);
+    mod.a_f32[0 * I + 0] = 0.1f;
+    mod.a_f32[1 * I + 0] = 1e-12f;
+    mod.a_f32[2 * I + 1] = -0.1f;
+    mod.a_f32[3 * I + 1] = -1e-12f;
+
+    PeftLoraModuleStorage storage;
+    storage.Upload(mod, nullptr, PeftLoraHipAllocOps::Default(), false);
+    assert(storage.Dev().a_f32 != nullptr && storage.Dev().a_hilo == nullptr);
+
+    // Also confirm default allow_hilo_pack=true still packs a_hilo, while allow_hilo_pack=false keeps exact a_f32
+    // in PeftLoraGpuStorage::Load.
+    {
+      PeftLoraHost host;
+      host.cfg.r = kRank;
+      host.cfg.scale = 1.f;
+      host.geom = {1, 1, I, O, I, 4, O, 64, I, 16, 32, O};
+      host.sha256 = std::string(64, 'e');
+      host.trunk.resize(kPeftLoraTrunkTargetCount);
+      host.layer_active_mask.assign(1, 1u << static_cast<int>(PeftLoraTarget::kGdnOut));
+      host.trunk[static_cast<size_t>(PeftLoraTarget::kGdnOut)] = mod;
+      host.registered_modules = 1;
+      host.active_modules = 1;
+      host.has_trunk_targets = true;
+      PeftLoraGpuStorage gpu_default;
+      gpu_default.Load(host, R);
+      const PeftLoraDev* gd_def = gpu_default.Find(0, PeftLoraTarget::kGdnOut);
+      assert(gd_def != nullptr && gd_def->a_hilo != nullptr && gd_def->a_f32 == nullptr);
+      PeftLoraGpuStorage gpu_exact;
+      gpu_exact.Load(host, R, nullptr, nullptr, PeftLoraHipAllocOps::Default(), false);
+      const PeftLoraDev* gd_ex = gpu_exact.Find(0, PeftLoraTarget::kGdnOut);
+      assert(gd_ex != nullptr && gd_ex->a_f32 != nullptr && gd_ex->a_hilo == nullptr);
+    }
+    std::vector<float> x_f32(static_cast<size_t>(R) * I, 0.f);
+    std::vector<__half> x_f16(static_cast<size_t>(R) * I, U16ToHalf(0u));
+    for (int t = 0; t < R; ++t) {
+      x_f32[static_cast<size_t>(t) * I + 0] = 1.f;
+      x_f32[static_cast<size_t>(t) * I + 1] = 1.f;
+      x_f16[static_cast<size_t>(t) * I + 0] = U16ToHalf(F32ToF16Rn(1.f));
+      x_f16[static_cast<size_t>(t) * I + 1] = U16ToHalf(F32ToF16Rn(1.f));
+    }
+    float* dx_f32 = ToDevice(x_f32);
+    __half* dx_f16 = ToDevice(x_f16);
+    float* dmid = nullptr;
+    HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * kRank * sizeof(float)));
+
+    const float exp[4] = {0.1f, 1e-12f, -0.1f, -1e-12f};
+    auto check_exact_bits = [&](const char* tag, int rows) {
+      std::vector<float> mid(static_cast<size_t>(rows) * kRank);
+      HIP_OK(hipMemcpy(mid.data(), dmid, mid.size() * sizeof(float), hipMemcpyDeviceToHost));
+      for (int t = 0; t < rows; ++t) {
+        for (int k = 0; k < 4; ++k) {
+          uint32_t gb = 0, eb = 0;
+          std::memcpy(&gb, &mid[static_cast<size_t>(t) * kRank + k], 4);
+          std::memcpy(&eb, &exp[k], 4);
+          if (gb != eb) {
+            std::fprintf(stderr, "FAIL: H2 exact precision %s R=%d t=%d k=%d got=%.9g (0x%08x) exp=%.9g (0x%08x)\n",
+                         tag, rows, t, k, mid[static_cast<size_t>(t) * kRank + k], gb, exp[k], eb);
+            std::exit(1);
+          }
+        }
+      }
+    };
+    LaunchPeftLoraProjAF32(storage.Dev(), dx_f32, I, dmid, 1, 0, true);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipDeviceSynchronize());
+    check_exact_bits("f32_r1", 1);
+
+    LaunchPeftLoraProjAF32(storage.Dev(), dx_f32, I, dmid, R, 0, true);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipDeviceSynchronize());
+    check_exact_bits("f32_r64", R);
+
+    LaunchPeftLoraProjAF16(storage.Dev(), dx_f16, I, dmid, R, 0, true, 0, 0);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipDeviceSynchronize());
+    check_exact_bits("f16_r64", R);
+
+    HIP_OK(hipFree(dx_f32));
+    HIP_OK(hipFree(dx_f16));
+    HIP_OK(hipFree(dmid));
+  }
+
+  std::printf("PASS %-34s H1 kAMode={0,1} overflow fallback + H2 exact 0.1f/1e-12f\n",
+              "wmma_overflow_and_exact_precision");
 }
 
 // Verifies fused PrefillMoeCombineLoraKernel and PrefillMoeCombineDynLoraKernel against stock combine + CPU ref.
@@ -1253,144 +1476,157 @@ void RunFusedMoeCombineLoraTest() {
     int* dsel = ToDevice(selected);
     int* doff = ToDevice(offsets);
     int* dinv = ToDevice(inverse);
-    __half* dpd = ToDevice(pd_h);
+    __half* dpd_h = ToDevice(pd_h);
+    float* dpd_f32 = ToDevice(pd_raw);
     float* dwts = ToDevice(wts);
 
-    std::vector<LinJob> down_jobs(kExperts + 1);
-    for (int e = 0; e < kExperts; ++e) {
-      down_jobs[e].svh = dsvh;
-      down_jobs[e].partial = reinterpret_cast<float*>(dpd + static_cast<size_t>(offsets[e]) * kHidden);
-      down_jobs[e].O = kHidden;
-      down_jobs[e].R = counts[e];
-      down_jobs[e].S = 1;
-    }
-    down_jobs[kExperts].svh = dsvh;
-    down_jobs[kExperts].partial = reinterpret_cast<float*>(dpd + static_cast<size_t>(offsets[kExperts]) * kHidden);
-    down_jobs[kExperts].O = kHidden;
-    down_jobs[kExperts].R = R;
-    down_jobs[kExperts].S = 1;
-    LinJob* ddown = ToDevice(down_jobs);
+    for (bool half_pd : {true, false}) {
+      std::vector<LinJob> down_jobs(kExperts + 1);
+      for (int e = 0; e < kExperts; ++e) {
+        down_jobs[e].svh = dsvh;
+        down_jobs[e].partial = half_pd ? reinterpret_cast<float*>(dpd_h + static_cast<size_t>(offsets[e]) * kHidden)
+                                       : (dpd_f32 + static_cast<size_t>(offsets[e]) * kHidden);
+        down_jobs[e].O = kHidden;
+        down_jobs[e].R = counts[e];
+        down_jobs[e].S = 1;
+      }
+      down_jobs[kExperts].svh = dsvh;
+      down_jobs[kExperts].partial =
+          half_pd ? reinterpret_cast<float*>(dpd_h + static_cast<size_t>(offsets[kExperts]) * kHidden)
+                  : (dpd_f32 + static_cast<size_t>(offsets[kExperts]) * kHidden);
+      down_jobs[kExperts].O = kHidden;
+      down_jobs[kExperts].R = R;
+      down_jobs[kExperts].S = 1;
+      LinJob* ddown = ToDevice(down_jobs);
 
-    PrefillMoe pm{};
-    pm.dispatch.rows = R;
-    pm.dispatch.top_k = top_k;
-    pm.dispatch.selected = dsel;
-    pm.dispatch.offsets = doff;
-    pm.inverse = dinv;
-    pm.down = ddown;
-    pm.top_k = top_k;
+      PrefillMoe pm{};
+      pm.dispatch.rows = R;
+      pm.dispatch.top_k = top_k;
+      pm.dispatch.selected = dsel;
+      pm.dispatch.offsets = doff;
+      pm.inverse = dinv;
+      pm.down = ddown;
+      pm.top_k = top_k;
 
 #ifdef MODULAR_BUILD
-    LaunchPrefillMoeCombineModular(true, true, R, pm, dwts, nullptr, dy_base, kHidden, false);
+      LaunchPrefillMoeCombineModular(half_pd, true, R, pm, dwts, nullptr, dy_base, kHidden, false);
 #else
-    const int blocks = (R * (kHidden / 128) + 7) / 8;
-    if (top_k == kTopK) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
-    else PrefillMoeCombineDynKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+      const int blocks = (R * (kHidden / 128) + 7) / 8;
+      if (top_k == kTopK) {
+        if (half_pd) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+        else PrefillMoeCombineKernel<false, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+      } else {
+        if (half_pd) PrefillMoeCombineDynKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+        else PrefillMoeCombineDynKernel<false, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+      }
 #endif
-    HIP_OK(hipGetLastError());
-    HIP_OK(hipDeviceSynchronize());
-    std::vector<float> y_base(static_cast<size_t>(R) * kHidden);
-    HIP_OK(hipMemcpy(y_base.data(), dy_base, y_base.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> y_base(static_cast<size_t>(R) * kHidden);
+      HIP_OK(hipMemcpy(y_base.data(), dy_base, y_base.size() * sizeof(float), hipMemcpyDeviceToHost));
 
-    for (int rank : {32, 48}) {
-      for (bool b_bf16 : {false, true}) {
-        const PeftLoraModule mod =
-            MakeSyntheticModule(kMoeInter, kHidden, rank, 64.0, false, false, b_bf16, 430u + top_k + rank + int(b_bf16));
-        PeftLoraModuleStorage storage;
-        storage.Upload(mod);
-        const std::vector<float> x_raw = RandValues(static_cast<size_t>(R) * kMoeInter, 0.5f, 440u + rank);
-        std::vector<__half> x_pk(static_cast<size_t>(R) * kMoeInter);
-        std::vector<float> x_f32(static_cast<size_t>(R) * kMoeInter);
-        for (int r = 0; r < R; ++r) {
-          for (int d = 0; d < kMoeInter; ++d) {
-            const uint16_t hb = F32ToF16Rn(x_raw[static_cast<size_t>(r) * kMoeInter + d]);
-            x_f32[static_cast<size_t>(r) * kMoeInter + d] = F16BitsToF32(hb);
-            x_pk[PeftLoraPackedIndex(r, d, R)] = U16ToHalf(hb);
+      for (int rank : {13, 32, 48}) {
+        for (bool b_bf16 : {false, true}) {
+          const PeftLoraModule mod = MakeSyntheticModule(kMoeInter, kHidden, rank, 64.0, false, false, b_bf16,
+                                                         430u + top_k + rank + int(b_bf16) + (half_pd ? 0u : 100u));
+          PeftLoraModuleStorage storage;
+          storage.Upload(mod);
+          const std::vector<float> x_raw = RandValues(static_cast<size_t>(R) * kMoeInter, 0.5f, 440u + rank);
+          std::vector<__half> x_pk(static_cast<size_t>(R) * kMoeInter);
+          std::vector<float> x_f32(static_cast<size_t>(R) * kMoeInter);
+          for (int r = 0; r < R; ++r) {
+            for (int d = 0; d < kMoeInter; ++d) {
+              const uint16_t hb = F32ToF16Rn(x_raw[static_cast<size_t>(r) * kMoeInter + d]);
+              x_f32[static_cast<size_t>(r) * kMoeInter + d] = F16BitsToF32(hb);
+              x_pk[PeftLoraPackedIndex(r, d, R)] = U16ToHalf(hb);
+            }
           }
-        }
-        __half* dx_pk = ToDevice(x_pk);
-        float* dmid = nullptr;
-        HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * rank * sizeof(float)));
-        LaunchPeftLoraProjAF16(storage.Dev(), dx_pk, kMoeInter, dmid, R, 0, false, R, 0);
+          __half* dx_pk = ToDevice(x_pk);
+          float* dmid = nullptr;
+          HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * rank * sizeof(float)));
+          LaunchPeftLoraProjAF16(storage.Dev(), dx_pk, kMoeInter, dmid, R, 0, false, R, 0);
 
-        std::vector<float> delta(static_cast<size_t>(R) * kHidden, 0.f);
-        PeftLoraAddRef(mod, x_f32.data(), kMoeInter, delta.data(), kHidden, R);
+          std::vector<float> delta(static_cast<size_t>(R) * kHidden, 0.f);
+          PeftLoraAddRef(mod, x_f32.data(), kMoeInter, delta.data(), kHidden, R);
 
-        const void* b_ptr = b_bf16 ? static_cast<const void*>(storage.Dev().b_bf16_t)
-                                   : static_cast<const void*>(storage.Dev().b_f32_t);
+          const void* b_ptr = b_bf16 ? static_cast<const void*>(storage.Dev().b_bf16_t)
+                                     : static_cast<const void*>(storage.Dev().b_f32_t);
 
-        // 1. H_FP16 = true
-        HIP_OK(hipMemcpy(dH_f16, h_init_f16.data(), h_init_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+          // 1. H_FP16 = true
+          HIP_OK(hipMemcpy(dH_f16, h_init_f16.data(), h_init_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
 #ifdef MODULAR_BUILD
-        LaunchPrefillMoeCombineLoraModular(true, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16), kHStride,
-                                           true, dmid, b_ptr, rank, b_bf16);
+          LaunchPrefillMoeCombineLoraModular(half_pd, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16),
+                                             kHStride, true, dmid, b_ptr, rank, b_bf16);
 #else
-        DispatchPrefillMoeCombineLora(true, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16), kHStride, true,
-                                      dmid, b_ptr, rank, b_bf16);
+          DispatchPrefillMoeCombineLora(half_pd, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16), kHStride,
+                                        true, dmid, b_ptr, rank, b_bf16);
 #endif
-        HIP_OK(hipGetLastError());
-        HIP_OK(hipDeviceSynchronize());
-        std::vector<uint16_t> got_f16(h_init_f16.size());
-        HIP_OK(hipMemcpy(got_f16.data(), dH_f16, got_f16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-        for (int r = 0; r < R; ++r) {
-          const float ws = wts[static_cast<size_t>(r) * slots + top_k];
-          for (int s = 0; s < kStreams; ++s) {
-            const float g = post[static_cast<size_t>(r) * kStreams + s];
-            for (int o = 0; o < kHidden; ++o) {
-              const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
-              const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
-                                         y_base[static_cast<size_t>(r) * kHidden + o]);
-              const float exp_f = std::fmaf(g, yt, F16BitsToF32(h_init_f16[idx]));
-              const float got_f = F16BitsToF32(got_f16[idx]);
-              const float exp_h = F16BitsToF32(F32ToF16Rn(exp_f));
-              const float ulp = F16UlpAt(exp_f);
-              const double err = std::fabs(double(got_f) - double(exp_h));
-              if (std::fabs(exp_f) >= 1e-2f) worst_f16_ulp = std::max(worst_f16_ulp, err / double(ulp));
-              if (err > double(ulp) + 1e-5) {
-                std::fprintf(stderr, "FAIL: MoeCombineLora F16 tk=%d rank=%d bf16=%d r=%d s=%d o=%d err=%.3e\n",
-                             top_k, rank, int(b_bf16), r, s, o, err);
-                std::exit(1);
+          HIP_OK(hipGetLastError());
+          HIP_OK(hipDeviceSynchronize());
+          std::vector<uint16_t> got_f16(h_init_f16.size());
+          HIP_OK(hipMemcpy(got_f16.data(), dH_f16, got_f16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+          for (int r = 0; r < R; ++r) {
+            const float ws = wts[static_cast<size_t>(r) * slots + top_k];
+            for (int s = 0; s < kStreams; ++s) {
+              const float g = post[static_cast<size_t>(r) * kStreams + s];
+              for (int o = 0; o < kHidden; ++o) {
+                const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
+                const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
+                                           y_base[static_cast<size_t>(r) * kHidden + o]);
+                const float exp_f = std::fmaf(g, yt, F16BitsToF32(h_init_f16[idx]));
+                const float got_f = F16BitsToF32(got_f16[idx]);
+                const float exp_h = F16BitsToF32(F32ToF16Rn(exp_f));
+                const float ulp = F16UlpAt(exp_f);
+                const double err = std::fabs(double(got_f) - double(exp_h));
+                if (std::fabs(exp_f) >= 1e-2f) worst_f16_ulp = std::max(worst_f16_ulp, err / double(ulp));
+                if (err > double(ulp) + 1e-5) {
+                  std::fprintf(stderr,
+                               "FAIL: MoeCombineLora F16 tk=%d half_pd=%d rank=%d bf16=%d r=%d s=%d o=%d err=%.3e\n",
+                               top_k, int(half_pd), rank, int(b_bf16), r, s, o, err);
+                  std::exit(1);
+                }
               }
             }
           }
-        }
 
-        // 2. H_FP16 = false (FP32)
-        HIP_OK(hipMemcpy(dH_f32, h_init_f32.data(), h_init_f32.size() * sizeof(float), hipMemcpyHostToDevice));
+          // 2. H_FP16 = false (FP32)
+          HIP_OK(hipMemcpy(dH_f32, h_init_f32.data(), h_init_f32.size() * sizeof(float), hipMemcpyHostToDevice));
 #ifdef MODULAR_BUILD
-        LaunchPrefillMoeCombineLoraModular(true, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr, rank,
-                                           b_bf16);
+          LaunchPrefillMoeCombineLoraModular(half_pd, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr,
+                                             rank, b_bf16);
 #else
-        DispatchPrefillMoeCombineLora(true, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr, rank,
-                                      b_bf16);
+          DispatchPrefillMoeCombineLora(half_pd, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr, rank,
+                                        b_bf16);
 #endif
-        HIP_OK(hipGetLastError());
-        HIP_OK(hipDeviceSynchronize());
-        std::vector<float> got_f32(h_init_f32.size());
-        HIP_OK(hipMemcpy(got_f32.data(), dH_f32, got_f32.size() * sizeof(float), hipMemcpyDeviceToHost));
-        for (int r = 0; r < R; ++r) {
-          const float ws = wts[static_cast<size_t>(r) * slots + top_k];
-          for (int s = 0; s < kStreams; ++s) {
-            const float g = post[static_cast<size_t>(r) * kStreams + s];
-            for (int o = 0; o < kHidden; ++o) {
-              const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
-              const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
-                                         y_base[static_cast<size_t>(r) * kHidden + o]);
-              const float exp_f = h_init_f32[idx] + g * yt;
-              worst_f32 = std::max(worst_f32, std::fabs(double(got_f32[idx]) - double(exp_f)));
+          HIP_OK(hipGetLastError());
+          HIP_OK(hipDeviceSynchronize());
+          std::vector<float> got_f32(h_init_f32.size());
+          HIP_OK(hipMemcpy(got_f32.data(), dH_f32, got_f32.size() * sizeof(float), hipMemcpyDeviceToHost));
+          for (int r = 0; r < R; ++r) {
+            const float ws = wts[static_cast<size_t>(r) * slots + top_k];
+            for (int s = 0; s < kStreams; ++s) {
+              const float g = post[static_cast<size_t>(r) * kStreams + s];
+              for (int o = 0; o < kHidden; ++o) {
+                const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
+                const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
+                                           y_base[static_cast<size_t>(r) * kHidden + o]);
+                const float exp_f = h_init_f32[idx] + g * yt;
+                worst_f32 = std::max(worst_f32, std::fabs(double(got_f32[idx]) - double(exp_f)));
+              }
             }
           }
+          HIP_OK(hipFree(dx_pk));
+          HIP_OK(hipFree(dmid));
         }
-        HIP_OK(hipFree(dx_pk));
-        HIP_OK(hipFree(dmid));
       }
+      HIP_OK(hipFree(ddown));
     }
     HIP_OK(hipFree(dsel));
     HIP_OK(hipFree(doff));
     HIP_OK(hipFree(dinv));
-    HIP_OK(hipFree(dpd));
+    HIP_OK(hipFree(dpd_h));
+    HIP_OK(hipFree(dpd_f32));
     HIP_OK(hipFree(dwts));
-    HIP_OK(hipFree(ddown));
   }
   if (worst_f32 > 1e-5 || worst_f16_ulp > 1.0) {
     std::fprintf(stderr, "FAIL: fused_moe_combine_lora worst_f32=%.3e worst_f16_ulp=%.2f\n", worst_f32, worst_f16_ulp);
@@ -1401,8 +1637,8 @@ void RunFusedMoeCombineLoraTest() {
   HIP_OK(hipFree(dH_f32));
   HIP_OK(hipFree(dH_f16));
   HIP_OK(hipFree(dy_base));
-  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, native+dyn, r={32,48})\n", "fused_moe_combine_lora",
-              worst_f32, worst_f16_ulp, R);
+  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, native+dyn, half_pd={0,1}, r={13,32,48})\n",
+              "fused_moe_combine_lora", worst_f32, worst_f16_ulp, R);
 }
 
 }  // namespace
@@ -1451,12 +1687,18 @@ int main() {
   RunCase({"unaligned_hc_f16_scalar_r13", 300, 301, 13, 19.5, true, false, false, false, true,
            PeftLoraEpilogue::kHcResidualF16, true, 1, 0, 7, 5, 0, false, {1, 3, 8, 32, 64, 128}, 16u});
 
+  RunCase({"wmma_kblocks1_packed_hilo", 16, 64, 16, 32.0, false, true, true, false, false,
+           PeftLoraEpilogue::kAddF32, false, 1, 0, 0, 0, 0, false, {1, 32, 64, 128}, 17u});
+  RunCase({"wmma_kblocks1_unpacked_hilo", 16, 64, 16, 32.0, false, true, false, false, false,
+           PeftLoraEpilogue::kAddF32, false, 1, 0, 0, 0, 0, false, {1, 32, 64, 128}, 18u});
+
   RunFullRowInvarianceTest();
   RunFp16ClampTest();
   RunDiskHadamardEndToEndTest();
   RunDevValidationAndFailClosedTests();
   RunRaiiOomAndCleanupTests();
   RunFusedHalfGemmOutLoraTest();
+  RunWmmaOverflowAndExactPrecisionTests();
   RunFusedMoeCombineLoraTest();
 
   std::printf("peft_lora_gpu_test: OK\n");
