@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/graph.h"
 #include "hy4flash_tu_api.h"
 
 namespace crucible::hy4flash {
@@ -125,7 +126,7 @@ class Hy4DecodeGraph {
     HIP_OK(hipStreamEndCapture(std::exchange(capturing_, nullptr), &graph.handle));
     RequireDeviceGraph(graph.handle);
     auto& segment = segments_.emplace_back(slot);
-    HIP_OK(hipGraphInstantiate(&segment.exec, graph.handle, nullptr, nullptr, 0));
+    HIP_OK(crucible::InstantiateGraph(&segment.exec, graph.handle));
   }
 
   hipStream_t capturing_ = nullptr;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "forward_graph_cache.h"
+#include "../../gfx1151/graph.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
 #include "gpu_spec_attn_gqa4.h"
@@ -483,7 +484,7 @@ inline void EnqueueMuseForwardSingle(
         HIP_OK(end_err);
       }
       hipGraphExec_t exec = nullptr;
-      const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+      const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
       HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
       entry = &graphs->InsertOnStream(key, exec, stream);
@@ -732,7 +733,7 @@ inline void EnqueueMuseForwardSlots(
         HIP_OK(end_err);
       }
       hipGraphExec_t exec = nullptr;
-      const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+      const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
       HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
       entry = &graphs->InsertOnStream(key, exec, stream);
@@ -1145,7 +1146,7 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
         HIP_OK(end_err);
       }
       hipGraphExec_t exec = nullptr;
-      const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+      const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
       HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(inst_err);
       entry = &graphs->InsertOnStream(key, exec, stream);

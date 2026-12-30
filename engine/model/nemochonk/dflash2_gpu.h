@@ -14,6 +14,7 @@
 #ifdef __HIPCC__
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "../../gfx1151/graph.h"
 #endif
 
 #include <algorithm>
@@ -1053,7 +1054,7 @@ class GpuRuntime {
         throw;
       }
       CheckHip(hipStreamEndCapture(draft_stream_, &captured.graph), "hipStreamEndCapture");
-      CheckHip(hipGraphInstantiate(&exec, captured.graph, nullptr, nullptr, 0), "hipGraphInstantiate");
+      CheckHip(crucible::InstantiateGraph(&exec, captured.graph), "hipGraphInstantiate");
     }
 
     // Order draft_stream_ after default stream (e.g. Target() & CommitContext) via lightweight event.

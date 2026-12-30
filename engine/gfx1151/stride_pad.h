@@ -24,6 +24,18 @@ constexpr int PadLpddr5xFloatStride(int row_elems, int pad_elems = 64) noexcept 
                                                                                   : row_elems;
 }
 
+// Each 5 KiB FP16 PLE input row starts 5 KiB after the previous row.
+// Add two cache lines (256 B, 128 halfs) only for the measured bulk projection, never for packed tiles.
+constexpr int kPlePadMinRows = 512;
+constexpr size_t kPlePadRowBytes = 5u * 1024u;
+constexpr int kPlePadElems = 128;
+constexpr int PrefillPleHalfStride(int hidden, int rows) noexcept {
+  return hidden > 0 && static_cast<size_t>(hidden) * sizeof(uint16_t) == kPlePadRowBytes &&
+         rows >= kPlePadMinRows
+      ? hidden + kPlePadElems
+      : hidden;
+}
+
 // Selects vertical expert-band count so each band's routed_mid stays <= ~8 MiB inside 32 MiB MALL.
 // Small prefills (total_routes <= kFp8MallTargetRoutesPerBand) stay at 1 band (zero extra launches).
 constexpr int ChooseFp8MoeMallBands(int total_routes, int num_experts) noexcept {

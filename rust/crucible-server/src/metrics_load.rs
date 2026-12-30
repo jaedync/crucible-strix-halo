@@ -176,6 +176,9 @@ pub fn load_fields(turns: &[&Dict]) -> Dict {
 fn load(turns: &[&Dict]) -> Py<Dict> {
     let mut fields = Dict::new();
     client_value(&mut fields, turns.iter().find_map(|t| t.get("client_request_id")));
+    if let Some(Value::Float(seconds)) = turns.first().and_then(|t| t.get("cache_breakpoint_s")) {
+        fields.insert("cache_breakpoint_s".into(), Value::Float(*seconds));
+    }
     let engine = turns.iter().find_map(|t| t.get("engine_id").and_then(Value::as_str));
     if let Some(engine) = engine.filter(|e| fullmatch_class(e, ENGINE_ID_DIGITS, ENGINE_ID_DIGITS, is_hex)) {
         fields.insert("engine_id".into(), Value::str(engine));
@@ -341,6 +344,14 @@ mod tests {
                 prop_assert_eq!(crate::pyval::as_f64(fields.get("rows_per_pass")), Some(r as f64 / n as f64));
             }
         }
+    }
+
+    #[test]
+    fn breakpoint_time_belongs_to_the_first_job_even_when_zero() {
+        let first = crate::dict! {"cache_breakpoint_s" => 0.0};
+        let cont = crate::dict! {"cache_breakpoint_s" => 0.5};
+        assert_eq!(crate::pyval::as_f64(load_fields(&[&first, &cont]).get("cache_breakpoint_s")), Some(0.0));
+        assert!(!load_fields(&[&Dict::new(), &cont]).contains_key("cache_breakpoint_s"));
     }
 
     #[test]
