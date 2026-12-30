@@ -8,6 +8,7 @@
 #include "../layers/numerics.h"
 #include "../model/nemochonk/model.h"
 #include "nemochonk_memory.h"
+#include "../model/nemochonk/flash_vision.h"
 #include "../model/nemochonk/final_rows.h"
 #include "../model/nemochonk/dflash2_pack.h"
 #include "../model/nemochonk/schema.h"
@@ -1084,16 +1085,7 @@ class NemoSession final : public ffi::SessionBackend {
       auto chunk = prompt.subspan(s.cursor,end-s.cursor);
       const bool want_mtp = draft_ && (s.request.spec || s.cache.host || s.cache.live);
       const int want_logits = final && s.request.max_tokens ? 1 : 0;
-      if (!s.images.empty()) {
-        for (size_t i = 0; i < s.images.size(); ++i) {
-          const auto& img = s.images[i];
-          if (img.offset < end && img.End() > s.cursor && s.encoded_images[i].embeds.empty()) {
-            auto rgb = ConsumeStagedImage(s.staged_images[i], img);
-            auto embeds = model_.EncodeVisionImage(rgb.data(), img.height, img.width);
-            s.encoded_images[i] = {img.offset, img.End(), img.GridH(), img.GridW(), std::move(embeds)};
-          }
-        }
-      }
+      if (!s.images.empty()) flash_vision_.Bind(model_,s,end);
       auto run_span = [&](std::span<const int> span, int span_pos, int span_logits) {
         auto exec_prefill = [&] {
           if (!s.images.empty()) {
@@ -2248,6 +2240,7 @@ class NemoSession final : public ffi::SessionBackend {
     model_.BindSlotPages(s.index, {});
   }
   Model& model_;
+  flash::VisionCache flash_vision_;
   const NemoLayout layout_;
   const bool spec_stats_ = SwitchText("CRUCIBLE_SPEC_STATS") != nullptr;
   PrefixCache cache_;
