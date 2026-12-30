@@ -377,6 +377,12 @@ struct Turn {
     if (o.temperature == 0) return GreedyHostToken(logits);
     return sampling::FromLogits(logits, o).KeyedSample(o.seed, offset);
   }
+  void SetDraftCounts(Event& e) const {
+    e.has_draft = req.spec > 0;
+    e.draft_steps = steps;
+    e.draft_proposed = proposed;
+    e.draft_accepted = accepted;
+  }
   bool Emit(int token, bool matched, std::span<const float> logits, Events& events) {
     if (grammar && grammar->DeadEnd()) return true;
     if (token < 0 || token >= h::kVocab) throw std::domain_error("Hy4.1: no valid target token");
@@ -386,6 +392,7 @@ struct Turn {
     if (penalties.Active()) penalties.Add(token);
     phase = req.phases.Step(phase, token);
     Event e = TokenEvent(*this, token, capacity);
+    SetDraftCounts(e);
     if (req.top_logprobs > 0) e.logprobs = TopLogprobs(logits, req.top_logprobs);
     events.push_back(std::move(e));
     stopped = (req.default_stop && token == kEos) || std::ranges::find(req.stop_ids, token) != req.stop_ids.end() ||
@@ -582,10 +589,7 @@ class RuntimeSession final : public Hy4Session {
       done.cache_bytes = kv_.CachedBytes();
       done.restore_seconds = t.restore_seconds;
       done.capture_seconds = t.capture_seconds;
-      done.has_draft = t.req.spec > 0;
-      done.draft_steps = t.steps;
-      done.draft_proposed = t.proposed;
-      done.draft_accepted = t.accepted;
+      t.SetDraftCounts(done);
       if (t.grammar) done.constraint_counts = t.grammar->counts;
       events.push_back(std::move(done));
     }
@@ -596,6 +600,7 @@ class RuntimeSession final : public Hy4Session {
     if (it == turns_.end()) throw std::logic_error("Hy4.1: pause of inactive sequence");
     auto& t = it->second;
     events.push_back(LeaseEvent(kEventPaused, t, t.capacity));
+    t.SetDraftCounts(events.back());
     Release(t, true, true);
   }
 

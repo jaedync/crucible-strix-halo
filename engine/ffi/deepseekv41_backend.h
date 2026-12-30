@@ -732,6 +732,15 @@ class DeepseekV41Session : public SessionBackend {
   LogitsTap logits_tap_;
   float draft_confidence_ = crucible::deepseekv41::kDsv41DraftConfidence;
 
+  // Publish after verification: CommitTarget runs before the accepted length is known.
+  static void RecordDraftPass(auto& sl, Events& events, int64_t proposed, int64_t accepted) {
+    sl.has_draft = true;
+    sl.draft_proposed += proposed;
+    sl.draft_accepted += accepted;
+    ++sl.draft_steps;
+    if (!events.empty()) CopyDraftCounts(events.back(), sl);
+  }
+
   // Verify commits each target token through the first mismatch. Drafts and discarded rows never change the phase.
   template <class Slot>
   static Event CommitTarget(Slot& sl, int token) {
@@ -1456,10 +1465,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       sl.cache_key.insert(sl.cache_key.end(), bslots[b].input_ids.begin(), bslots[b].input_ids.begin() + keep_steps);
       sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
       sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-      sl.has_draft = true;
-      sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
-      sl.draft_accepted += slot_accepted[b];
-      ++sl.draft_steps;
+      RecordDraftPass(sl, slot_events[b], static_cast<int64_t>(drafts_per_slot[b].size()), slot_accepted[b]);
       sl.decode_s += step_dt;
       out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                  std::make_move_iterator(slot_events[b].end()));
@@ -1581,10 +1587,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     sl.cache_key.insert(sl.cache_key.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
     sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
     sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-    sl.has_draft = true;
-    sl.draft_proposed += k_draft;
-    sl.draft_accepted += accepted;
-    ++sl.draft_steps;
+    RecordDraftPass(sl, out, k_draft, accepted);
     sl.decode_s += (SteadyNowSeconds() - t0);
     if (finished) {
       FinalizeCompletedSlot(sl);
@@ -1799,10 +1802,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     ev.cache_bytes = cache_ ? cache_->Bytes() : 0u;
     ev.restore_seconds = sl.restore_s;
     ev.capture_seconds = sl.capture_s;
-    ev.has_draft = sl.has_draft;
-    ev.draft_proposed = sl.draft_proposed;
-    ev.draft_accepted = sl.draft_accepted;
-    ev.draft_steps = sl.draft_steps;
+    CopyDraftCounts(ev, sl);
     if (sl.grammar) ev.constraint_counts = sl.grammar->counts;
     return ev;
   }

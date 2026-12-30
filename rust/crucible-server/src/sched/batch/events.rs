@@ -603,7 +603,7 @@ impl Batch {
         let Value::Dict(mut done) = event else {
             return protocol("The engine returned a non-object batch event.");
         };
-        entry.include_prior_drafts(&mut done);
+        entry.finish_lease_drafts(&mut done);
         // Save the private rows only on the job, never in a client event or turn log.
         if let Some(private) = tally.and_then(|t| t.finish(&mut done, job.spec())) {
             job.turn_set("draft_event", private);
@@ -687,6 +687,11 @@ impl Batch {
                     }
                 }
                 "paused" => {
+                    if let Value::Dict(mut snapshot) = event {
+                        let entry = self.entry(id)?;
+                        entry.include_prior_drafts(&mut snapshot);
+                        entry.job.with_turn(|turn| crate::metrics_draft::note_draft_counts(turn, &snapshot));
+                    }
                     self.publish_paused(id, mono, ends.len() as u64)?;
                     paused = true;
                 }

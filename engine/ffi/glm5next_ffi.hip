@@ -1912,6 +1912,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       r.Record(tok, dw_.cfg.geom);
       out.events.push_back(TokenEvent(r, tok, r.State().max_ctx));
     }
+    if (!out.events.empty()) CopyDraftCounts(out.events.front(), r);
     out.draft = std::move(draft);
     return out;
   }
@@ -1963,6 +1964,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
     Event pev;
     pev.kind = kEventPaused;
+    CopyDraftCounts(pev, v);
     pev.request_id = v.id;
     pev.slot_generation = v.slot_generation;
     pev.message = "kv_pool_lifo";
@@ -1973,10 +1975,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   static Event MakeDoneEvent(const Glm5NextGpuRequest& r, bool stopped) {
     Event d = DoneEvent(r, stopped, r.State().max_ctx);
     r.SetDoneMetrics(d);
-    d.has_draft = r.has_draft;
-    d.draft_proposed = r.draft_proposed;
-    d.draft_accepted = r.draft_accepted;
-    d.draft_steps = r.draft_steps;
+    CopyDraftCounts(d, r);
     return d;
   }
 
@@ -2244,10 +2243,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       done.completion_tokens = uint64_t(r.generated);
       done.slot_context = r.State().max_ctx;
       r.SetDoneMetrics(done);
-      done.has_draft = r.has_draft;
-      done.draft_proposed = r.draft_proposed;
-      done.draft_accepted = r.draft_accepted;
-      done.draft_steps = r.draft_steps;
+      CopyDraftCounts(done, r);
       out.push_back(done);
     }
     return out;

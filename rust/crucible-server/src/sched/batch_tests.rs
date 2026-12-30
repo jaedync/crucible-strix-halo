@@ -2289,6 +2289,8 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
     s.batch.prefill_batch_op = true;
     open_scripted(&mut s, 1, 0);
     open_scripted(&mut s, 2, 0);
+    // The second request already emitted a token on its previous lease.
+    s.batch.active[&2].job.turn_set("t_prefill_end", Value::Float(1.0));
     s.link.push([
         token(1, 1, 5),
         token(2, 2, 6),
@@ -2305,7 +2307,7 @@ fn test_prefill_batch_command_updates_turns_and_requires_all_tokens() {
         assert!(!entry.stepped);
         let turn = lock(&entry.job.turn).clone();
         assert_eq!(int_of(turn.get("chunk_count")), Some(1));
-        assert!(turn.get("t_prefill_end").is_some_and(|v| !v.is_null()));
+        assert_eq!(crate::pyval::as_f64(turn.get("t_prefill_end")), Some(if id == 1 { 3.0 } else { 1.0 }));
     }
     let logs = s.sink.bodies("crucible_prefill");
     assert_eq!(logs.len(), 2);

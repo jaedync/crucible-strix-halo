@@ -402,7 +402,16 @@ static void TestMixedBatchAndSessionParity(const std::string& ckpt_dir, const De
       if (!bat_done[static_cast<size_t>(b)]) active.push_back(static_cast<uint64_t>(b + 1));
     }
     // Alternate VerifyStep and Step on even/odd rounds to test both paths in mixed mode.
-    collect_bat((guard % 3 == 0) ? bat_sess->Step(active) : bat_sess->VerifyStep(active));
+    const auto events = (guard % 3 == 0) ? bat_sess->Step(active) : bat_sess->VerifyStep(active);
+    if (guard == 1) {
+      for (uint64_t id : {2, 3, 4}) {
+        CHECK(std::ranges::any_of(events, [id](const auto& e) {
+          return e.request_id == id && e.kind == CRUCIBLE_EVENT_TOKEN && e.has_draft && e.draft_steps == 1 &&
+                 e.draft_proposed > 0 && e.draft_proposed >= e.draft_accepted;
+        }));
+      }
+    }
+    collect_bat(events);
   }
   for (int b = 0; b < 4; ++b) {
     CHECK(bat_done[static_cast<size_t>(b)]);

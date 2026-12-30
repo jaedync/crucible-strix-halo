@@ -26,6 +26,38 @@ impl super::LiveRequest {
         }
     }
 
+    pub(super) fn finish_lease_drafts(&self, done: &mut Dict) {
+        use crate::metrics_draft::{DRAFT_LIST_FIELDS, DRAFT_WIDE_LISTS, ENGINE_DRAFT_FIELDS};
+        let Some(prior) = self.prior_drafts else { return };
+        // A lease can end in prefill without drafting again.
+        if ENGINE_DRAFT_FIELDS.iter().all(|key| !done.contains_key(*key)) {
+            for (key, count) in ENGINE_DRAFT_FIELDS.into_iter().zip(prior) {
+                done.insert(key.into(), Value::Int(count));
+            }
+        } else {
+            self.include_prior_drafts(done);
+        }
+        if prior == [0; 3] {
+            return;
+        }
+        // QSA only publishes these distributions on done. A final-lease histogram cannot
+        // describe the accumulated totals. DSpark rebuilds its accepted positions below.
+        for (key, _) in DRAFT_LIST_FIELDS.into_iter().chain(DRAFT_WIDE_LISTS) {
+            done.shift_remove(key);
+        }
+        for key in [
+            "draft_accepted_hist",
+            "draft_passes",
+            "draft_ms",
+            "draft_lookup_rounds",
+            "draft_tally",
+            "draft_miss",
+            "draft_detail_cut",
+        ] {
+            done.shift_remove(key);
+        }
+    }
+
     pub(super) fn include_prior_drafts(&self, event: &mut Dict) {
         let Some(prior) = self.prior_drafts else { return };
         for (key, base) in crate::metrics_draft::ENGINE_DRAFT_FIELDS.into_iter().zip(prior) {

@@ -519,7 +519,7 @@ impl Batch {
             let job = self.entry(id)?.job.clone();
             job.with_turn(|turn| {
                 lines::add_chunk(turn, start, end, rows);
-                if !acc.tokens.is_empty() {
+                if !acc.tokens.is_empty() && turn.get("t_prefill_end").is_none_or(Value::is_null) {
                     turn.insert("t_prefill_end".into(), Value::Float(end));
                 }
             });
@@ -531,7 +531,7 @@ impl Batch {
                 };
                 job.with_turn(|turn| {
                     lines::add_chunk(turn, start, end, Some(req_rows));
-                    if acc.tokens.contains_key(&id) {
+                    if acc.tokens.contains_key(&id) && turn.get("t_prefill_end").is_none_or(Value::is_null) {
                         turn.insert("t_prefill_end".into(), Value::Float(end));
                     }
                 });

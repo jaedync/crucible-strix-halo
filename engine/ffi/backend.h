@@ -168,6 +168,13 @@ struct Event {
   std::optional<ConstraintCounts> constraint_counts;
 };
 
+inline void CopyDraftCounts(Event& event, const auto& request) {
+  event.has_draft = request.has_draft;
+  event.draft_proposed = request.draft_proposed;
+  event.draft_accepted = request.draft_accepted;
+  event.draft_steps = request.draft_steps;
+}
+
 using Events = std::vector<Event>;
 using PartCallback = std::function<void(const Events&)>;
 

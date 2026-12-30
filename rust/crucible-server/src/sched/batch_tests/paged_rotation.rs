@@ -56,6 +56,8 @@ fn engine(width: usize, capacity: usize) -> Scripted {
                     out.push(v(&format!(r#"{{"event":"done","request_id":{id},"slot_generation":{id},"prompt_tokens":{rows},"completion_tokens":{n},"finish_reason":"length","decode_seconds":0.7,"prefill_seconds":0.1}}"#)));
                     if drafting {
                         let Some(Value::Dict(done)) = out.last_mut() else { unreachable!() };
+                        // A QSA completion contains position details for this lease, not the preceding leases.
+                        done.insert("draft_pos_proposed".into(), crate::pyval::ints(&[7, 7, 0, 0, 0, 0, 0]));
                         done.extend(crate::dict! {"spec_steps" => *n - 1, "draft_proposed" => 2 * (*n - 1), "draft_accepted" => 0i64});
                     }
                     leases.shift_remove(&id);
@@ -187,6 +189,7 @@ fn draft_counts_include_earlier_leases() {
     let done = events(&first).pop().unwrap();
     assert_eq!(int_of(done.get("draft_proposed")), Some(70));
     assert_eq!(int_of(done.get("spec_steps")), Some(35));
+    assert!(done.get("draft_pos_proposed").is_none());
 }
 
 #[test]
@@ -200,6 +203,8 @@ fn paused_turns_contribute_to_decode_time() {
         assert!(s.batch.work_once().unwrap());
     }
     let done = events(&first).pop().unwrap();
+    let time = |key| crate::pyval::as_f64(first.turn_get(key).as_ref()).unwrap();
+    assert_eq!(time("t_prefill_end"), time("t_first_token"));
     assert!(matches!(done.get("decode_seconds"), Some(Value::Float(t)) if (t - 3.5).abs() < 1e-6), "{done:?}");
     assert!(matches!(done.get("prefill_seconds"), Some(Value::Float(t)) if (t - 0.5).abs() < 1e-6), "{done:?}");
 }
