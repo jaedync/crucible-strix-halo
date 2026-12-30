@@ -13,9 +13,10 @@ from pathlib import Path
 
 from crucible_cli_fakes import FakeRunner, ROOT, make_repo, wire  # noqa: E402
 
-from crucible_cli import cli, rocm  # noqa: E402
+from crucible_cli import cli, launcher, rocm  # noqa: E402
 from crucible_cli.commands import command_text  # noqa: E402
 from crucible_cli.host import Host  # noqa: E402
+from crucible_cli.runner import Runner  # noqa: E402
 
 HIP_LIB = "libamdhip64.so.7"
 HIP_VER_LIB = "libamdhip64.so.7.17.26434"
@@ -258,6 +259,62 @@ class ForwardUnitTest(unittest.TestCase):
         payload = json.loads("\n".join(host.lines))
         self.assertIn("models", payload)
         self.assertTrue(any(m["alias"] == "nemochonk" for m in payload["models"]))
+
+
+class StartupImportTest(unittest.TestCase):
+    """Which modules each command loads: the start time of ./crucible is mostly import time."""
+
+    def _loaded(self, code):
+        """The names in sys.modules that CODE prints with report(), in a fresh interpreter."""
+        script = ("import sys\n"
+                  f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+                  "def report(*_args, **_kwargs):\n"
+                  "    print(' '.join(sys.modules))\n"
+                  "    sys.stdout.flush()\n"
+                  "    sys.exit(0)\n" + code)
+        res = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return set(res.stdout.split())
+
+    def test_a_forwarded_command_loads_only_the_launcher_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_fake_binary(Path(tmp) / "build" / "crucible")
+            loaded = self._loaded("import os\nos.execvpe = report\n"
+                                  "from crucible_cli.launcher import main\n"
+                                  f"main(['serve', '--help'], repo={tmp!r})\n")
+        package = {name for name in loaded if name.startswith("crucible_cli.")}
+        self.assertEqual(package, {f"crucible_cli.{name}" for name in ("launcher", "rocm", "runner", "commands")})
+        for name in ("argparse", "dataclasses", "typing", "subprocess", "socket", "http.client", "ssl"):
+            self.assertNotIn(name, loaded)
+
+    def test_the_parser_loads_no_module_of_doctor_setup_or_update(self):
+        loaded = self._loaded("from crucible_cli import cli\ncli.parser().format_help()\nreport()\n")
+        for name in ("doctor", "steps", "update", "runtime", "launch", "kernelparams", "http"):
+            self.assertNotIn(f"crucible_cli.{name}", loaded)
+        self.assertNotIn("http.client", loaded)
+
+    def test_an_update_loads_every_module_before_it_starts(self):
+        # The update exchanges the package folder while it runs. A later import would read a file of the other release.
+        # The profile hook stops at the call of run_update, so this test itself imports no module but cli.
+        loaded = self._loaded("import os\nos.geteuid = lambda: 1000\n"
+                              "from crucible_cli import cli\n"
+                              "def stop_at_update(frame, event, _arg):\n"
+                              "    if event == 'call' and frame.f_code.co_name == 'run_update':\n"
+                              "        sys.setprofile(None)\n"
+                              "        report()\n"
+                              "sys.setprofile(stop_at_update)\n"
+                              "cli.main(['update', '--yes'])\n"
+                              "raise SystemExit('run_update was not called')\n")
+        package = {f"crucible_cli.{p.stem}" for p in (ROOT / "tools/crucible_cli").glob("*.py") if p.stem != "__init__"}
+        self.assertEqual(package - loaded, set())
+
+    def test_the_forward_host_has_the_values_of_the_real_host(self):
+        real, small = Host.real(), launcher.ForwardHost()
+        for name in ("uid", "env", "rocm", "out"):
+            self.assertEqual(getattr(small, name), getattr(real, name), name)
+        self.assertIsNot(small.env, os.environ)
+        self.assertIs(type(small.runner), Runner)
+        self.assertIs(type(real.runner), Runner)
 
 
 class ForwardSubprocessTest(unittest.TestCase):

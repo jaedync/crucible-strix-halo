@@ -206,6 +206,7 @@ engine/exl3/head_support_gpu.h	engine/exl3/head_support_gpu.h	exl3	Native logit 
 engine/exl3/head_support.h	engine/exl3/head_support.h	exl3	Native head support packet and error bound.	Tests: tests/head_support_test.cpp.
 engine/runtime/head_support.h	engine/runtime/head_support.h	runtime	Exact support checks for filtered sampling.	Tests: tests/head_support_test.cpp.
 engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
+engine/runtime/shortlist_draw.h	engine/runtime/shortlist_draw.h	runtime	Certified host draw from a sampling shortlist packet.	Tests: tests/sampling_host_exact_test.cpp.
 engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
 engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
 engine/serve.h	engine/serve/serve.h	serve	Serial serve loop (retires in train 19).	

@@ -255,6 +255,18 @@ class Rng {
   std::mt19937_64 state_;
 };
 
+// KeyedUniform for the tokens of one row. The seed and the position are mixed once.
+class RowNoise {
+ public:
+  RowNoise(uint64_t seed, uint64_t position) : key_(Mix64(Mix64(seed) ^ position)) {}
+  uint64_t Hash(int token) const { return Mix64(key_ ^ uint64_t(uint32_t(token))); }
+  // The signed conversion is one instruction, and 52 bits fit.
+  static double Uniform(uint64_t hash) { return (double(int64_t(hash >> 12)) + 0.5) * 0x1p-52; }
+  double Uniform(int token) const { return Uniform(Hash(token)); }
+ private:
+  uint64_t key_;
+};
+
 class Distribution {
  public:
   Distribution(std::vector<int> ids, std::vector<double> weights) {
@@ -298,7 +310,8 @@ class Distribution {
   // exact draw from these probabilities. A draft with the same key matches the target's own draw whenever
   // both pick the same token.
   int KeyedSample(uint64_t seed, uint64_t position) const {
-    const auto rate = [&](size_t i) { return probabilities_[i] / -std::log(KeyedUniform(seed, position, ids_[i])); };
+    const RowNoise noise(seed, position);
+    const auto rate = [&](size_t i) { return probabilities_[i] / -std::log(noise.Uniform(ids_[i])); };
     // Start from the most probable token. E_i is never below kMinExponential, so a token with
     // p_i < best * kMinExponential cannot win and needs no hash. The factor 0.5 keeps the cut safe
     // against rounding; the result equals a full scan with ties to the lower ID.
@@ -308,7 +321,9 @@ class Distribution {
     const double floor = best_rate * kMinExponential * 0.5;
     for (size_t i = 0; i < ids_.size(); ++i) {
       if (i == top || probabilities_[i] < floor) continue;
-      const double value = rate(i);
+      const double uniform = noise.Uniform(ids_[i]);
+      if (!CanWin(probabilities_[i], uniform, best_rate)) continue;
+      const double value = probabilities_[i] / -std::log(uniform);
       if (value > best_rate || (value == best_rate && ids_[i] < best)) { best_rate = value; best = ids_[i]; }
     }
     return best;
@@ -318,7 +333,8 @@ class Distribution {
   // it is this result too. -1 when no token of the support is legal. KeyedSample itself is unchanged.
   template <class Legal>
   int KeyedSampleWhere(uint64_t seed, uint64_t position, Legal&& legal) const {
-    const auto rate = [&](size_t i) { return probabilities_[i] / -std::log(KeyedUniform(seed, position, ids_[i])); };
+    const RowNoise noise(seed, position);
+    const auto rate = [&](size_t i) { return probabilities_[i] / -std::log(noise.Uniform(ids_[i])); };
     size_t top = ids_.size();
     for (size_t i = 0; i < ids_.size(); ++i)
       if (legal(ids_[i]) && (top == ids_.size() || probabilities_[i] > probabilities_[top])) top = i;
@@ -328,7 +344,9 @@ class Distribution {
     const double floor = best_rate * kMinExponential * 0.5;
     for (size_t i = 0; i < ids_.size(); ++i) {
       if (i == top || probabilities_[i] < floor || !legal(ids_[i])) continue;
-      const double value = rate(i);
+      const double uniform = noise.Uniform(ids_[i]);
+      if (!CanWin(probabilities_[i], uniform, best_rate)) continue;
+      const double value = probabilities_[i] / -std::log(uniform);
       if (value > best_rate || (value == best_rate && ids_[i] < best)) { best_rate = value; best = ids_[i]; }
     }
     return best;
@@ -339,12 +357,81 @@ class Distribution {
   const std::vector<double>& Probabilities() const { return probabilities_; }
 
  private:
+  // False only for a rate strictly below best_rate, so ties still reach the lower-ID rule. -log U >= 1 - U bounds the
+  // rate by p / (1 - U), and 1 - U is exact (KeyedUniform gives odd multiples of 2^-53). The margin 2^-40 is much
+  // larger than the rounding of the logarithm, the division and the two products.
+  static bool CanWin(double probability, double uniform, double best_rate) {
+    return probability >= best_rate * (1 - uniform) * (1 - 0x1p-40);
+  }
+
   std::vector<int> ids_;
   std::vector<double> probabilities_;
 };
 
 struct Candidate { int token; double value; };
 using CandidateRows = std::vector<std::vector<Candidate>>;
+
+// exp(x) rounds to +0.0 for every x below -745.14. The larger bound leaves room for the rounding of gap / temperature.
+inline constexpr double kExpUnderflow = 750;
+
+// One replaced value of a logits row.
+struct LogitPatch { uint32_t index; float value; };
+
+// A logits row with some values replaced (penalties), read without a copy of the row.
+class LogitRow {
+ public:
+  // patches: strictly increasing indexes inside the row. Both spans must outlive this object.
+  explicit LogitRow(std::span<const float> logits, std::span<const LogitPatch> patches = {})
+      : logits_(logits), patches_(patches) {}
+  size_t size() const { return logits_.size(); }
+  bool empty() const { return logits_.empty(); }
+
+ private:
+  friend class LogitRuns;
+  std::span<const float> logits_;
+  std::span<const LogitPatch> patches_;
+};
+
+// Consecutive runs that cover a LogitRow in index order: for (LogitRuns runs(row); runs.Next();) read runs.Values().
+// A part with no patch is one run of the row itself. A block with patches goes through a small buffer, so the inner loop
+// of the caller stays a loop over plain floats.
+class LogitRuns {
+ public:
+  explicit LogitRuns(const LogitRow& row) : logits_(row.logits_), patches_(row.patches_) {}
+  LogitRuns(const LogitRuns&) = delete;  // values_ can point into block_
+  LogitRuns& operator=(const LogitRuns&) = delete;
+  bool Next() {
+    first_ += values_.size();
+    if (first_ == logits_.size()) return false;
+    if (patches_.empty()) {
+      values_ = logits_.subspan(first_);
+      return true;
+    }
+    // Whole blocks before the next patch need no buffer.
+    if (const size_t clean = (patches_.front().index - first_) / kBlock * kBlock) {
+      values_ = logits_.subspan(first_, clean);
+      return true;
+    }
+    const std::span<const float> source = logits_.subspan(first_, std::min(kBlock, logits_.size() - first_));
+    std::copy(source.begin(), source.end(), block_);
+    size_t used = 0;
+    for (; used < patches_.size() && patches_[used].index < first_ + source.size(); ++used)
+      block_[patches_[used].index - first_] = patches_[used].value;
+    patches_ = patches_.subspan(used);
+    values_ = {block_, source.size()};
+    return true;
+  }
+  size_t First() const { return first_; }  // the row index of Values()[0]
+  std::span<const float> Values() const { return values_; }
+
+ private:
+  static constexpr size_t kBlock = 1024;
+  std::span<const float> logits_;
+  std::span<const LogitPatch> patches_;  // the patches from first_ + values_.size() on
+  size_t first_ = 0;
+  std::span<const float> values_;
+  float block_[kBlock];
+};
 
 inline bool Higher(const Candidate& a, const Candidate& b) {
   return a.value > b.value || (a.value == b.value && a.token < b.token);
@@ -383,35 +470,51 @@ inline void ReplaceNonfiniteDraftIds(std::span<int> ids) {
     if (id < 0) id = 0;
 }
 
-inline std::vector<Candidate> AllCandidates(std::span<const float> logits, std::span<const int> mapping) {
+inline std::vector<Candidate> AllCandidates(const LogitRow& row, std::span<const int> mapping) {
   std::vector<Candidate> candidates;
-  candidates.reserve(logits.size());
-  for (size_t i = 0; i < logits.size(); ++i) {
-    if (std::isnan(logits[i]) || logits[i] == std::numeric_limits<float>::infinity())
-      throw std::invalid_argument("nonfinite model logits");
-    if (!std::isfinite(logits[i])) continue;
-    const Candidate item{mapping.empty() ? int(i) : mapping[i], logits[i]};
-    if (item.token < 0) throw std::invalid_argument("negative token mapping");
-    candidates.push_back(item);
+  candidates.reserve(row.size());
+  for (LogitRuns runs(row); runs.Next();) {
+    const size_t first = runs.First();
+    const std::span<const float> values = runs.Values();
+    for (size_t j = 0; j < values.size(); ++j) {
+      const float value = values[j];
+      if (std::isnan(value) || value == std::numeric_limits<float>::infinity())
+        throw std::invalid_argument("nonfinite model logits");
+      if (!std::isfinite(value)) continue;
+      const Candidate item{mapping.empty() ? int(first + j) : mapping[first + j], value};
+      if (item.token < 0) throw std::invalid_argument("negative token mapping");
+      candidates.push_back(item);
+    }
   }
   return candidates;
+}
+inline std::vector<Candidate> AllCandidates(std::span<const float> logits, std::span<const int> mapping) {
+  return AllCandidates(LogitRow(logits), mapping);
+}
+
+// True when the values are one full block and each is below the floor (a NaN is not). The count has a fixed length and
+// no early exit, so compilers vectorize it.
+inline constexpr size_t kScanBlock = 64;
+inline bool AllBelow(std::span<const float> values, float floor) {
+  if (values.size() != kScanBlock) return false;
+  unsigned rest = 0;
+  for (size_t i = 0; i < kScanBlock; ++i) rest += !(values[i] < floor);
+  return rest == 0;
 }
 
 // The exact top-k under Higher in one pass, sorted by Higher. Most logits fall below the current k-th
 // candidate and cost one compare; the full candidate list and its selection cost about 2.4 ms per row.
 // NaN and +inf never compare below the floor, so they still reach the nonfinite check.
-inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::span<const int> mapping, size_t k) {
+inline std::vector<Candidate> TopCandidates(const LogitRow& row, std::span<const int> mapping, size_t k) {
   for (const int token : mapping)
     if (token < 0) throw std::invalid_argument("negative token mapping");
   std::vector<Candidate> heap;
   heap.reserve(k);
-  float floor = -std::numeric_limits<float>::infinity();
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const float value = logits[i];
-    if (value < floor) continue;
+  float floor = std::numeric_limits<float>::lowest();  // -inf (a masked token) is below it
+  const auto offer = [&](size_t i, float value) {
+    if (value < floor) return;
     if (std::isnan(value) || value == std::numeric_limits<float>::infinity())
       throw std::invalid_argument("nonfinite model logits");
-    if (!std::isfinite(value)) continue;
     const Candidate item{mapping.empty() ? int(i) : mapping[i], value};
     // A heap ordered by Higher keeps its lowest candidate at the front.
     if (heap.size() < k) {
@@ -423,9 +526,20 @@ inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::
       std::push_heap(heap.begin(), heap.end(), Higher);
     }
     if (heap.size() == k) floor = float(heap.front().value);
+  };
+  for (LogitRuns runs(row); runs.Next();) {
+    const std::span<const float> values = runs.Values();
+    for (size_t j = 0; j < values.size(); j += kScanBlock) {
+      const std::span<const float> block = values.subspan(j, std::min(kScanBlock, values.size() - j));
+      if (AllBelow(block, floor)) continue;
+      for (size_t lane = 0; lane < block.size(); ++lane) offer(runs.First() + j + lane, block[lane]);
+    }
   }
   std::sort(heap.begin(), heap.end(), Higher);
   return heap;
+}
+inline std::vector<Candidate> TopCandidates(std::span<const float> logits, std::span<const int> mapping, size_t k) {
+  return TopCandidates(LogitRow(logits), mapping, k);
 }
 
 // Builds the filtered sampling distribution from finite candidates. Precondition: caller validated
@@ -442,8 +556,10 @@ inline Distribution FromCandidates(std::vector<Candidate> candidates, const Opti
     candidates.resize(options.top_k);
   }
   double sum = 0;
+  const double underflow = -kExpUnderflow * options.temperature;
   for (Candidate& item : candidates) {
-    item.value = std::exp((item.value - best.value) / options.temperature);
+    const double gap = item.value - best.value;
+    item.value = gap < underflow ? 0.0 : std::exp(gap / options.temperature);
     sum += item.value;
   }
   if (options.top_p < 1) Nucleus(candidates, sum, options.top_p);
@@ -462,8 +578,7 @@ inline Distribution FromCandidates(std::vector<Candidate> candidates, const Opti
 
 // Filter order: temperature, top-k, top-p, min-p, then final normalization.
 // top-p keeps the crossing token. Ties use the lower global token ID.
-inline Distribution FromLogits(std::span<const float> logits, const Options& options,
-                               std::span<const int> mapping = {}) {
+inline Distribution FromLogits(const LogitRow& logits, const Options& options, std::span<const int> mapping = {}) {
   if (logits.empty() || (!mapping.empty() && mapping.size() != logits.size()))
     throw std::invalid_argument("empty logits or mismatched token mapping");
   if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
@@ -475,6 +590,10 @@ inline Distribution FromLogits(std::span<const float> logits, const Options& opt
                                                 : AllCandidates(logits, mapping);
   if (rank_order && !use_top_k) std::sort(candidates.begin(), candidates.end(), Higher);
   return FromCandidates(std::move(candidates), options, rank_order);
+}
+inline Distribution FromLogits(std::span<const float> logits, const Options& options,
+                               std::span<const int> mapping = {}) {
+  return FromLogits(LogitRow(logits), options, mapping);
 }
 
 // Only a finite top-k lets a strict subset reproduce the host's normalization sum.

@@ -12,9 +12,8 @@ import tempfile
 from pathlib import Path
 
 from . import private_dir
+from .runner import FORBIDDEN_COMMANDS  # noqa: F401  (the public name for tests and tools)
 
-# Commands that the runner refuses: root tools and shells.
-FORBIDDEN_COMMANDS = frozenset({"sudo", "su", "doas", "pkexec", "sh", "bash", "dash", "zsh", "fish", "csh", "ksh"})
 SYSTEM_PREFIXES = ("/boot", "/efi", "/etc", "/usr", "/bin", "/sbin", "/lib", "/var/lib", "/sys", "/proc", "/dev")
 
 

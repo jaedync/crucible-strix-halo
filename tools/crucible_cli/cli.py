@@ -1,16 +1,17 @@
 """The command line: setup, doctor, start, stop, serve, pull, list."""
 import argparse
-import errno
 import os
 import sys
 from pathlib import Path
 
-from . import api_key_cmd, doctor, keyfile, launch, logcause, machine, measured, options, packs, rocm, runtime, service, settings as settings_mod, sidecars, steps, update
+# doctor, launch, logcause, runtime, steps and update load in the functions that use them: they are slow to import, and
+# the help, models and api-key commands do not need them.
+from . import api_key_cmd, keyfile, launcher, machine, measured, options, packs, rocm, service, settings as settings_mod, sidecars
 from .host import Host
 from .commands import output_text
+from .launcher import FORWARDED_COMMANDS
 from .settings import UNSET
 
-FORWARDED_COMMANDS = ("serve", "pull", "list", "fetch-mtp")
 _FORWARDED_HELP = {
     "serve": "serve a model by alias, HF repo, or path (via build/crucible)",
     "pull": "download a model by alias or ORG/REPO[@REV] into the local cache",
@@ -71,6 +72,7 @@ def _gib_day(text):
 
 def _tag(text):
     """argparse type for --tag: a release name such as v1.2.3."""
+    from . import update
     if not update.TAG_RE.fullmatch(text):
         raise argparse.ArgumentTypeError(f"{text!r} is not a release name. Use a name such as v1.2.3.")
     return text
@@ -384,6 +386,7 @@ def _ask_settings(args, host, repo):
 
 
 def _validate(s, host):
+    from . import doctor
     if s.state_dir is not None:
         home = Path(os.path.abspath(host.home))
         sd = Path(os.path.abspath(s.state_dir))
@@ -414,6 +417,7 @@ def _none_ok(args, host, s):
 
 
 def _ready(host, s):
+    from . import launch
     host.out(f"Crucible is ready. Base URL: {s.base_url}/v1")
     models = launch.advertised_models(host, s)
     if models:
@@ -446,6 +450,7 @@ QUESTION = "Install Crucible as a service? It starts at boot and restarts after 
 def service_answer(args, host, print_hint=True):
     """"yes" or "no" for the service question. --service answers it. --yes, or no terminal at all, gives "no" and a hint
     line. Without a systemd user manager the question is not asked. Enter means yes."""
+    from . import steps
     args.service_hint = False
     if args.service:
         return args.service
@@ -472,6 +477,7 @@ def runtime_answer(args, host, s, repo):
     The offer is for a machine with no supported HIP runtime and a prebuilt or release engine (a source build needs
     the compiler of a system ROCm). --private-runtime answers it. --yes, or no terminal, gives "no" and a hint.
     Enter means yes."""
+    from . import doctor, runtime
     rt = rocm.detect(host, s.work)
     if rt.state in ("current", "tested"):
         if args.private_runtime == "yes":
@@ -558,6 +564,7 @@ def status(host, repo):
     code, _ = host.http.get(f"{s.base_url}/health") if host.http else (0, "")
     host.out(f"server: {'answers' if code == 200 else 'not running'} at {s.base_url}")
     if code != 200 and not service.installed(host):
+        from . import logcause
         causes = logcause.last_stop(s.work / "server.log")
         if causes:
             host.out(f"last stop of the server ({s.work / 'server.log'}):")
@@ -574,81 +581,12 @@ def status(host, repo):
     return 0
 
 
-_EXEC_NOEXEC_ERRNOS = frozenset({errno.EACCES, errno.ENOEXEC, errno.EISDIR, errno.ETXTBSY})
-
-
-def _resolve_crucible_bin(repo):
-    """Return build/crucible (or rust/target/release/crucible fallback) when present, else None."""
-    root = Path(repo)
-    for candidate in (root / "build" / "crucible", root / "rust" / "target" / "release" / "crucible"):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _private_runtime_lib(host, repo):
-    """Return <repo>/.crucible/rocm-runtime/lib when no supported system/env ROCm runtime is present, else None."""
-    if rocm.detect(host).state in ("current", "tested"):
-        return None
-    rt = rocm.private(Path(repo) / ".crucible")
-    return rt.lib if rt is not None else None
-
-
-def _prepend_ld_library_path(env, lib_dir):
-    """Return a copy of ENV with LIB_DIR prepended to LD_LIBRARY_PATH unless already present or unsafe."""
-    merged = dict(env)
-    lib_str = os.path.abspath(os.fspath(lib_dir))
-    if not lib_str or ":" in lib_str:
-        return merged
-    existing = merged.get("LD_LIBRARY_PATH", "")
-    if lib_str in (os.path.normpath(entry) for entry in existing.split(":") if entry):
-        return merged
-    merged["LD_LIBRARY_PATH"] = f"{lib_str}:{existing}" if existing else lib_str
-    return merged
-
-
-def _wants_help(args):
-    """True only when the first argument after the subcommand is -h or --help."""
-    return bool(args) and args[0] in ("-h", "--help")
-
-
-def _forward_binary(argv, host, repo):
-    """Forward serve, pull, list, or fetch-mtp to build/crucible with private ROCm LD_LIBRARY_PATH when installed."""
-    cmd = argv[0]
-    read_only = cmd == "list" or _wants_help(argv[1:])
-    if host.uid == 0 and not read_only:
-        host.out("Run ./crucible without sudo. The server runs as your user.")
-        return 2
-    binary = _resolve_crucible_bin(repo)
-    if binary is None:
-        expected = Path(repo) / "build" / "crucible"
-        host.out(f"No Crucible binary found at {expected}. Run ./crucible setup or make crucible first.")
-        return 1
-    env = dict(host.env)
-    if host.uid == 0:
-        env.setdefault("CRUCIBLE_NO_UPDATE_CHECK", "1")
-    rt_lib = _private_runtime_lib(host, repo)
-    if rt_lib is not None:
-        env = _prepend_ld_library_path(env, rt_lib)
-    full_argv = [os.path.abspath(os.fspath(binary)), *argv]
-    try:
-        return host.runner.exec(full_argv, env=env)
-    except OSError as exc:
-        host.out(f"Failed to run {binary}: {exc}")
-        return 126 if exc.errno in _EXEC_NOEXEC_ERRNOS else 127
-
-
 def main(argv=None, host=None, repo=None):
     repo = Path(repo) if repo else Path(__file__).resolve().parents[2]
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv[:1] == ["--"] and len(raw_argv) >= 2 and raw_argv[1] in FORWARDED_COMMANDS:
-        raw_argv = raw_argv[1:]
-    if raw_argv and raw_argv[0] in FORWARDED_COMMANDS:
-        host = host or Host.real()
-        from dataclasses import replace
-        emit = host.out
-        host = replace(host, out=lambda text: emit(output_text(repo, text)))
-        return _forward_binary(raw_argv, host, repo)
+    forwarded = launcher.forwarded_argv(raw_argv)
+    if forwarded:
+        return launcher.forward(forwarded, repo, host)
     args = parser(repo).parse_args(raw_argv)
     host = host or Host.real()
     # Keep the caller's Host unchanged. All command hints, including JSON fixes, use this install's launcher.
@@ -656,7 +594,7 @@ def main(argv=None, host=None, repo=None):
     emit = host.out
     host = replace(host, out=lambda text: emit(output_text(repo, text)))
     if args.cmd in FORWARDED_COMMANDS:
-        return _forward_binary([args.cmd, *args.args], host, repo)
+        return launcher.forward_binary([args.cmd, *args.args], host, repo)
     read_only = args.cmd in ("doctor", "models") or (args.cmd == "service" and args.service_cmd in ("status", "logs")) or (
         args.cmd == "update" and args.check)
     if host.uid == 0 and not read_only:
@@ -666,6 +604,13 @@ def main(argv=None, host=None, repo=None):
         return api_key_cmd.run(host, repo, args.path, args.force)
     if args.cmd == "models":
         return models_cmd(host, as_json=args.json)
+    if args.cmd == "status":
+        return status(host, repo)
+    if args.cmd == "service" and read_only:
+        return _service(args, host, repo)
+    # Load the modules of the other commands before the work starts. An update replaces the files of this package while it
+    # runs, and an import after that point would mix two releases.
+    from . import doctor, launch, logcause, runtime, steps, update  # noqa: F401
     if args.cmd == "doctor":
         if args.for_ == "start":
             return doctor.for_start(host, _settings(args, host, repo), quiet=args.quiet, as_json=args.json,
@@ -680,8 +625,6 @@ def main(argv=None, host=None, repo=None):
         return run(host, repo, args, ask)
     if args.cmd == "stop":
         return steps.stop(host, settings_mod.build(repo, host))
-    if args.cmd == "status":
-        return status(host, repo)
     if args.cmd == "start":
         if not (repo / ".crucible/config.json").exists():
             host.out("No configuration yet. Run ./crucible setup first.")
