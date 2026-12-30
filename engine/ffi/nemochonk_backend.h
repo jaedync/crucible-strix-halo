@@ -2,6 +2,7 @@
 #include "nemochonk_cache.h"
 #include "nemochonk_prompt_fifo.h"
 #include "nemochonk_screen.h"
+#include "../runtime/rabitq_sampling.h"
 #include "../switches.h"
 #include <cstdio>
 #include "../layers/numerics.h"
@@ -890,13 +891,15 @@ class NemoSession final : public ffi::SessionBackend {
       return Events{};
     });
   }
-  // The output count that ends the current run of decode passes: the pause, or max_tokens.
-  static int RunLimit(const Slot& s) { return s.request.pause_at ? s.request.pause_at : s.request.max_tokens; }
+  int RemainingBeforeCheckpoint(const Slot& s) const {
+    const int limit = s.request.pause_at ? s.request.pause_at : s.request.max_tokens;
+    const int n = limit - int(s.progress.completion_tokens);
+    return CheckpointsReply(s) ? std::min(n, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows) : n;
+  }
   bool HasActiveDecoder(uint64_t exclude_id) const {
-    for (const auto& s : slots_) {
-      if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
-    }
-    return false;
+    return std::any_of(slots_.begin(), slots_.end(), [exclude_id](const Slot& s) {
+      return s.id && s.id != exclude_id && s.progress.completion_tokens > 0;
+    });
   }
   static Race RaceFor(const Slot& s) {
     return screen_cert::BuildRace(s.request.phases.Active(s.options,s.phase.phase),s.request.top_logprobs);
@@ -1275,14 +1278,18 @@ class NemoSession final : public ffi::SessionBackend {
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
-    if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
+    if (const auto* q = model_.rabitq_request; q && q->packet) {
+      if (auto token = rabitq::Draw(*q,kVocab,active,s.history,position)) return *token;
+    } else if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
     return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
     const bool have_greedy = !greedy.empty() && greedy[row]!=-2;
-    const bool greedy_certified = screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
+    const bool sparse = model_.rabitq_request && model_.rabitq_request->packet;  // Draw must verify this ID.
+    const bool greedy_certified = !sparse &&
+        screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
     if (s.grammar) {
       const auto position = s.request.ids.size() + s.progress.completion_tokens;
       const bool penalized = active.Penalized() && s.history.Active();
@@ -1318,8 +1325,7 @@ class NemoSession final : public ffi::SessionBackend {
         out.push_back(std::move(event));
         return;
       }
-    } else if (greedy_certified) {
-      // Rejected rows never reach this point. Only a committed row can fail the request.
+    } else if (greedy_certified) {  // Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       s.last = greedy[row];
     } else {
@@ -1456,11 +1462,8 @@ class NemoSession final : public ffi::SessionBackend {
         // slot cannot roll its recurrent state back by truncating its token IDs.
         // A paged routed reply publishes under the tenants of its history instead.
         if (s.route.Routed() && !s.reply_tenant && s.cache.live) InvalidateLive(s);
-        int remaining = RunLimit(s)-int(s.progress.completion_tokens);
         // A speculative commit must not jump over a spill checkpoint.
-        if (CheckpointsReply(s)) {
-          remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
-        }
+        const int remaining = RemainingBeforeCheckpoint(s);
         const auto route=RouteFor(s.request.phases,s.phase.phase,model_.HasRouterBias());
         if (s.request.phases.HasSampling()) {
           model_.Select(s.index);
@@ -1489,6 +1492,9 @@ class NemoSession final : public ffi::SessionBackend {
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
                    s.phase.phase == sampling::Phase::Thinking};
       }
+      const auto& first = *batch.front();
+      rabitq::Scope screen(model_, rabitq::MakePlan(first.request.phases.Active(first.options,first.phase.phase),
+          verify || ids.size()!=1 || first.grammar || first.request.top_logprobs));
       auto handle_accept = [&](int i, int offset, std::span<const int> input, auto fork) {
         auto& s=*batch[i];
         const auto before=s.progress.draft_accepted;

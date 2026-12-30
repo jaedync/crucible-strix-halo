@@ -15,6 +15,7 @@
 #include "../runtime/prefill_interleave.h"
 #include "../runtime/qwen4_kv_pool.h"
 #include "../runtime/sampling_penalty.h"
+#include "../runtime/rabitq_sampling.h"
 #include "../runtime/slot_checkpoints.h"
 #include "../runtime/spec_span.h"
 #include "batch_event.h"
