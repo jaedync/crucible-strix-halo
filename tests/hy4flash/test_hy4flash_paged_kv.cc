@@ -711,6 +711,9 @@ void TestDraftGrowth(bool allow_growth) {
   const auto events = session.VerifyStep({1, 2});
   CHECK(pages.HasSegment(1) == allow_growth);
   CHECK(target.commits == Ids({8, allow_growth ? 3 : 1}));
+  CHECK(std::ranges::any_of(events, [](const auto& e) {
+    return e.request_id == 1 && e.has_draft && e.draft_steps == 1 && e.draft_proposed == 7 && e.draft_accepted == 7;
+  }));
   CHECK(std::ranges::all_of(events, [](const auto& e) { return e.kind == CRUCIBLE_EVENT_TOKEN; }));
   session.Close(1);
   session.Close(2);

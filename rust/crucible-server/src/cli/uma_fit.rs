@@ -55,7 +55,7 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
     if window == 0 { context } else { context.min((window + 32_768 + 256).min(crate::api::MAX_MTP_WINDOW)) }
 }
 /// Runtime scratch and working set for wide layouts, including four dense streams.
-const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
+pub(super) const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 /// VisionEncoder::ScratchBytesFor at the largest accepted image (16,384 patches).
 pub const QWEN_VISION_SCRATCH_BYTES: u64 = 456 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
@@ -248,6 +248,15 @@ pub enum MemoryClass {
 }
 
 impl MemoryClass {
+    /// Initial GPU batch width for the large-context paged engines, before the workspace check.
+    pub(super) fn step_width(self) -> i64 {
+        match self {
+            Self::Full128G => 8,
+            Self::Mid96G => 4,
+            Self::Low64G | Self::Small | Self::Unknown => 2,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MemoryClass::Full128G => "128 GB",
@@ -1421,6 +1430,9 @@ impl QsaLayout {
             };
             let live = (cache / checkpoint.max(1)).max(4).saturating_add(1).saturating_mul(checkpoint);
             state = state.saturating_add(slots).saturating_add(live.saturating_sub(cache));
+            if fp.family.is_qsa() && super::stage_fit::uses_paged_cut(moe.prefill) {
+                state = state.saturating_add(checkpoint);
+            }
             (pool, label)
         };
         let ple = if !fp.family.caps().has_ple_table || self.ple_host_active { 0 } else { fp.ple_bytes };
@@ -2551,13 +2563,14 @@ mod tests {
         // M4: Qwen4-27B Dense slot scaling changes with ctx and short slots instead of hardcoding slot_256k_bytes.
         let need = |ctx, short_streams| QsaLayout {
             streams: 2, ctx, short_streams, short_ctx: 32_768, vision: true, ..Default::default()
-        }.budget(&dir, &fp_vis, st_vis, moe_vis).total();
+        }.budget(&dir, &fp_vis, st_vis, moe_vis);
         let need_32k = need(32_768, 0);
         let need_256k = need(262_144, 0);
         let need_524k = need(524_288, 0);
         let need_short = need(262_144, 1);
-        assert!(need_32k < need_256k && need_256k < need_524k);
-        assert!(need_256k < need_short, "the short slot disables the shared pool");
+        assert!(need_32k.total() < need_256k.total() && need_256k.total() < need_524k.total());
+        // Compare KV directly: only the paged layout pays for the checkpoint store and cut buffer.
+        assert!(need_256k.kv < need_short.kv, "the short slot disables the shared pool");
         let cfg = formats::qwen4_dense_config(&dir).unwrap();
         let dense = QsaLayout { streams: 3, ctx: 524_288, ..Default::default() };
         // This dense config has four 256-wide KV heads. The standard two-head page would omit 16 GiB.
@@ -2572,7 +2585,7 @@ mod tests {
         let larger = QsaLayout { kv_min_segments: 33, ..dense };
         assert_eq!(larger.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 33 * segment);
         let images = 2 * ((72 << 20) + (19_968 + 8190) * 4096 * 2) + (262_144 + 32_768 + 8) * 16;
-        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
+        assert_eq!(need_short.total(), fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
             + st_vis.dense_slot_bytes(&cfg, 262_144, 262_144)
             + st_vis.dense_slot_bytes(&cfg, 32_768 + crate::sched::batch::PASS_ROWS, 262_144));
 

@@ -275,6 +275,7 @@ static void CheckArena() {
            {8, 99100241286, 100298312072}, {16, 99254527366, 100452598152}}}) {
     r.slots = int(slots);
     r.context_tokens = hy::kMaxContext / r.slots;
+    r.pooled_tokens = hy::kMaxContext;
     r.draft_bytes = hy::kExl3DraftBytes;
     plan = hy::PlanArena(r);
     assert(plan.fits() && plan.resident_bytes == exl3);
@@ -287,6 +288,9 @@ static void CheckArena() {
   r.context_tokens /= 4;
   r.draft_bytes = hy::kExl3DraftBytes;
   r.pooled_tokens = 0;
+  plan = hy::PlanArena(r);
+  assert(plan.fits() && plan.segments == 16);
+  r.pooled_tokens = 4 * hy::kMaxContext;
   plan = hy::PlanArena(r);
   assert(!plan.fits() && !plan.refusal.empty());
   assert(plan.weights_bytes + plan.slab_bytes == 147263304902ull && plan.resident_bytes == 147572909446ull);

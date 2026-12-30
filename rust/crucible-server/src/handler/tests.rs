@@ -1405,7 +1405,9 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
     let body = json(&raw);
     assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
     assert_eq!(body.get("model").and_then(|m| m.get("arch")).and_then(Value::as_str), Some("nemochonk"));
-    assert!(matches!(body.get("model").and_then(|m| m.get("streams")), Some(Value::Int(4))));
+    assert!(body.get("model").unwrap().get("streams").is_none());
+    assert!(body.get("effective_runtime_flags").unwrap().get("streams").is_none());
+    assert!(matches!(body.get("model").unwrap().get("context"), Some(Value::Int(65536))));
     assert!(!raw.contains("lora_"));
     let weights = body.get("weights").unwrap();
     assert_eq!(weights.get("format").and_then(Value::as_str), Some("safetensors"));

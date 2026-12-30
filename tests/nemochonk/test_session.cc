@@ -3448,7 +3448,7 @@ static void CheckRoutedReplyPause(int close_after, PausedPeer peer = PausedPeer:
 
 // Two requests share a prompt and their first token, but one read a routed reply and the other read it again on the
 // native route. Each resume must follow its own history, also when the other request was cancelled.
-static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
+static void CheckPausesWithEqualTokens(bool cancel_first, bool swap, bool rotate = false) {
   ProvenanceModel model;
   model.text_by_position = true;
   NemoPagedOptions opts;
@@ -3458,8 +3458,11 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
   prompt.max_tokens = 100;
   int cached = -1;
   AppendTurn(prompt, ProvenTurn(session, model, prompt, &cached), 20, 1000);
+  std::array<uint64_t, 2> generations{};
   auto admit = [&](uint64_t id, const OpenRequest& r) {
-    model.CheckOpened(r, session.Open(id, r).front().cached_tokens);
+    const auto opened = session.Open(id, r).front();
+    if (id == 20 || id == 21) generations[id - 20] = opened.slot_generation;
+    model.CheckOpened(r, opened.cached_tokens);
     Events out;
     while ((out = session.PrefillBatch({id})).empty()) {}
     return std::pair{out[0].token, int(model.banks[model.selected].state)};
@@ -3475,13 +3478,27 @@ static void CheckPausesWithEqualTokens(bool cancel_first, bool swap) {
     const auto [token, state] = admit(20 + i, r[i]);
     r[i].ids.push_back(token);
     r[i].phases.think_moe_start = int(prompt.ids.size());
+    r[i].penalty_prompt = int(prompt.ids.size());
     r[i].max_tokens = 2;
     states[i] = state;
   }
   assert(states[0] != states[1] && r[0].ids == r[1].ids);
-  for (int paused = 0; paused < 2;)
-    for (const auto& e : session.Step({10}))
-      if (e.kind == kEventPaused) r[e.request_id - 20].pause_id = e.slot_generation, ++paused;
+  if (rotate) {
+    for (int i = 0; i < 2; ++i) {
+      session.Close(20 + i);
+      r[i].pause_id = generations[i];
+    }
+    // More than 32 parked replies can have exactly the same token IDs. They still
+    // need the route of their own generation when the scheduler returns to them.
+    for (uint64_t peer = 100; peer < 132; ++peer) {
+      admit(peer, prompt);
+      session.Close(peer);
+    }
+  } else {
+    for (int paused = 0; paused < 2;)
+      for (const auto& e : session.Step({10}))
+        if (e.kind == kEventPaused) r[e.request_id - 20].pause_id = e.slot_generation, ++paused;
+  }
   session.Close(10);
   for (int i : swap ? std::array{1, 0} : std::array{0, 1}) {
     if (cancel_first && i == int(swap)) continue;
@@ -3768,7 +3785,10 @@ static void CheckRoutedReplies() {
   for (int close_after : {7, 500})
     for (auto peer : {PausedPeer::None, PausedPeer::Evict, PausedPeer::NativePrompt})
       CheckRoutedReplyPause(close_after, peer);
-  for (bool cancel : {false, true}) for (bool swap : {false, true}) CheckPausesWithEqualTokens(cancel, swap);
+  for (bool cancel : {false, true}) for (bool swap : {false, true}) {
+    CheckPausesWithEqualTokens(cancel, swap);
+    CheckPausesWithEqualTokens(cancel, swap, true);
+  }
   for (bool generated : {false, true})
     for (int close_token : {kThinkEnd, kToolCalls}) CheckRestartFindsReply(generated, close_token);
   for (int cache_mib : {128, 256}) CheckLosingStateStaysOnDisk(cache_mib);
@@ -4806,6 +4826,14 @@ static void CheckFork() {
 }
 
 int main(int argc,char** argv) {
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, false, 0, false, 4);
+    assert(session.PagePool()->TotalPages() == crucible::kKvDefaultPagesPerSegment);
+    HotPathPagedMock wide;
+    NemoSession large(wide, 131072, false, 0, false, 4);
+    assert(large.PagePool()->TotalPages() == 131072 / crucible::kKvPageTokens);
+  }
   if (argc==2 && std::string_view(argv[1])=="--lookup-stats") {
     CheckLookupDispatch();
     return 0;

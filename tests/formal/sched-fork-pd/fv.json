@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -36,6 +36,10 @@
     {
       "path": "rust/crucible-server/src/sched/batch.rs",
       "what": "work_once, its phases and its state, LiveRequest::shown_id"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/rotation.rs",
+      "what": "A lease close ends an epoch. The model checks pool pauses. Voluntary yields after a token budget or on output backpressure are outside its bounds. The paged_rotation tests cover those transitions."
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",

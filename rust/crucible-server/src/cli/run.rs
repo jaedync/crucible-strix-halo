@@ -434,7 +434,7 @@ fn start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<Flow, Flow> {
         probation: mem.probation,
         per_day: mem.per_day,
         max_temp: mem.max_temp,
-        paged_kv_pool: mode.has_cache_at_zero,
+        paged_kv_pool: mode.paged_pool,
         prefill_checkpoint_interval,
         delay: mem.delay,
         cache_idle: mem.cache_idle,

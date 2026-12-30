@@ -3,7 +3,7 @@
 Parents: [docs/README.md](README.md) · [README.md](../README.md).
 
 The unified Rust `crucible` server provides OpenAI Chat Completions (`POST /v1/chat/completions`), text completions (`POST /v1/completions`), OpenAI Responses (`POST /v1/responses`), and Anthropic Messages (`POST /v1/messages`).
-It supports text generation, still-image input, tool calls, structured output, greedy or seeded sampled decoding, and up to 16 concurrent streams.
+It supports text generation, still-image input, tool calls, structured output, greedy or seeded sampled decoding, and concurrent requests.
 
 By default, the server listens on `127.0.0.1:8790`.
 Loopback and private LAN addresses require no API key. Public and wildcard binds require `--api-key-file` (see [Bind address](#bind-address) and [API key](#api-key)).
@@ -26,12 +26,11 @@ Default `--ctx` is `1,048,576` tokens on NemoChonk and Hy4.1-flash, `32,768` on 
 Native RoPE context without YaRN is `262,144` tokens on Flash-Next and legacy Hy4, and `1,048,576` on other families.
 
 Qwen4 and Flash-Next share prefixes in the paged KV pool. Their separate host cache defaults to `0 MiB`.
-Under `--serial`, fixed short slots, or `CRUCIBLE_LOOP_ADAPTER`, the default host cache is `2,048 MiB`.
+Under `--serial`, split contexts, or `CRUCIBLE_LOOP_ADAPTER`, the default host cache is `2,048 MiB`.
 Use `--conversation-cache-mib N` to set the budget explicitly.
-Under `--fit auto` (default), if the layout exceeds free memory, the server steps down in order.
-Most families shrink the conversation cache first, then reduce `--streams` at the same `--ctx`, and lower `--ctx` only at one slot.
-GLM-5.3-Flash reduces `--streams` before shrinking conversation cache.
-The server prints one line explaining the fit. Pass `--fit off` to exit with code 4 instead.
+Paged families share one KV pool. The memory check counts one full context or the explicit pool budget, plus working memory.
+With `--fit auto` (default), most families reduce cache, execution width, then context. GLM-5.3-Flash reduces width first.
+The server prints the fit. Pass `--fit off` to exit with code 4 instead.
 
 These commands assume exclusive GPU use. On a shared GPU, run through `tools/gpu-run` with a timeout.
 Do not run two full engines on the same GPU at once.
@@ -84,21 +83,21 @@ A `-prime` recipe applies after API conversion.
 It can lock base, output, and tool sampling (`qwen4_moe` locks `tool_sampling` unconditionally, even when `tools` is empty) and select a verified reasoning route.
 `X-Crucible-Adapted` and `crucible_adapted` report active rules.
 
-Each entry reports fitted slot context in `max_model_len` and `context_length`, plus `crucible_version`.
-Looped IDs report the lower of the slot limit and the loop limit.
+Each entry reports fitted context in `max_model_len` and `context_length`, plus `crucible_version`.
+Looped IDs report the lower of the context limit and the loop limit.
 `GET /v1/crucible/version` returns the version and git commit.
 `GET /v1/crucible/trace` (`?since=<monotonic_s>`, enforces `Host` and API-key checks) returns scheduler trace events since that monotonic timestamp.
 `GET /v1/identity` returns build, target, runtime-flag, and checkpoint digest metadata (`object: "crucible.identity"`, `schema_version: 1`).
 At startup, the server computes `weights.manifest_sha256` from metadata JSON files and safetensors headers without reading tensor payloads.
 Full `weights.sha256` is cached in `$XDG_CACHE_HOME/crucible/weights-digest-v1.json` (fallback `~/.cache/crucible/weights-digest-v1.json`, mode `0600`).
 On a cache miss, `weights.sha256` stays `null` until `GET /v1/identity?digest=full` or `CRUCIBLE_IDENTITY_FULL_DIGEST=1`.
-`/v1/identity` enforces `Host` and API-key checks and omits paths, secrets, and `allowed_hosts`.
+`/v1/identity` enforces `Host` and API-key checks. It omits paths, secrets, `allowed_hosts`, and execution width on paged runs.
 Enable optional startup update checks with `--update-check` or `CRUCIBLE_UPDATE_CHECK=1`, or run `./crucible update --check` (see [Updates](UPDATES.md)).
 
 ### Readiness and load
 
 `GET /health` requires no API key and enforces the `Host` check.
-A ready server returns HTTP 200 with `status: "ok"`, `sampling_defaults`, `active`, `queued`, `sessions`, and `context`.
+A ready server returns HTTP 200 with `status: "ok"`, `sampling_defaults`, `active`, `queued`, and `context`. Non-paged runs also report `sessions`.
 Counts exclude connections still uploading or tokenizing prompts. A stopped engine returns HTTP 503.
 
 `GET /metrics` returns Prometheus load counts, completed engine-job counters, and paged KV gauges (`crucible_kv_pool_supported`, `crucible_kv_pool_pages`).
@@ -273,7 +272,7 @@ Because count bodies omit `max_tokens`, `--min-thinking-tokens` never skips thin
 | `reasoning_effort` | `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Rendered per family: Flash-Next uses the generic level (`off`/`none` -> thinking off, `minimal`/`low` -> `low`, `medium` -> `medium`, `high`/`xhigh`/`max` -> `xhigh`). Qwen4 maps thinking off to `off`, `minimal`/`low` to `low`, `medium`/`high` to `high`, and `xhigh`/`max` to `xhigh`. NemoChonk and GLM-5.3-Flash map `off`/`none`/`minimal`/`low` to `low` (NemoChonk also sets `enable_thinking: false` and prefills `[THINK][/THINK]` on `off`/`none`), `medium`/`high` to `high`, and `xhigh`/`max` to `max`. DeepSeek-V4.1 maps `off`/`none` to thinking off, `minimal`/`low` to `50`, `medium`/`high`/`xhigh` to `75`, and `max` to `100`, plus numeric `1..=100` (integers or digit strings). Inkling-2-Mini maps `off`/`none` to `0.0`, `minimal` to `0.1`, `low` to `0.2`, `medium` to `0.7`, `high` to `0.9`, and `xhigh`/`max` to `0.99`. Muse-Glimmer maps `off`/`none`/`minimal`/`low` to `low` (`8`), `medium` to `medium` (`32`), `high` to `high` (`256`), and `xhigh`/`max` to `xhigh` (`512`). Hy4.1-flash maps thinking off to `no_think` and all enabled words (`minimal`..`max`) to `high` (legacy Hy4 maps `minimal`..`high` to `high` and `xhigh`/`max` to `max`). |
 | `chat_template_kwargs` | Accepts `enable_thinking`, `preserve_thinking` (`false` keeps only post-last-user reasoning), `reasoning_effort`, and thinking budget fields. |
 | `ignore_eos` | Boolean (default `false`), accepted top-level or in `extra_body` on all four APIs. Sends empty `stop_ids`. Skips implicit `--thinking-answer-room`, `--min-thinking-tokens`, and server-level `--max-thinking-tokens` caps, honors explicit per-request thinking budgets, and runs to `max_tokens` unless a caller `stop` string matches. Incompatible with structured output or enforced tool grammars (HTTP 400). |
-| `n` | Integer `1..min(--streams, 16)`. See [Several choices](#several-choices-n). |
+| `n` | Integer `1..16` on paged families. See [Several choices](#several-choices-n). |
 | `return_token_ids` | Adds `token_ids` (non-streamed) or `token_id` (streamed), including stop IDs. Choices also report `stop_reason` (matched `stop` string or `null`). |
 
 ### Speculative drafting and capture flags
@@ -301,19 +300,20 @@ See [Thinking guards](THINKING_GUARDS.md) for formulas, per-family close text ru
 
 ### Queues, streaming, YaRN, and caching
 
-- **Concurrency (`--streams 1..16`, `--serial`):** Batch mode is default (`--streams 1` on most direct starts; auto-fits host RAM on NemoChonk and zero-config `crucible serve`). `--serial` runs a 64-request FIFO queue one request at a time and cannot be combined with `--streams`. Full queues return HTTP 503.
+- **Paged concurrency:** When requests wait, decoders take turns. The first target is `8` to `256` tokens. After a cache miss, a longer turn limits repeated prefill. The [shared pool](UNIFIED_KV_POOL.md) grows on demand and contracts under memory pressure. Use `--state-dir` for SSD spill.
+- **Compatibility:** On paged runs, `--streams` hints at execution width, not request count. The server ignores oversized hints. `--serial` excludes `--streams` and processes one request at a time. Full queues return HTTP 503.
 - **Headers and keepalives:** Streams send HTTP 200 headers before prefill (deferred during `--extend-tool-tails` wait or grammar compilation) and emit `: keepalive` every `10 s`. Non-streaming HTTP 200 replies include `X-Crucible-Queue-Wait-Ms` (integer milliseconds in queue, or maximum across choices for `n > 1`; omitted on streams, errors, or unavailable timings).
 - **Wait limits and disconnects:** Wait caps are `3,600 s` to first token and `360 s` between tokens (reset up to `1,800 s` while disk reads sustain `>= 256 KiB/s`). Disconnect polling runs every `0.25 s`.
 - **Clamping and YaRN:** Oversized prompts return HTTP 400 (`exceeds the context window`). `--clamp-max-tokens` (default) clamps `max_tokens` to fit (`--no-clamp-max-tokens` returns HTTP 400). YaRN activates when `--ctx` exceeds native RoPE positions (`262,144` on Flash-Next and legacy Hy4; `1,048,576` on other families) or `CRUCIBLE_ROPE_MODE=auto:2|auto:4` is set. On a YaRN server, `--yarn-reply-reserve N` (default `32,768`) keeps short requests on plain RoPE and routes longer ones through YaRN (`crucible_rope` logs events).
 - **Fields and body caps:** `--lenient-fields on` (default) ignores safe non-semantic fields and rejects all other unknown fields. Pass `--lenient-fields off` or `CRUCIBLE_LENIENT_FIELDS=0` to reject every unknown field (see [OpenAI and Pi connections](OPENAI_CLIENTS.md)). Default body limit is `256 MiB` with vision (`--max-body-mib 1..1024`) and `16 MiB` text-only (16 bytes per `--ctx` token yields `16 MiB` at the `1,048,576`-token cap; `--max-body-mib 1..64`).
-- **Caches:** With a paged KV pool or positive `--conversation-cache-mib`, the server caches tokenized chat segments (`<= 16,384` segments, `64 MiB` cap, `cache_control: "auto"`). This cache covers Qwen4, DeepSeek-V4.1, Mistral 5 Nano, Flash-Next, GLM-5.3-Flash, Muse-Glimmer, Inkling-2-Mini, and Hy4.1-flash. Only legacy Hy4 has no prefix or segment cache. See [Conversation cache](CONVERSATION_CACHE.md), [Unified KV pool](UNIFIED_KV_POOL.md), and [Session replay](SESSION_REPLAY.md).
+- **Caches:** With a paged KV pool or positive `--conversation-cache-mib`, the server caches tokenized chat segments (`<= 16,384` segments, `64 MiB` cap, `cache_control: "auto"`). Legacy Hy4 omits both caches. See [Conversation cache](CONVERSATION_CACHE.md), [Unified KV pool](UNIFIED_KV_POOL.md), and [Session replay](SESSION_REPLAY.md).
 
 ### Mid-prefill cache checkpoints
 
 Paged-KV engines support two mid-prefill checkpoint controls:
 
 - **Anthropic `cache_control: {"type": "ephemeral"}` breakpoints** on `POST /v1/messages`: Breakpoints align down to the 64-token grid, clamp outside image spans, deduplicate, sort, and cap at 16 entries. The server sends `"cache_breakpoints"` when `cache_control != "bypass"` and `ready.cache_breakpoints` is true.
-- **Periodic checkpoints (`--prefill-checkpoint-interval N`):** `0` (default, off) or a positive multiple of `64` up to `1,048,576`. Requires a unified paged-KV engine (`Mistral 5 Nano`, `Qwen4`, `Flash-Next`, `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, or `Hy4.1-flash`) in batched mode without static short streams. Reported in `GET /v1/identity`.
+- **Periodic checkpoints (`--prefill-checkpoint-interval N`):** `0` (default, off) or a positive multiple of `64` up to `1,048,576`. Requires a unified paged-KV engine (`Mistral 5 Nano`, `Qwen4`, `Flash-Next`, `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, or `Hy4.1-flash`) in batched mode without split contexts. Reported in `GET /v1/identity`.
 
 Under `CRUCIBLE_EXACT=1`, `--prefill-checkpoint-interval > 0` fails at startup; Anthropic ephemeral requests return HTTP 200 (DeepSeek-V4.1 saves full decoder checkpoints at explicit breakpoints; other paged engines skip splits).
 `cache_control: "bypass"` skips all splits and saves.
@@ -333,14 +333,14 @@ cost of more work after an edit. Turn checkpoints and explicit breakpoints also 
 
 ### Several choices (`n`)
 
-`/v1/chat/completions` and `/v1/completions` accept `n` from `1` through `min(--streams, 16)`. Other values return HTTP 400.
+`/v1/chat/completions` and `/v1/completions` accept `n` from `1` through `16` on paged runs, independently of `--streams`.
+Other modes accept up to the configured concurrency or `16`, whichever is lower. Other values return HTTP 400.
 `/v1/responses` and `/v1/messages` return one choice.
-The server prefills the prompt once and decodes choices in parallel across free streams.
 
 - Choice `i` uses seed `(seed + i) mod 2^64` (or independent entropy when omitted) and reports its own `seed`, `timings`, outputs, `finish_reason`, and `logprobs`.
 - `usage.prompt_tokens` counts the prompt once; `usage.completion_tokens` sums all choices; `crucible_metrics` lists one item per choice.
 - Streamed chunks interleave by `index`. One choice error aborts the request; client disconnect (including half-close) cancels all choices.
-- Mistral 5 Nano, Qwen4, and Flash-Next fork the first choice's slot at prompt end (see [Forks](#forks)); other families open sibling requests against the prefix cache.
+- Mistral 5 Nano, Qwen4, and Flash-Next can fork the first choice at prompt end (see [Forks](#forks)). Otherwise, siblings use ordinary prefix lookup.
 
 ### Server defaults
 
@@ -400,7 +400,7 @@ See [Phase and routing wire fields](SERVER_PROTOCOL.md#phase-and-routing-wire-fi
 
 Qwen4, Flash-Next, GLM-5.3-Flash, DeepSeek-V4.1-Flash, Mistral 5 Nano, and Hy4.1-flash enable vision automatically when the vision tower fits in UMA memory.
 If memory is too tight, the server logs one line and runs text-only.
-Muse-Glimmer starts text-only by default and requires `--vision` for still images (`--streams 1` or more).
+Muse-Glimmer starts text-only by default and requires `--vision` for still images.
 Inkling-2-Mini and legacy Hy4 accept text only.
 Pass `--no-vision` to reclaim RAM, or `--vision` to require vision at startup.
 Passing `--vision-max-pixels`, `--vision-max-images`, `--vision-max-image-mib`, or `--max-body-mib > 64` also requires vision and disables automatic fallback to text-only on tight memory.

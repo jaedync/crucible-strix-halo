@@ -357,7 +357,7 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
   template <class RestoreCheckpoint>
   bool AdmitAndBind(int slot, uint64_t req_id, uint64_t seq_id, const StateTenant& tenant,
                     std::span<const int> prompt_ids, std::span<const ImageSpanDesc> images, size_t& matched,
-                    std::string& error, RestoreCheckpoint&& restore_checkpoint) {
+                    std::string& error, RestoreCheckpoint&& restore_checkpoint, PrefixUse use = PrefixUse::Prompt) {
     PrefixPlan plan = pool_.PlanPrefix(tenant, prompt_ids, images, matched);
     if (!FitsPool(plan, error)) return false;
     this->NotePoolBytes();
@@ -380,7 +380,7 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
       if (RoomForPlan(plan) < plan.new_pages_needed) return false;
       admit = {};
       if (!pool_.OpenSequence(seq_id, tenant, prompt_ids, images, this->CheapClock(), last_admit_order_ + 1, &admit,
-                              matched, /*canonicalize_unmatched=*/false)) return false;
+                              matched, /*canonicalize_unmatched=*/false, {}, use)) return false;
       rollback.owner = this;
       checkpoints_.ReclaimEvicted(pool_);
       const uint64_t next_order = last_admit_order_ + 1;

@@ -1489,8 +1489,12 @@ fn sampling_defaults(service: &Service) -> Value {
 pub fn health_counts(service: &Service) -> Dict {
     let load = service.backend.health_load();
     let mut counts = dict! {"active" => load.active, "queued" => load.queued};
-    if let (Some(sessions), Value::Int(context)) = (load.sessions, service.backend.context()) {
-        counts.insert("sessions".into(), Value::Int(sessions));
+    if let Value::Int(context) = service.backend.context() {
+        if let Some(sessions) = load.sessions {
+            counts.insert("sessions".into(), Value::Int(sessions));
+        } else if !service.backend.engine_identity().is_some_and(|e| e.kv_pool_op) {
+            return counts;
+        }
         counts.insert("context".into(), Value::Int(context));
     }
     counts

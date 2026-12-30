@@ -328,7 +328,7 @@ pub fn run_guided_model_step<R: BufRead, W: Write>(
     };
 
     let _ = writeln!(writer, "\nStep 3: Safe host defaults summary:");
-    let _ = writeln!(writer, "  - UMA auto-fit: sizes sessions and context for {} memory", opts.host.class.label());
+    let _ = writeln!(writer, "  - UMA auto-fit: sizes the context and cache for {} memory", opts.host.class.label());
     let _ = writeln!(writer, "  - Host RAM guard: keeps host reserve and 14 GiB PLE page-cache margin");
     let _ = writeln!(writer, "  - SSD KV cache: off by default");
     if suggest_state_dir(entry.family, std::env::var("CRUCIBLE_ROPE_MODE").ok().as_deref()) {

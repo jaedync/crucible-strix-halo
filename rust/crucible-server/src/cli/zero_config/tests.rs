@@ -44,24 +44,27 @@ fn batch_moe_fit_reserves_phase_scratch_at_every_launch_width() {
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
     std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
     let checkpoint = dir.to_str().unwrap();
-    let (fp, _, _) =
+    let (fp, storage, moe) =
         uma_fit::measure_checkpoint_for_window(&dir, 4096, None, crate::cli::moe_fit::MoeFit::default());
-    // Native K fits the phase arena in the remaining 512 MiB. A wider launch also needs its full grid.
-    let budget =
-        fp.weights_bytes + fp.head_screen_bytes + 12 * fp.slot_256k_bytes + ((11264 + 4096 + 2048 + 512) << 20);
+    // One shared context and the native phase arena fit, with the 4 GiB wide-batch margin.
+    let budget = uma_fit::QsaLayout {
+        streams: 12, ctx: CTX_DEFAULT, reserve_mib: 11264, ..Default::default()
+    }.budget(&dir, &fp, storage, moe).total() + (4096 << 20);
     let host = HostMemory {
-        mem_total_kb: Some(budget / 1024),
+        mem_total_kb: Some(budget.div_ceil(1024)),
         mem_available_kb: None,
         hard_cap_kb: None,
         kfd_gfx: vec![],
         class: MemoryClass::Full128G,
     };
-    for (k, streams) in [("8", "12"), ("16", "8"), ("32", "8")] {
+    for k in ["8", "16", "32"] {
         let argv =
             ["crucible", "--no-auto-mtp", "--mtp-window=4096", "--moe-top-k", k, checkpoint].map(String::from);
         let launch =
             prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap();
-        assert!(launch.argv.windows(2).any(|p| p == ["--streams", streams]), "{:?}", launch.argv);
+        let streams: i64 = launch.argv.windows(2).find(|p| p[0] == "--streams").unwrap()[1].parse().unwrap();
+        if k == "8" { assert_eq!(streams, 12); } else { assert!(streams < 12, "{:?}", launch.argv); }
+        assert!(!launch.argv.iter().any(|s| s == "--short-streams"));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -71,11 +74,11 @@ fn mtp_window_changes_auto_fit_before_engine_start() {
     let dir = std::env::temp_dir().join(format!("crucible-zc-window-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
-    // 115 GiB minus 11 GiB reserve, 4 GiB cushion, 2 GiB checkpoints, phase scratch and 30 GiB weights:
-    // 12 bounded slots fit, but 12 full slots do not (both BF16 and FP32 pools).
+    // 60 GiB minus 11 GiB reserve, 4 GiB cushion, 2 GiB checkpoints, phase scratch and 30 GiB weights:
+    // one shared pool and 12 bounded MTP windows fit, but 12 full windows do not.
     std::fs::write(dir.join("model.safetensors.index.json"), r#"{"metadata":{"total_size":32212254720}}"#).unwrap();
     let host = HostMemory {
-        mem_total_kb: Some(115 * 1024 * 1024),
+        mem_total_kb: Some(60 * 1024 * 1024),
         mem_available_kb: None,
         hard_cap_kb: None,
         kfd_gfx: vec![],
@@ -99,7 +102,7 @@ fn mtp_window_changes_auto_fit_before_engine_start() {
 }
 
 #[test]
-fn paged_kv_controls_keep_auto_fit_from_selecting_short_slots() {
+fn paged_auto_fit_never_switches_to_static_short_slots() {
     let dir = std::env::temp_dir().join(format!("crucible-kv-fit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
@@ -116,13 +119,12 @@ fn paged_kv_controls_keep_auto_fit_from_selecting_short_slots() {
         argv.extend(extra.iter().map(|s| s.to_string()));
         prepare_serve_with(&argv, None, &host, &HfOptions::default(), &MtpFetchOptions::default()).unwrap().argv
     };
-    assert!(prepare(&[]).iter().any(|s| s == "--short-streams"));
-    for option in
-        [["--kv-idle-shrink-seconds", "0"], ["--kv-cold-max-idle-seconds", "600"], ["--kv-min-segments", "2"]]
-    {
-        let args = prepare(&option);
+    for option in [
+        &[][..], &["--kv-idle-shrink-seconds", "0"], &["--kv-cold-max-idle-seconds", "600"], &["--kv-min-segments", "2"],
+    ] {
+        let args = prepare(option);
         assert!(!args.iter().any(|s| s == "--short-streams"), "{args:?}");
-        assert!(args.windows(2).any(|w| w == ["--streams", "1"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--conversation-cache-mib", "0"]), "{args:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -556,9 +558,13 @@ fn ple_page_cache_ram_margin_applies_default_14_gib_and_respects_flags() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let prep_no_cache =
-        prepare_serve_with(&argv_no_cache, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default())
-            .unwrap();
+    let paged = prepare_serve_with(&argv_no_cache, None, &host_96, &Default::default(), &Default::default()).unwrap();
+    assert!(paged.argv.windows(2).any(|w| w == ["--host-reserve-mib", "14336"]));
+    assert!(!paged.argv.iter().any(|arg| arg == "--short-streams"));
+    let unpaged = |argv: &[String], host: &HostMemory| {
+        prepare_for_backend(argv, None, host, &Default::default(), &Default::default(), true).unwrap()
+    };
+    let prep_no_cache = unpaged(&argv_no_cache, &host_96);
     assert!(
         !prep_no_cache.notes.iter().any(|n| n.contains("PLE page-cache RAM margin")),
         "cache=0 non-paged PLE must not emit PLE margin note: {:?}",
@@ -578,9 +584,7 @@ fn ple_page_cache_ram_margin_applies_default_14_gib_and_respects_flags() {
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
     };
-    let prep_tight =
-        prepare_serve_with(&argv_def, None, &host_tight, &HfOptions::default(), &MtpFetchOptions::default())
-            .unwrap();
+    let prep_tight = unpaged(&argv_def, &host_tight);
     let tight_cache_pos = prep_tight.argv.iter().position(|a| a == "--conversation-cache-mib").unwrap();
     assert_eq!(prep_tight.argv[tight_cache_pos + 1], "0");
     assert!(
@@ -608,9 +612,7 @@ fn ple_page_cache_ram_margin_applies_default_14_gib_and_respects_flags() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let prep_pos =
-        prepare_serve_with(&argv_pos_cache, None, &host_96, &HfOptions::default(), &MtpFetchOptions::default())
-            .unwrap();
+    let prep_pos = unpaged(&argv_pos_cache, &host_96);
     let pos_res = prep_pos.argv.iter().position(|a| a == "--host-reserve-mib").unwrap();
     assert_eq!(prep_pos.argv[pos_res + 1], "14336");
     assert!(prep_pos.notes.iter().any(|n| n.contains("PLE page-cache RAM margin") && n.contains("--host-reserve-mib 14336")));
@@ -983,7 +985,7 @@ fn auto_vision_degrades_gracefully_on_tight_uma_and_memory_reserve_gib_guides_fi
 
     // 2. --memory-reserve-gib guides auto-fit and avoids injecting conflicting --host-reserve-mib.
     let prep_res = prepare_serve_with(
-        &["crucible", "--no-auto-mtp", &q4_s, "--memory-reserve-gib", "40"].map(String::from),
+        &["crucible", "--no-auto-mtp", &q4_s, "--memory-reserve-gib", "78"].map(String::from),
         None,
         &host_128,
         &hf,
@@ -992,10 +994,11 @@ fn auto_vision_degrades_gracefully_on_tight_uma_and_memory_reserve_gib_guides_fi
     .unwrap();
     assert!(!prep_res.argv.iter().any(|a| a == "--host-reserve-mib"), "{:?}", prep_res.argv);
     let st_idx = prep_res.argv.iter().position(|a| a == "--streams").unwrap();
-    let st_with_40g: i64 = prep_res.argv[st_idx + 1].parse().unwrap();
+    let st_with_reserve: i64 = prep_res.argv[st_idx + 1].parse().unwrap();
     let st_idx_def = prep_ok.argv.iter().position(|a| a == "--streams").unwrap();
     let st_def: i64 = prep_ok.argv[st_idx_def + 1].parse().unwrap();
-    assert!(st_with_40g < st_def, "40 GiB reserve ({st_with_40g}) must fit fewer streams than default ({st_def})");
+    assert!(st_with_reserve < st_def, "78 GiB reserve must reduce step width: {st_with_reserve} >= {st_def}");
+    assert!(prep_res.argv.windows(2).any(|w| w == ["--ctx", "262144"]));
 
     // 3. Inkling 2 Mini: silent text-only by default; explicit --vision fails closed.
     let ink = root.join("ink");

@@ -360,6 +360,13 @@ fn uma_fit_respects_the_available_budget_grid_and_mtp_mode() {
             ["crucible-server", &ckpt_s].into_iter().chain(flags.iter().copied()).map(String::from).collect::<Vec<_>>();
         zero_config::prepare_serve_with(&args, None, &host_128, &hf, &mtp)
     };
+    // A legacy request count must not enlarge the eight-row engine workspace or change the pool floor.
+    for hint in ["--streams=9", "--streams=17", "--streams=65536"] {
+        let plan = prepare(&[hint, "--kv-min-segments=22", "--vision"]).unwrap();
+        assert!(plan.argv.windows(2).any(|w| w == ["--streams", "4"]), "{:?}", plan.argv);
+        assert!(!plan.notes.join(" ").contains("--streams"), "{:?}", plan.notes);
+        assert!(prepare(&[hint, "--kv-min-segments=256", "--vision"]).is_err());
+    }
     // At 22 segments, eight streams fit with a 1,024 MiB cache or four with 2,048 MiB.
     let fixed = prepare(&["--kv-min-segments=22", "--streams=8", "--vision"]).unwrap();
     assert!(fixed.argv.windows(2).any(|p| p == ["--conversation-cache-mib", "1024"]), "{:?}", fixed.argv);

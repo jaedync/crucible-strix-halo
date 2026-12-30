@@ -27,7 +27,7 @@ impl SchedJob {
         self.fork_of.as_ref().and_then(Weak::upgrade)
     }
 
-    fn arrived(&self) -> u64 {
+    pub(super) fn arrived(&self) -> u64 {
         self.arrival.load(Ordering::Relaxed)
     }
 
@@ -116,7 +116,7 @@ impl Batch {
             return None;
         }
         let slot = self.slot_for(job)?;
-        if self.paused_blocks_slot(slot) {
+        if self.paused_blocks_slot(slot, job.arrived()) {
             return None;
         }
         let free = self.free_contexts.iter().filter(|context| **context == slot).count();

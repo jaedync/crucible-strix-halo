@@ -181,10 +181,10 @@ impl ServerDefaults {
     }
 }
 
-/// The most choices of one request. Each choice holds a stream until it ends.
+/// One request has at most 15 siblings in the batch-v1 fork envelope.
 pub const MAX_CHOICES: i64 = 16;
 
-/// The sessions that the server decodes at the same time (--streams). They limit n.
+/// Paged backends support the full choice range, even with one execution lane.
 #[derive(Clone, Copy, Debug)]
 pub struct ChoiceLimit {
     pub streams: i64,
@@ -202,7 +202,7 @@ impl ChoiceLimit {
                      restart it with a larger --streams value."
                 )
             } else {
-                format!("One request can have {MAX_CHOICES} choices or fewer. This server runs with --streams {streams}.")
+                format!("One request can have {MAX_CHOICES} choices or fewer.")
             };
             ApiError::param(format!("n must be an integer in [1,{high}]. {reason}"), "n")
         })

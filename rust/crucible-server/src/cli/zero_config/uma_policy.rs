@@ -64,6 +64,16 @@ impl EffectiveLayout {
         Ok(())
     }
 
+    fn paged_refusal(&self, label: &str, need: u64, budget: u64, host_label: &str) -> String {
+        format!(
+            "{label} UMA memory fit refused: shared KV pool for {} context tokens, {} MiB cache and \
+             {} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {host_label} budget. \
+             Lower --prefill, --ctx or --conversation-cache-mib.",
+            self.ctx, self.cache_mib, self.reserve_mib, need as f64 / (1u64 << 30) as f64,
+            budget as f64 / (1u64 << 30) as f64,
+        )
+    }
+
     fn format_refusal(&self, label: &str, need: u64, budget: u64, host_label: &str, hint: &str) -> String {
         format!(
             "{label} UMA memory fit refused: {} full x {} ctx + {} short x {} ctx + {} MiB cache + \
@@ -212,20 +222,14 @@ fn check_deepseek_uma_fit(
         if need == u64::MAX {
             return FitCheck::HardError(format!(
                 "{label} UMA memory fit refused: layout parameters out of range \
-                 ({} streams, ctx {}, prefill {}). Use --streams 1..8 and --prefill <= 4096.",
-                eff.streams, eff.ctx, run.prefill
+                 (ctx {}, prefill {}). Use --prefill <= 4096.",
+                eff.ctx, run.prefill
             ));
         }
         if step_down_paged_defaults(fp.family, rec, parsed, |n, mib| check(n, mib).is_ok()) {
             return FitCheck::Ok;
         }
-        return FitCheck::UmaRefused(eff.format_refusal(
-            label,
-            need,
-            budget,
-            host.class.label(),
-            "Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-        ));
+        return FitCheck::UmaRefused(eff.paged_refusal(label, need, budget, host.class.label()));
     }
     FitCheck::Ok
 }
@@ -277,13 +281,7 @@ fn check_glm_uma_fit(
         if step_down_paged_defaults(fp.family, rec, parsed, |n, mib| check(n, mib).is_ok()) {
             return FitCheck::Ok;
         }
-        return FitCheck::UmaRefused(eff.format_refusal(
-            label,
-            need,
-            budget,
-            host.class.label(),
-            "Lower --prefill, --streams, --ctx or --conversation-cache-mib.",
-        ));
+        return FitCheck::UmaRefused(eff.paged_refusal(label, need, budget, host.class.label()));
     }
     if let Some(rows) =
         glm_prefill_default(run, eff.streams, eff.ctx, |wide| layout(eff.streams, eff.cache_mib, wide).is_ok())
@@ -403,6 +401,45 @@ fn check_muse_glimmer_uma_fit(
         }
     }
     FitCheck::Ok
+}
+
+/// Use the same complete byte estimate as the direct startup check. Recompute the PLE margin
+/// for each candidate from the original cache and reserve, not the previous candidate's limits.
+pub(super) fn price_qsa(
+    host: &HostMemory,
+    fp: &uma_fit::CheckpointFootprint,
+    rec: &mut uma_fit::UmaDefaults,
+    flags: &PreFlightFlags,
+    paged: bool,
+    mut price: impl FnMut(&mut uma_fit::UmaDefaults) -> uma_fit::UmaBudget,
+) -> uma_fit::UmaBudget {
+    let budget = uma_fit::budget_for_family(host, fp.family).unwrap_or(u64::MAX);
+    let target = rec.streams;
+    loop {
+        let mut candidate = rec.clone();
+        let need = price(&mut candidate);
+        let wide = rec.streams > 4 || (rec.streams == 4 && fp.family.uma_policy().sizing == UmaSizing::DenseQsa);
+        let cushion = if wide && !flags.has_streams { uma_fit::WIDE_STREAM_SCRATCH_CUSHION_BYTES } else { 0 };
+        let fits = need.total().saturating_add(cushion) <= budget;
+        if paged && fp.weights_bytes != 0 && !fits {
+            if !flags.has_streams && rec.streams > 1 {
+                rec.streams = match rec.streams {
+                    12 => 8,
+                    8 => 6,
+                    6 => 4,
+                    n => n / 2,
+                };
+                continue;
+            }
+            if !flags.has_ctx && !flags.has_short_ctx && rec.ctx > 32_768 {
+                rec.ctx /= 2;
+                rec.streams = target;
+                continue;
+            }
+        }
+        *rec = candidate;
+        return need;
+    }
 }
 
 /// The QSA layout was priced before this check. need is None when it could not be.

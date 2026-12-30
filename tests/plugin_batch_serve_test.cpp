@@ -318,6 +318,14 @@ void TestEventLines() {
   CHECK_TEXT(ffi::FormatPluginEventJson(Lease(ffi::kEventHeld), 64), R"({"event":"held","request_id":7,"slot_generation":3})");
   CHECK_TEXT(ffi::FormatPluginEventJson(Lease(ffi::kEventPaused), 64),
              R"({"event":"paused","request_id":7,"slot_generation":3,"reason":"kv_pool_lifo"})");
+  for (auto event : {token, Lease(ffi::kEventPaused)}) {
+    event.has_draft = true;
+    event.draft_proposed = 7;
+    event.draft_accepted = 4;
+    event.draft_steps = 3;
+    const auto json = ffi::FormatPluginEventJson(event, 64);
+    CHECK(json.find(R"(,"draft_proposed":7,"draft_accepted":4,"spec_steps":3)") != std::string::npos);
+  }
   auto error = Lease(CRUCIBLE_EVENT_ERROR);
   error.message = "bad \"x\"";
   CHECK_TEXT(ffi::FormatPluginEventJson(error, 64),

@@ -65,6 +65,24 @@ fn flag_name(arg: &str) -> &str {
     arg.split_once('=').map(|(k, _)| k).unwrap_or(arg)
 }
 
+/// An oversized hint means automatic width. Drop every spelling before `--` so a repeated
+/// option cannot override the selected width. `--stream` is ambiguous with `--stream-tool-calls`.
+pub(super) fn drop_stream_hints(argv: &mut Vec<String>) {
+    let mut after_separator = false;
+    let mut value = false;
+    argv.retain(|arg| {
+        if std::mem::take(&mut value) {
+            return false;
+        }
+        after_separator |= arg == "--";
+        if !after_separator && flag_name(arg) == "--streams" {
+            value = arg == "--streams";
+            return false;
+        }
+        true
+    });
+}
+
 fn flag_inline_val(arg: &str) -> Option<&str> {
     arg.split_once('=').map(|(_, v)| v)
 }

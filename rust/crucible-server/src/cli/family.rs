@@ -952,6 +952,23 @@ impl FamilyId {
         })
     }
 
+    /// A paged batch has a bounded GPU step, not a bounded number of requests.
+    /// The loop adapter and split contexts select the static QSA backend.
+    pub(super) fn paged_step_width(self, loop_adapter: bool, short: i64, tree: bool) -> Option<i64> {
+        match self.caps().kv_pool {
+            KvPoolKind::None => return None,
+            KvPoolKind::QsaPaged if loop_adapter || short != 0 => return None,
+            _ => {}
+        }
+        Some(match self {
+            Self::DeepseekV41 | Self::Glm => 8,
+            Self::NemoChonk if tree => self.caps().dflash_tree_max_streams,
+            Self::NemoChonk => super::nemochonk::MAX_STREAMS,
+            Self::Hy4Flash => super::memory_fit::hy4flash::MAX_SLOTS as i64,
+            _ => 16, // QSA: kMaxStreams in engine/gfx1151/limits.h
+        })
+    }
+
     /// Return the start facts of this family.
     pub const fn startup_policy(self) -> StartupPolicy {
         let base =

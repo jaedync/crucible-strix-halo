@@ -1,4 +1,4 @@
-//! Nano Preview admission for uniform slots. The four header hashes bind the memory plan to all 60,861
+//! Nano Preview admission for the shared KV pool. Four header hashes bind the memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::family::FamilyId;
@@ -339,7 +339,7 @@ pub fn admit(host: &HostMemory, ctx: i64, reserve_mib: i64, cache_mib: i64) -> R
 
 fn check_streams(streams: i64) -> Result<(), String> {
     if !(1..=MAX_STREAMS).contains(&streams) {
-        return Err(format!("NemoChonk needs --streams in 1..={MAX_STREAMS}."));
+        return Err("Invalid NemoChonk engine step width.".into());
     }
     Ok(())
 }
@@ -411,7 +411,7 @@ pub fn unified_kv_pool_pages(
 
 /// Return minimum device bytes before the host cache and reserve for default (`exact = false`) or
 /// uncompressed (`exact = true`, `CRUCIBLE_EXACT=1`) weight packing, with optional `--vision`.
-/// Unified dynamic paged KV pool shares physical pages across 1..16 streams without static per-slot waste.
+/// The engine step width determines the private workspace. All requests share the KV pages.
 pub fn admit_layout_for(
     host: &HostMemory,
     ctx: i64,
@@ -488,7 +488,7 @@ impl Admission<'_> {
             }
         }
         if need.total() > available {
-            let layout = format!("NemoChonk UMA memory fit refused: --streams {streams}, --ctx {ctx}");
+            let layout = format!("NemoChonk UMA memory fit refused: --ctx {ctx}");
             return Err(need.refusal(&layout, available));
         }
         Ok((need, available))
@@ -575,15 +575,10 @@ pub(super) struct Layout {
 
 /// Target multi-stream default by host UMA memory class (auto-fitted downward on tight memory).
 pub fn default_streams_for_class(class: MemoryClass) -> i64 {
-    match class {
-        MemoryClass::Full128G => 8,
-        MemoryClass::Mid96G => 4,
-        MemoryClass::Low64G | MemoryClass::Small | MemoryClass::Unknown => 2,
-    }
+    class.step_width()
 }
 
-/// Choose the highest multi-stream count up to the host class target that fits UMA admission.
-/// Explicit `--streams` callers bypass this helper and fail closed on the exact requested count.
+/// Choose the widest engine step on the host class ladder that fits UMA admission.
 pub fn auto_fit_streams(
     host: &HostMemory,
     ctx: i64,
@@ -612,7 +607,7 @@ fn preflight_with_trunk_env(
     }
     super::run::validate_family_flags(FamilyId::NemoChonk, args)?;
     if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 {
-        return Err("NemoChonk requires equal batch slots. Do not use --serial or short slots.".into());
+        return Err("NemoChonk does not support --short-streams or --short-ctx.".into());
     }
     if args.int("slot_checkpoints").unwrap_or(0) != 0 {
         return Err("NemoChonk does not support --slot-checkpoints.".into());
@@ -651,7 +646,7 @@ fn preflight_with_trunk_env(
         Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
         None => None,
     };
-    // Unified dynamic paged KV pool shares physical pages across 1..16 streams without dividing ctx.
+    // The context limit applies to each request, independent of the engine step width.
     let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
     let explicit_host = args.int("host_reserve_mib");
     let explicit_adm = args.int("admission_reserve_mib");
@@ -962,7 +957,7 @@ mod tests {
         let pages_16_vis = unified_kv_pool_pages(&host_128, MAX_CONTEXT, 16, true, 4096, DEFAULT_CACHE_MIB, mode_vis).unwrap();
         assert!(pages_16_vis * PAGE_BUDGET_BYTES >= 45 * (1u64 << 30), "expected >= 45 GiB for 16 streams + vision");
 
-        // 17 streams is rejected cleanly.
+        // The raw workspace estimator accepts engine widths only. The CLI handles larger legacy hints.
         assert!(unified_kv_pool_pages(&host_128, MAX_CONTEXT, 17, true, 4096, DEFAULT_CACHE_MIB, mode_text).is_err());
     }
 

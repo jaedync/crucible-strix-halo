@@ -1,7 +1,7 @@
 {
   "spec": "toolLoopRetry.qnt",
   "quint": "0.33.1",
-  "syncCommit": "bd9ca03c6554c2eab5555d19d64791c13d7005ec",
+  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
   "invariants": [
     "leaseBalance",
     "noLeak",

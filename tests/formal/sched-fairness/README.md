@@ -9,6 +9,22 @@ chunk. The model is `schedFairness.qnt` (Quint). TLC checks it, and a Rust test 
 **State:** the model follows `syncCommit` in `fv.json`. It covers the prefill starvation fix (#394), the smaller chunks of
 `CRUCIBLE_PREFILL_ADAPT` (#384) and the fix of finding A2 (#484, `5a01147`).
 
+## Paged requests on one execution lane
+
+[The turn model](pagedRotation.qnt) checks two initial requests, one possible later arrival and one possible cancellation at the front.
+Each prompt has one token. Each reply has 40 tokens. Each command produces one token. An open or close always succeeds.
+The model excludes long prompts, speculation, held requests, pressure pauses and blocked clients.
+
+- Each runnable request waits at most 16 passes while its two peers take turns of eight tokens.
+- Each pass adds one committed token. Each unfinished request has exactly one place in the queue or on the device.
+- The three mutants omit a yield, lose a token, or keep a stale lease.
+
+Run `fv.mjs check` and `fv.mjs traces` with [rotation.fv.json](rotation.fv.json).
+The Rust test `replay_paged_rotation` compares 100 traces with the worker after each pass.
+For the host integration test, build the CMake target `paged_rotation_engine`.
+Set `CRUCIBLE_PAGED_TEST_ENGINE` to its absolute path.
+Run `cargo test -p crucible-server --lib real_pool_rotation_and_spill -- --ignored` from `rust/`.
+
 ## Promise
 
 While a prompt waits and other requests decode, both move on:
@@ -101,7 +117,7 @@ model. It compares the server prompt rows with the rows that the fake engine ran
 At these prompt positions, every chunk has the 512-row floor.
 In half of the commands the engine reports no cursor, so the row count of the server is also tested alone.
 
-`code_mutants.py` makes 6 changes of the scheduler in a copy of the tree. The replay finds each one.
+`code_mutants.py` checks six changes to prefill scheduling and three changes to lease rotation. Each test runs on a separate copy of the code.
 
 ## Commands
 

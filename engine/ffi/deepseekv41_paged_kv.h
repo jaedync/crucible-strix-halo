@@ -268,7 +268,8 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
 
   Dsv41PagedOpenResult OpenSequence(int slot_idx, uint64_t req_id, uint64_t seq_id, const StateTenant& base_tenant,
                                     std::string_view policy_key, std::span<const int> prompt_ids, Images imgs,
-                                    bool need_mtp, std::string_view cache_control, bool allow_hit) {
+                                    bool need_mtp, std::string_view cache_control, bool allow_hit,
+                                    PrefixUse use = PrefixUse::Prompt) {
     Dsv41PagedOpenResult out;
     if (!BeginOpen(slot_idx, seq_id, out.error)) return out;
     out.effective_tenant = cache_control == "bypass" ? BypassTenant() : Dsv41PolicyTenant(base_tenant, policy_key);
@@ -293,7 +294,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     Windows windows = Windows::Encoder;
     out.admitted = AdmitAndBind(slot_idx, req_id, seq_id, out.effective_tenant, prompt_ids, out.image_spans,
                                 out.matched_tokens, out.error,
-                                [&] { return RestoreCheckpoint(slot_idx, match, windows); });
+                                [&] { return RestoreCheckpoint(slot_idx, match, windows); }, use);
     if (!out.admitted) out.matched_tokens = 0;
     out.matched_mtp_valid = out.matched_tokens > 0 && windows == Windows::Dspark;
     out.matched_decoder_valid = out.matched_tokens > 0 && windows != Windows::Encoder;

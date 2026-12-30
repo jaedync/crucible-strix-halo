@@ -116,7 +116,7 @@ pub(super) fn runtime_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Context tokens per slot. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.".into()),
+            help: Some("Maximum context tokens per request. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.".into()),
             required: false,
         },
         Action {
@@ -140,7 +140,7 @@ pub(super) fn runtime_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("N".into()),
-            help: Some("Hy4.1-flash: share N resident KV tokens across all streams. The default reserves independent contexts unless SSD spill is active.".into()),
+            help: Some("Hy4.1-flash: limit the shared KV pool to N tokens, rounded up to whole segments. By default, the pool grows as memory permits.".into()),
             required: false,
         },
         Action {

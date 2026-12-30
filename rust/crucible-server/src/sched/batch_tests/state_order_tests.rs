@@ -63,6 +63,8 @@ pub(super) fn paused_job(job: &Arc<SchedJob>, prompt: i64, tokens: &[i64]) -> Pa
         generated_tokens: tokens.to_vec(),
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 0,
         original_request_id: 4,
         paused_generation: 4,
