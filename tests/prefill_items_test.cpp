@@ -43,6 +43,16 @@ int main() {
   assert(PrefillWideKOf(wide_two, 2) == -1);
   for (const int* k : {k5, k6, mixed, mixed2, k3}) assert(PrefillWideKOf(k, 1) == 0);
   assert(PrefillWideKOf(k5, 4) == 0 && PrefillWideKOf(mixed, 4) == 0);
+  // A shorter tile must still cover all rows in one pass. Reused weights stay temporal.
+  for (int rows = 1; rows <= 256; ++rows) {
+    const int tile = PrefillStreamTile(8, true, 8, rows);
+    assert((tile != 0) == (rows > 8 && rows <= 64));
+    if (tile) assert(tile == (rows <= 32 ? 2 : 4) && tile * 16 >= rows);
+    assert(!PrefillStreamTile(7, true, 8, rows));
+    assert(!PrefillStreamTile(-1, true, 8, rows));
+    assert(!PrefillStreamTile(8, false, 8, rows));
+    assert(!PrefillStreamTile(8, true, 4, rows));
+  }
   // A wide group is one fused class: no K6 launch and no split.
   assert(is(PrefillFusedClassesOf(k7, 4, true), true, false, false));
   std::printf("wide classes ok\n");

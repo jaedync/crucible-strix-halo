@@ -270,8 +270,9 @@ std::vector<__half> PackX(const std::vector<__half>& x, int M, int I) {
   return packed;
 }
 
+// Match the four-wave launch. The default workgroup limit spills the RM8 accumulators.
 template <int K, int RM, int NB>
-__global__ void WideBodyKernel(Exl3GemmJob j, const Exl3GemmItem* items, int n) {
+__global__ void __launch_bounds__(128) WideBodyKernel(Exl3GemmJob j, const Exl3GemmItem* items, int n) {
   __shared__ uint32_t ws[kGemmWeightWords];
   if ((int)blockIdx.x >= n) return;
   PrefillWideBody<K, RM, NB>(j, items[blockIdx.x], ws);
@@ -316,8 +317,12 @@ std::vector<uint32_t> PrefillOutWide(const Mat& m, const std::vector<__half>& x,
   for (int r = 0; r < M; r += 16 * RM)
     for (int b = 0; b < m.O / 16; b += kFusedWaves) items.push_back({0, 0, r, b});
   Buffer<Exl3GemmItem> di(items);
-  PrefillGemmOutWideKernel<RM, 2, true, K, FRONT><<<items.size(), 32 * kFusedWaves / 2>>>(dl.p, dj.p, di.p,
-                                                                                       (int)items.size());
+  if constexpr (FRONT) {
+    LaunchPrefillGemmOutWide(K, RM, true, M, dl.p, dj.p, di.p, (int)items.size());
+  } else {
+    PrefillGemmOutWideKernel<RM, 2, true, K, false><<<items.size(), 32 * kFusedWaves / 2>>>(
+        dl.p, dj.p, di.p, (int)items.size());
+  }
   CheckLaunch();
   const auto raw = y.Get();
   std::vector<uint32_t> bits(raw.size());
@@ -335,7 +340,7 @@ void PrefillFrontCase(const Mat& m, int M, int S) {
 template <int K>
 void PrefillCases() {
   const Mat m = RandomMat(256, 128, K, 300 + K);
-  for (const int M : {16, 17, 64, 129, 256}) {
+  for (const int M : {9, 16, 17, 32, 33, 64, 65, 129, 256}) {
     PrefillCase<K, 2>(m, M);
     PrefillCase<K, 4>(m, M);
     PrefillCase<K, 8>(m, M);

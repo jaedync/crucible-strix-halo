@@ -219,7 +219,7 @@ struct PrefillTileWalk {
 // the results are bitwise equal. COPY > 0 only makes a separate instantiation (the same code): see
 // PrefillMoeGemmBody.
 template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bool HALF_OUT=false,bool FRONT=false,int COPY=0,
-         class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
+         int WeightAux=kCacheDefault, class Columns=std::nullptr_t> __device__ __forceinline__ void PrefillWideBody(const Exl3GemmJob& j,
     const Exl3GemmItem& it, uint32_t* ws, GemmF8* keep=nullptr, Columns columns=nullptr) {
   constexpr bool packet_order = !std::is_same_v<Columns, std::nullptr_t>;
   static_assert(!FRONT || !packet_order);
@@ -258,9 +258,9 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
   uint32_t raw[NB][3];
 #pragma unroll
   for (int n=0; n<NB; ++n) {
-    raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0,0,0);
-    raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1,0,0);
-    raw[n][2]=K>=5 ? __builtin_amdgcn_raw_buffer_load_b32(rs[n],o2,0,0) : 0;
+    raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0,0,WeightAux);
+    raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1,0,WeightAux);
+    raw[n][2]=K>=5 ? __builtin_amdgcn_raw_buffer_load_b32(rs[n],o2,0,WeightAux) : 0;
   }
   for (int a=0; a<A; ++a) {
     GemmH16 afr[RM];
@@ -294,9 +294,9 @@ template<int K,int RM,int NB,bool EARLY_A=true,bool SKIP=true,bool ORDER=SKIP,bo
 #pragma unroll
     for (int n=0; n<NB; ++n) {
       const uint32_t w0=raw[n][0], w1=raw[n][1], w2=raw[n][2];
-      raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0+next,0,0);
-      raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1+next,0,0);
-      if constexpr (K>=5) raw[n][2]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o2+next,0,0);
+      raw[n][0]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o0+next,0,WeightAux);
+      raw[n][1]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o1+next,0,WeightAux);
+      if constexpr (K>=5) raw[n][2]=__builtin_amdgcn_raw_buffer_load_b32(rs[n],o2+next,0,WeightAux);
       GemmH16 bf;
       if constexpr (EARLY_A) {
         __half2 p[4];
@@ -465,7 +465,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutKernel(co
 // PrefillGemmOutKernel for groups whose jobs all have the width KW (7 or 8, the h6_ng8 packs); one
 // width per instantiation, as for K6. A copy of PrefillGemmOutKernel, not a shared inline store
 // function: that refactor changed the code of the train 23 kernels (isa_same).
-template <int RM, int NB, bool EARLY, int KW, bool FRONT = false, class... EPI>
+template <int RM, int NB, bool EARLY, int KW, bool FRONT = false, int WeightAux = kCacheDefault, class... EPI>
 __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKernel(const LinJob* __restrict__ lin,
     const Exl3GemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(sizeof...(EPI) <= 1 && (KW == 7 || KW == 8));
@@ -477,7 +477,7 @@ __global__ void __launch_bounds__(32 * kFusedWaves / NB) PrefillGemmOutWideKerne
   const Exl3GemmJob j = jobs[it.job];
   uint32_t* ws = reinterpret_cast<uint32_t*>(stage);
   GemmF8 acc[NB * RM];
-  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT>(j,it,ws,acc);
+  PrefillWideBody<KW,RM,NB,EARLY,false,false,false,FRONT,0,WeightAux>(j,it,ws,acc);
   // Load by value after PrefillWideBody so L does not add SGPR pressure to the GEMM loop or reload across L.dst stores.
   const LinJob L = lin[it.job];
   if constexpr (sizeof...(EPI) > 0 || RM > 8) {
@@ -861,14 +861,25 @@ inline void LaunchPrefillGemmOut(int rm, const LinJob* lin, const Exl3GemmJob* j
 
 // A group of one wide width kw (7 or 8), engine or front tile order, RM 2, 4 or 8 (as K6).
 template <class... EPI>
-inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count, const EPI&... epi) {
+#ifdef QWEN4_MODEL_TARGET
+  // Every item still covers the whole row range, including the GDN convolution halo.
+  const int tile = PrefillStreamTile(kw, front, rm, rows);
+  if (tile) {
+    if (tile == 2) PrefillGemmOutWideKernel<2, 2, true, 8, true, kCacheStream, EPI...>
+        <<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else PrefillGemmOutWideKernel<4, 2, true, 8, true, kCacheStream, EPI...>
+        <<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    return;
+  }
+#endif
   auto go = [&](auto kc, auto fc) {
     constexpr int KW = decltype(kc)::value;
     constexpr bool F = decltype(fc)::value;
-    if (rm == 8) PrefillGemmOutWideKernel<8, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-    else if (rm == 4) PrefillGemmOutWideKernel<4, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
-    else if (rm == 2) PrefillGemmOutWideKernel<2, 2, true, KW, F, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    if (rm == 8) PrefillGemmOutWideKernel<8, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else if (rm == 4) PrefillGemmOutWideKernel<4, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
+    else if (rm == 2) PrefillGemmOutWideKernel<2, 2, true, KW, F, kCacheDefault, EPI...><<<count, 32 * kFusedWaves / 2>>>(lin, jobs, items, count, epi...);
     else { std::fprintf(stderr, "K%d fused output GEMM supports RM 2, 4 and 8\n", KW); std::abort(); }
   };
   auto order = [&](auto kc) {
@@ -883,7 +894,7 @@ inline void LaunchPrefillGemmOutWide(int kw, int rm, bool front, const LinJob* l
 #ifdef MODULAR_BUILD
 void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* jobs,
                                  const Exl3GemmItem* items, int count, bool k6, bool front);
-void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count);
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream = nullptr);
@@ -893,9 +904,9 @@ inline void LaunchPrefillGemmOutWithEpi(int rm, const LinJob* lin, const Exl3Gem
   LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front, epi);
 }
 template <class Epi>
-inline void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+inline void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                             const Exl3GemmItem* items, int count, const Epi& epi) {
-  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count, epi);
+  LaunchPrefillGemmOutWide(kw, rm, front, rows, lin, jobs, items, count, epi);
 }
 template <class Epi>
 inline void LaunchHalfGemmOutWithEpi(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items,
@@ -908,9 +919,9 @@ void LaunchPrefillGemmOutModular(int rm, const LinJob* lin, const Exl3GemmJob* j
                                  const Exl3GemmItem* items, int count, bool k6, bool front) {
   LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front);
 }
-void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, const LinJob* lin, const Exl3GemmJob* jobs,
+void LaunchPrefillGemmOutWideModular(int kw, int rm, bool front, int rows, const LinJob* lin, const Exl3GemmJob* jobs,
                                      const Exl3GemmItem* items, int count) {
-  LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count);
+  LaunchPrefillGemmOutWide(kw, rm, front, rows, lin, jobs, items, count);
 }
 void LaunchVerifyWmmaOutSplitModular(int K, const LinJob* jobs, int actual_R, int col_blocks, int splits,
                                      hipStream_t stream) {
@@ -1201,11 +1212,11 @@ struct PrefillLinear {
           if (rn.k >= 7) {
 #ifdef MODULAR_BUILD
             if constexpr (sizeof...(EPI) == 0)
-              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count);
+              LaunchPrefillGemmOutWideModular(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count);
             else
-              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+              LaunchPrefillGemmOutWideWithEpi(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count, epi...);
 #else
-            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, linear, gemm, items + rn.off, rn.count, epi...);
+            LaunchPrefillGemmOutWide(rn.k, shape.rm, front, 0, linear, gemm, items + rn.off, rn.count, epi...);
 #endif
           } else {
 #ifdef MODULAR_BUILD
@@ -1235,11 +1246,13 @@ struct PrefillLinear {
         HalfGemmOutKernel<kHalfKC, EPI...><<<hcount, 128>>>(linear, hjobs, hitems, hcount, epi...);
 #endif
       } else if (wide) {
+        // An explicit input list can contain different row counts or widths.
+        const int rows = !input && jobs[0].I == kHidden ? jobs[0].R : 0;
 #ifdef MODULAR_BUILD
-        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutWideModular(wide,shape.rm,front,linear,gemm,items,count);
-        else LaunchPrefillGemmOutWideWithEpi(wide,shape.rm,front,linear,gemm,items,count,epi...);
+        if constexpr (sizeof...(EPI) == 0) LaunchPrefillGemmOutWideModular(wide,shape.rm,front,rows,linear,gemm,items,count);
+        else LaunchPrefillGemmOutWideWithEpi(wide,shape.rm,front,rows,linear,gemm,items,count,epi...);
 #else
-        LaunchPrefillGemmOutWide(wide,shape.rm,front,linear,gemm,items,count,epi...);
+        LaunchPrefillGemmOutWide(wide,shape.rm,front,rows,linear,gemm,items,count,epi...);
 #endif
       } else if (split) {
 #ifdef MODULAR_BUILD

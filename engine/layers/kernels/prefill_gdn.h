@@ -128,7 +128,7 @@ namespace crucible::prefill {
 void LaunchPrefillGemmOutWithEpi(int rm, const ::crucible::LinJob* lin, const ::crucible::Exl3GemmJob* jobs,
                                  const ::crucible::Exl3GemmItem* items, int count, bool k6, bool front,
                                  const GdnPrepEpi& epi);
-void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, const ::crucible::LinJob* lin,
+void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, int rows, const ::crucible::LinJob* lin,
                                      const ::crucible::Exl3GemmJob* jobs, const ::crucible::Exl3GemmItem* items,
                                      int count, const GdnPrepEpi& epi);
 void LaunchHalfGemmOutWithEpi(const ::crucible::LinJob* lin, const ::crucible::HalfGemmJob* jobs,
