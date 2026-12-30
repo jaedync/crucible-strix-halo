@@ -31,6 +31,7 @@ struct ForwardGraphKey {
   bool numerics_exact = false;
   uintptr_t weights = 0;      // Inkling2DeviceWeights identity (bound at construction).
   uintptr_t kv_base = 0;      // Inkling2DeviceState::kv_arena.base
+  uintptr_t page_table = 0;   // The entries can change between launches.
   uintptr_t conv_base = 0;    // Inkling2DeviceState::conv_arena.base
   int max_ctx = 0;            // Fixes the slot offsets inside both state arenas.
   uintptr_t ws_base = 0;      // Inkling2DeviceWorkspace::pool_arena.base
@@ -51,7 +52,7 @@ struct ForwardGraphKey {
   uint64_t ablate_stock_mask = 0;
 
   // Ordered allocations and capacities distinguish ragged slot groups from one sequence.
-  std::array<uintptr_t, kMaxGraphForwardTokens> slot_kv{}, slot_conv{};
+  std::array<uintptr_t, kMaxGraphForwardTokens> slot_kv{}, slot_conv{}, slot_page_table{};
   std::array<int, kMaxGraphForwardTokens> slot_ctx{}, slot_splits{};
 
   friend bool operator==(const ForwardGraphKey&, const ForwardGraphKey&) = default;

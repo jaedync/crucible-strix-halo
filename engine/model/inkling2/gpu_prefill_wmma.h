@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
     const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out, int chunk_pitch = 0) {
+    float* __restrict__ attn_gated_out, int chunk_pitch = 0, KvPages pages = {}) {
   constexpr int HD = 128;
   constexpr int BQ = 16;
   constexpr int BK = 32;
@@ -97,7 +97,9 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
 
   crucible::GemmF8 o_acc[2] = {};  // wave w owns d_tiles [w*2, w*2 + 1] (32 output dims)
 
+  static_assert(KvPages::kRows % BK == 0);
   for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+    const auto base = pages.Row(kv_k, kv_v, is_full ? k0 : 0, kv_dim);
     // Stage K[32][128] (XOR-swizzled) and V[128][32] (transposed).
     {
       const int chunk = lane >> 1;
@@ -107,10 +109,10 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
         H4 kh4 = {}, vh4 = {};
         if (pk <= k_max) {
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-          const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+          const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? kk : (pk % kv_cap));
           const size_t base_off = k_idx * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + size_t(kvh) * HD + lane * 4;
-          const float4 kv = LoadKv4((from_chunk ? k_chunk : kv_k) + base_off);
-          const float4 vv = LoadKv4((from_chunk ? v_chunk : kv_v) + base_off);
+          const float4 kv = LoadKv4((from_chunk ? k_chunk : base.k) + base_off);
+          const float4 vv = LoadKv4((from_chunk ? v_chunk : base.v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
@@ -256,6 +258,7 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
   const int n_q = kv_rows;
   const int pos0 = meta.pos[b];
   const int kv_cap = meta.kv_cap[b];
+  const KvPages pages = meta.pages[b];
   const Kv* kv_k = kv_ks.ptr[b];
   const Kv* kv_v = kv_vs.ptr[b];
   const Kv* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
@@ -305,7 +308,9 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
 
   crucible::GemmF8 o_acc[2] = {};
 
+  static_assert(KvPages::kRows % BK == 0);
   for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+    const auto base = pages.Row(kv_k, kv_v, is_full ? k0 : 0, kv_dim);
     {
       const int chunk = lane >> 1;
       const int sub = lane & 1;
@@ -314,10 +319,10 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
         H4 kh4 = {}, vh4 = {};
         if (pk <= k_max) {
           const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
-          const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
+          const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? kk : (pk % kv_cap));
           const size_t base_off = k_idx * kv_dim + size_t(kvh) * HD + lane * 4;
-          const float4 kv = LoadKv4((from_chunk ? k_chunk : kv_k) + base_off);
-          const float4 vv = LoadKv4((from_chunk ? v_chunk : kv_v) + base_off);
+          const float4 kv = LoadKv4((from_chunk ? k_chunk : base.k) + base_off);
+          const float4 vv = LoadKv4((from_chunk ? v_chunk : base.v) + base_off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }

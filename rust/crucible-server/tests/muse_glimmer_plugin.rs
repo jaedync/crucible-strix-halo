@@ -123,6 +123,26 @@ fn plugin_link_discovers_muse_glimmer_plugin() {
 }
 
 #[test]
+fn muse_glimmer_ready_selects_paged_rotation_only_when_the_plugin_reports_a_pool() {
+    use crucible_server::sched::backend::EngineConfig;
+    use crucible_server::sched::batch_backend::ReadyCheck;
+    for enabled in [true, false] {
+        let ready = crucible_chat::pyjson::loads(&format!(r#"{{
+            "event":"ready","protocol":"batch-v1","context":4096,"streams":2,
+            "prefill_rows":2048,"slot_contexts":[4096,4096],"kv_pool":{enabled},"kv_pool_release":{enabled},
+            "model":{{"arch":"muse_glimmer","vocab":202048,"eos":200001,"layers":52,"hidden":6656}}
+        }}"#)).unwrap();
+        let mut config = EngineConfig { context: 4096, stop_ids: vec![200001], ..Default::default() };
+        let mut check = ReadyCheck {
+            streams: 2, expected_contexts: vec![4096; 2], requested_layout: (2, 4096, 1024), ..Default::default()
+        };
+        check.validate(&mut config, &ready).unwrap();
+        assert_eq!(config.kv_pool_op, enabled);
+        assert_eq!(config.kv_pool_release_op, enabled);
+    }
+}
+
+#[test]
 fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
     let cfg = MuseGlimmerConfig::model_15_30b();
     let weights_18g = 18 * GIB;
@@ -132,18 +152,20 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
     assert!(memory_fit::muse_glimmer_layout_fits_uma(120 * GIB, weights_18g, reserve_8g, &cfg, 4, 131_072, 0, 0, 2048, true).is_ok());
     // 64 GB Strix Halo comfortably fits 2 x 32K with DFlash2.
     assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 2, 32_768, 0, 0, 512, true).is_ok());
-    // 8 x 1M on 64 GB must be refused.
-    assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 8, 1_048_576, 0, 0, 512, true).is_err());
+    // Eight lanes share 13 GiB of full attention at 1M. An additional 24 GiB cache exceeds this budget.
+    assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 8, 1_048_576, 0, 0, 512, true).is_ok());
+    assert!(memory_fit::muse_glimmer_layout_fits_uma(58 * GIB, weights_18g, reserve_8g, &cfg, 8, 1_048_576, 0, 0, 24_576, true).is_err());
 
     // H3 regression: default prefill_rows = 2048 allocates ~948 MiB workspace + FP16 expansion buffer
     // without DFlash. The path-free estimator reserves a dense BF16 assistant.
     let mib = 1u64 << 20;
-    let stream_32k = memory_fit::muse_glimmer_stream_bytes(&cfg, 32_768);
+    let pool = 32_768 * 13 * 1024;
+    let lane = 39 * 2048 * 1024 + 64 * 13 * 1024 + 513 * 8;
     let need_no_df = memory_fit::muse_glimmer_layout_fits_uma(
         u64::MAX, weights_18g, reserve_8g, &cfg, 1, 32_768, 0, 0, 0, false,
     )
     .unwrap();
-    let overhead_no_df = need_no_df - weights_18g - reserve_8g - stream_32k;
+    let overhead_no_df = need_no_df - weights_18g - reserve_8g - pool - lane;
     assert!(
         overhead_no_df >= 900 * mib && overhead_no_df <= 1050 * mib,
         "expected ~948 MiB workspace+fp16 overhead at prefill=2048 without DFlash, got {} MiB",
@@ -154,7 +176,7 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
         u64::MAX, weights_18g, reserve_8g, &cfg, 4, 32_768, 0, 0, 0, true,
     )
     .unwrap();
-    let overhead_df_c4 = need_df_c4 - weights_18g - reserve_8g - 4 * stream_32k;
+    let overhead_df_c4 = need_df_c4 - weights_18g - reserve_8g - pool - 4 * lane;
     assert!(
         overhead_df_c4 >= 6_600 * mib && overhead_df_c4 <= 7_100 * mib,
         "expected dense DFlash and workspace at C=4 prefill=2048, got {} MiB",
@@ -190,8 +212,8 @@ fn memory_fit_and_uma_defaults_cover_strix_halo_classes() {
         class: MemoryClass::Full128G,
     };
     let rec_128 = uma_fit::recommend_muse_glimmer_defaults(&host_128, &cfg, weights_18g, true, None);
-    assert_eq!(rec_128.streams, 4);
-    assert_eq!(rec_128.ctx, 131_072);
+    assert_eq!(rec_128.streams, 8);
+    assert_eq!(rec_128.ctx, 262_144);
 
     let host_64 = HostMemory {
         mem_total_kb: Some(61 * KIB_PER_GIB),

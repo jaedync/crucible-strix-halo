@@ -313,7 +313,7 @@ See [Thinking guards](THINKING_GUARDS.md) for formulas, per-family close text ru
 Paged-KV engines support two mid-prefill checkpoint controls:
 
 - **Anthropic `cache_control: {"type": "ephemeral"}` breakpoints** on `POST /v1/messages`: Breakpoints align down to the 64-token grid, clamp outside image spans, deduplicate, sort, and cap at 16 entries. The server sends `"cache_breakpoints"` when `cache_control != "bypass"` and `ready.cache_breakpoints` is true.
-- **Periodic checkpoints (`--prefill-checkpoint-interval N`):** `0` (default, off) or a positive multiple of `64` up to `1,048,576`. Requires a unified paged-KV engine (`Mistral 5 Nano`, `Qwen4`, `Flash-Next`, `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, or `Hy4.1-flash`) in batched mode without split contexts. Reported in `GET /v1/identity`.
+- **Periodic checkpoints (`--prefill-checkpoint-interval N`):** `0` (default, off) or a positive multiple of `64` up to `1,048,576`. Requires a [unified paged KV pool](UNIFIED_KV_POOL.md) in batched mode. Reported in `GET /v1/identity`.
 
 Under `CRUCIBLE_EXACT=1`, `--prefill-checkpoint-interval > 0` fails at startup; Anthropic ephemeral requests return HTTP 200 (DeepSeek-V4.1 saves full decoder checkpoints at explicit breakpoints; other paged engines skip splits).
 `cache_control: "bypass"` skips all splits and saves.
@@ -330,6 +330,8 @@ cost of more work after an edit. Turn checkpoints and explicit breakpoints also 
 | GLM-5.3-Flash | `81,391,616 B` (`77.62 MiB`) | `441,344 B` (`431.00 KiB`) | `512 MiB` (6 ckpts) | `2,406.3 / 1,164.3 / 543.3 / 232.9 MiB` |
 | DeepSeek-V4.1-Flash (MTP / no MTP) | `2,930,704 B` (`2.79 MiB`, includes `4 B` trailer) / `2.60 MiB` | `56,960 B` (`55.625 KiB`) | `512 MiB` (183 MTP ckpts) | `86.6 / 41.9 / 19.6 / 8.4 MiB` |
 | Hy4.1-flash (draft / no draft) | `17,766,424 B` (`16.94 MiB`) / `16.89 MiB` | `983,040 B` (`960.00 KiB`, BF16) / `516.75 KiB` (FP8/Q8) | `67.77 MiB` (4 draft ckpts) | `525.2 / 254.2 / 118.6 / 50.8 MiB` (draft) |
+| Inkling 2 Mini | `171,606,016 B` (`163.66 MiB`) | `2,097,152 B` (`2.00 MiB`) | `0 MiB` | `5,073.3 / 2,454.8 / 1,145.6 / 491.0 MiB` |
+| Muse-Glimmer-1.5-30B | `81,788,928 B` (`78.00 MiB`) | `851,968 B` (`832 KiB`) | `0 MiB` | `2,418.0 / 1,170.0 / 546.0 / 234.0 MiB` |
 
 ### Several choices (`n`)
 

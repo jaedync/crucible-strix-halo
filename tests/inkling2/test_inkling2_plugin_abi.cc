@@ -168,6 +168,19 @@ static std::pair<int, std::vector<int>> ServeTwoTurns(const crucible_plugin_v1_t
   CHECK(p.serve_start(&cfg, &CollectLine, &lines, &srv, &rc) == CRUCIBLE_OK);
   if (!srv) return {-1, {}};
   CHECK(!lines.empty() && lines[0].find("\"cache_tail\":false") != std::string::npos);
+  CHECK(lines.at(0).find(R"("kv_pool":true)") != std::string::npos);
+  CHECK(lines.at(0).find(R"("kv_pool_release":true)") != std::string::npos);
+  auto send = [&](const std::string& cmd) {
+    CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
+  };
+  send(R"({"op":"kv_pool_status"})");
+  send(R"({"op":"kv_pool_release","target_segments":0})");
+  for (const char* op : {"kv_pool", "kv_pool_release"}) {
+    const auto event = std::string(R"("event":")") + op + "\"";
+    CHECK(std::any_of(lines.begin(), lines.end(), [&](const auto& line) {
+      return line.find(event) != std::string::npos && line.find(R"("supported":true)") != std::string::npos;
+    }));
+  }
   std::vector<int> ids = {3, 5, 7, 9, 4}, reply;
   int cached = -1;
   for (const char* id : {"1", "2"}) {
@@ -177,9 +190,6 @@ static std::pair<int, std::vector<int>> ServeTwoTurns(const crucible_plugin_v1_t
     reply.clear();
     const std::string rid = std::string("\"request_id\":") + id;
     const std::string step = std::string(R"({"op":"step","request_ids":[)") + id + "]}";
-    auto send = [&](const std::string& cmd) {
-      CHECK(p.serve_command(srv, cmd.data(), cmd.size()) == CRUCIBLE_OK);
-    };
     send(R"({"op":"open",)" + rid + R"(,"request":{"ids":[)" + prompt + R"(],"max_tokens":3,"stop_ids":[]}})");
     for (size_t i = 0; i < ids.size(); ++i) {
       const size_t before = lines.size();

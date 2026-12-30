@@ -28,13 +28,15 @@ inline std::vector<SnapshotBlock> LiveTargetBlocks(const Inkling2DeviceState& st
   const auto& g = st.geom;
   const size_t row = CheckedMul3(size_t(g.kv_heads), size_t(g.head_dim), KvElemBytes(st.kv_format));
   const int window = std::min(st.max_ctx, g.sliding_window);
-  // The state packs the K and V matrices of the sliding visits first, then those of the full visits.
+  // The pool restores full pages separately. Only the sliding visits and convolution rings live in a paged checkpoint.
   const SnapshotBlock sliding{st.kv_arena.base, CheckedMulBytes(size_t(window), row),
                               CheckedMulBytes(size_t(std::min(st.pos, window)), row), 2 * size_t(g.TotalSlidingApps())};
+  const SnapshotBlock conv{st.conv_arena.base, st.conv_pool_bytes, st.conv_pool_bytes, 1};
+  if (st.page_table) return {sliding, conv};
   const SnapshotBlock full{st.kv_arena.base + CheckedMulBytes(sliding.pitch, sliding.count),
                            CheckedMulBytes(size_t(st.max_ctx), row), CheckedMulBytes(size_t(st.pos), row),
                            2 * size_t(g.TotalFullApps())};
-  return {sliding, full, {st.conv_arena.base, st.conv_pool_bytes, st.conv_pool_bytes, 1}};
+  return {sliding, full, conv};
 }
 
 inline std::vector<SnapshotBlock> LiveMtpBlocks(const Inkling2MtpDeviceState& st) {
@@ -95,6 +97,7 @@ class Inkling2DeviceSnapshot {
     }
     out.arena_.capacity = bytes;
     out.pos_ = st.pos;
+    out.paged_ = st.page_table != nullptr;
     out.draft_rows_ = drafts.LiveRows(st.pos);
     Copy(draft, Copy(target, out.arena_.base, false, stream), false, stream);
     HIP_OK(hipStreamSynchronize(stream));
@@ -104,6 +107,7 @@ class Inkling2DeviceSnapshot {
   // Waits for the copies. A snapshot without draft rows leaves the drafts empty: MTP positions are relative and an empty
   // DFlash ring is valid, so the next pass warms both from there.
   void Restore(Inkling2DeviceState& st, const Drafts& drafts, hipStream_t stream) const {
+    if (paged_ != (st.page_table != nullptr)) throw std::logic_error("inkling2: snapshot KV layout mismatch");
     if (st.pos != 0 || pos_ > st.max_ctx || drafts.LiveRows(0) != 0) {
       throw std::logic_error("inkling2: a snapshot needs an empty state with enough context");
     }
@@ -145,6 +149,7 @@ class Inkling2DeviceSnapshot {
 
   DeviceArena arena_;
   int pos_ = 0;
+  bool paged_ = false;
   int draft_rows_ = 0;  // MTP: its position. DFlash: the valid rows that end at pos_.
 };
 
