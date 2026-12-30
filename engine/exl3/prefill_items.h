@@ -74,6 +74,13 @@ inline bool PrefillGroupFusable(bool packed, const int* outs, int n) {
   return true;
 }
 
+// One block covers every row of these short front-order projections. Smaller tiles
+// avoid computing padded rows. A second row block would reuse the same weights.
+constexpr int PrefillStreamTile(int kw, bool front, int rm, int rows) {
+  if (kw != 8 || !front || rm != 8 || rows <= 8 || rows > 64) return 0;
+  return rows <= 32 ? 2 : 4;
+}
+
 // The width of a fused group with K7 or K8 jobs (the h6_ng8 packs). Those groups run
 // PrefillGemmOutWideKernel, one width per launch: 7 or 8 when every job has that width, 0 when no
 // job is wider than K6, -1 when a K7 or K8 job shares the group with another width.

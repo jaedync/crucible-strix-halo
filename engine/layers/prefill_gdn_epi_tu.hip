@@ -13,10 +13,10 @@ void LaunchPrefillGemmOutWithEpi(int rm, const ::crucible::LinJob* lin, const ::
                                  const GdnPrepEpi& epi) {
   ::crucible::LaunchPrefillGemmOut(rm, lin, jobs, items, count, k6, front, epi);
 }
-void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, const ::crucible::LinJob* lin,
+void LaunchPrefillGemmOutWideWithEpi(int kw, int rm, bool front, int rows, const ::crucible::LinJob* lin,
                                      const ::crucible::Exl3GemmJob* jobs, const ::crucible::Exl3GemmItem* items,
                                      int count, const GdnPrepEpi& epi) {
-  ::crucible::LaunchPrefillGemmOutWide(kw, rm, front, lin, jobs, items, count, epi);
+  ::crucible::LaunchPrefillGemmOutWide(kw, rm, front, rows, lin, jobs, items, count, epi);
 }
 void LaunchHalfGemmOutWithEpi(const ::crucible::LinJob* lin, const ::crucible::HalfGemmJob* jobs,
                               const ::crucible::Exl3GemmItem* items, int count, const GdnPrepEpi& epi) {

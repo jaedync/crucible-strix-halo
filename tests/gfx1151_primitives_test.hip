@@ -28,6 +28,8 @@ __global__ void Probe(const uint32_t* words, Result* output) {
   const auto cached = LoadB128<kCacheDefault>(rs, id * 16, 0);
   const auto streamed = LoadB128<kCacheDlc>(rs, lane * 16, (id - lane) * 16);
   const auto past = LoadB128<kCacheDlc>(rs, (kThreads + id) * 16, 0);
+  const auto single = LoadB128<kCacheStream>(rs, lane * 16, (id - lane) * 16);
+  const auto single_past = LoadB128<kCacheStream>(rs, (kThreads + id) * 16, 0);
   const uint4 nt = LoadNT(words + 4 * id);
   const uint32_t nt_words[] = {nt.x, nt.y, nt.z, nt.w};
   Result r{};
@@ -35,6 +37,7 @@ __global__ void Probe(const uint32_t* words, Result* output) {
   for (int i = 0; i < 4; ++i) {
     const auto x = words[4 * id + i];
     r.errors += cached[i] != x || streamed[i] != x || nt_words[i] != x || past[i] != 0;
+    r.errors += single[i] != x || single_past[i] != 0;
     r.dpp[i] = r.mov[i] = r.shuffle[i] = __uint_as_float(x);
   }
   Wht128Dpp(r.dpp);
