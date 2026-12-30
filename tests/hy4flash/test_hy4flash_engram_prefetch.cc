@@ -196,7 +196,9 @@ void CheckCold(const Hy4EngramReader& reader) {
   pool.EnqueuePass(ids, 1, PassKind::kDecode);
   pool.DrainAll();
   const auto cold = reader.Stats();
-  assert(cold.pread_calls == 64 && cold.pread_bytes == 64 * (reader.Packed() ? 50 : 192));
+  const uint64_t expected_row_bytes =
+      !reader.Packed() ? 192u : (cold.cache_bytes == sizeof(engram_ssd::PackedCacheK3) ? 38u : 50u);
+  assert(cold.pread_calls == 64 && cold.pread_bytes == 64 * expected_row_bytes);
   assert(!cold.hits && !cold.advice_calls && cold.cache_bytes <= (254u << 20));
   pool.EnqueuePass(ids, 1, PassKind::kDecode);
   pool.Stop();  // Retire active readers before releasing the host buffers.
@@ -485,6 +487,7 @@ void CheckCollisions() {
 int main() {
   const crucible::FatalScope scope(crucible::FatalMode::kThrow);
   CheckHistory();
+  CheckCollisions<38>();
   CheckCollisions<50>();
   CheckCollisions<192>();
   Fixture fixture;
@@ -493,4 +496,59 @@ int main() {
   CheckExternal(fixture, packed, dense);
   CheckPackedErrors(fixture);
   CheckReadError(fixture);
+  // End-to-end K=3 packed Engram shard (19 u16 words / 38 B per row) parity, cold pread stats, and mismatch rejection.
+  {
+    const fs::path k3_dir = fixture.root / "k3_engram";
+    fs::create_directories(k3_dir);
+    test::Shard k3_shard;
+    constexpr Multipliers multipliers[] = {
+        {62742304940187, 30423196829293, 18572685455693}, {14914883044181, 34286046113571, 64984968118255},
+        {55936119470901, 16503611365097, 42923563806405}, {22327550282255, 12835476264597, 17227194522967}};
+    for (int i = 0; i < 4; ++i) {
+      Moduli offsets;
+      std::array<uint16_t, kEngramDim> bias;
+      int64_t off = 0;
+      for (int h = 0; h < 16; ++h) {
+        offsets[h] = off;
+        off += fixture.cfg.primes[i][h];
+        for (int c = 0; c < kChannels; ++c)
+          bias[h * kChannels + c] = crucible::exl3_host::F32ToHalfBits(float(h - i) + c / 128.f);
+      }
+      const auto key = Table(i);
+      k3_shard.Add(key + "head_vocab_sizes", "I64", "16", fixture.cfg.primes[i]);
+      k3_shard.Add(key + "head_offsets", "I64", "16", offsets);
+      k3_shard.Add(key + "layer_multipliers", "I64", "3", multipliers[i]);
+      k3_shard.Add(key + "head_bias", "F16", "16,96", bias);
+      std::vector<uint16_t> rings(272 * 19);
+      for (int r = 0; r < 272; ++r) {
+        rings[r * 19] = uint16_t(0x3400 + r);
+        for (int j = 1; j < 19; ++j) rings[r * 19 + j] = uint16_t(271 * r + j * 953 + i);
+      }
+      k3_shard.Add(key + "trellis", "I16", "272,19", rings);
+    }
+    k3_shard.Write(k3_dir / "ngram_embedding.safetensors", true, 3);
+    Hy4EngramReader k3_reader(fixture.cfg, fixture.root, k3_dir);
+    assert(k3_reader.Packed() && k3_reader.Hash() != packed && k3_reader.Hash() != dense);
+    CheckCold(k3_reader);
+    Hy4EngramPrefetch k3_pool(k3_reader);
+    CheckPasses(k3_reader, k3_pool);
+    // Parity against EngramTable::Lookup on the same K=3 shard.
+    st::Checkpoint backbone(fixture.root.string());
+    fs::copy_file(k3_dir / "ngram_embedding.safetensors", fixture.k4, fs::copy_options::overwrite_existing);
+    EngramTable oracle(backbone, fixture.cfg, fixture.root);
+    EngramRow row{};
+    const auto win = TokenWindow{5, kPad, kPad};
+    const auto expected = oracle.Lookup(0, win);
+    const auto ids = k3_reader.Layers()[0].hash.Rows(win);
+    for (int h = 0; h < kEngramHeads; ++h) {
+      k3_reader.LookupSingleRow(0, int64_t(ids[h]), row.data());
+      assert(row == expected[h]);
+    }
+    // Reject mismatched metadata K=4 with 19-word K=3 shape, and invalid K=5 metadata.
+    k3_shard.Write(k3_dir / "ngram_embedding.safetensors", true, 4);
+    Reject([&] { Hy4EngramReader(fixture.cfg, fixture.root, k3_dir); });
+    k3_shard.Write(k3_dir / "ngram_embedding.safetensors", true, 5);
+    Reject([&] { Hy4EngramReader(fixture.cfg, fixture.root, k3_dir); });
+    fs::remove_all(k3_dir);
+  }
 }

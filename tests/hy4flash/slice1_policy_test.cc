@@ -186,6 +186,14 @@ void ExpertWidths() {
   bank[0].down.front_s = 0;
   for (auto& e : bank) e.down.exl3_k = 6;
   assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 0);
+  const auto k3 = Hy4Exl3Shape(kLatentMoe, kMoeInter, 3);
+  const auto k35 = Hy4Exl3Shape(kLatentMoe, kMoeInter, 35);
+  bank.fill({k3, k3, k35});
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::gate) == 3);
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::up) == 3);
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 35);
+  bank.back().down = k3;
+  assert(Hy4UniformExpertK(bank, &Hy4DeviceMlp::down) == 0);
 }
 
 void RouteOrder() {
