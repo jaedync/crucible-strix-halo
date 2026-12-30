@@ -118,7 +118,10 @@ impl Batch {
         }
         for (i, job) in queue.iter().enumerate() {
             let fields = &job.payload.fields;
-            if !fields.contains_key("images") || paged && fields.get("exact").is_some_and(Value::truthy) {
+            if !fields.contains_key("images")
+                || paged && fields.get("exact").is_some_and(Value::truthy)
+                || self.prefix_blocked(job)
+            {
                 continue;
             }
             let Some(ids) = text(job) else { continue };
@@ -141,10 +144,11 @@ impl Batch {
                 }
                 point
             };
-            if queue[i + 1..]
-                .iter()
-                .any(|peer| images::same_first(image, peer) && peer_cut(job, peer, cut, grid, paged) == cut)
-            {
+            if queue[i + 1..].iter().any(|peer| {
+                images::same_first(image, peer)
+                    && !self.prefix_blocked(peer)
+                    && peer_cut(job, peer, cut, grid, paged) == cut
+            }) {
                 return Some(i);
             }
         }
@@ -206,15 +210,19 @@ impl Batch {
         }
     }
 
-    pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
-        let Some(grid) = self.prefix_grid else { return false };
+    // Locality probes must not install a wait for a job that admission has not visited.
+    fn prefix_producer(&self, job: &SchedJob) -> Option<u64> {
+        let grid = self.prefix_grid?;
         let paged = grid >= 64 && self.shared.config().policy().prefix_admission == PrefixAdmissionKind::PagedQsa;
         if paged && job.payload.fields.get("exact").is_some_and(Value::truthy) {
-            return false;
+            return None;
         }
         // Request IDs never repeat. A cancelled producer disappears before the next admission pass.
-        if let Some(entry) = self.prefix_waits.get(&job.key()).and_then(|id| self.active.get(id)) {
-            return !entry.ready && entry.prefilled < entry.prefix_cut as i64;
+        if let Some(&id) = self.prefix_waits.get(&job.key()) {
+            if let Some(entry) = self.active.get(&id) {
+                let waiting = !entry.ready && entry.prefilled < entry.prefix_cut as i64;
+                return waiting.then_some(id);
+            }
         }
         for (&id, entry) in &self.active {
             let cut = entry.prefix_cut;
@@ -223,11 +231,20 @@ impl Batch {
                 && entry.prefilled < cut as i64
                 && peer_cut(&entry.job, job, cut, grid, paged) == cut
             {
-                self.prefix_waits.insert(job.key(), id);
-                return true;
+                return Some(id);
             }
         }
-        false
+        None
+    }
+
+    pub(super) fn prefix_blocked(&self, job: &SchedJob) -> bool {
+        self.prefix_producer(job).is_some()
+    }
+
+    pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
+        let Some(id) = self.prefix_producer(job) else { return false };
+        self.prefix_waits.insert(job.key(), id);
+        true
     }
 }
 

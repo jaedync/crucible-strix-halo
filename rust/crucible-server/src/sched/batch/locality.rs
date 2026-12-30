@@ -138,13 +138,16 @@ impl Batch {
         let (Some(profile), Some((_, active))) = (&self.expert_profile, self.active.last()) else { return 0 };
         // When all remaining turns fit this wave, changing their order cannot reduce its expert
         // union. Serve the oldest first to limit the wait of domains absent from the last wave.
-        if queue.len() <= self.free_contexts.len() || !same_tenant(&active.job, &queue[0]) {
+        let Some(slot) = self.slot_for(&queue[0]) else { return 0 };
+        let lanes = self.free_contexts.iter().filter(|&&c| c == slot).count();
+        if queue.len() <= lanes || !same_tenant(&active.job, &queue[0]) {
             return 0;
         }
+        let mut ready = queue.iter().enumerate().filter(|(_, job)| !self.prefix_blocked(job));
+        let Some((mut best, first)) = ready.next() else { return 0 };
         let anchor = profile.signature(&active.job);
-        let mut best = 0;
-        let mut score = dot(anchor, profile.signature(&queue[0]));
-        for (i, j) in queue.iter().enumerate().skip(1) {
+        let mut score = dot(anchor, profile.signature(first));
+        for (i, j) in ready {
             let affinity = dot(anchor, profile.signature(j));
             if affinity > score && affinity >= 0.5 {
                 score = affinity;
@@ -162,6 +165,7 @@ impl Batch {
         queue.iter().position(|j| {
             j.payload.fields.get("images").is_some_and(Value::truthy)
                 && j.payload.fields.get("cache_control").is_none_or(|v| v.as_str() == Some("auto"))
+                && !self.prefix_blocked(j)
                 && self.slot_lru.has_idle_ancestor(
                     slot,
                     Self::job_session_key(j),

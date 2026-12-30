@@ -81,6 +81,66 @@ fn queued_image_return_uses_the_idle_ancestor_before_a_cold_turn() {
 }
 
 #[test]
+fn review_blocked_image_cluster_does_not_hide_a_ready_cluster() {
+    for returning in [false, true] {
+        let mut b = paged();
+        let a = || image(240, 32, 90, &"a".repeat(64), "a");
+        let other = || image(240, 32, 90, &"b".repeat(64), "b");
+        let text = || SchedJob::new(crate::dict! {"ids" => ints(&[5,6]), "max_tokens" => 1_i64});
+        let first = a();
+        let blocked = a();
+        let ready = other();
+        for job in [text(), text(), first.clone(), blocked.clone(), a(), ready.clone(), other()] {
+            b.shared.add_pending(job.reserved_tokens());
+            b.accept(job);
+        }
+        assert!(b.admit().unwrap());
+        assert!(Arc::ptr_eq(&b.active[&1].job, &first));
+        assert_eq!(b.active[&1].prefix_cut, 320);
+        if returning {
+            use crate::sched::slot_lru::SlotFinishReason;
+            b.slot_lru.configure_slots(&[1024; 4], 0.0);
+            let key = Batch::job_session_key(&blocked);
+            let ids = Batch::job_prefix_tokens(&blocked);
+            b.slot_lru.acquire_in_class_with_prefix(1024, 9, key, 362, &ids, 0.0).unwrap();
+            b.slot_lru.finish_request(9, SlotFinishReason::Stop, Some(362), 1.0);
+            assert!(b.wait_for_prefix(&blocked));
+        }
+        let waits = b.prefix_waits.clone();
+        assert!(b.admit().unwrap());
+        assert!(Arc::ptr_eq(&b.active[&2].job, &ready), "returning={returning}");
+        assert_eq!(b.active[&2].prefix_cut, 320);
+        assert_eq!(b.prefix_waits, waits);
+    }
+}
+
+#[test]
+fn review_muse_prefix_requires_the_complete_ordered_image_list() {
+    let mut b = paged();
+    b.shared.config_mut().model.arch = "muse_glimmer".into();
+    let make = |second: &str| {
+        let mut ids = vec![8; 410];
+        let mut spans = Vec::new();
+        for (at, digest) in [(224_usize, "a"), (336, second)] {
+            ids[at..at + 16].fill(crate::vision::MUSE_GLIMMER_VISION.pad);
+            spans.push(Value::Dict(crate::dict! {"offset" => at as i64, "height" => 112_i64,
+            "width" => 112_i64, "digest" => digest.repeat(64)}));
+        }
+        SchedJob::new(crate::dict! {"ids" => ints(&ids), "images" => Value::List(spans), "max_tokens" => 1_i64})
+    };
+    let a = make("b");
+    let other = make("c");
+    b.accept(other.clone());
+    assert_eq!(b.plan_prefix(&a), (0, None));
+    assert_eq!(b.image_pioneer(&[a.clone(), other.clone()]), None);
+    b.accept(make("B"));
+    assert_eq!(b.plan_prefix(&a), (384, Some(384)));
+    b.open(&a, 1024).unwrap();
+    b.active.get_mut(&1).unwrap().prefix_cut = 256;
+    assert!(!b.wait_for_prefix(&other));
+}
+
+#[test]
 fn short_image_consumer_never_switches_to_a_small_row_tail() {
     let mut b = paged();
     let producer = image(240, 32, 138, &"e".repeat(64), "one");
@@ -207,6 +267,30 @@ fn cancelled_image_pioneer_does_not_keep_a_slot_or_a_wait() {
 }
 
 proptest! {
+    #[test]
+    fn prefix_probes_leave_waits_unchanged_during_progress(
+        steps in prop::collection::vec((0_i64..=160, any::<bool>()), 1..16),
+    ) {
+        let mut b = paged();
+        let producer = image(240, 32, 90, &"a".repeat(64), "one");
+        let peer = image(240, 32, 90, &"a".repeat(64), "two");
+        b.accept(peer.clone());
+        b.open(&producer, 1024).unwrap();
+        let mut rows = 0;
+        for (delta, register) in steps {
+            rows += delta;
+            b.active.get_mut(&1).unwrap().prefilled = rows;
+            let before = b.prefix_waits.clone();
+            prop_assert_eq!(b.prefix_blocked(&peer), rows < 320);
+            prop_assert_eq!(&b.prefix_waits, &before);
+            if register {
+                prop_assert_eq!(b.wait_for_prefix(&peer), rows < 320);
+            }
+        }
+        b.active.shift_remove(&1);
+        prop_assert!(!b.prefix_blocked(&peer));
+    }
+
     #[test]
     fn aligned_prefix_never_splits_an_image(start in 0usize..512, span in 1usize..64,
         grid in 1usize..80, bound in 0usize..700) {

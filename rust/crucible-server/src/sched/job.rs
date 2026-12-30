@@ -225,8 +225,8 @@ impl SchedJob {
     }
 
     /// id(job): the key of the owned_jobs, kept, staging and compile_waits maps.
-    pub fn key(self: &Arc<Self>) -> usize {
-        Arc::as_ptr(self) as usize
+    pub fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
     }
 
     /// job.successor

@@ -125,6 +125,44 @@ fn tenant_and_compiler_barriers_preserve_the_queue() {
 }
 
 #[test]
+fn review_expert_scores_skip_blocked_prefixes_including_the_head() {
+    for head_blocked in [false, true] {
+        let mut b = batch(true);
+        b.prefix_grid = Some(4);
+        b.prefix_min_cut = 16;
+        let turn = |domain, first| {
+            let mut fields = job(domain, 0).payload.fields.clone();
+            let Some(crucible_chat::Value::List(ids)) = fields.get_mut("ids") else { unreachable!() };
+            ids[0] = crucible_chat::Value::Int(first);
+            SchedJob::new(fields)
+        };
+        let blocked = turn(0, 7);
+        let other = turn(1, 8);
+        enqueue(&mut b, turn(0, 7));
+        for j in if head_blocked { [blocked, other] } else { [other, blocked] } {
+            enqueue(&mut b, j);
+        }
+        enqueue(&mut b, turn(0, 9));
+        assert_eq!(admit(&mut b), 0);
+        assert_eq!(b.active[&1].prefix_cut, 44);
+        assert_eq!(admit(&mut b), 3, "head_blocked={head_blocked}");
+        assert!(b.prefix_waits.is_empty());
+    }
+}
+
+#[test]
+fn review_mixed_slots_only_count_lanes_in_the_current_class() {
+    let mut b = batch(true);
+    for (i, domain) in [0, 1, 0].into_iter().enumerate() {
+        enqueue(&mut b, job(domain, i));
+    }
+    assert_eq!(admit(&mut b), 0);
+    b.free_contexts = vec![32, 32];
+    assert_eq!(admit(&mut b), 2);
+    assert_eq!(b.free_contexts, vec![32, 32]);
+}
+
+#[test]
 fn invalid_expert_profiles_fail_closed() {
     for line in ["-1 0 0 1", "1 0 0 0", "1 48 0 2", "1 0 0 1 1", "248320 0 0 1", "1 0 0 256", "1 0 0", ""] {
         assert!(batch(false).install_expert_profile(line).is_err(), "{line}");

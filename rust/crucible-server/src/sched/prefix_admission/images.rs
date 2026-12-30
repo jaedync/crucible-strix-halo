@@ -8,6 +8,7 @@ pub(super) struct Span<'a> {
     height: usize,
     width: usize,
     digest: &'a str,
+    full_list_key: bool,
 }
 
 fn integer(item: &Value, key: &str) -> Option<usize> {
@@ -34,7 +35,8 @@ fn span<'a>(item: &'a Value, ids: &Ids<'_>) -> Option<Span<'a>> {
     let columns = (width / unit).checked_add(usize::from(family.row_end))?;
     let end = start.checked_add((height / unit).checked_mul(columns)?)?;
     // ids excludes the private logit row, which can itself end an image.
-    (end <= ids.len() + 1).then_some(Span { start, end, height, width, digest })
+    let full_list_key = pad == MUSE_GLIMMER_VISION.pad;
+    (end <= ids.len() + 1).then_some(Span { start, end, height, width, digest, full_list_key })
 }
 
 pub(super) fn spans<'a>(job: &'a SchedJob, ids: &Ids<'_>) -> Option<Vec<Span<'a>>> {
@@ -57,13 +59,18 @@ pub(super) fn spans<'a>(job: &'a SchedJob, ids: &Ids<'_>) -> Option<Vec<Span<'a>
 }
 
 pub(super) fn common_bound(left: &[Span<'_>], right: &[Span<'_>], limit: usize) -> usize {
+    // Muse-Glimmer derives the state tenant from every image, including those beyond the cut.
+    let full_list = left.iter().chain(right).any(|s| s.full_list_key);
+    if full_list && left.len() != right.len() {
+        return 0;
+    }
     for (a, b) in left.iter().zip(right) {
         let at = a.start.min(b.start);
-        if at >= limit {
+        if !full_list && at >= limit {
             return limit;
         }
         if (a.start, a.height, a.width) != (b.start, b.height, b.width) || !a.digest.eq_ignore_ascii_case(b.digest) {
-            return at;
+            return if full_list { 0 } else { at };
         }
     }
     left.get(right.len()).or_else(|| right.get(left.len())).map_or(limit, |s| limit.min(s.start))
