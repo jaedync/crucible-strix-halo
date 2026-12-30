@@ -22,7 +22,29 @@ struct ScreenEngine : MockEngine {
   }
 };
 
+static void RejectedGreedy() {
+  struct InvalidScreen : MockEngine {
+    rabitq::Request* rabitq_request = nullptr;
+    rabitq::Packet packet{};
+    std::vector<int> ForwardBatch(const std::vector<int>& ids, const std::vector<int>& slots) {
+      auto out = MockEngine::ForwardBatch(ids, slots);
+      assert(rabitq_request && rabitq_request->plan.enabled);
+      packet.count = 1;
+      packet.items[0] = {0, 1};
+      packet.peak = packet.omitted = 1;
+      rabitq_request->packet = &packet;
+      return {0};  // The real full row still has its original winner.
+    }
+  } model;
+  BatchSession<InvalidScreen> session(model, 1);
+  auto req = Request(4, 4);
+  req.cache_control = "bypass";
+  assert((Complete(session, 1, req) == std::vector<int>{5, 6, 7, 8}));
+  assert(model.copied_logits == 3);
+}
+
 int main() {
+  RejectedGreedy();
   for (const char* exact : {"0", "1"}) {
     assert(setenv("CRUCIBLE_EXACT", exact, 1) == 0);
     for (const char* enabled : {"0", "1"}) {

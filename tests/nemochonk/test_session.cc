@@ -98,6 +98,35 @@ struct Fake : Model {
   }
   std::span<const float> Logits(int row) override { ++fetched; return {scores.data() + row*32,32}; }
 };
+static void CheckRabitqGreedy() {
+  struct InvalidScreen : Fake {
+    crucible::rabitq::Packet packet{};
+    void Target(std::span<const int> ids, int pos, int rows) override {
+      Fake::Target(ids, pos, rows);
+      if (!rabitq_request || !rabitq_request->plan.enabled) return;
+      assert(rows == 1);
+      packet.count = 1;
+      packet.items[0] = {0, 100};
+      packet.peak = packet.omitted = 100;
+      rabitq_request->packet = &packet;
+      greedy[0] = 0;
+    }
+  } model;
+  NemoSession session(model, 1024, false, 0, false);
+  OpenRequest req;
+  req.ids = {10, 11};
+  req.max_tokens = 2;
+  req.default_stop = false;
+  req.spec = 0;
+  session.Open(1, req);
+  const int first = session.PrefillBatch({1}).front().token;
+  uint32_t state = model.state;
+  const int expected = Fake::Next(state, first);
+  const int before = model.fetched;
+  assert(session.Step({1}).front().token == expected);
+  assert(model.fetched == before + 1);
+}
+
 void CheckCache() {
   Fake model;
   NemoSession session(model, 1024, true, 1, true);
@@ -4842,6 +4871,7 @@ int main(int argc,char** argv) {
     CheckFork();
     return 0;
   }
+  CheckRabitqGreedy();
   CheckFork();
   CheckAppend();
   CheckAppendRouterBias();

@@ -319,8 +319,8 @@ Under `CRUCIBLE_EXACT=1`, `--prefill-checkpoint-interval > 0` fails at startup; 
 `cache_control: "bypass"` skips all splits and saves.
 A full host checkpoint store evicts the least valuable checkpoint first. The last periodic cut must
 precede the prompt end. Startup warns if `floor((ctx - 1) / interval) * checkpoint_bytes` exceeds the
-host budget for one full-length prompt. A suggested longer interval reduces periodic storage at the
-cost of more work after an edit. Turn checkpoints and explicit breakpoints also use this budget.
+host budget for one full-length prompt. Turn checkpoints and explicit breakpoints share that budget.
+See [Choosing a checkpoint interval](CONVERSATION_CACHE.md#choosing-a-checkpoint-interval).
 
 | Family | Checkpoint size | 64-token page size | Default budget (`cache_mib=0`) | Periodic checkpoints at 131,072 tokens (`interval=4096 / 8192 / 16384 / 32768`) |
 | --- | --- | --- | --- | --- |
