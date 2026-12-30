@@ -1,15 +1,22 @@
 // Validate all temporal spans before any request changes its recurrent prefix.
 #pragma once
 #include <set>
+#include <span>
 #include <vector>
 #include "../gfx1151/limits.h"
 #include "../model/flashnext/geometry.h"
 #include "retained_prefix.h"
+#ifdef __HIPCC__
+#include "constraint_head_gpu.h"
+#endif
 namespace crucible {
+struct ConstraintRow;
 struct VerifySpan {
   int stream;
   std::vector<int> tokens;
   int replay=0,commit=1;
+  // Borrowed from the proposal until Accept. Empty for requests that need all logits.
+  std::span<ConstraintRow> constraint{};
 };
 // The grouped kernel reads the caller's device stacks directly. The row table
 // travels in the launch arguments, not in another device allocation.

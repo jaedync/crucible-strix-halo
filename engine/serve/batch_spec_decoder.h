@@ -6,7 +6,7 @@
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
 #include "../runtime/sampling_shortlist.h"
-#include "../runtime/constraint.h"
+#include "../runtime/constraint_forced.h"
 #include "../runtime/prefill_rows.h"
 #include "../switches.h"
 #include "batch_mtp_history.h"
@@ -96,6 +96,9 @@ class BatchSpecDecoderT : public BatchMtpSlots {
                      static_cast<unsigned long long>(id), s.cached, s.proposed, s.accepted, s.steps, s.lookup_steps,
                      s.lookup_proposed, s.lookup_accepted, s.origin, int(s.continued), s.mtp_restarts);
       // Draft catch-up counters: drafts after packed rows show whether the flushed MTP state still drafts well.
+      if (s.grammar && crucible::SwitchText("CRUCIBLE_SPEC_STATS"))
+        std::fprintf(stderr, "constraint_verify id=%llu forced=%ld sparse=%ld shortlist=%ld fallback=%ld\n",
+                     static_cast<unsigned long long>(id), s.forced, s.sparse, s.shortlisted, s.fallback);
       if (s.packed_rows)
         std::fprintf(stderr, "spec_catchup id=%llu packed_rows=%d flushes=%d resumed_steps=%d resumed_proposed=%d "
                      "resumed_accepted=%d\n", static_cast<unsigned long long>(id), s.packed_rows, s.flushes,
@@ -118,7 +121,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
       State& s = states_.at(id);
       const int replay = s.replay;
-      return crucible::VerifySpan{s.slot, Propose(s, last, remaining, position, cap), replay, 1};
+      return crucible::VerifySpan{s.slot, Propose(s, last, remaining, position, cap), replay, 1, s.proposal.masks};
     };
     hooks.accept = [this](uint64_t id, int first, std::span<const int> greedy) {
       settle_.push_back(id);
@@ -207,6 +210,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     bool consumed = false;   // drafting fed the pending pairs to the MTP
     bool packed_draw = false;  // defer target logits until a verified row needs them
     bool lookup = false;     // the drafts are copied history tokens
+    std::vector<crucible::ConstraintRow> masks;
   };
   struct State {
     int slot = 0, spec = 0, mpos = 0, replay = 0, lookup = 0, lookup_min = 8;
@@ -262,6 +266,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0 && !mtp_needs_reset; }
     // Structured output: the request's grammar (shared with the session), null for a request without one.
     std::shared_ptr<crucible::Constraint> grammar;
+    long forced = 0, sparse = 0, shortlisted = 0, fallback = 0;
     crucible::StateTenant tenant = crucible::kLocalTenant;
   };
   // The grouped draft chain of one request in a step (ProposeAll).
@@ -454,7 +459,6 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     }
     crucible::TrimDrafts(drafts, s.stops, room);
     s.phases.LimitDrafts(drafts, s.phase, kTopK, s.buckets);
-    if (s.grammar) CutConstrained(s, drafts);
     p.input.insert(p.input.end(), drafts.begin(), drafts.end());
   }
 #endif
@@ -479,12 +483,11 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     }
     return drafts;
   }
-  // Structured output: a draft that the grammar refuses never equals a masked target, so the chain stops before it
-  // (the pass has fewer rows; no output changes). A value chain's margin buckets follow its drafts.
-  static void CutConstrained(State& s, std::vector<int>& drafts) {
-    crucible::CutDrafts(*s.grammar, drafts);
-    if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
-  }
+  void PlanTargets(State& s, Proposal& p, int cap, size_t remaining, crucible::ConstraintRow first = {});
+  std::vector<int> AcceptConstrained(State& s, int first, std::span<const int> greedy);
+  sampling::ShortlistPackets ConstraintPackets(State& s, int first, std::span<const int> greedy);
+  std::optional<int> DrawConstraintPacket(State& s, int first, int r, const sampling::Options& active,
+                                           const sampling::ShortlistPacket& packet);
   // Only independent rows have one immutable sampling law for the entire span.
   // A rejected draft ends the span, so never copy a fallback row after it.
   std::vector<int> ShortlistVerify(const Proposal& p, int first, std::span<const int> greedy,

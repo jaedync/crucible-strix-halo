@@ -3,6 +3,7 @@
 // (rust/crucible-server/src/structured/nemochonk.rs), so these are the specs of the serve path.
 #include "../../engine/ffi/nemochonk_backend.h"
 #include "../../engine/runtime/constraint_vocab.h"
+#include "../../engine/runtime/constraint_forced.h"
 
 #include <algorithm>
 #include <cassert>
@@ -223,6 +224,37 @@ void TestACallInAThought(const Grammar& g) {
   assert(Legal(*asked, Tokens("[/THINK]Text ")) == Tokens("[/THINK]Text ").size() && !asked->Allows(kThinkStart));
 }
 
+// Compare the production Tekken sentinel mask and the target draw at each call boundary.
+void TestForcedCall(const Grammar& g) {
+  const auto ids = Tokens("[TOOL_CALLS]codemode[ARGS]{}[TOOL_CALLS]ls[ARGS]{}</s>");
+  for (double temperature : {0., .75}) {
+    auto full = g.Open(false, false), compact = g.Open(false, false);
+    sampling::Options o;
+    o.temperature = temperature;
+    o.top_k = 5;
+    o.seed = 720;
+    o.presence_penalty = 1.5;
+    sampling::PenaltyHistory h({}, 0, kRows);
+    bool forced_args = false;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      std::vector<int> drafts;
+      auto plan = PlanConstraint(*compact, drafts, 7, {});
+      assert(compact->counts.tokens == full->counts.tokens);
+      auto& row = plan.front();
+      assert(MaskAllows(row.mask, ids[i]));
+      forced_args |= ids[i] == kArgs && row.Forced();
+      std::vector<float> logits(kRows, -50.f);
+      logits[ids[i]] = 8.f;
+      for (int id : row.ids) row.values.push_back(logits[id]);
+      const int expected = ChoosePenalized(*full, logits, o, h, i);
+      const auto actual = DrawLegal(row, o, h, i);
+      assert(expected == ids[i] && actual == expected && compact->Accept(*actual));
+      h.Add(expected);
+    }
+    assert(forced_args && compact->Terminated() && full->Terminated());
+  }
+}
+
 // Speculative decoding takes tokens back. In each order of phases, a rollback gives the masks of that place again.
 void TestRollbackInAnyOrder(const Grammar& g) {
   std::mt19937 random(20261226);
@@ -299,6 +331,7 @@ int main() {
     TestACallInAThought(*g);
     TestRollbackInAnyOrder(*g);
   }
+  TestForcedCall(loose);
   TestTheCallSyntax(loose);
   TestTheCallSyntax(mixed);
   TestAStrictToolKeepsItsSchema(mixed);

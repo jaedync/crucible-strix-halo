@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -584,11 +585,13 @@ inline int CutDrafts(Constraint& c, std::vector<int>& drafts) {
 // penalties: a penalized request's history (its prompt and emitted tokens); row r then takes ChoosePenalized on
 // logits row r, with the drafts before r counted (as a run without drafts counts them), and the history is the
 // same again at the return. Null or inactive: the neutral rule above, unchanged.
-template <class CopyRow>
+// A compact draw is tentative. Only this loop commits it and advances the provisional history.
+template <class CopyRow, class Compact = std::nullptr_t>
 std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span<const int> greedy,
                             const sampling::Options& options, uint64_t next, std::span<const float> logits, size_t vocab,
                             CopyRow&& copy_row, sampling::PenaltyHistory* penalties = nullptr,
-                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output) {
+                            const sampling::Phases& phases = {}, sampling::Phase phase = sampling::Phase::Output,
+                            Compact compact = nullptr) {
   if (!c) throw std::logic_error("AcceptRows needs a constraint");
   const int depth = int(input.size()) - 1;
   const bool history_active = penalties && penalties->Active();
@@ -613,8 +616,12 @@ std::vector<int> AcceptRows(Constraint* c, std::span<const int> input, std::span
       }
       return copy_row(row);
     };
+    std::optional<int> choice;
+    if constexpr (!std::is_same_v<Compact, std::nullptr_t>) choice = compact(row, active);
     int target;
-    if (row_penalized) {
+    if (choice) {
+      target = c->Accept(*choice) ? *choice : constraint_detail::DeadEndToken(*c);
+    } else if (row_penalized) {
       if (!history_active) throw std::logic_error("ChoosePenalized needs an active penalty");
       target = ChoosePenalized(*c, row_logits(), active, *penalties, next + uint64_t(row));
     } else if (row_sampled) {
