@@ -170,7 +170,7 @@ struct Inkling2GpuLogitView {
   }
 };
 
-inline bool CanGpuSample(const crucible::sampling::Options& o) noexcept {
+inline bool CanGpuSample(const crucible::sampling::Options& o) {
   if (o.Penalized()) return false;
   if (!o.HostDraw()) return true;  // Exact GPU argmax matches host bit-for-bit.
   if (crucible::NumericsExact()) return false;
