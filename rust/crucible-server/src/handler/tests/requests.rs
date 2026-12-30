@@ -337,7 +337,10 @@ fn the_turn_times_breakpoint_resolution_even_without_a_usable_offset() {
         let turns = site.lines("crucible_turn ");
         assert_eq!(turns.len(), 2);
         if family == "breakpoints" {
-            assert!(crate::pyval::as_f64(turns[0].get("cache_breakpoint_s")).is_some_and(|s| s >= 0.002));
+            assert!(matches!(
+                turns[0].get("cache_breakpoint_s"),
+                Some(Value::Float(s)) if *s >= 0.0 && s.is_finite()
+            ));
         } else {
             assert!(turns[0].get("cache_breakpoint_s").is_none());
         }

@@ -17,6 +17,7 @@ use crucible_chat::{Dict, Value};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+mod breakpoints;
 mod choices;
 mod pro;
 mod query;
@@ -985,18 +986,7 @@ impl<'s> Handler<'s> {
                 }
             }
         }
-        let mut cache_breakpoint_s = None;
-        if !request.cache_breakpoints.is_empty()
-            && request.cache_control != "bypass"
-            && service.tokenizer.has("cache_breakpoint_tokens")
-        {
-            let start = std::time::Instant::now();
-            let bps = service.tokenizer.cache_breakpoint_tokens(&request, &prompt_ids)?;
-            cache_breakpoint_s = Some(start.elapsed().as_secs_f64());
-            if !bps.is_empty() {
-                options.insert("cache_breakpoints".into(), ints(&bps));
-            }
-        }
+        let cache_breakpoint_s = breakpoints::resolve(service, &request, &prompt_ids, &mut options)?;
         if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
             let tails = service.tail_extensions.clone();
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
