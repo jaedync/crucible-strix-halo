@@ -35,6 +35,23 @@ void BoundedHistory() {
   assert(Tokens(tail.begin(), tail.end()) == Tokens({67, 68}));
 }
 
+void ShortLocalSplice() {
+  // Inject the copy result at the policy boundary. The current list builder normally
+  // appends a closing token, so an ordinary history cannot force a singleton at depth 3.
+  struct Single : crucible::LookupIndex {
+    Single() : LookupIndex(3, 16) { Append(Tokens{11, 12, 13}); }
+    Tokens StackedDraft(int) const { return {14}; }
+    Tokens Continue(int, int first) const { return {first}; }
+  } history;
+  SuffixTree tree;
+  tree.Publish(Owner(1), Tokens{11, 12, 13, 14, 15, 16});
+  assert(tree.Lookup(Owner(0), history, 3, 3) == Tokens({14}));
+  assert(tree.Lookup(Owner(1), history, 3, 3) == Tokens({14, 15, 16}));
+  assert(tree.Lookup(Owner(1), history, 3, 3, 14) == Tokens({14, 15, 16}));
+  assert(tree.Lookup(Owner(1), history, 3, 3, 42).empty());
+  assert(tree.Lookup(Owner(2), history, 3, 3).empty());
+}
+
 void Selection() {
   SuffixTree tree;
   const auto a = Owner(1);
@@ -219,6 +236,7 @@ void TimeLookups() {
 }  // namespace
 
 int main() {
+  ShortLocalSplice();
   BoundedHistory();
   Selection();
   IsolationAndEviction();

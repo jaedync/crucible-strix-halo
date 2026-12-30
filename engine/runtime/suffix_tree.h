@@ -21,11 +21,11 @@ class SuffixTree {
   };
 
   // Keep the local copy policy, including its stricter match threshold after a miss.
-  std::vector<int> Lookup(const Owner& owner, const LookupIndex& history, int minimum, int depth,
+  std::vector<int> Lookup(const Owner& owner, const auto& history, int minimum, int depth,
                           int first = -1) const {
     if (depth < 2) return {};
     auto local = first < 0 ? history.StackedDraft(depth) : history.Continue(depth, first);
-    if (!local.empty() || owner.wire == kLocalTenant) return local;
+    if (local.size() >= 2 || owner.wire == kLocalTenant) return local;
     std::array<int, kContext> tail;
     return Draft(owner, history.Tail(tail), std::max(minimum, history.StackedMin()), depth, first);
   }
