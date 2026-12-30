@@ -114,6 +114,10 @@ impl ServeBackend for EngineBackend {
     }
 }
 
+fn exact_profile_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|val| val.trim() == "1")
+}
+
 fn arg_str(a: Option<&A<NativeObj>>) -> Option<String> {
     match a {
         Some(A::Path(s)) => Some(s.clone()),
@@ -235,7 +239,7 @@ pub fn build_native_backend_with_mode(
     }
     let ckpt_path = std::path::PathBuf::from(&opts.checkpoint);
     // Read the server's mode before the plugin filters the environment. A profile can only reorder exact rows.
-    let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+    let exact = exact_profile_enabled(std::env::var("CRUCIBLE_EXACT").ok().as_deref());
     let configure = |backend: Arc<BatchedEngineBackend>| -> R<Arc<dyn ServeBackend>> {
         if exact && backend.streams > 1 {
             if let Err(error) = backend.with_state(|batch| batch.load_expert_profile(&ckpt_path)) {
@@ -288,6 +292,16 @@ pub fn build_native_backend_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_expert_profile_uses_trimmed_exact_mode() {
+        for value in ["1", " 1 ", "\t1\n"] {
+            assert!(exact_profile_enabled(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some("0"), Some(" 11"), Some("true")] {
+            assert!(!exact_profile_enabled(value));
+        }
+    }
 
     /// Review R2 C1: A::strs produces A::Tuple; arg_strs must extract every string element.
     #[test]
