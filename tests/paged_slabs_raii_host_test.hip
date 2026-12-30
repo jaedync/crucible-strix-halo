@@ -586,6 +586,7 @@ void TestNemochonkDFlash2GraphInstantiateFailureDestroysGraph() {
     CHECK(null_queries == 2);
     query_status = hipSuccess;
   }
+  CHECK(crucible::InstantiateGraph(nullptr, nullptr) == hipErrorInvalidValue);
   CHECK(mock_hip::LiveGraphExecCount() == 0);
   CHECK(mock_hip::LiveDevCount() == 0);
   CHECK(mock_hip::double_frees.load() == 0);
