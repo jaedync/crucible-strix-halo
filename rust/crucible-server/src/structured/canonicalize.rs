@@ -7,7 +7,7 @@ use super::format_grammar::{SCHEMA_LISTS, SCHEMA_MAPS, SCHEMA_ONE};
 use super::grammar_limits::{check_branches, over};
 use super::schema_exact::{ref_path, refuse, REFUSED, VALUE};
 use crate::error::ApiError;
-use crucible_chat::tools::schema::{MAX_GRAMMAR_SCHEMA_WORK, MAX_REFERENCE_CHAIN, MAX_SCHEMA_DEPTH};
+use crucible_chat::tools::schema::{pointer_child, MAX_GRAMMAR_SCHEMA_WORK, MAX_REFERENCE_CHAIN, MAX_SCHEMA_DEPTH};
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::borrow::Cow;
@@ -20,7 +20,7 @@ const OBJECT_KEYWORDS: [&str; 4] = ["type", "properties", "required", "additiona
 
 /// The schema with each `allOf` and `oneOf` rewritten; the schema itself when it has none.
 pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a, Value>, ApiError> {
-    if !has_combinator(schema) {
+    if !schema_nodes(schema).any(|node| node.get("allOf").is_some() || node.get("oneOf").is_some()) {
         return Ok(Cow::Borrowed(schema));
     }
     let mut rewrite = Rewrite { root: schema, field, work: 0, bytes: 0 };
@@ -28,27 +28,46 @@ pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a,
         error.param = Some(field.to_string());
         error
     })?;
+    // A strict tool root or a const or enum check can follow a reference before the grammar checks it.
+    // Rewriting removes branch arrays. Merging objects can also replace an unconstrained property with a
+    // narrower one at the same path. A reference to that property still means the original schema.
+    let targets: HashSet<_> = schema_nodes(&out).map(std::ptr::from_ref).collect();
+    for reference in schema_nodes(&out).filter_map(|node| node.get("$ref")?.as_str()) {
+        let path = ref_path(reference);
+        rewrite.charge(path.len())?;
+        let pair = path
+            .iter()
+            .try_fold((schema, &out), |(old, new), key| Some((pointer_child(old, key)?, pointer_child(new, key)?)));
+        let Some((old, new)) = pair.filter(|(_, new)| targets.contains(&std::ptr::from_ref(*new))) else {
+            return Err(ApiError::param("A $ref does not name a schema after rewriting allOf or oneOf.", field)
+                .with_code("constraint_keyword"));
+        };
+        if takes_every_value(old) && !takes_every_value(new) {
+            return Err(
+                ApiError::param("Merging allOf narrows the target of a $ref.", field).with_code("constraint_keyword")
+            );
+        }
+    }
     Ok(Cow::Owned(out))
 }
 
-/// True when a schema place of `schema` has `allOf` or `oneOf`. Literal data is not a schema place.
-fn has_combinator(schema: &Value) -> bool {
+/// Visit schema locations, including boolean schemas. A literal inside a const or an enum is not a schema.
+fn schema_nodes(schema: &Value) -> impl Iterator<Item = &Value> {
     let mut pending = vec![schema];
-    while let Some(node) = pending.pop() {
-        let Value::Dict(d) = node else { continue };
-        if d.contains_key("allOf") || d.contains_key("oneOf") {
-            return true;
-        }
-        for (key, value) in d {
-            match value {
-                Value::Dict(children) if SCHEMA_MAPS.contains(&key.as_str()) => pending.extend(children.values()),
-                Value::List(children) if SCHEMA_LISTS.contains(&key.as_str()) => pending.extend(children),
-                _ if SCHEMA_ONE.contains(&key.as_str()) => pending.push(value),
-                _ => {}
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        if let Value::Dict(d) = node {
+            for (key, value) in d {
+                match value {
+                    Value::Dict(children) if SCHEMA_MAPS.contains(&key.as_str()) => pending.extend(children.values()),
+                    Value::List(children) if SCHEMA_LISTS.contains(&key.as_str()) => pending.extend(children),
+                    _ if SCHEMA_ONE.contains(&key.as_str()) => pending.push(value),
+                    _ => {}
+                }
             }
         }
-    }
-    false
+        Some(node)
+    })
 }
 
 /// The number of JSON values and estimated byte footprint of `value`.
@@ -601,6 +620,55 @@ mod tests {
                 assert!(error.message.contains(text), "{schema:?}: {text}: {}", error.message);
             }
         }
+    }
+
+    #[test]
+    fn references_into_rewritten_branches_are_refused_before_use() {
+        for (keyword, other) in [("oneOf", r#", {"type": "integer"}"#), ("allOf", "")] {
+            let root = format!(
+                r##"{{"$defs": {{"A": {{"{keyword}": [{{"type": "object", "properties": {{}}}}{other}]}}}},
+                "$ref": "#/$defs/A/{keyword}/0"}}"##
+            );
+            refused(&root, "constraint_keyword", &["$ref"]);
+            for finite in [r#""const": {"x": "hello"}"#, r#""enum": [{"x": "hello"}]"#] {
+                let schema = format!(
+                    r##"{{"$defs": {{"A": {{"{keyword}": [{{"type": "string"}}{other}]}}}},
+                    "type": "object", "properties": {{"x": {{"$ref": "#/$defs/A/{keyword}/0"}}}}, {finite}}}"##
+                );
+                refused(&schema, "constraint_keyword", &["$ref"]);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_data_cannot_supply_a_reference_target_after_a_rewrite() {
+        let schema = r##"{"type": "object", "properties": {"x": {"$ref": "#/$defs/B/const"}},
+            "const": {"x": {"y": "hello"}},
+            "$defs": {"A": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                      "B": {"const": {"type": "object", "properties": {"y": {"$ref": "#/$defs/A/oneOf/0"}}}}}}"##;
+        refused(schema, "constraint_keyword", &["$ref"]);
+    }
+
+    #[test]
+    fn merging_objects_cannot_narrow_the_target_of_a_reference() {
+        let schema = r##"{"type": "object", "properties": {"y": {"$ref": "#/$defs/A/anyOf/0/properties/x"}},
+            "$defs": {"A": {"anyOf": [
+                {"properties": {"x": ORIGINAL}, "allOf": [{"properties": {"x": {"type": "string"}}}]},
+                {"type": "integer"}
+            ]}}}"##;
+        for original in ["true", "{}"] {
+            refused(&schema.replace("ORIGINAL", original), "constraint_keyword", &["narrows", "$ref"]);
+        }
+    }
+
+    #[test]
+    fn a_reference_through_any_of_survives_a_merge_that_preserves_its_target() {
+        let schema = r##"{"type": "object", "properties": {"y": {"$ref": "#/$defs/oneOf/anyOf/0/properties/x"}},
+            "$defs": {"oneOf": {"anyOf": [BRANCH, {"type": "integer"}]}}}"##;
+        same_grammar(
+            &schema.replace("BRANCH", r#"{"properties": {"x": {"type": "string"}}, "allOf": [{"required": ["x"]}]}"#),
+            &schema.replace("BRANCH", r#"{"properties": {"x": {"type": "string"}}, "required": ["x"]}"#),
+        );
     }
 
     #[test]
