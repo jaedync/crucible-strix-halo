@@ -119,6 +119,18 @@ fn references() {
 }
 
 #[test]
+fn tool_schema_array_ref_keeps_pattern_checks_beside_const() {
+    let schema = v(r##"{
+        "$defs":{"choices":{"anyOf":[{"type":"string","pattern":"^a$"},{"type":"integer"}]}},
+        "type":"object","properties":{"nested":{
+            "type":"object","properties":{"x":{"$ref":"#/$defs/choices/anyOf/0"}},
+            "const":{"x":"b"}
+        }}
+    }"##);
+    refused(answer_request, &schema, "constraint_keyword", &["pattern", "beside const"]);
+}
+
+#[test]
 fn a_plain_array_or_object_as_a_ref_target_is_refused() {
     for (target, keyword) in [
         (r#"{"type": "array"}"#, "items"),
