@@ -7,6 +7,7 @@
 // A follow-up turn resumes from the end of the earlier prompt, or from a whole 64-token page when the prompts branch.
 // The prompts end on the prefill grid of 8, so a resumed turn runs the same passes as a cold one (0-ULP in exact mode).
 // Links GLM5NEXT_FFI_OBJ + GLM5NEXT_KERNELS_OBJ + crucible_host (zero duplicate HSACO kernels).
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "gpu_session_fixture.h"
 
 namespace {
@@ -266,6 +267,8 @@ void RunServeTelemetrySmoke(const fs::path& ckpt_dir, const fs::path& tmp) {
 
 int main() {
   try {
+    // hipGetDeviceCount can start worker threads. After that, the loader must not change the environment.
+    if (!crucible::SetRuntimeMemoryDefaults()) throw std::runtime_error("cannot set the HIP host allocation policy");
     int dev_count = 0;
     const hipError_t err = hipGetDeviceCount(&dev_count);
     if (err != hipSuccess || dev_count <= 0) {
