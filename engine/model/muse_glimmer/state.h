@@ -6,12 +6,68 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace crucible::muse_glimmer {
+
+inline constexpr size_t kMuseKvPageTokens = 64;
+
+inline constexpr size_t MuseKvTableEntries(size_t ctx) noexcept {
+  // A speculative block may need one page past the committed prefix.
+  return (ctx + kMuseKvPageTokens - 1) / kMuseKvPageTokens + 1;
+}
+
+#ifdef __HIPCC__
+#define MUSE_KV_HD __host__ __device__ __forceinline__
+#else
+#define MUSE_KV_HD inline
+#endif
+
+template <class Kv>
+struct MuseKvRow {
+  Kv* k;
+  Kv* v;
+};
+
+// HIP graphs retain the table address, never a physical page address. The same
+// view also covers flat layers, sliding rings and speculative sliding rows.
+template <class Kv>
+struct MuseKvView {
+  Kv* k = nullptr;
+  Kv* v = nullptr;
+  uint8_t* const* pages = nullptr;
+  int visit = 0;
+
+  MUSE_KV_HD MuseKvRow<Kv> At(size_t pos, int dim) const noexcept {
+    if (!pages) return {k + pos * dim, v + pos * dim};
+    // Each page stores [full visit][K then V][token][channel].
+    Kv* page = reinterpret_cast<Kv*>(pages[pos / kMuseKvPageTokens]);
+    const size_t plane = size_t(kMuseKvPageTokens) * dim;
+    Kv* key = page + 2 * visit * plane + (pos % kMuseKvPageTokens) * dim;
+    return {key, key + plane};
+  }
+
+  MUSE_KV_HD MuseKvRow<Kv> Current(int pos, int row, int cap, int dim, bool full,
+                                    const MuseKvView& stage) const noexcept {
+    if (full) return At(pos + row, dim);
+    if (stage.k) return stage.At(row, dim);
+    return At((pos + row) % cap, dim);
+  }
+
+  MUSE_KV_HD void CopyChannel(int dst, int src, int dim, int c) const noexcept {
+    const auto from = At(src, dim);
+    const auto to = At(dst, dim);
+    to.k[c] = from.k[c];
+    to.v[c] = from.v[c];
+  }
+};
+
+#undef MUSE_KV_HD
 
 enum class KvFormat : uint8_t {
   kF32 = 0,
@@ -44,7 +100,9 @@ struct MuseGlimmerCpuState {
   std::vector<float> full_k;  // [TotalFullLayers][max_ctx][KvDim]
   std::vector<float> full_v;  // [TotalFullLayers][max_ctx][KvDim]
 
-  MuseGlimmerCpuState(const MuseGlimmerGeometry& g, int ctx)
+  std::shared_ptr<uint8_t*[]> page_table;
+
+  MuseGlimmerCpuState(const MuseGlimmerGeometry& g, int ctx, bool paged = false)
       : geom(g), max_ctx(ctx), swa_cap(std::min(g.sliding_window, ctx)) {
     if (!g.IsValid() || ctx <= 0 || ctx > g.max_context) {
       throw std::invalid_argument("muse_glimmer: invalid CPU state geometry or context");
@@ -53,6 +111,10 @@ struct MuseGlimmerCpuState {
     const size_t full_n = size_t(g.TotalFullLayers()) * size_t(max_ctx) * size_t(g.KvDim());
     swa_k.assign(swa_n, 0.0f);
     swa_v.assign(swa_n, 0.0f);
+    if (paged) {
+      page_table = std::make_shared<uint8_t*[]>(MuseKvTableEntries(max_ctx));
+      return;
+    }
     full_k.assign(full_n, 0.0f);
     full_v.assign(full_n, 0.0f);
   }
@@ -69,6 +131,7 @@ struct MuseGlimmerCpuState {
     const size_t kv = size_t(geom.KvDim());
     if (geom.IsFullAttn(layer)) {
       const size_t fi = size_t(geom.FullLayerIndex(layer));
+      if (page_table) return MuseKvView<float>{nullptr, nullptr, page_table.get(), int(fi)}.At(p, int(kv)).k;
       return full_k.data() + (fi * size_t(max_ctx) + size_t(p)) * kv;
     }
     const size_t si = size_t(geom.SlidingLayerIndex(layer));
@@ -83,6 +146,7 @@ struct MuseGlimmerCpuState {
     const size_t kv = size_t(geom.KvDim());
     if (geom.IsFullAttn(layer)) {
       const size_t fi = size_t(geom.FullLayerIndex(layer));
+      if (page_table) return MuseKvView<float>{nullptr, nullptr, page_table.get(), int(fi)}.At(p, int(kv)).v;
       return full_v.data() + (fi * size_t(max_ctx) + size_t(p)) * kv;
     }
     const size_t si = size_t(geom.SlidingLayerIndex(layer));

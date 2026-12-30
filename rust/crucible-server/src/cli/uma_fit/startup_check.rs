@@ -39,7 +39,7 @@ pub(in crate::cli) struct ServeVisionCheck<'a> {
 }
 
 // GLM and DeepSeek include a two-segment minimum in their layout functions. Replace it once.
-// QSA prices the selected floor directly, including a one-segment override.
+// QSA and BF16 target pools price the selected floor directly, including a one-segment override.
 pub(in crate::cli) fn kv_floor_delta(fp: &CheckpointFootprint, ctx: i64, segments: u64) -> i64 {
     use super::super::glm5next_fit as glm;
     if segments == 0 || !fp.family.uma_policy().has_kv_segment_floor {
@@ -111,8 +111,7 @@ fn check_serve_uma(req: &ServeVisionCheck<'_>, vision: bool) -> VisionUmaOutcome
     let short = req.short_streams.clamp(0, streams);
     let layout = StartupLayout { req, fp, storage, moe, vision, streams, full: streams - short, short };
     match policy.sizing {
-        UmaSizing::Inkling => layout.check_inkling(budget),
-        UmaSizing::MuseGlimmer => layout.check_muse_glimmer(budget),
+        UmaSizing::Inkling | UmaSizing::MuseGlimmer => layout.check_bf16(budget),
         UmaSizing::Hy4Flash => layout.check_hy4flash(budget),
         UmaSizing::DeepseekV41 => layout.check_deepseekv41(budget),
         UmaSizing::Glm => layout.check_glm(budget),
@@ -158,54 +157,28 @@ impl StartupLayout<'_> {
         };
         format!(
             "{family} UMA memory fit refused: {layout} needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-             {action} --prefill, --streams, --ctx or --conversation-cache-mib.",
+             {action} --prefill, --ctx or --conversation-cache-mib.",
             gib(need),
             gib(budget),
             self.req.host.class.label()
         )
     }
 
-    // Direct and serial starts bypass the default ladder. Check the final split slots too.
-    fn check_inkling(&self, budget: u64) -> VisionUmaOutcome {
+    fn check_bf16(&self, budget: u64) -> VisionUmaOutcome {
         let req = self.req;
-        let Some(cfg) = &self.fp.inkling2_config else {
-            return VisionUmaOutcome::Refuse("Inkling 2 needs a valid config.json".into());
-        };
-        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+        let label = self.fp.family.display_name();
+        if self.fp.bf16_max_context().is_none() {
+            return VisionUmaOutcome::Refuse(format!("{label} needs a valid config.json"));
+        }
         let layout = UmaDefaults {
             class: req.host.class, streams: self.streams, ctx: req.ctx, short_streams: self.short,
             short_ctx: req.short_ctx, conversation_cache_mib: req.cache_mib, host_reserve_mib: self.reserve_mib(),
         };
-        match layout.inkling_fit(budget, &self.fp, cfg, self.moe, exact) {
+        let moe = MoeFit { kv_min_segments: req.kv_min_segments, ..self.moe };
+        let run = memory_fit::GlmRun { vision: self.vision, ..Default::default() };
+        match layout.bf16_fit(budget, &self.fp, moe, run) {
             Ok(_) => VisionUmaOutcome::Fit,
-            Err(need) => VisionUmaOutcome::Refuse(format!(
-                "Inkling 2 UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB budget. \
-                 Lower --streams, --ctx or --conversation-cache-mib.",
-                gib(need), gib(budget),
-            )),
-        }
-    }
-
-    fn check_muse_glimmer(&self, budget: u64) -> VisionUmaOutcome {
-        let req = self.req;
-        let Some(cfg) = &self.fp.muse_glimmer_config else {
-            return VisionUmaOutcome::Refuse("Muse-Glimmer needs a valid config.json".into());
-        };
-        let reserve_bytes = u64::try_from(self.reserve_mib()).unwrap_or(0).saturating_mul(BYTES_PER_MIB);
-        let plan = crate::cli::muse_fit::Layout {
-            full: (self.full, req.ctx), short: (self.short, req.short_ctx), cache_mib: req.cache_mib,
-            prefill_rows: self.moe.prefill.unwrap_or(0), draft: self.moe.muse_draft(), vision: self.vision,
-            exact: std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1"),
-        };
-        match plan.fits(budget, self.fp.weights_bytes, reserve_bytes, cfg) {
-            Ok(_) => VisionUmaOutcome::Fit,
-            Err(need) => VisionUmaOutcome::Refuse(format!(
-                "Muse-Glimmer UMA memory fit refused: layout needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-                 Lower --streams, --ctx or --conversation-cache-mib.",
-                gib(need),
-                gib(budget),
-                req.host.class.label(),
-            )),
+            Err(need) => VisionUmaOutcome::Refuse(self.paged_refusal(label, need, budget)),
         }
     }
 
@@ -213,7 +186,7 @@ impl StartupLayout<'_> {
         use memory_fit::hy4flash::{Arena, RESERVE_MIB};
         let req = self.req;
         if self.short != 0 {
-            return VisionUmaOutcome::Refuse("Hy4.1-flash requires equal slot contexts".into());
+            return VisionUmaOutcome::Refuse("Hy4.1-flash does not support --short-streams".into());
         }
         let mut arena = match self.moe.hy4flash {
             Some(arena) => arena,

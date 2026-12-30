@@ -3,10 +3,12 @@
 // 48 x 4 FP32 short-convolution ring buffers, and 9-slot AttnRes carry sizing.
 #pragma once
 
+#include "arena_plan.h"
 #include "geometry.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -87,10 +89,16 @@ struct AppKvCache {
   std::vector<float> k;  // [capacity, kv_dim]
   std::vector<float> v;  // [capacity, kv_dim]
 
-  void Init(bool sliding, int cap, int dim) {
+  std::shared_ptr<uint8_t*[]> pages;
+  int visit = 0;
+
+  void Init(bool sliding, int cap, int dim, std::shared_ptr<uint8_t*[]> table = {}, int full_visit = 0) {
+    pages = std::move(table);
+    visit = full_visit;
     is_sliding = sliding;
     capacity = cap;
     kv_dim = dim;
+    if (pages) return;
     k.assign(size_t(cap) * size_t(dim), 0.0f);
     v.assign(size_t(cap) * size_t(dim), 0.0f);
   }
@@ -100,21 +108,27 @@ struct AppKvCache {
     std::fill(v.begin(), v.end(), 0.0f);
   }
 
+  float* Row(int pos, bool value) noexcept {
+    if (pages) {
+      const auto pair = KvPages{pages.get(), visit}.Row<float>(nullptr, nullptr, pos, kv_dim);
+      return value ? pair.v : pair.k;
+    }
+    return (value ? v : k).data() + size_t(is_sliding ? pos % capacity : pos) * kv_dim;
+  }
+
   void Write(int pos, const float* k_vec, const float* v_vec) {
     const int idx = is_sliding ? (pos % capacity) : pos;
     if (idx < 0 || idx >= capacity) throw std::out_of_range("inkling2: KV cache capacity exceeded");
-    std::copy_n(k_vec, size_t(kv_dim), k.data() + size_t(idx) * size_t(kv_dim));
-    std::copy_n(v_vec, size_t(kv_dim), v.data() + size_t(idx) * size_t(kv_dim));
+    std::copy_n(k_vec, size_t(kv_dim), Row(pos, false));
+    std::copy_n(v_vec, size_t(kv_dim), Row(pos, true));
   }
 
   const float* KeyAt(int pos) const noexcept {
-    const int idx = is_sliding ? (pos % capacity) : pos;
-    return k.data() + size_t(idx) * size_t(kv_dim);
+    return const_cast<AppKvCache*>(this)->Row(pos, false);
   }
 
   const float* ValAt(int pos) const noexcept {
-    const int idx = is_sliding ? (pos % capacity) : pos;
-    return v.data() + size_t(idx) * size_t(kv_dim);
+    return const_cast<AppKvCache*>(this)->Row(pos, true);
   }
 };
 
@@ -129,7 +143,10 @@ struct Inkling2State {
   std::vector<ConvRing> conv_attn;  // state_idx 2
   std::vector<ConvRing> conv_mlp;   // state_idx 3
 
-  Inkling2State(const Inkling2Geometry& g, int max_context) : geom(g), max_ctx(max_context), pos(0) {
+  std::shared_ptr<uint8_t*[]> page_table;
+
+  Inkling2State(const Inkling2Geometry& g, int max_context, bool paged = false)
+      : geom(g), max_ctx(max_context), pos(0) {
     if (!g.IsValid() || max_context <= 0) throw std::invalid_argument("inkling2: invalid state geometry or context");
     const int apps = g.LogicalApps();
     const int kv_dim = g.kv_heads * g.head_dim;
@@ -138,10 +155,12 @@ struct Inkling2State {
     conv_v.resize(size_t(apps));
     conv_attn.resize(size_t(apps));
     conv_mlp.resize(size_t(apps));
+    if (paged) page_table = std::make_shared<uint8_t*[]>((size_t(max_ctx) + KvPages::kRows - 1) / KvPages::kRows + 1);
+    int visit = 0;
     for (const AppStep& s : g.BuildSchedule()) {
       const int slot = s.cache_slot;
       const int cap = s.is_full ? max_context : g.sliding_window;
-      kv[size_t(slot)].Init(!s.is_full, cap, kv_dim);
+      kv[size_t(slot)].Init(!s.is_full, cap, kv_dim, s.is_full ? page_table : nullptr, s.is_full ? visit++ : 0);
       conv_k[size_t(slot)].Init(kv_dim, g.sconv_kernel);
       conv_v[size_t(slot)].Init(kv_dim, g.sconv_kernel);
       conv_attn[size_t(slot)].Init(g.hidden, g.sconv_kernel);

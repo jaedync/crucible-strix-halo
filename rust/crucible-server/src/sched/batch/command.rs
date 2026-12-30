@@ -170,6 +170,17 @@ impl Batch {
         }
     }
 
+    // A close has no timing summary. Count only commands that ran this lease, not time in the queue.
+    fn charge_lease(&mut self, selected: &[u64], decode: bool, seconds: f64) {
+        if self.kv_pool_op && seconds.is_finite() && seconds > 0.0 {
+            for id in selected {
+                if let Some(entry) = self.active.get_mut(id) {
+                    entry.lease_seconds[usize::from(decode)] += seconds;
+                }
+            }
+        }
+    }
+
     fn flush_interleaved_part(
         &mut self,
         event: &Value,
@@ -188,6 +199,7 @@ impl Batch {
             [&acc.part_finished, &acc.part_dead, &acc.part_paused, &acc.part_pool_limited, &acc.part_held],
         )?;
         let stepped = self.count_rounds(&acc.part_tokens, "verify_step", event.get("pass_rows"))?;
+        self.charge_lease(decoders, true, self.now() - *part_start);
         self.publish(acc.part.drain(..), &acc.part_finished, &acc.part_dead)?;
         self.decode_lines(&stepped, &acc.part_finished, &acc.part_dead);
         let end = self.now();
@@ -460,8 +472,12 @@ impl Batch {
         if ctx.op == "open" && !acc.opened {
             return protocol("The engine omitted a sequence lease.");
         }
-        self.resuming_job = None;
-        if let Some(entry) = ctx.request_id.filter(|_| ctx.op == "open").and_then(|id| self.active.get(&id)) {
+        let resumed = self.resuming_job.take();
+        if let Some(entry) = ctx.request_id.filter(|_| ctx.op == "open").and_then(|id| self.active.get_mut(&id)) {
+            if let Some(paused) = resumed {
+                entry.tally = paused.tally;
+                entry.inherit_drafts();
+            }
             // A pause can make the job wait for its grammar again. That wait has its own clock.
             self.compile_waits.remove(&entry.job.key());
             if entry.job.payload.fields.contains_key("constraint") && !entry.job.constraint_dropped() {
@@ -503,7 +519,7 @@ impl Batch {
             let job = self.entry(id)?.job.clone();
             job.with_turn(|turn| {
                 lines::add_chunk(turn, start, end, rows);
-                if !acc.tokens.is_empty() {
+                if !acc.tokens.is_empty() && turn.get("t_prefill_end").is_none_or(Value::is_null) {
                     turn.insert("t_prefill_end".into(), Value::Float(end));
                 }
             });
@@ -515,7 +531,7 @@ impl Batch {
                 };
                 job.with_turn(|turn| {
                     lines::add_chunk(turn, start, end, Some(req_rows));
-                    if acc.tokens.contains_key(&id) {
+                    if acc.tokens.contains_key(&id) && turn.get("t_prefill_end").is_none_or(Value::is_null) {
                         turn.insert("t_prefill_end".into(), Value::Float(end));
                     }
                 });
@@ -602,6 +618,11 @@ impl Batch {
         let end = self.now();
         if let Some(rejection) = acc.rejection {
             return self.handle_command_rejection(rejection, &ctx, rows, start, end, in_flight_now, engine_s);
+        }
+        let decode = STEP_OPS.contains(&op);
+        if decode || matches!(op, "prefill" | "prefill_batch") {
+            let seconds = if acc.passes > 0 { end - part_start } else { engine_s.unwrap_or(end - start) };
+            self.charge_lease(&selected, decode, seconds);
         }
         self.finalize_command(&ctx, rows, boundary, engine_s, start, end, in_flight_now, acc)
     }

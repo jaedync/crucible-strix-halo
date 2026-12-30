@@ -67,7 +67,7 @@
   default: None, default_is_str: false
   metavar: None, choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Context tokens per slot. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.")
+  help: Some("Maximum context tokens per request. The default is 1048576 for Hy4.1-flash and NemoChonk, 32768 for legacy Hy4-flash and 262144 for other models. Auto-fit can select a smaller context. Qwen4 and Flash-Next use YaRN above their native context.")
 [10] kv_pages_per_segment
   options: ["--kv-pages-per-segment"]
   kind: Store, required: false
@@ -81,7 +81,7 @@
   default: None, default_is_str: false
   metavar: Some("N"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Hy4.1-flash: share N resident KV tokens across all streams. The default reserves independent contexts unless SSD spill is active.")
+  help: Some("Hy4.1-flash: limit the shared KV pool to N tokens, rounded up to whole segments. By default, the pool grows as memory permits.")
 [12] kv_tier
   options: ["--kv-tier"]
   kind: Store, required: false
@@ -170,16 +170,16 @@
   options: ["--streams"]
   kind: Store, required: false
   default: None, default_is_str: false
-  metavar: None, choices: Some(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"])
-  convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Batch slots (default 1). The batched stack serves every request, including speculation.")
+  metavar: Some("N"), choices: None
+  convert: ["7" => Int(7), "-7" => error "expected a positive integer", "-0" => error "expected a positive integer", "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
+  help: Some("Optional GPU batch width for paged KV. This legacy option does not limit concurrent requests. If N exceeds the engine width, Crucible selects the width automatically. Static backends use N slots (1 to 16).")
 [25] fit
   options: ["--fit"]
   kind: Store, required: false
   default: None, default_is_str: false
   metavar: None, choices: Some(["auto", "off"])
   convert: None
-  help: Some("Memory fit at start of the batched server (default auto): when the layout does not fit the free memory, the engine starts with a smaller conversation cache, then fewer --streams at the same --ctx, then (with one slot) a lower --ctx, and prints one line that says why. Tokens do not change. off: a layout that does not fit stops the start (exit 4). Not with --serial.")
+  help: Some("Memory fit at startup (default auto). Paged requests share one KV pool that adjusts to available memory. On static backends, auto can reduce the cache, batch width or context. Use off to refuse a layout that does not fit. Not with --serial.")
 [26] serial
   options: ["--serial"]
   kind: StoreTrue, required: false
@@ -193,7 +193,7 @@
   default: None, default_is_str: false
   metavar: Some("MiB"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B, and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, and Hy4.1-flash use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.")
+  help: Some("Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B, and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-Glimmer-1.5-30B, and Hy4.1-flash use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.")
 [28] prefill
   options: ["--prefill"]
   kind: Store, required: false
@@ -235,7 +235,7 @@
   default: Int(0), default_is_str: false
   metavar: None, choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Batch slots that hold only --short-ctx tokens.")
+  help: Some("Use N shorter contexts of --short-ctx tokens. This selects static KV on Qwen4 and Flash-Next.")
 [34] short_ctx
   options: ["--short-ctx"]
   kind: Store, required: false
@@ -613,7 +613,7 @@
   default: None, default_is_str: false
   metavar: Some("0..262144"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096), Hy4.1-flash and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to MTP-5 for single-slot greedy requests and MTP-3 otherwise. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.")
+  help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096), Hy4.1-flash and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to MTP-5 for greedy requests at batch width 1 and MTP-3 otherwise. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.")
 [88] draft_capture
   options: ["--draft-capture"]
   kind: Store, required: false
@@ -655,7 +655,7 @@
   default: Bool(false), default_is_str: false
   metavar: None, choices: None
   convert: None
-  help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).")
+  help: Some("Verify draft tokens in a tree. Requires --dflash with Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk.")
 [94] dflash_adaptive
   options: ["--dflash-adaptive"]
   kind: StoreTrue, required: false

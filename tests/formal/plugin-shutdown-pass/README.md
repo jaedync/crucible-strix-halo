@@ -60,7 +60,8 @@ pins the prompt that runs, and it pauses a decoder. The model has both families.
 7. `codeStaysMapped`: the plugin is mapped while the owner thread can run its code.
 8. `finalizersAreSafe`: the finalizers run only when no owner thread can be inside the plugin.
 9. `joinCounted`: the count of threads is correct at each step, and a thread is joined at most one time.
-10. `nothingLeaks`: a thread that ended left no handle, session, engine, page or library reference.
+10. `nothingLeaks`: after the owner thread frees the handle, it retains no session, engine, page or library reference.
+    A refused stop that retains the handle and callback state is outside this model.
 11. `noFlushAfterPoison`: a poisoned session writes no state.
 12. `sinkNeverSticks`: a full event queue cannot hold the owner thread after the close.
 13. `watchdogIsFair`: the watchdog reports only an engine that was silent for the full limit, or that passed the disk bound.

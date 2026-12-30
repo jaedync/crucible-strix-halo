@@ -86,13 +86,11 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/deepseekv41_backend.h', 'crucible::ffi::deepseekv41::DeepseekV41HostSession::OpenWithImages'): 191,
     ('engine/ffi/deepseekv41_backend.h', 'crucible::ffi::deepseekv41::DeepseekV41HostSession::VerifyStep'): 233,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::OpenWithImages'): 161,
-    ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::SpecStepLocked'): 157,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::VerifyStep'): 337,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::SpecStep'): 171,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::Step'): 160,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::VerifyStep'): 333,
     ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::BatchedDFlashStep'): 155,
-    ('engine/ffi/inkling2_ffi.hip', 'crucible::ffi::Inkling2GpuSession::Step'): 198,
     ('engine/runtime/prefill_engine.inc', 'Engine::PrefillBlock'): 219,
     ('engine/runtime/prefill_engine.inc', 'Engine::PrefillMoeHalf'): 209,
     ('engine/runtime/qwen4_dflash2.h', 'crucible::qwen4::DFlash2Drafter::Load'): 257,
@@ -130,18 +128,17 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
 }
 
 FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
-    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 1041,
+    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 1001,
     ('engine/ffi/deepseekv41_paged_kv.h', 'engine/ffi/glm5next_paged_kv.h'): 25,
     ('engine/ffi/glm5next_backend.h', 'engine/ffi/glm5next_ffi.hip'): 138,
-    ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/inkling2_backend.h'): 38,
-    ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/inkling2_ffi.hip'): 60,
-    ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 60,
-    ('engine/ffi/inkling2_backend.h', 'engine/ffi/inkling2_ffi.hip'): 102,
-    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_backend.h'): 71,
-    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 49,
-    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_backend.h'): 32,
-    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 214,
-    ('engine/ffi/muse_glimmer_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 37,
+    ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/inkling2_ffi.hip'): 34,
+    ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 27,
+    ('engine/ffi/inkling2_backend.h', 'engine/ffi/inkling2_ffi.hip'): 68,
+    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_backend.h'): 63,
+    ('engine/ffi/inkling2_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 26,
+    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_backend.h'): 22,
+    ('engine/ffi/inkling2_ffi.hip', 'engine/ffi/muse_glimmer_ffi.hip'): 190,
+    ('engine/ffi/muse_glimmer_backend.h', 'engine/ffi/muse_glimmer_ffi.hip'): 34,
 }
 
 

@@ -416,6 +416,16 @@ int main(int argc, char** argv) {
   };
 
   send(R"({"op":"ping"})");
+  CHECK(lines.at(0).find(R"("kv_pool":true)") != std::string::npos);
+  CHECK(lines.at(0).find(R"("kv_pool_release":true)") != std::string::npos);
+  send(R"({"op":"kv_pool_status"})");
+  send(R"({"op":"kv_pool_release","target_segments":0})");
+  for (const char* op : {"kv_pool", "kv_pool_release"}) {
+    const auto event = std::string(R"("event":")") + op + "\"";
+    CHECK(std::any_of(lines.begin(), lines.end(), [&](const auto& line) {
+      return line.find(event) != std::string::npos && line.find(R"("supported":true)") != std::string::npos;
+    }));
+  }
   auto expect_prefill = [&](int id, size_t cursor, std::initializer_list<std::string> events = {}) {
     const size_t before = lines.size();
     send(R"({"op":"prefill","request_id":)" + std::to_string(id) + "}");
@@ -425,6 +435,14 @@ int main(int argc, char** argv) {
     CHECK(lines.back().starts_with(R"({"event":"batch_end","op":"prefill","cursor":)" +
                                    std::to_string(cursor) + ","));
   };
+
+  // Both requests open cold. The second can reuse the first prompt before its first pass.
+  send(R"({"op":"open","request_id":91,"request":{"ids":[4,6,8,10],"max_tokens":1,"temperature":0}})");
+  send(R"({"op":"open","request_id":92,"request":{"ids":[4,6,8,10,12],"max_tokens":1,"temperature":0}})");
+  expect_prefill(91, 2);
+  expect_prefill(91, 4, {"token", "done"});
+  expect_prefill(92, 5, {"token", "done"});
+  CHECK(lines.back().find(R"("restored":4)") != std::string::npos);
 
   // Request 1: cold prefill + 2 decode steps.
   send(R"({"op":"open","request_id":1,"request":{"ids":[1,5,9,13,17],"max_tokens":3,"temperature":0}})");

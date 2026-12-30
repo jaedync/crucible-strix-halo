@@ -1,7 +1,7 @@
 {
   "spec": "slotLru.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8e4a4114bbf59c26e28694a539a9f5834003f755",
+  "syncCommit": "5f0931398afe34ca8399c4fb1ee948307e338223",
   "covers": [
     {
       "path": "rust/crucible-server/src/sched/slot_lru.rs",
@@ -17,7 +17,7 @@
     },
     {
       "path": "rust/crucible-server/src/sched/family_policy.rs",
-      "what": "61-78: family grid and minimum cut"
+      "what": "59-77: family grid, host checkpoint requirement and minimum cut"
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",

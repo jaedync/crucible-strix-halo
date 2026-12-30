@@ -2,6 +2,119 @@
 use super::*;
 use crate::testkit::TestDir;
 
+#[test]
+fn bf16_paged_layout_shares_one_rounded_context_across_full_and_short_lanes() {
+    let ink = formats::Inkling2Config::mini(true);
+    let muse = formats::MuseGlimmerConfig::model_15_30b();
+    for ctx in [4096_i64, 16_384, 16_385, 32_769, 262_144, 1_048_576] {
+        let table = |n: u64| (n.div_ceil(64) + 1) * 8;
+        let ink_lane = |n: u64| {
+            let swa = 40 * n.min(1024) * 4096;
+            let conv = 48 * 6656 * 3 * 4;
+            let draft = (2 * n.min(1024) + n) * 8192 + 9216;
+            swa + conv + draft + 64 * 32_768 + table(n)
+        };
+        let muse_lane = |n: u64| 39 * n.min(2048) * 1024 + 64 * 13_312 + table(n);
+        let n = ctx as u64;
+        let ink_pool = n.div_ceil(8192).max(2) * 8192 * 32_768;
+        let muse_pool = n.div_ceil(16384).max(2) * 16384 * 13_312;
+        let workspace = memory_fit::muse_glimmer_workspace_bytes(&muse, 8, 2048, false);
+        let ink_need = ink_pool + 5 * ink_lane(n) + 3 * ink_lane(513);
+        let muse_need = muse_pool + 5 * muse_lane(n) + 3 * muse_lane(513) + workspace;
+        for extra in [0, 1] {
+            let expected = |need| if extra == 0 { Ok(need) } else { Err(need) };
+            assert_eq!(memory_fit::inkling2_layout_fits_uma(
+                ink_need - extra, 0, 0, &ink, 5, ctx, 3, 513, 0, true,
+            ), expected(ink_need));
+            assert_eq!(memory_fit::muse_glimmer_layout_fits_uma(
+                muse_need - extra, 0, 0, &muse, 5, ctx, 3, 513, 0, false,
+            ), expected(muse_need));
+        }
+    }
+}
+
+#[test]
+fn bf16_paged_floor_is_charged_once_in_preflight_and_direct_startup() {
+    use crate::cli::zero_config::prepare_serve_with;
+    let moe = MoeFit::resolve(None, Some(128), false);
+    let ctx = 8192;
+    for (family, segment_mib) in [(FamilyId::Inkling, 256_u64), (FamilyId::MuseGlimmer, 208)] {
+        let dir = TestDir::checkpoint("bf16-floor", family);
+        dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":15032385536}}"#);
+        let weights = 14 * BYTES_PER_GIB;
+        let reserve = BYTES_PER_GIB;
+        let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+        let base = if family == FamilyId::Inkling {
+            let cfg = formats::inkling2_config(&dir.0).unwrap();
+            assert!(!cfg.has_mtp);
+            memory_fit::inkling2_fits_uma(u64::MAX, weights, reserve, &cfg, 4, ctx, 0, false).unwrap()
+                + moe.inkling_workspace(4, exact)
+        } else {
+            let cfg = formats::muse_glimmer_config(&dir.0).unwrap();
+            memory_fit::muse_glimmer_layout_fits_uma_with_prefill(
+                u64::MAX, weights, reserve, &cfg, 4, ctx, 0, 0, 0, 128, false,
+            ).unwrap()
+        };
+        for floor in [1, 2, 3, 256] {
+            let need = base + (floor * segment_mib * BYTES_PER_MIB) - 2 * segment_mib * BYTES_PER_MIB;
+            for deficit in [0, 1] {
+                let host = HostMemory {
+                    mem_total_kb: Some(128 << 20), mem_available_kb: None,
+                    hard_cap_kb: Some(need.div_ceil(1024) - deficit), kfd_gfx: vec![], class: MemoryClass::Full128G,
+                };
+                let argv = ["crucible", "--offline", "--no-state-dir", dir.0.to_str().unwrap(), "--streams=4",
+                    "--ctx=8192", "--prefill=128", "--memory-reserve-gib=1", "--conversation-cache-mib=0",
+                    &format!("--kv-min-segments={floor}")].map(String::from);
+                let result = prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
+                assert_eq!(result.is_ok(), deficit == 0, "{family:?} floor {floor}: {result:?}");
+                let direct = check_serve_text_uma(&ServeVisionCheck {
+                    checkpoint: &dir.0, host: &host, streams: 4, ctx, short_streams: 0, short_ctx: 0,
+                    cache_mib: 0, reserve_override_mib: Some(1024), static_backend: false, kv_min_segments: floor,
+                    moe_base: moe, ple_host_active: false, mtp_window: 0, kv_cache_dtype: None,
+                    expert_stream: None, draft_overlay: None,
+                });
+                assert_eq!(matches!(direct, VisionUmaOutcome::Fit), deficit == 0, "{family:?} floor {floor}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bf16_inventory_reports_private_lane_bytes_and_serial_keeps_contiguous_rows() {
+    let table = 4097 * 8;
+    for (family, private) in [
+        (FamilyId::Inkling, 162 * BYTES_PER_MIB + 3_833_856 + table),
+        (FamilyId::MuseGlimmer, 78 * BYTES_PER_MIB + 64 * 13_312 + table),
+    ] {
+        let dir = TestDir::checkpoint("bf16-inventory", family);
+        assert_eq!(measure_checkpoint(&dir.0).slot_256k_bytes, private, "{family:?}");
+    }
+    let ink = formats::Inkling2Config::mini(true);
+    let muse = formats::MuseGlimmerConfig::model_15_30b();
+    for ctx in [128, 8193, 262_144] {
+        let layout = memory_fit::Bf16Layout { full: (1, ctx), serial: true, ..Default::default() };
+        assert_eq!(layout.inkling(&ink, true), memory_fit::inkling2_stream_bytes(&ink, ctx, true));
+        assert_eq!(layout.muse(&muse), memory_fit::muse_glimmer_stream_bytes(&muse, ctx));
+    }
+}
+
+#[test]
+fn bf16_paged_admission_refuses_invalid_geometry_and_overflow() {
+    let mut ink = formats::Inkling2Config::mini(true);
+    let mut muse = formats::MuseGlimmerConfig::model_15_30b();
+    for (width, ctx, min_segments) in [(9, 4096, 2), (1, 1_048_577, 2), (1, 4096, 257)] {
+        let layout = memory_fit::Bf16Layout { full: (width, ctx), min_segments, ..Default::default() };
+        assert_eq!(layout.inkling(&ink, true), u64::MAX);
+        assert_eq!(layout.muse(&muse), u64::MAX);
+    }
+    ink.head_dim = i64::MAX;
+    muse.head_dim = i64::MAX;
+    assert_eq!(memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &ink, 8, 4096, 0, true), Err(u64::MAX));
+    assert_eq!(memory_fit::muse_glimmer_layout_fits_uma(
+        u64::MAX, 0, 0, &muse, 8, 4096, 0, 0, 0, false,
+    ), Err(u64::MAX));
+}
+
 fn qsa(model: &str, layout: QsaLayout, moe: MoeFit) -> UmaBudget {
     let dir = TestDir::new(std::thread::current().name().unwrap_or("qsa-admission"));
     dir.write("config.json", &format!(r#"{{"model_type":"{model}","hidden_size":2048}}"#));
@@ -25,6 +138,24 @@ fn qsa_zero_cache_has_a_floor_only_for_the_shared_pool() {
             ..Default::default()
         };
         assert_eq!(qsa("qwen4_moe", layout, MoeFit::default()).cache, expected * BYTES_PER_MIB);
+    }
+}
+
+#[test]
+fn paged_join_prices_one_cut_buffer_independent_of_step_width() {
+    let dir = TestDir::checkpoint("paged-cut", FamilyId::Qwen4Moe);
+    let (fp, storage, moe) = measure_checkpoint_for_window(&dir.0, 4096, None, MoeFit::default());
+    let cost = |width, prefill| {
+        let run = MoeFit { prefill: Some(prefill), ..moe };
+        let layout = QsaLayout { streams: width, ctx: CTX_DEFAULT, ..Default::default() };
+        layout.budget(&dir.0, &fp, storage, run).state_and_scratch - run.stage_bytes(true)
+    };
+    let joined = std::env::var("CRUCIBLE_PF_LAUNCH_ROWS").map_or(true, |s| s.contains('+'));
+    let enabled = joined && std::env::var("CRUCIBLE_PAGED_CUT").as_deref() != Ok("0")
+        && std::env::var("CRUCIBLE_EXACT").as_deref() != Ok("1");
+    for width in [1, 8, 16] {
+        let extra = if enabled { storage.recurrent_bytes(true) } else { 0 };
+        assert_eq!(cost(width, 4096), cost(width, 0) + extra);
     }
 }
 
@@ -167,7 +298,7 @@ fn inkling_mtp_allocates_one_warm_workspace_and_one_verification_buffer() {
             let base = fp.weights_bytes
                 + fp.head_screen_bytes
                 + moe.inkling_workspace(streams, false)
-                + streams as u64 * memory_fit::inkling2_stream_bytes(&cfg, 65_536, true);
+                + memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &cfg, streams, 65_536, 0, true).unwrap();
             assert_eq!(need - base, extra + 112_032_224);
         }
     }
@@ -231,8 +362,7 @@ fn muse_vision_replaces_packed_image_bytes_instead_of_charging_the_tower_twice()
 fn muse_exact_defaults_to_256_rows_without_an_expansion_tile() {
     let cfg = formats::MuseGlimmerConfig::model_15_30b();
     let layout = crate::cli::muse_fit::Layout {
-        full: (1, 4096),
-        short: (0, 0),
+        kv: memory_fit::Bf16Layout { full: (1, 4096), ..Default::default() },
         cache_mib: 0,
         prefill_rows: 0,
         draft: None,
@@ -257,7 +387,7 @@ fn muse_glimmer_adds_the_draft_ring_and_pending_taps_per_slot() {
     let shared = |n| memory_fit::muse_glimmer_workspace_bytes(&cfg, n, 2048, true);
     assert_eq!(
         (fit(8) - shared(8)) - (fit(7) - shared(7)),
-        memory_fit::muse_glimmer_stream_bytes(&cfg, 4096) + ring + taps
+        39 * 2048 * 1024 + 64 * 13_312 + 65 * 8 + ring + taps
     );
 }
 
@@ -341,14 +471,15 @@ fn muse_glimmer_auto_fit_measures_dense_and_packed_assistants() {
         crate::cli::zero_config::prepare_serve_with(&args, None, &host, &Default::default(), &Default::default())
     };
     let file = draft.0.join("model.safetensors");
+    // One 416 MiB target pool, eight 832 KiB overflow pages and eight 513-entry device tables.
     for (dtype, bits, limit) in [
-        ("BF16", 16, 38_921_501),
-        ("F32", 16, 38_921_501),
-        ("F16", 16, 38_921_501),
-        ("BF16", 8, 36_426_719),
-        ("BF16", 6, 35_802_719),
-        ("F16", 4, 35_178_719),
-        ("BF16", 3, 34_866_719),
+        ("BF16", 16, 35_946_301),
+        ("F32", 16, 35_946_301),
+        ("F16", 16, 35_946_301),
+        ("BF16", 8, 33_451_519),
+        ("BF16", 6, 32_827_519),
+        ("F16", 4, 32_203_519),
+        ("BF16", 3, 31_891_519),
     ] {
         let f = muse_pack(&file, dtype, bits);
         prepare(limit).unwrap();

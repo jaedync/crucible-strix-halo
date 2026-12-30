@@ -413,6 +413,21 @@ static void TestVerifyFront(hipStream_t stream) {
   std::puts("FrontTile verify: QKVGate, output, down and gate/up");
 }
 
+// Reverse the pages to expose any assumption that adjacent token blocks share a base.
+template <class Kv>
+static MuseKvView<Kv> PagedCopy(DeviceArena& pool, MuseKvView<Kv> flat, int rows, int dim) {
+  const size_t plane = size_t(64) * dim * sizeof(Kv);
+  std::vector<uint8_t*> pages((rows + 63) / 64);
+  for (int i = int(pages.size()) - 1; i >= 0; --i) {
+    pages[i] = pool.AllocBytes(2 * plane);
+    const size_t off = size_t(i) * 64 * dim;
+    const size_t bytes = size_t(std::min(64, rows - i * 64)) * dim * sizeof(Kv);
+    HIP_OK(hipMemcpy(pages[i], flat.k + off, bytes, hipMemcpyDeviceToDevice));
+    HIP_OK(hipMemcpy(pages[i] + plane, flat.v + off, bytes, hipMemcpyDeviceToDevice));
+  }
+  return {nullptr, nullptr, pool.UploadVector(pages), 0};
+}
+
 template <class Kv>
 static void TestSpecGqa4(hipStream_t stream) {
   constexpr int Q = 32, H = 2, D = 128, window = 9, max_pos = 97;
@@ -427,7 +442,7 @@ static void TestSpecGqa4(hipStream_t stream) {
     const size_t n = size_t(slots) * rows * Q * D;
     DeviceArena pool(32u << 20);
     SlotMeta8 meta{};
-    SlotKvPtrs8<Kv> ks{}, vs{}, sk{}, sv{};
+    SlotKvViews8<Kv> flat{}, paged{}, stages{};
     std::vector<crucible::dflash::TreePaths> paths;
     auto kv = [&](int count) {
       std::vector<Kv> data(size_t(count) * H * D);
@@ -438,13 +453,12 @@ static void TestSpecGqa4(hipStream_t stream) {
       return pool.UploadVector(data);
     };
     for (int b = 0; b < slots; ++b) {
-      constexpr int prefix[] = {0, 31, 32, 65, max_pos};
+      constexpr int prefix[] = {0, 31, 32, 62, max_pos};
       meta.pos[b] = prefix[b];
       meta.swa_cap[b] = window;
-      ks.ptr[b] = kv(max_pos + rows);
-      vs.ptr[b] = kv(max_pos + rows);
-      sk.ptr[b] = kv(rows);
-      sv.ptr[b] = kv(rows);
+      flat.slot[b] = {kv(max_pos + rows), kv(max_pos + rows)};
+      paged.slot[b] = PagedCopy(pool, flat.slot[b], max_pos + rows, H * D);
+      stages.slot[b] = {kv(rows), kv(rows)};
       crucible::dflash::Tree tree;
       for (int i = 1; i < rows - (b & 1); ++i) {
         tree.Add(i < 12 ? i - 1 : int((i * 7 + b) % 11), i);
@@ -460,18 +474,36 @@ static void TestSpecGqa4(hipStream_t stream) {
     auto* gate = pool.UploadVector(b);
     auto* ref = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
     auto* out = reinterpret_cast<float*>(pool.AllocBytes(n * sizeof(float)));
+    // Compare every split, including the partial statistics, before reduction.
+    if (rows == 32) {
+      constexpr int splits = 4, parts = Q * splits, elems = parts * (D + 2);
+      auto partials = [&](MuseKvView<Kv> view) {
+        MuseAttnSplitKvKernel<Kv><<<dim3(Q, splits), 32, 0, stream>>>(
+            q, view, Q, H, D, scale, 0, max_pos + rows, window, true, splits,
+            out, out + parts * D, out + parts * (D + 1));
+        std::vector<float> result(elems);
+        HIP_OK(hipMemcpyAsync(result.data(), out, elems * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        return result;
+      };
+      CHECK(partials(flat.slot[0]) == partials(paged.slot[0]));
+    }
     for (bool full : {false, true}) {
       const bool bf16_act = rows == 17 || rows == 32;
       const dim3 grid(Q, slots, (rows + 15) / 16);
       HIP_OK(hipMemsetAsync(out, 0xff, n * sizeof(float), stream));
       MuseAttnSpecSlotsWmmaKernel<Kv><<<grid, 128, 0, stream>>>(
-          q, gate, ks, vs, sk, sv, meta, rows, Q, H, scale, window, full, bf16_act, ref, trees);
-      MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(Q / 4, slots, grid.z), 128, 0, stream>>>(
-          q, gate, ks, vs, sk, sv, SlotMeta8{}, rows, Q, H, scale, window, full, bf16_act, out, trees, device_meta);
-      HIP_OK(hipStreamSynchronize(stream));
-      HIP_OK(hipMemcpy(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost));
-      HIP_OK(hipMemcpy(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost));
-      CHECK(a == b);
+          q, gate, flat, stages, meta, rows, Q, H, scale, window, full, bf16_act, ref, trees);
+      HIP_OK(hipMemcpyAsync(a.data(), ref, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+      auto check = [&](const SlotKvViews8<Kv>& cache) {
+        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(Q / 4, slots, grid.z), 128, 0, stream>>>(
+            q, gate, cache, stages, SlotMeta8{}, rows, Q, H, scale, window, full, bf16_act, out, trees, device_meta);
+        HIP_OK(hipMemcpyAsync(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(a == b);
+      };
+      check(flat);
+      if (full) check(paged);
     }
   }
   std::puts("Speculative GQA-4: linear, tree, root padding, SWA wrap and full KV");
@@ -528,6 +560,69 @@ static void CheckVisionMlp(const MuseLinearRef& up, const MuseLinearRef& down, c
   CHECK(out == ref);
 }
 
+static void TestPagedReplay(st::Checkpoint& ck, bool exact, hipStream_t stream) {
+  auto g = kMuseGlimmerTiny;
+  g.max_context = 128;
+  const auto dw = UploadMuseCheckpoint(ck, g);
+  const auto fmt = exact ? KvFormat::kF32 : KvFormat::kBf16;
+  const size_t row = size_t(g.KvDim()) * KvElementBytes(fmt);
+  const size_t page_bytes = g.TotalFullLayers() * 2 * 64 * row;
+  DeviceArena pool(4 * page_bytes);
+  MuseDeviceState flat(g, 128, fmt), paged(g, 128, fmt, true);
+  CHECK(paged.kv_arena.capacity == 2 * Align256(g.TotalSlidingLayers() * g.sliding_window * row));
+  CHECK(paged.page_table && !paged.full_k && !paged.full_v);
+  uint8_t* table[] = {pool.base + page_bytes, pool.base};
+  HIP_OK(hipMemcpy(paged.page_table, table, sizeof(table), hipMemcpyHostToDevice));
+  MuseVerifyStaging a(g, 3, fmt), b(g, 3, fmt);
+  MuseDeviceWorkspace ws(g, 64, 64, dw.lm_head.out_dim);
+  MuseForwardGraphs graphs;
+  auto check_logits = [&](std::span<const int> tokens) {
+    auto run = [&](MuseDeviceState& state, MuseForwardGraphs* cache) {
+      return ForwardTokensGpu(dw, tokens, state, ws, false, stream, ForwardLogitsMode::kAllRows,
+                              nullptr, {}, nullptr, exact, cache);
+    };
+    const auto expected = run(flat, nullptr);
+    CHECK(run(paged, &graphs) == expected);
+  };
+  std::vector<int> prefix(62);
+  for (int i = 0; i < 62; ++i) prefix[i] = i + 1;
+  check_logits(prefix);
+
+  // First pass: copy the winning sibling from position 64 to 63. Second pass:
+  // replay the same batch and decode graphs after relocating both physical pages.
+  crucible::dflash::Tree tree;
+  tree.tokens[0] = 17;
+  tree.Add(0, 29);
+  tree.Add(0, 43);
+  const std::vector<crucible::dflash::TreePaths> paths(2, crucible::dflash::Layout(tree));
+  const std::vector<int> batch{17, 29, 43, 17, 29, 43};
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      HIP_OK(hipMemcpy(pool.base + 2 * page_bytes, pool.base, 2 * page_bytes, hipMemcpyDeviceToDevice));
+      HIP_OK(hipMemset(pool.base, 0xff, 2 * page_bytes));
+      for (auto& p : table) p += 2 * page_bytes;
+      HIP_OK(hipMemcpy(paged.page_table, table, sizeof(table), hipMemcpyHostToDevice));
+    }
+    EnqueueMuseForwardSlots(dw, batch, {&flat, &paged}, {&a, &b}, 3, ws, false, stream, {}, &paths, exact, &graphs);
+    std::vector<float> logits(batch.size() * ws.vocab_stride);
+    HIP_OK(hipMemcpyAsync(logits.data(), ws.logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int i = 0; i < 3; ++i) {
+      const float* ref = logits.data() + i * ws.vocab_stride;
+      CHECK(std::equal(ref, ref + g.vocab, ref + 3 * ws.vocab_stride));
+    }
+    CompactTreeGpu(flat, a, {}, 0, paths[0], 2, stream);
+    CompactTreeGpu(paged, b, {}, 0, paths[1], 2, stream);
+    CommitVerifyPrefixGpu(flat, a, 2, stream);
+    CommitVerifyPrefixGpu(paged, b, 2, stream);
+    const int next[] = {73 + pass};
+    check_logits(next);
+  }
+  const size_t count = (exact || crucible::NumericsExact()) ? 0 : 2;
+  CHECK(graphs.cache.stats().captures == count);
+  CHECK(graphs.cache.stats().replays == count);
+}
+
 static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bool force_exact) {
   const char* tag = exl3_target ? (force_exact ? "EXL3-EXACT" : "EXL3-FAST")
                                 : (force_exact ? "DENSE-EXACT" : "DENSE-FAST");
@@ -543,6 +638,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
 
   hipStream_t stream = nullptr;
   HIP_OK(hipStreamCreate(&stream));
+
+  if (!exl3_target) TestPagedReplay(ck, force_exact, stream);
 
   // 1. CPU vs GPU forward parity over 14 tokens (> sliding_window=8 to exercise SWA wrap-around!).
   std::vector<int> prompt(14);
@@ -1194,16 +1291,18 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       float* dwv = aa.UploadVector(hwv);
       uint16_t* dkk = aa.UploadVector(hkk);
       uint16_t* dkv = aa.UploadVector(hkv);
+      const MuseKvView<uint16_t> flat{dkk, dkv};
+      const auto paged = PagedCopy(aa, flat, PRE + R_PF, KVH * HD);
       float* dout_e = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
       float* dout_f = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
 
-      for (int full_i = 0; full_i < 2; ++full_i) {
-        const bool is_f = (full_i == 1);
+      for (int full_i = 0; full_i < 3; ++full_i) {
+        const bool is_f = full_i != 0;
         MuseAttnExactKernel<uint16_t><<<dim3(QH, R_PF), 32, 0, stream>>>(
-            dq, dg_a, dkk, dkv, nullptr, nullptr, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+            dq, dg_a, flat, {}, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             QH, KVH, HD, sc, PRE, SWA_CAP, SW, is_f, false, dout_e, nullptr);
         MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3(QH / 4, (R_PF + 15) / 16), 128, 0, stream>>>(
-            dq, dg_a, dkk, dkv, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
+            dq, dg_a, full_i == 2 ? paged : flat, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             R_PF, PRE, QH, KVH, sc, SW, SWA_CAP, is_f, false, dout_f);
         HIP_OK(hipStreamSynchronize(stream));
         std::vector<float> oe(hq.size()), of(hq.size());
@@ -1407,6 +1506,38 @@ static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int r
     }
   }
   return false;
+}
+
+// Rotation can end a lease before done. Token events carry cumulative progress,
+// but the length-adjusted proposal budget applies only to the final totals.
+static void CheckDraftTotals(const std::vector<std::string>& lines, size_t start, int id, int fixed, bool adaptive) {
+  int steps = 0, proposed = 0, accepted = 0, verified = 0;
+  for (size_t i = start; i < lines.size(); ++i) {
+    const auto& line = lines[i];
+    int request = 0;
+    if (!ParseJsonIntField(line, "\"request_id\":", request) || request != id) continue;
+    const bool done = line.find("\"event\":\"done\"") != std::string::npos;
+    const bool token = line.find("\"event\":\"token\"") != std::string::npos;
+    if (!done && !token) continue;
+    int n = 0, p = 0, a = 0;
+    if (!ParseJsonIntField(line, "\"spec_steps\":", n)) {
+      CHECK(!done && !steps);
+      continue;
+    }
+    CHECK(ParseJsonIntField(line, "\"draft_proposed\":", p));
+    CHECK(ParseJsonIntField(line, "\"draft_accepted\":", a));
+    CHECK(n > 0 && n >= steps && p >= proposed && p <= fixed && a >= accepted && a <= p);
+    if (done) {
+      CHECK(steps > 0 && n == steps && p == proposed && a == accepted);
+      // One cold 3-wide probe saves at most four proposals. Require a replay after graph capture.
+      CHECK(adaptive ? fixed - p >= 8 : p == fixed);
+      ++verified;
+    }
+    steps = n;
+    proposed = p;
+    accepted = a;
+  }
+  CHECK(verified == 1);
 }
 
 static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
@@ -1711,18 +1842,7 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
       }
       CHECK(SawDoneFor(lines, start, ids.front()));
       CHECK(CollectEventTokensFor(lines, start, ids.front()).size() == 20);
-      int verified = 0;
-      for (size_t i = start; i < lines.size(); ++i) {
-        int steps = 0, proposed = 0;
-        if (!ParseJsonIntField(lines[i], "\"spec_steps\":", steps)) continue;
-        CHECK(steps > 0);
-        CHECK(ParseJsonIntField(lines[i], "\"draft_proposed\":", proposed));
-        // The tiny drafter has only 7 and 3. One cold 3-wide probe saves
-        // at most four proposals. Require a replay after graph capture.
-        CHECK(adaptive && !exact ? fixed - proposed >= 8 : proposed == fixed);
-        ++verified;
-      }
-      CHECK(verified == int(ids.size()));
+      for (int id : ids) CheckDraftTotals(lines, start, id, fixed, adaptive && !exact);
     }
   }
 

@@ -562,7 +562,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     try {
       chosen.dev_state.Reset(stream_->handle);
       res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, policy.tenant, policy_key, req_cache_key, images, needs_mtp,
-                                  request.cache_control, /*allow_hit=*/true);
+                                  request.cache_control, /*allow_hit=*/true,
+                                  ClassifyPrefix(request.penalty_prompt, request.ids.size()));
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -1058,10 +1059,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.cache_key.insert(sl.cache_key.end(), verify_ids[b].begin(), verify_ids[b].begin() + keep_steps);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
         sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-        sl.has_draft = true;
-        sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
-        sl.draft_accepted += slot_accepted[b];
-        ++sl.draft_steps;
+        RecordDraftPass(sl, slot_events[b], static_cast<int64_t>(drafts_per_slot[b].size()), slot_accepted[b]);
         sl.decode_s += step_dt;
         out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                    std::make_move_iterator(slot_events[b].end()));
@@ -1367,10 +1365,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       sl.cache_key.insert(sl.cache_key.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
       sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
       sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-      sl.has_draft = true;
-      sl.draft_proposed += k_draft;
-      sl.draft_accepted += accepted;
-      ++sl.draft_steps;
+      RecordDraftPass(sl, out, k_draft, accepted);
       sl.decode_s += (SteadyNowSeconds() - t0);
       const auto kept_span = std::span<const int>(verify_ids.data(), static_cast<size_t>(keep_steps));
       if (finished) {
@@ -1590,8 +1585,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     sl.pool_open = false;
     kv_mgr_->PauseSequence(idx, sl.pool_seq_id, keep);
-    ClearSlotAfterDeactivate(sl);
     Event pev;
+    CopyDraftCounts(pev, sl);
+    ClearSlotAfterDeactivate(sl);
     pev.kind = kEventPaused;
     pev.request_id = req_id;
     pev.slot_generation = gen;
@@ -1888,10 +1884,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     ev.pool_limit = sl.pool_limited && !stopped;
     ev.restore_seconds = sl.restore_s;
     ev.capture_seconds = sl.capture_s;
-    ev.has_draft = sl.has_draft;
-    ev.draft_proposed = sl.draft_proposed;
-    ev.draft_accepted = sl.draft_accepted;
-    ev.draft_steps = sl.draft_steps;
+    CopyDraftCounts(ev, sl);
     if (sl.grammar) ev.constraint_counts = sl.grammar->counts;
     return ev;
   }

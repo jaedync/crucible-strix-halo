@@ -301,7 +301,7 @@ class QsaUnifiedKvController {
                             const StateTenant& effective_tenant, std::span<const int32_t> prompt_tokens,
                             std::span<const ImageSpanDesc> images, std::string_view cache_control,
                             size_t max_safe_match_tokens = std::numeric_limits<size_t>::max(),
-                            size_t shared_start = 0) {
+                            size_t shared_start = 0, PrefixUse use = PrefixUse::Prompt) {
     QsaOpenResult res;
     if (slot < 0 || size_t(slot) >= slots_.size() || prompt_tokens.empty()) {
       res.error = "invalid slot or empty prompt";
@@ -364,7 +364,7 @@ class QsaUnifiedKvController {
     const uint64_t next_seq_id = ++seq_nonce_;
     const uint64_t next_admit = ++admit_seq_;
     const bool opened = kv_pool_->OpenSequence(next_seq_id, pool_tenant, prompt_tokens, images, NowClock(), next_admit,
-                                               nullptr, matched_tokens, /*canonicalize_unmatched=*/false);
+                                               nullptr, matched_tokens, /*canonicalize_unmatched=*/false, {}, use);
     ReclaimEvictedCheckpoints();
     if (!opened) {
       res.busy = true;

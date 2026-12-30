@@ -1,7 +1,7 @@
 {
   "spec": "httpReplyOwnership.qnt",
   "quint": "0.33.1",
-  "syncCommit": "bd9ca03c6554c2eab5555d19d64791c13d7005ec",
+  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
   "invariants": [
     "oneHead",
     "oneEnd",
@@ -81,6 +81,14 @@
     {
       "path": "rust/crucible-server/src/sched/backend/shared.rs",
       "what": "own, try_deliver and close_jobs"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "submission_error: a connected caller gets HTTP 503 if shutdown interrupts dispatch before enqueue"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/pd.rs",
+      "what": "The remote wait returns BrokenPipe on cancellation or shutdown. The model abstracts dispatch as a single submit action."
     },
     {
       "path": "rust/crucible-server/src/sched/batch/admit.rs",

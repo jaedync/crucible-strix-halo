@@ -1,7 +1,7 @@
 {
   "spec": "schedFairness.qnt",
   "quint": "0.33.1",
-  "syncCommit": "5a01147",
+  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
   "invariants": [
     "promptGetsItsTurn",
     "decoderGetsItsTurn",

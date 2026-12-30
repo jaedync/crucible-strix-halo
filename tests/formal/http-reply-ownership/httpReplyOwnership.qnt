@@ -107,6 +107,23 @@ module httpReplyOwnership {
     }
   }
 
+  // handler.rs:1030 and handler/choices.rs:171. A cancellation observed at check() wins
+  // before the first write. openHead also covers cancellation after that check, during send.
+  action cancelBeforeHead(r: int): bool = {
+    val x = q.get(r)
+    all { x.pc == "joined", seen(x), become(r, fails(x, "gone")) }
+  }
+
+  // handler/choices.rs:202,229. Stop before starting another thread or writing the next frame.
+  // The group joins started threads. A thread that never started has no output to drain.
+  action cancelBeforeChoiceWrite(r: int): bool = {
+    val x = q.get(r)
+    all {
+      x.pc == "relay", seen(x),
+      become(r, { ...stopJobs(x), pc: "fanin", err: "gone", gone: true, frames: [] }),
+    }
+  }
+
   // response.rs:429-436. The status line went out, and the next write fails. headers_sent stays false.
   action brokenHead(r: int): bool = {
     val x = q.get(r)
@@ -379,7 +396,8 @@ module httpReplyOwnership {
       admit(r, stream, grammar, valid),
       nondet full = Set(false, true).oneOf()
       submit(r, full),
-      join(r), openHead(r), brokenHead(r), keepalive(r), openAccepted(r), poll(r), timeout(r),
+      join(r), openHead(r), cancelBeforeHead(r), brokenHead(r), keepalive(r), openAccepted(r), poll(r), timeout(r),
+      cancelBeforeChoiceWrite(r),
       nondet stop = Set(false, true).oneOf()
       nondet noticed = Set(false, true).oneOf()
       take(r, stop, noticed),

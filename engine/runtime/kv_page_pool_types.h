@@ -28,6 +28,14 @@
 
 namespace crucible {
 
+enum class PrefixUse { Prompt, Replay };
+
+// The scheduler sends the original penalty boundary on resumes and continuations, even
+// with neutral penalties. Equality means prefill paused before the first output token.
+inline PrefixUse ClassifyPrefix(int penalty_prompt, size_t tokens) {
+  return penalty_prompt >= 0 && size_t(penalty_prompt) <= tokens ? PrefixUse::Replay : PrefixUse::Prompt;
+}
+
 inline constexpr uint32_t kKvPageTokens = 64;
 inline constexpr uint32_t kKvPageShift = 6;
 inline constexpr uint32_t kKvPageMask = kKvPageTokens - 1;

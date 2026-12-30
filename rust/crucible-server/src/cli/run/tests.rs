@@ -461,6 +461,8 @@ struct SpyStartup {
     write_budget: Option<i64>,
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
+    backend_step_width: Option<i64>,
+    backend_context: Option<i64>,
     tokenizer_reuses_pieces: Option<bool>,
     tokenizer_system_prompt: Option<String>,
     backend_session_replay: Option<bool>,
@@ -501,6 +503,8 @@ impl SpyStartup {
             write_budget: None,
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
+            backend_step_width: None,
+            backend_context: None,
             tokenizer_reuses_pieces: None,
             tokenizer_system_prompt: None,
             backend_session_replay: None,
@@ -590,6 +594,8 @@ impl Startup for SpyStartup {
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
     fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
+        self.backend_step_width = int(call.get("streams"));
+        self.backend_context = int(call.args.get(2));
         self.cache_mib = int(call.get("conversation_cache_mib").or_else(|| call.args.get(3)));
         self.max_temp = int(call.get("state_disk_max_temp_c"));
         self.write_budget = int(call.get("state_write_gib_per_day"));
@@ -677,7 +683,9 @@ impl Startup for SpyStartup {
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
     fn backend_fit(&mut self, _backend: &Self::Obj) -> R<Option<memory_fit::MemoryFit>> { Ok(None) }
     fn memory_holders_now(&mut self, _backend: &Self::Obj) -> R<Option<Vec<memory_fit::Holder>>> { Ok(None) }
-    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> { Ok((None, None)) }
+    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> {
+        Ok((self.backend_step_width, self.backend_context))
+    }
     fn update_check(&mut self, _version: &str, _label: &str, disabled: bool) -> R<()> {
         self.updates_disabled = Some(disabled);
         Ok(())
@@ -1329,7 +1337,8 @@ proptest::proptest! {
     #[test]
     fn qsa_replay_admitted_layouts_across_host_and_device_limits(
         flash: bool, weights in 16u64..=92, total in 88u64..=128, free in 20u64..=128,
-        cap in proptest::option::of(20u64..=128), vision: bool, streams in 1..=16i64,
+        cap in proptest::option::of(20u64..=128), vision: bool,
+        streams in proptest::prop_oneof![1i64..=16, 17i64..=65536],
         ctx in 4096..=262_144i64, reserve in 1..=20i64, floor in 0..=32u64,
     ) {
         use super::super::uma_fit::{classify_mem_kb, HostMemory};
@@ -1413,13 +1422,9 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
         .unwrap();
         let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
         let flow = main(&mut spy);
-        if streams == "1" {
-            assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
-            assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
-        } else {
-            assert_eq!(flow, Flow::Exit(2));
-            assert!(spy.stderr.contains("--dflash-tree"));
-        }
+        assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
+        assert_eq!(spy.backend_step_width, Some(1));
+        assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
     }
     let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
     let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
@@ -1481,7 +1486,13 @@ fn qsa_replay_hard_caps_limit_cache_and_reject_oversized_text() {
         std::fs::write(dev.join("mem_info_gtt_total"), (gtt << 30).to_string()).unwrap();
         std::fs::write(dev.join("mem_info_gtt_used"), (10u64 << 30).to_string()).unwrap();
         let host = uma_fit::probe_host(root, root);
-        replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap();
+        // At 50 GiB, the joined prefill copy can force a narrower step. Keep the context.
+        replay_qsa(root, &host, &["--streams=65536", "--ctx=262144"]).unwrap();
+        replay_qsa(root, &host, &["--streams=2", "--ctx=262144", "--mtp-window=4096"]).unwrap();
+        if crate::cli::stage_fit::uses_paged_cut(None) {
+            let err = replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap_err();
+            assert!(err.contains("50.0 GiB budget"), "{err}");
+        }
         let err = replay_qsa(root, &host, &["--no-vision", "--conversation-cache-mib=16384"]).unwrap_err();
         assert!(err.contains("50.0 GiB budget"), "{err}");
         assert_eq!(uma_fit::effective_budget_bytes(&host), Some(50 << 30));
@@ -1516,7 +1527,8 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
     let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
         (if narrow { "needs 54.6 GiB" } else { "needs 54.7 GiB" }, "needs 75.9 GiB")
     } else {
-        (if narrow { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
+        let cut = crate::cli::stage_fit::uses_paged_cut(None);
+        (if narrow && !cut { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
     };
     for fit in ["off", "auto"] {
         let mut spy = serve(fit, 64);
@@ -2068,9 +2080,9 @@ fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
         ("dsv41", DSV41, off, true, true),
         ("glm5", GLM5, off, true, true),
         ("muse", MUSE, &[], false, true),
-        ("muse-off", MUSE, off, false, false),
+        ("muse-off", MUSE, off, true, true),
         ("inkling", INKLING, &[], false, true),
-        ("inkling-off", INKLING, off, false, false),
+        ("inkling-off", INKLING, off, true, true),
         ("hy4", r#"{"model_type":"hy_v4_flash"}"#, &[], false, false),
     ] {
         let dir = Scratch::new(&format!("pieces-{tag}"));
@@ -2124,12 +2136,12 @@ fn muse_glimmer_dflash_tree_caps_streams_at_8() {
     ]);
     assert_eq!(main(&mut spy_ok), Flow::Return(0), "stderr={}", spy_ok.stderr);
 
-    let mut spy_bad = SpyStartup::new(vec![
+    let mut oversized = SpyStartup::new(vec![
         "crucible".into(), ckpt.clone(), "--no-update-check".into(),
         "--dflash".into(), ckpt, "--dflash-tree".into(), "--streams".into(), "9".into(),
     ]);
-    assert_eq!(main(&mut spy_bad), Flow::Exit(2), "expected --streams 9 with --dflash-tree to be rejected");
-    assert!(spy_bad.stderr.contains("--dflash-tree"), "stderr={}", spy_bad.stderr);
+    assert_eq!(main(&mut oversized), Flow::Return(0), "{}", oversized.stderr);
+    assert_eq!(oversized.backend_step_width, Some(1));
 }
 
 #[test]
@@ -2475,6 +2487,8 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
         ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
         ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
         ("glm", r#"{"model_type":"glm5_next"}"#),
+        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
+        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
         ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
     ];
     for &(tag, cfg) in paged_cases {
@@ -2536,20 +2550,6 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
     ]);
     assert_eq!(main(&mut spy_split), Flow::Exit(2), "split QSA should fail");
 
-    // Non-paged families (Inkling 2 Mini, Muse-Glimmer) reject positive interval.
-    for &(tag, cfg) in &[
-        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
-        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
-    ] {
-        let dir = Scratch::new(&format!("pf-ckpt-nonpaged-{tag}"));
-        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
-        let mut spy_np = SpyStartup::new(vec![
-            "crucible".into(), dir.0.to_string_lossy().into_owned(),
-            "--no-update-check".into(), "--no-vision".into(),
-            "--prefill-checkpoint-interval".into(), "4096".into(),
-        ]);
-        assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
-    }
 }
 
 #[test]
@@ -2613,7 +2613,7 @@ fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_
         assert_eq!(spy_on.service_extend_tool_tails, Some(true), "{tag} must honor explicit --extend-tool-tails 1");
     }
 
-    // Inkling with --no-auto-fit has the same defaults. An explicit 0 turns the cache and session replay off.
+    // The paged pool remains active at zero, but Inkling needs a host checkpoint for replay.
     let ink = Scratch::new("inkling-no-auto-fit-cache");
     std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
     let ink_s = ink.0.to_string_lossy().into_owned();

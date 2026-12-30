@@ -103,7 +103,9 @@ pub(crate) fn resolve(
     }
     ready.exact_mode |= std::env::var("CRUCIBLE_EXACT").is_ok_and(|s| s.trim() == "1");
     let caps = Capabilities {
-        slots: backend.choice_slots(),
+        // A pro wave can hold all its branches for append. Unlike ordinary choices,
+        // the wave must fit one device pass or those holds can block its siblings.
+        slots: if model.kv_pool_op { model.streams } else { backend.choice_slots() },
         append_op: model.append_op && backend.has_continue_job(),
         think_close_ids: service.tokenizer.has("think_close_ids")
             && service.tokenizer.think_close_ids().is_ok_and(|ids| !ids.is_empty()),

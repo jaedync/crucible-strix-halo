@@ -34,7 +34,7 @@ fn hy4flash_schema_selects_a_separate_plugin_but_keeps_the_chat_format() {
 }
 
 #[test]
-fn hy4flash_zero_config_keeps_explicit_slots_and_prices_the_selected_pool() {
+fn hy4flash_zero_config_keeps_context_and_prices_the_selected_pool() {
     let dir = TestDir::checkpoint("hy41-policy", FamilyId::Hy4Flash);
     let memory = host(128, 128, MemoryClass::Full128G);
     dir.write("ngram_embedding.safetensors", "k4");
@@ -43,28 +43,27 @@ fn hy4flash_zero_config_keeps_explicit_slots_and_prices_the_selected_pool() {
         argv.extend(args.iter().map(|s| s.to_string()));
         zero_config::prepare_serve_with(&argv, None, &memory, &Default::default(), &Default::default())
     };
-    for (slots, ctx) in [("1", "1048576"), ("4", "262144"), ("8", "131072"), ("16", "65536")] {
-        let plan = prepare(&["--streams", slots]).unwrap();
-        assert!(plan.argv.windows(2).any(|v| v == ["--ctx", ctx]), "{:?}", plan.argv);
+    for hint in ["1", "4", "8", "16", "65536"] {
+        let plan = prepare(&["--streams", hint]).unwrap();
+        assert!(plan.argv.windows(2).any(|v| v == ["--ctx", "1048576"]), "{:?}", plan.argv);
         assert!(plan.argv.windows(2).any(|v| v == ["--mtp-window", "0"]));
     }
-    let pooled = prepare(&["--ctx", "262144", "--kv-pool-tokens", "1048576"]).unwrap();
-    assert!(pooled.argv.windows(2).any(|v| v == ["--streams", "4"]), "{:?}", pooled.argv);
+    // The shared pool can be larger than all the contexts in a single GPU step.
     for flags in [
         &["--streams", "3", "--ctx", "262144", "--kv-pool-tokens", "1048576"][..],
         &["--ctx", "65536", "--kv-pool-tokens", "1048577"],
     ] {
-        assert!(prepare(flags).unwrap_err().contains("--kv-pool-tokens"));
+        prepare(flags).unwrap();
     }
-    // Fewer slots cannot hold this pool. Keep the memory refusal instead of reporting bad geometry.
+    assert!(prepare(&["--kv-pool-tokens", "16777217"]).unwrap_err().contains("--kv-pool-tokens"));
+    // Keep the memory refusal instead of reporting bad geometry.
     let tight = prepare(&["--ctx", "262144", "--kv-pool-tokens", "1048576", "--host-reserve-mib", "131072"]);
     assert!(tight.unwrap_err().contains("UMA budget exceeded"));
-    let independent = ["--streams", "16", "--ctx", "262144"];
-    assert!(prepare(&independent).unwrap_err().contains("SSD spill"));
+    assert!(prepare(&["--streams", "16", "--ctx", "262144"]).is_ok());
     assert!(prepare(&["--streams", "16", "--ctx", "1048576", "--kv-pool-tokens", "1048576"]).is_ok());
     assert!(prepare(&["--streams", "16", "--ctx", "262144", "--state-dir", "states"]).is_ok());
     assert!(prepare(&["--streams", "16", "--ctx", "262144", "--state-dir", "states",
-        "--state-disk-write-gib-per-day", "0"]).is_err());
+        "--state-disk-write-gib-per-day", "0"]).is_ok());
     assert!(prepare(&["--kv-pages-per-segment", "32", "--ctx", "1048576"]).is_err());
     assert!(prepare(&["--kv-pool-tokens", "0"]).is_err());
     assert!(prepare(&["--mtp-window", "1"]).is_err());
@@ -128,8 +127,8 @@ const SCHED: &[(&str, &str)] = &[
     ("NemoChonk", "f2a1b3baac791bed"),
     ("DeepseekV41", "d9da58da5b9eb59d"),
     ("Glm", "5b9e1cee92e12f19"),
-    ("Inkling", "922c27e01e20b162"),
-    ("MuseGlimmer", "274ae773c7cff5b3"),
+    ("Inkling", "f49b1a368749ef90"),
+    ("MuseGlimmer", "0db431d835ec41f2"),
     ("Hy4Flash", "143ea55d8db1a39f"),
     ("Hy4", "ebf094cf79c9884a"),
     ("Qwen4Dense", "91aa28ea49f429e9"),
@@ -248,16 +247,16 @@ fn preflight_lines(family: FamilyId) -> String {
 }
 
 const PREFLIGHT: &[(&str, &str)] = &[
-    ("NemoChonk", "350e040fd41ea67c"),
-    ("DeepseekV41", "4a0ee09f0b9c0bb3"),
-    ("Glm", "816006e24c064e3e"),
-    ("Inkling", "a2a8cd020dd2634c"),
-    ("MuseGlimmer", "feab8fe853b93caf"),
-    ("Hy4Flash", "eff40cff0d030364"),
+    ("NemoChonk", "c12e1000b511f556"),
+    ("DeepseekV41", "a4259a1270102e7c"),
+    ("Glm", "8e0f3eb8dbbc787d"),
+    ("Inkling", "1f6371e50e388550"),
+    ("MuseGlimmer", "1311824876f31d56"),
+    ("Hy4Flash", "326e0f594204fc1d"),
     ("Hy4", "27833f6531502543"),
-    ("Qwen4Dense", "abce76c8687c1fc2"),
-    ("Qwen4Moe", "c571ec7ef0bdbde3"),
-    ("FlashNext", "c26cbbc41a826042"),
+    ("Qwen4Dense", "16b97c42b04815a2"),
+    ("Qwen4Moe", "0eabf337ab22ff46"),
+    ("FlashNext", "7c6ed7c1438ea020"),
     ("Unknown", "c8a57b6a60309d76"),
 ];
 

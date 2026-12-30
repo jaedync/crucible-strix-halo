@@ -43,7 +43,7 @@ fn hy4flash_matches_every_cpp_plan_column() {
         let expected: Vec<u64> = row.split(',').map(|n| n.parse().unwrap()).collect();
         let (slots, draft) = (expected[0], expected[1]);
         let req = Arena {
-            slots, context: (1 << 20) / slots, text: HONKWARE, vision: VISION, draft, ..Arena::default()
+            slots, context: 1 << 20, text: HONKWARE, vision: VISION, draft, ..Arena::default()
         };
         let plan = req.plan().unwrap();
         let actual = [req.slots, req.draft, plan.weights, plan.slab, plan.table, plan.slot, plan.rollback,
@@ -54,14 +54,18 @@ fn hy4flash_matches_every_cpp_plan_column() {
         assert_eq!(plan.screen, 110_172_160);
         assert_eq!(plan.staging, 96 << 20);
         assert_eq!(plan.engram_gpu, 0);
-        let pooled = Arena { context: 1 << 20, pooled: 1 << 20, ..req };
+        let pooled = Arena { context: 65_536, pooled: 1 << 20, ..req };
         assert_eq!(pooled.plan().unwrap(), plan);
         assert!(Arena { budget: plan.uma, ..req }.plan().is_ok());
         assert!(Arena { budget: plan.uma - 1, ..req }.plan().is_err());
     }
     let large = Arena { slots: 16, context: 262_144, draft: EXL3_DRAFT, ..Arena::default() };
-    assert!(large.plan().unwrap_err().contains("SSD spill"));
-    assert!(Arena { pooled: 1 << 20, ..large }.plan().is_ok());
+    let shared = large.plan().unwrap();
+    assert_eq!(shared.segments, 16);
+    let raised = Arena { min_segments: 65, ..large }.plan().unwrap();
+    assert_eq!(raised.uma - shared.uma, 49 * shared.segment);
+    assert_eq!(Arena { pooled: 1 << 20, ..large }.plan().unwrap().segments, 64);
+    assert!(Arena { pooled: 1 << 20, min_segments: 65, ..large }.plan().is_err());
 }
 
 #[test]
@@ -122,7 +126,7 @@ fn hy4flash_rejects_integer_overflow_and_invalid_pool_geometry() {
     use memory_fit::hy4flash::Arena;
     let req = Arena::default();
     for bad in [Arena { slots: 0, ..req }, Arena { slots: 17, ..req }, Arena { context: 1_048_577, ..req },
-        Arena { pooled: 1_048_577, ..req }, Arena { min_segments: 65, ..req }, Arena { cache: (256 << 20) + 1, ..req },
+        Arena { pooled: 16_777_217, ..req }, Arena { min_segments: 257, ..req }, Arena { cache: (256 << 20) + 1, ..req },
         Arena { reserve: u64::MAX, ..req }, Arena { text: u64::MAX, ..req }, Arena { vision: u64::MAX, ..req },
         Arena { draft: u64::MAX, ..req }, Arena { pps: 257, ..req }, Arena { prefill: 0, ..req }] {
         assert!(bad.plan().is_err(), "{bad:?}");
@@ -136,13 +140,13 @@ proptest::proptest! {
     #[test]
     fn hy4flash_rounds_pages_before_segments_and_forces_exact_storage(
         slots in 1u64..=16, context in 1u64..=1_048_576, shift in 0u32..=10,
-        prefill in 1u64..=4096, draft in proptest::bool::ANY, shared in proptest::bool::ANY,
+        prefill in 1u64..=4096, draft in proptest::bool::ANY, pool in proptest::option::of(1u64..=4_194_304),
     ) {
         use memory_fit::hy4flash::{Arena, BF16_DRAFT};
         let pps = 1 << shift;
-        let req = Arena { slots, context, prefill, pps, pooled: if shared { context } else { 0 },
+        let req = Arena { slots, context, prefill, pps, pooled: pool.unwrap_or(0),
             draft: if draft { BF16_DRAFT } else { 0 }, budget: u64::MAX, exact: true, ..Arena::default() };
-        let pages = context.div_ceil(64) * if shared { 1 } else { slots };
+        let pages = pool.unwrap_or(context).div_ceil(64);
         let segments = pages.div_ceil(pps);
         let plan = req.plan();
         proptest::prop_assert_eq!(plan.is_ok(), segments <= 256);
@@ -313,15 +317,15 @@ fn check_lines(dir: &Path) -> String {
 /// (family, measured sizes, default ladders, startup checks).
 const GOLDEN: [(FamilyId, [&str; 3]); 11] = [
     (FamilyId::NemoChonk, ["78f810c0ed764c52", "c64dc107195a4035", "ccdb3f822834e838"]),
-    (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "6f21ea415e839dad"]),
-    (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "1ed7f245755e8825"]),
-    (FamilyId::Inkling, ["ff3289a756f613e0", "dfa70583453b9751", "c797a942a127d188"]),
-    (FamilyId::MuseGlimmer, ["8391d121da0aab4f", "365d8ef682084c97", "73c877ce01ea5c2f"]),
-    (FamilyId::Hy4Flash, ["0b80666e782890e5", "fc24ca012392fcc4", "b143fda4e94047e5"]),
+    (FamilyId::DeepseekV41, ["f2cca0b7388d8022", "c59af824fbfbf7a5", "5eeef988a76034fa"]),
+    (FamilyId::Glm, ["4a7f6c7e0f5203e3", "cc5d04f92b2343c2", "034cea145d858715"]),
+    (FamilyId::Inkling, ["6e1c3858de377e0d", "93b8ea791d98ae90", "7ea241bdec646d2e"]),
+    (FamilyId::MuseGlimmer, ["09e232b4ace71e16", "9ad82d840413c43c", "47e2dedd9553cf59"]),
+    (FamilyId::Hy4Flash, ["0b80666e782890e5", "bd1aea3c2a32e3c4", "a46be9fdd3fc1c56"]),
     (FamilyId::Hy4, ["7fe59263a18f3e46", "ae82cf96541da5b8", "ccdb3f822834e838"]),
-    (FamilyId::Qwen4Dense, ["dfcd1dcccf936580", "976fdc55a227d2f8", "11c41aa61d0b5474"]),
-    (FamilyId::Qwen4Moe, ["5b04a2e4b9f6fc3c", "46a6a1f56dcc43fa", "068d1b5e51c90f24"]),
-    (FamilyId::FlashNext, ["240cd8e17d92024c", "2294db207a62296c", "4d4f961815a72f74"]),
+    (FamilyId::Qwen4Dense, ["eb28a0899bc9e167", "976fdc55a227d2f8", "891f3d7163ed12b5"]),
+    (FamilyId::Qwen4Moe, ["499af065afacb03b", "46a6a1f56dcc43fa", "e9b474fb52c8111c"]),
+    (FamilyId::FlashNext, ["8d111de780f86d2a", "2294db207a62296c", "4fa78991bf6a580a"]),
     (FamilyId::Unknown, ["993c33ca8fdb3aaa", "2294db207a62296c", "10dafea41ee77b0d"]),
 ];
 
@@ -406,13 +410,13 @@ const GOLDEN_EDGE: [(FamilyId, [&str; 2]); 11] = [
     (FamilyId::DeepseekV41, ["3876581e6472546f", "b8fbf6da57575a72"]),
     // The fallback uses the stock vision plan when it cannot read the checkpoint geometry.
     (FamilyId::Glm, ["0005942cabf8698e", "df9c47a929417e77"]),
-    (FamilyId::Inkling, ["8eeafc11a5606169", "f434f132274764ae"]),
-    (FamilyId::MuseGlimmer, ["b40c19d96dec108e", "a8b5b3dde39b07ab"]),
-    (FamilyId::Hy4Flash, ["4370134d0d90dbca", "ac5770d2159be081"]),
+    (FamilyId::Inkling, ["42f8fcdbacf691e6", "9edbc720b02aca9c"]),
+    (FamilyId::MuseGlimmer, ["2d1c2dafe6a8e8e7", "e2291790b0ac02ff"]),
+    (FamilyId::Hy4Flash, ["4370134d0d90dbca", "dfba12da2544f87f"]),
     (FamilyId::Hy4, ["787292856641f55b", "6e201fed4b59c56f"]),
-    (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "b2a233abea451acc"]),
-    (FamilyId::Qwen4Moe, ["365f741eba554d1d", "9bf345a92bd17c39"]),
-    (FamilyId::FlashNext, ["ca248179f7dcf85b", "5d2544fa1d077972"]),
+    (FamilyId::Qwen4Dense, ["0d57e982af3b2923", "f4f119e8ecf2edb6"]),
+    (FamilyId::Qwen4Moe, ["365f741eba554d1d", "127f59d82ba67b95"]),
+    (FamilyId::FlashNext, ["ca248179f7dcf85b", "e8f1765ba1708b65"]),
     (FamilyId::Unknown, ["be0bf26ab0d88811", "886fe99ca527880d"]),
 ];
 

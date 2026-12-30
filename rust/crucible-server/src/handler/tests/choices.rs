@@ -191,7 +191,7 @@ fn seeds_follow_the_supplied_seed_or_are_independent() {
 }
 
 #[test]
-fn a_bad_n_is_a_400_that_names_the_streams() {
+fn a_bad_n_is_a_400_that_names_the_applicable_limit() {
     for (streams, bad, high) in [
         (1, "2", 1),
         (4, "0", 4),
@@ -215,7 +215,11 @@ fn a_bad_n_is_a_400_that_names_the_streams() {
             assert_eq!(text_of(error, "param"), "n");
             let message = text_of(error, "message");
             assert!(message.starts_with(&format!("n must be an integer in [1,{high}].")), "{message}");
-            assert!(message.contains(&format!("--streams {streams}")), "{message}");
+            if high == crate::api::MAX_CHOICES {
+                assert!(!message.contains("--streams"), "{message}");
+            } else {
+                assert!(message.contains(&format!("--streams {streams}")), "{message}");
+            }
             assert!(seen.lock().unwrap().is_empty());
         }
     }

@@ -54,10 +54,8 @@ impl SchedFamilyPolicy {
     }
 
     /// Compute `(prefix_grid, prefix_min_cut)` for shared-prefix admission.
-    /// Paged-KV Qwen4/Flash-Next and GLM-5.3 keep recurrent checkpoints in host RAM even when auto-fit
-    /// sets `--conversation-cache-mib 0`, so `kv_pool_op` enables shared-prefix admission independently.
-    /// NemoChonk requires `conversation_cache_mib > 0` because its host checkpoint path disables when 0.
-    /// Under `CRUCIBLE_EXACT=1` (`exact_mode`), Qwen4/Flash-Next skip off-grid cuts so GDN stays exact.
+    /// Inkling, Muse-Glimmer and NemoChonk need host checkpoints to restore a prefix.
+    /// Exact mode disables extra prefill cuts on the 64-token grid.
     pub fn prefix_admission_plan(
         self,
         conversation_cache_mib: i64,
@@ -66,7 +64,8 @@ impl SchedFamilyPolicy {
         prefill_rows: Option<i64>,
         exact_mode: bool,
     ) -> (Option<usize>, usize) {
-        if streams <= 1 || (conversation_cache_mib <= 0 && !kv_pool_op) {
+        let cache_at_zero = kv_pool_op && self.family.caps().has_cache_at_zero;
+        if streams <= 1 || (conversation_cache_mib <= 0 && !cache_at_zero) {
             return (None, 0);
         }
         match self.prefix_admission {
@@ -233,7 +232,7 @@ mod tests {
         assert!(ink.supports_think_moe_override);
         assert!(!ink.supports_think_moe_start);
         assert!(!ink.requires_engram_map);
-        assert_eq!(ink.prefix_admission, PrefixAdmissionKind::None);
+        assert_eq!(ink.prefix_admission, PrefixAdmissionKind::PagedQsa);
         for grid in [256, 512, 682, 1024, 2048] {
             assert_eq!(ink.resolve_requested_prefill(Some(0), Some(grid), 128), Some(grid));
         }
@@ -246,7 +245,7 @@ mod tests {
         assert!(mg.forwards_zero_conversation_cache);
         assert!(mg.forwards_mtp_window_flag);
         assert!(!mg.supports_think_moe_override);
-        assert_eq!(mg.prefix_admission, PrefixAdmissionKind::None);
+        assert_eq!(mg.prefix_admission, PrefixAdmissionKind::PagedQsa);
         assert_eq!(mg.resolve_requested_prefill(Some(0), Some(2048), 262_144), Some(2048));
         assert_eq!(mg.resolve_requested_prefill(Some(0), Some(256), 262_144), Some(256));
         assert_eq!(mg.resolve_requested_prefill(Some(0), Some(512), 262_144), Some(512));
@@ -292,13 +291,13 @@ mod tests {
         assert_eq!(nano.prefix_admission_plan(0, true, 4, Some(512), false), (None, 0));
         assert_eq!(nano.prefix_admission_plan(256, true, 4, Some(512), false), (Some(1), 256));
 
-        for fam in [
-            FamilyId::DeepseekV41,
-            FamilyId::Inkling,
-            FamilyId::MuseGlimmer,
-            FamilyId::Hy4,
-            FamilyId::Unknown,
-        ] {
+        for fam in [FamilyId::Inkling, FamilyId::MuseGlimmer] {
+            let p = SchedFamilyPolicy::for_family(fam);
+            assert_eq!(p.prefix_admission_plan(2048, true, 8, Some(2048), false), (Some(64), 256));
+            assert_eq!(p.prefix_admission_plan(0, true, 8, Some(2048), false), (None, 0));
+            assert_eq!(p.prefix_admission_plan(2048, true, 8, Some(2048), true), (None, 0));
+        }
+        for fam in [FamilyId::DeepseekV41, FamilyId::Hy4, FamilyId::Unknown] {
             let p = SchedFamilyPolicy::for_family(fam);
             assert_eq!(p.prefix_admission_plan(2048, true, 4, Some(2048), false), (None, 0), "{fam:?}");
         }

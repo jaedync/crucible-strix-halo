@@ -170,6 +170,11 @@ target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
 
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
+add_executable(full_attention_paged_test tests/full_attention_paged_test.cpp)
+target_link_libraries(full_attention_paged_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(full_attention_paged_test PRIVATE -UNDEBUG)
+add_test(NAME full_attention_paged_test COMMAND full_attention_paged_test)
+
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_pack_reader_test PRIVATE -O2 -UNDEBUG)
@@ -1520,6 +1525,13 @@ add_executable(state_siblings_test tests/state_siblings_test.cpp)
 target_compile_options(state_siblings_test PRIVATE -UNDEBUG)
 target_link_libraries(state_siblings_test PRIVATE Threads::Threads)
 add_test(NAME state_siblings_test COMMAND state_siblings_test)
+
+# CPU peer for the opt-in Rust scheduler test real_pool_rotation_and_spill.
+add_executable(paged_rotation_engine EXCLUDE_FROM_ALL tests/paged_rotation_engine.cpp)
+target_compile_options(paged_rotation_engine PRIVATE -UNDEBUG)
+target_include_directories(paged_rotation_engine PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(paged_rotation_engine PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(paged_rotation_engine PRIVATE QWEN4_MODEL_TARGET=1)
 
 add_executable(qwen4_unified_kv_test tests/qwen4_unified_kv_test.cpp)
 target_compile_options(qwen4_unified_kv_test PRIVATE -O2 -UNDEBUG)

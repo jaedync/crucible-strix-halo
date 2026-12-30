@@ -181,7 +181,7 @@ fn runtime_moe_fit_matches_inkling_workspace_and_grouped_slot_limit() {
     let dir = scratch("moe-fit");
     write_mini_ckpt(&dir, 1);
     let cfg = formats::inkling2_config(&dir).unwrap();
-    let slot = memory_fit::inkling2_stream_bytes(&cfg, 262_144, cfg.has_mtp);
+    let slot = memory_fit::inkling2_stream_bytes(&cfg, 262_144, cfg.has_mtp) + 64 * 32_768 + 4097 * 8;
     let host = HostMemory {
         mem_total_kb: Some(125 * KIB_PER_GIB),
         mem_available_kb: None,
@@ -252,20 +252,20 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     };
 
     let d128 = uma_fit::recommend_defaults(&host_128, &fp, false).unwrap();
-    assert_eq!(d128.streams, 4);
+    assert_eq!(d128.streams, 8);
     assert_eq!(d128.ctx, 262_144);
     assert_eq!(d128.conversation_cache_mib, 9_700);
 
-    // With BF16 target KV (~10.17 GiB/stream at 256K + MTP), 96 GiB UMA selects 4 x 256K.
+    // Four lanes on 96 GiB share the target rows and keep four private MTP caches.
     let d96 = uma_fit::recommend_defaults(&host_96, &fp, false).unwrap();
     assert_eq!(d96.streams, 4);
     assert_eq!(d96.ctx, 262_144);
     assert_eq!(d96.conversation_cache_mib, 4_096);
 
-    // Tighter 96 GB host (e.g., 37 GiB available) steps down cleanly instead of OOMing.
+    // Tighter 96 GB host (31 GiB available) steps down cleanly instead of OOMing.
     let host_96_busy = HostMemory {
         mem_total_kb: Some(93 * KIB_PER_GIB),
-        mem_available_kb: Some(37 * KIB_PER_GIB),
+        mem_available_kb: Some(31 * KIB_PER_GIB),
         hard_cap_kb: None,
         kfd_gfx: vec!["gfx1151".into()],
         class: MemoryClass::Mid96G,
@@ -295,7 +295,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let host_1m_only = HostMemory { mem_available_kb: Some(62 * KIB_PER_GIB), ..host_96.clone() };
     let ok_tight = zero_config::prepare_serve_with(&argv_1m, None, &host_1m_only, &hf, &mtp).unwrap();
     assert!(cache_flag(&ok_tight.argv) < 4_096, "{:?}", ok_tight.argv);
-    // A busy 96 GB host (41 GiB effective budget) cannot hold 1 x 1M.
+    // A busy 96 GB host (35 GiB effective budget) cannot hold 1 x 1M.
     let err_96_1m = zero_config::prepare_serve_with(&argv_1m, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err_96_1m.contains("UMA memory fit refused"), "unexpected error: {err_96_1m}");
 
@@ -307,7 +307,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
 
     // M3 regression: explicit --host-reserve-mib is enforced, and --short-streams/--short-ctx are priced accurately.
     let argv_big_reserve: Vec<String> =
-        ["crucible-server", &ckpt_s, "--streams", "3", "--ctx", "262144", "--host-reserve-mib", "50000"]
+        ["crucible-server", &ckpt_s, "--streams", "3", "--ctx", "262144", "--host-reserve-mib", "70000"]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -332,8 +332,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .collect();
     assert!(zero_config::prepare_serve_with(&argv_split, None, &host_96, &hf, &mtp).is_ok());
 
-    // R2-M1 regression: when --short-ctx is explicit without --ctx on a busy host (rec.ctx < CTX_DEFAULT),
-    // zero_config skips injecting --ctx so cli::run uses CTX_DEFAULT (262144); UMA pricing must also use 262144.
+    // The default 256K pool plus two full and one short private MTP cache needs more than 35 GiB.
     let argv_r2m1_bypass: Vec<String> = [
         "crucible-server",
         &ckpt_s,
@@ -350,9 +349,7 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     let err_r2m1 = zero_config::prepare_serve_with(&argv_r2m1_bypass, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err_r2m1.contains("UMA memory fit refused"), "expected R2-M1 UMA refusal, got: {err_r2m1}");
 
-    // R2-M1 companion checks: when --short-ctx is explicit without --ctx on host_96_busy (rec.ctx = 131072 < 262144),
-    // cli::run defaults --ctx to 262144. Thus --short-ctx 163840 (> 131072) must fit and pass, and --short-ctx 196608
-    // must be priced against 262144 (UMA refusal), NOT falsely rejected as "must be in 1..=131072".
+    // Only the short lane's private state changes. The 256K target pool stays the same.
     let argv_r2m1_fits: Vec<String> = [
         "crucible-server",
         &ckpt_s,
@@ -366,13 +363,11 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    // The default Mini target workspace adds 1.02 GiB, and Inkling keeps conversation_cache_mib = 0.
-    // Keep the split-context check on the exact boundary between 163840 (fits) and 196608 (refused).
-    let with_workspace = HostMemory { mem_available_kb: Some(36 * KIB_PER_GIB), ..host_96_busy.clone() };
-    let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &with_workspace, &hf, &mtp);
+    // The extra 256 MiB of MTP state crosses the 35 GiB budget.
+    let r2m1_fit = zero_config::prepare_serve_with(&argv_r2m1_fits, None, &host_96_busy, &hf, &mtp);
     assert!(
         r2m1_fit.is_ok(),
-        "expected --short-ctx 163840 (> rec.ctx=131072) without --ctx to fit at CTX_DEFAULT=262144, got: {r2m1_fit:?}"
+        "expected --short-ctx 163840 without --ctx to fit at CTX_DEFAULT=262144, got: {r2m1_fit:?}"
     );
     let argv_r2m1_196k: Vec<String> = [
         "crucible-server",
@@ -387,16 +382,17 @@ fn uma_fit_and_zero_config_enforce_96g_and_128g_inkling2_budgets() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let r2m1_196k_err = zero_config::prepare_serve_with(&argv_r2m1_196k, None, &with_workspace, &hf, &mtp).unwrap_err();
+    let r2m1_196k_err = zero_config::prepare_serve_with(&argv_r2m1_196k, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(
-        r2m1_196k_err.contains("1 full x 262144 ctx + 1 short x 196608 ctx"),
-        "expected --short-ctx 196608 priced against 262144 (not falsely rejected against 131072), got: {r2m1_196k_err}"
+        r2m1_196k_err.contains("shared KV pool for 262144 context tokens"),
+        "expected --short-ctx 196608 priced against 262144, got: {r2m1_196k_err}"
     );
 
-    // 4 x 1M is refused on 128 GB UMA unless --no-auto-fit is passed.
+    // Four 1M requests fit when the 32 GiB target pool is shared. The MTP rows still cost 8 GiB per lane.
     let argv_4x1m: Vec<String> =
         ["crucible-server", &ckpt_s, "--streams", "4", "--ctx", "1048576"].iter().map(|s| s.to_string()).collect();
-    let err = zero_config::prepare_serve_with(&argv_4x1m, None, &host_128, &hf, &mtp).unwrap_err();
+    zero_config::prepare_serve_with(&argv_4x1m, None, &host_128, &hf, &mtp).unwrap();
+    let err = zero_config::prepare_serve_with(&argv_4x1m, None, &host_96_busy, &hf, &mtp).unwrap_err();
     assert!(err.contains("UMA memory fit refused"), "unexpected error: {err}");
 
     let argv_override: Vec<String> =
@@ -655,6 +651,8 @@ fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
         short_ctx: 16,
         prefill: Some(16),
         conversation_cache_mib: 64,
+        paged_kv_pool: true,
+        session_replay: true,
         sink: Some(Arc::new(CaptureSink::default())),
         environ: Some(os_environ()),
         ..BatchOptions::default()
@@ -666,6 +664,9 @@ fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
         Ok(PluginServeLineLink::start(&so_start, Some("inkling2"), argv, shared)?)
     })
     .expect("start BatchedEngineBackend over libcrucible_inkling2_host.so");
+    assert!(backend.engine_identity().unwrap().kv_pool_op);
+    assert_eq!(backend.health_load().sessions, None);
+    assert_eq!(backend.choice_slots(), crucible_server::api::MAX_CHOICES);
 
     // Submit two concurrent requests: a short-slot greedy turn (need=6 <= 16) and a full-slot sampled turn (need=20 > 16).
     let mut req_greedy = Request::new("completions", "inkling2", 4, 0);
@@ -732,6 +733,7 @@ fn live_batched_engine_backend_streams_tokens_through_inkling2_host_plugin() {
     assert_eq!(val_i64(done_cold.get("cached_tokens")), Some(0), "{done_cold:?}");
     assert_eq!(toks_c, toks_cold);
 
+    assert!(backend.kv_pool_release(2).unwrap().is_some());
     backend.close().expect("close Inkling 2 backend");
     let _ = fs::remove_dir_all(&dir);
 }

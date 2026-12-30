@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -152,6 +153,26 @@ struct NemoRouteHistory {
       else chain.back().tenant = tenant;
     }
     return chain;
+  }
+};
+
+// Keep an identity check, not a second copy of each parked million-token transcript.
+struct NemoPausedRoutes {
+  uint64_t id;
+  size_t prefix_size;
+  BlockDigest prefix_digest;
+  bool explicit_only;  // A close may be a cancellation, not a yield.
+  size_t start;
+  NemoRouteHistory routes;
+
+  static BlockDigest Digest(std::span<const int> ids) {
+    Sha256 sha;
+    sha.Update(reinterpret_cast<const uint8_t*>(ids.data()), ids.size_bytes());
+    return sha.Digest();
+  }
+  bool Matches(uint64_t pause_id, const StateTenant& tenant, size_t prompt, std::span<const int> ids) const {
+    return (pause_id ? id == pause_id : !explicit_only) && routes.route == tenant && start == prompt &&
+           prefix_size <= ids.size() && prefix_digest == Digest(ids.first(prefix_size));
   }
 };
 

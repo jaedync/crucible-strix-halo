@@ -48,8 +48,8 @@ Hy4FlashPagedKvOptions PoolOptions(const SessionConfig& sc, const h::Hy4ArenaPla
                                   const std::string& identity) {
   Hy4FlashPagedKvOptions pool;
   if (sc.kv_pages_per_segment) pool.pages_per_segment = sc.kv_pages_per_segment;
-  pool.max_segments = uint32_t(plan.segments);
-  pool.min_segments = sc.kv_min_segments ? sc.kv_min_segments : std::min(2u, pool.max_segments);
+  pool.max_segments = plan.max_segments;
+  pool.min_segments = sc.kv_min_segments ? sc.kv_min_segments : std::min(2u, uint32_t(plan.segments));
   pool.initial_segments = pool.min_segments;
   pool.max_slots = sc.slots;
   pool.reserve_bytes = uint64_t(sc.host_reserve_mib) << 20;

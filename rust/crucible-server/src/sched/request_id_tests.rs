@@ -230,6 +230,8 @@ fn a_job_without_a_slot_is_waiting() {
         generated_tokens: vec![4],
         paused_at: 0.0,
         paused_count: 1,
+        turn: None,
+        tally: None,
         paused_epoch: 0,
         original_request_id: 1,
         paused_generation: 1,

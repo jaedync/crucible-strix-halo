@@ -273,8 +273,7 @@ fn vision_host(context: i64, rows: i64, hidden: i64) -> u64 {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Layout {
-    pub full: (i64, i64),
-    pub short: (i64, i64),
+    pub kv: super::memory_fit::Bf16Layout,
     pub cache_mib: i64,
     pub prefill_rows: i64,
     pub draft: Option<Draft>,
@@ -284,18 +283,18 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn fits(self, budget: u64, weights: u64, reserve: u64, cfg: &MuseGlimmerConfig) -> Result<u64, u64> {
-        let Self { full, short, cache_mib, prefill_rows, draft, exact, vision } = self;
+        let Self { kv, cache_mib, prefill_rows, draft, exact, vision } = self;
+        let (full, short) = (kv.full, kv.short);
         let streams = full.0.max(0).saturating_add(short.0.max(0)).max(1);
         let rows = if prefill_rows > 0 { prefill_rows } else { full.1.clamp(1, if exact { 256 } else { 2048 }) };
         let slots = |(count, ctx): (i64, i64)| {
-            let target = super::memory_fit::muse_glimmer_stream_bytes(cfg, ctx);
             let host = if vision { vision_host(ctx, rows, cfg.hidden_size) } else { 0 };
-            (count.max(0) as u64)
-                .saturating_mul(target.saturating_add(draft.map_or(0, Draft::slot)).saturating_add(host))
+            (count.max(0) as u64).saturating_mul(draft.map_or(0, Draft::slot).saturating_add(host))
         };
         // The loader releases the one-tensor upload buffer before the session allocates its slots.
         let session = workspace(cfg, streams, rows, draft, exact)
             .saturating_add(if vision { vision_workspace(full.1) } else { 0 })
+            .saturating_add(kv.muse(cfg))
             .saturating_add(slots(full))
             .saturating_add(slots(short))
             .saturating_add((cache_mib.max(0) as u64).saturating_mul(1 << 20));
@@ -387,7 +386,8 @@ mod tests {
         }
         let cfg = MuseGlimmerConfig::model_15_30b();
         for rows in [1, 128, 2048] {
-            let plan = Layout { full: (1, 4096), short: (2, 1024), prefill_rows: rows, ..Default::default() };
+            let kv = crate::cli::memory_fit::Bf16Layout { full: (1, 4096), short: (2, 1024), ..Default::default() };
+            let plan = Layout { kv, prefill_rows: rows, ..Default::default() };
             let text = plan.fits(u64::MAX, 0, 0, &cfg).unwrap();
             let delta = 807_272_448 + (4096 + 2 * 1024) * (3 * 28 * 28 * 3 + 6656 * 4);
             let active = Layout { vision: true, ..plan };
