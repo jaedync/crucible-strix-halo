@@ -202,8 +202,8 @@ __global__ void __launch_bounds__(32 * lin_fused::kWaves<R>) FrontDecodeGdp(
                  nullptr, nullptr, done + start / 128, 0, kWidth, width, key ? 4 : 5,
                  kGdpSplits, R, kWidth, kGdpStride, kEpiStore};
   Store store{dst + start, nullptr, nullptr, kGdpStride};
-  if (key) lin_fused::DecodeBlock<4, R>(j, store, local, weight, xs);
-  else lin_fused::DecodeBlock<5, R>(j, store, local, weight, xs);
+  if (key) lin_fused::DecodeBlock<4, R, true>(j, store, local, weight, xs);
+  else lin_fused::DecodeBlock<5, R, true>(j, store, local, weight, xs);
 }
 
 // Read shared GDP input once across all four scale vectors for batched split-K WMMA (R in [9..32]).
