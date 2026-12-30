@@ -13,8 +13,6 @@
 #include <utility>
 
 namespace crucible {
-constexpr int kTileRm = 12;                         // row tiles per item: tile_rows 192
-constexpr int kTileRows = 16 * kTileRm;
 constexpr int kPcRingUnits = 16;
 constexpr int kTileFxLead = 32;
 inline int PrefillTileFxLead() { return kTileFxLead; }
@@ -28,7 +26,7 @@ constexpr bool PrefillMoePcOn(int kmax) { return kPrefillMoePc && PrefillMoePcKm
 void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
 void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead);
-void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
+void LaunchPrefillMoePcDownEngineModular(int kmax, const PrefillMoe& a);
 
 template <int MUT = 0>
 inline void LaunchPrefillMoeTilePair(int kmax, const PrefillMoe& a, int lead) {
@@ -45,8 +43,8 @@ inline void LaunchPrefillMoePcEngine(int kmax, const PrefillMoe& a, int lead) {
   if constexpr (ON) LaunchPrefillMoePcEngineModular(kmax, a, lead);
 }
 template <bool ON = kPrefillMoePc>
-inline void LaunchPrefillMoePcDownEngine(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
-  if constexpr (ON) LaunchPrefillMoePcDownEngineModular(kmax, jobs, items, count);
+inline void LaunchPrefillMoePcDownEngine(int kmax, const PrefillMoe& a) {
+  if constexpr (ON) LaunchPrefillMoePcDownEngineModular(kmax, a);
 }
 #else
 constexpr int kTileSlots = 3;                       // row group g (0..3) owns row tiles g, g + 4, g + 8
@@ -2133,13 +2131,14 @@ inline void LaunchPrefillMoePcFatPair(int kmax, const PrefillMoe& a, int lead) {
   }
 }
 template <int MUT = 0, int D = kPcDepth, int PRIO = kPcPrio>
-inline void LaunchPrefillMoePcFatDown(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
+inline void LaunchPrefillMoePcFatDown(int kmax, const PrefillMoe& a) {
+  const int blocks = PrefillMoeDownTileLimit(a.dispatch.rows, a.top_k, kExperts) * (kMoeDownGroups / kMoeNb);
   switch (kmax) {
-    case 5: PrefillMoePcFatDownKernel<5, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
-    case 6: PrefillMoePcFatDownKernel<6, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+    case 5: PrefillMoePcFatDownKernel<5, MUT, D, PRIO><<<blocks, 32 * kFatDownWaves>>>(a.g_down, a.i_down, a.item_counts + 1); break;
+    case 6: PrefillMoePcFatDownKernel<6, MUT, D, PRIO><<<blocks, 32 * kFatDownWaves>>>(a.g_down, a.i_down, a.item_counts + 1); break;
 #ifdef QWEN4_MODEL_TARGET
-    case 7: PrefillMoePcFatDownKernel<7, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
-    case 8: PrefillMoePcFatDownKernel<8, MUT, D, PRIO><<<1024, 32 * kFatDownWaves>>>(jobs, items, count); break;
+    case 7: PrefillMoePcFatDownKernel<7, MUT, D, PRIO><<<blocks, 32 * kFatDownWaves>>>(a.g_down, a.i_down, a.item_counts + 1); break;
+    case 8: PrefillMoePcFatDownKernel<8, MUT, D, PRIO><<<blocks, 32 * kFatDownWaves>>>(a.g_down, a.i_down, a.item_counts + 1); break;
 #endif
     default: std::fprintf(stderr, "MoE pc path: no kernel set for KMAX %d\n", kmax); std::abort();
   }
@@ -2159,10 +2158,10 @@ template <bool ON = kPrefillMoePc> inline void LaunchPrefillMoePcEngine(int kmax
   else if constexpr (ON) LaunchPrefillMoePcPair<ON ? 0 : 1>(kmax, a, lead);
 }
 template <bool ON = kPrefillMoePc>
-inline void LaunchPrefillMoePcDownEngine(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
-  if constexpr (ON && kPcFat && kPcFatDown) LaunchPrefillMoePcFatDown<ON ? 0 : 1>(kmax, jobs, items, count);
-  else if constexpr (ON && kPcFat) LaunchPrefillMoeTileDown(kmax, jobs, items, count);
-  else if constexpr (ON) LaunchPrefillMoePcDown<ON ? 0 : 1>(kmax, jobs, items, count);
+inline void LaunchPrefillMoePcDownEngine(int kmax, const PrefillMoe& a) {
+  if constexpr (ON && kPcFat && kPcFatDown) LaunchPrefillMoePcFatDown<ON ? 0 : 1>(kmax, a);
+  else if constexpr (ON && kPcFat) LaunchPrefillMoeTileDown(kmax, a.g_down, a.i_down, a.item_counts + 1);
+  else if constexpr (ON) LaunchPrefillMoePcDown<ON ? 0 : 1>(kmax, a.g_down, a.i_down, a.item_counts + 1);
 }
 #ifdef MODULAR_MOE_TILE_PAIR_LO_TU
 void LaunchPrefillMoeTilePairLoModular(int kmax, const PrefillMoe& a, int lead) {
@@ -2204,8 +2203,8 @@ void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Ex
 void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead) {
   LaunchPrefillMoePcEngine<kPrefillMoePc>(kmax, a, lead);
 }
-void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count) {
-  LaunchPrefillMoePcDownEngine<kPrefillMoePc>(kmax, jobs, items, count);
+void LaunchPrefillMoePcDownEngineModular(int kmax, const PrefillMoe& a) {
+  LaunchPrefillMoePcDownEngine<kPrefillMoePc>(kmax, a);
 }
 #endif
 #endif  // MODULAR_BUILD && !MODULAR_MOE_TILE_TU && !MODULAR_MOE_TILE_PAIR_LO_TU && !MODULAR_MOE_TILE_PAIR_HI_TU

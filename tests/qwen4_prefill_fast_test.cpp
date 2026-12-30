@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <limits>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,35 @@ void TestMoeTileAndPcThresholds() {
   static_assert(PrefillMoePcKmax(5));
   static_assert(PrefillMoePcKmax(6));
   static_assert(!PrefillMoePcKmax(7) && !PrefillMoePcKmax(8));
+#endif
+}
+
+void TestPrefillExpertOrder() {
+#ifdef QWEN4_MODEL_TARGET
+  std::mt19937 rng(47);
+  for (int rows : {3072, 4096, 5079, 16384, 32768}) {
+    for (int top_k : {1, kTopK, 32}) {
+      std::vector<int> counts(kExperts);
+      std::vector<int> order(kExperts);
+      for (int active : {top_k, kExperts / 2, kExperts}) {
+        // Concentrated, tied and sparse routes exercise empty experts and partial tiles.
+        std::fill(counts.begin(), counts.end(), 0);
+        for (int r = 0; r < rows; ++r) {
+          const int start = rng() % active;
+          for (int i = 0; i < top_k; ++i) ++counts[(start + i) % active];
+        }
+        std::shuffle(counts.begin(), counts.end(), rng);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return counts[i] > counts[j]; });
+        int tiles = (rows + kTileRows - 1) / kTileRows;
+        for (int i = 0; i < kExperts; ++i) {
+          assert(PrefillMoeRank(counts.data(), order[i], kExperts) == i);
+          tiles += (counts[i] + kTileRows - 1) / kTileRows;
+        }
+        assert(tiles <= PrefillMoeDownTileLimit(rows, top_k, kExperts));
+      }
+    }
+  }
 #endif
 }
 
@@ -513,6 +543,7 @@ void TestGdnStreamingBoundaryStore() {
 
 int main() {
   TestMoeTileAndPcThresholds();
+  TestPrefillExpertOrder();
   TestHalfPathAndMoeRowTiles();
   TestStagePlanFitsNewPlainThreshold();
   TestWarmupStopAndChunkMergeBoundaries();

@@ -747,6 +747,9 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   // Packed inputs: one queue kernel runs the input transform and gate/up.
   const bool fused=a.packed;
   const bool tested=PrefillMoePairKSet(k6,L.moe.sg.K,L.moe.su.K,L.moe.sd.K,L.moe.experts);
+  // The producer/consumer kernels, bitwise equal to the tile kernels, for the KMAX
+  // codes 5 and 6 (and 7/8 on Qwen4). Guard the 16-unit xg ring against tiny global top_k overrides.
+  const bool pc=tile && PrefillMoePcOn(kmax) && pf_moe_slots_ >= (size_t)kPcRingUnits * 2 * kTileRows;
   const bool pair=!tile && fused && tested && PrefillMoePairShape(moe);
   const size_t need_slots = (size_t)R * (size_t)moe_slots_;
   if (need_slots > pf_moe_slots_ || (!tile && !pair && need_slots > pf_moe_plain_slots_)) {
@@ -758,17 +761,14 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
   else prefill::LaunchMoeDispatchDyn(a.dispatch);
   HIP_OK(hipMemsetAsync(a.item_counts,0,2*sizeof(int),0));
 #ifdef MODULAR_BUILD
-  LaunchPrefillMoePlanModular(fused,a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  LaunchPrefillMoePlanModular(fused,pc,a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #else
   // PrefillBlockScan512 requires all 16 warps (512 threads); both kernels guard e < kExperts.
-  if (fused) PrefillMoeFxPlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
+  if (fused) PrefillMoeFxPlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd,pc);
   else if (moe_override) PrefillMoePlanDynKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
   else PrefillMoePlanKernel<<<1,512>>>(a,L.moe.d_experts,L.moe.sg,L.moe.su,L.moe.sd);
 #endif
   Mark("moe_route");
-  // The producer/consumer kernels, bitwise equal to the tile kernels, for the KMAX
-  // codes 5 and 6 (and 7/8 on Qwen4). Guard the 16-unit xg ring against tiny global top_k overrides.
-  const bool pc=tile && PrefillMoePcOn(kmax) && pf_moe_slots_ >= (size_t)kPcRingUnits * 2 * kTileRows;
   if (pc) {
     LaunchPrefillMoePcEngine(kmax,a,PrefillTileFxLead()); Mark("moe_gateup");
   } else if (tile) {
@@ -801,7 +801,7 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     Mark("moe_mid");
   }
 #endif
-  if (pc) LaunchPrefillMoePcDownEngine(kmax,a.g_down,a.i_down,a.item_counts+1);
+  if (pc) LaunchPrefillMoePcDownEngine(kmax,a);
   else if (tile) LaunchPrefillMoeTileDown(kmax,a.g_down,a.i_down,a.item_counts+1);
   else LaunchPrefillMoeGemmK(moe,a.g_down,a.i_down,a.item_counts+1,kmax,half_pd);
   Mark("moe_down");

@@ -1,11 +1,37 @@
 #pragma once
-// M1: the K sets of the pair path. Host code only, no HIP, so the CPU
-// test (tests/prefill_moe_kset_test.cpp) checks the engine's own rule.
+// Shared launch policy for the host tests and MoE kernels.
 #include "../exl3/decode_support.h"
 #include "../switches.h"
+#include <algorithm>
 #include <stdexcept>
 #include <string_view>
 namespace crucible {
+constexpr int kTileRm = 12;
+constexpr int kTileRows = 16 * kTileRm;
+
+// Rank by decreasing work. Expert ID breaks ties, including unused experts.
+#ifdef __HIPCC__
+__host__ __device__
+#endif
+inline int PrefillMoeRank(const int* counts, int expert, int experts) {
+  const int rows = counts[expert];
+  int rank = 0;
+#ifdef __HIP_DEVICE_COMPILE__
+#pragma unroll 8
+#endif
+  for (int i = 0; i < experts; ++i)
+    rank += counts[i] > rows || (counts[i] == rows && i < expert);
+  return rank;
+}
+
+// Avoid a host read of the device item count. Each active expert needs one
+// row for its first tile and kTileRows more for each additional tile.
+constexpr int PrefillMoeDownTileLimit(int rows, int top_k, int experts) {
+  const int routes = rows * top_k;
+  const int active = std::min(routes, experts);
+  return active + (routes - active) / kTileRows + (rows + kTileRows - 1) / kTileRows;
+}
+
 // Only the K sets that the bench envelope byte-tested take the pair path:
 // routed K3 with shared K5 (3.05) and routed K4 with shared K6 (4.05). k6 is
 // the engine's flag (any K6 projection); it picks the set. Other K sets keep
