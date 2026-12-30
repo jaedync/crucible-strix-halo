@@ -155,7 +155,7 @@ pub const DEEPSEEKV41_VISION: VisionFamily = VisionFamily {
     downsample_ratio: DEEPSEEKV41_DOWNSAMPLE,
     per_image_max_tokens: DEEPSEEKV41_MAX_IMAGE_TOKENS,
 };
-/// NemoChonk Nano (Mistral 5 Nano Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
+/// NemoChonk Nano and Flash (Pixtral): patch 14, merge 2, max 1540x1540, `[IMG]` (10) / `[IMG_BREAK]` (12) / `[IMG_END]` (13).
 pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
     layout: VisionLayout::NemoChonk,
     start: crucible_chat::nemochonk::IMAGE as i64,
@@ -168,6 +168,8 @@ pub const NEMOCHONK_VISION: VisionFamily = VisionFamily {
     downsample_ratio: 0,
     per_image_max_tokens: 0,
 };
+pub const NEMOCHONK_FLASH_TOWER_MISSING: &str =
+    "this NemoChonk Flash checkpoint has no vision-tower.safetensors (give the file with --vision-tower)";
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
 pub const MAX_ASPECT: i64 = 200;
 /// Decoding cost is bounded before the resize, as Halogen does.
@@ -225,8 +227,8 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
             _ => Some(DEEPSEEKV41_TOWER_MISSING),
         };
     }
-    if crate::cli::nemochonk::is_nano(checkpoint) {
-        return None;
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
+        return crate::cli::formats::tower_fault(checkpoint);
     }
     if crate::cli::formats::is_glm5next(checkpoint) {
         return match crate::cli::formats::glm5next_config(checkpoint) {

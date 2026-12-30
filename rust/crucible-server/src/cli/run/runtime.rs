@@ -185,7 +185,9 @@ pub(super) fn resolve_vision_and_uma_fit<S: Startup>(
         if family.model.caps().vision_template == VisionTemplate::MuseGlimmer && mode.serial {
             return Err(m.error("Muse-Glimmer image input requires batch mode. Use --streams 1 or more."));
         }
-        match m.s.tower_fault(&checkpoint) {
+        // The Flash layout check already read the tower file.
+        let fault = if args.str("vision_tower").is_some() { Ok(None) } else { m.s.tower_fault(&checkpoint) };
+        match fault {
             Ok(Some(fault)) => {
                 if vision_mode == options::VisionMode::On {
                     return Err(m.error(&format!("--vision: {fault}")));

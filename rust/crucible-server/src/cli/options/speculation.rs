@@ -27,7 +27,7 @@ pub(super) fn draft_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("FILE".into()),
-            help: Some("Hy4.1-flash: use this EXL3 or BF16 DFly2-LC draft instead of mtp.safetensors.".into()),
+            help: Some("Hy4.1-flash: use this EXL3 or BF16 DFly2-LC draft instead of mtp.safetensors. NemoChonk Flash: use this MXFP4 model-mtp.safetensors draft, also with a pack that has no draft.".into()),
             required: false,
         },
         Action {

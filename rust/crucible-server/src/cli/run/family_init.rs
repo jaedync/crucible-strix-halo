@@ -10,8 +10,18 @@ use std::path::{Path, PathBuf};
 /// Validate shared family-gated CLI flags against [`crate::cli::family::FAMILY_CAPABILITIES`].
 pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Result<(), String> {
     let caps = family.caps();
-    if family.startup_policy().setup != StartupSetup::Dfly {
-        for key in ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"] {
+    let setup = family.startup_policy().setup;
+    // NemoChonk takes both sidecars for Flash only. Its layout check knows the checkpoint.
+    if setup != StartupSetup::CheckedLayout {
+        if args.str("vision_tower").is_some() {
+            return Err("--vision-tower requires a NemoChonk Flash checkpoint".into());
+        }
+        if args.str("mtp").is_some() && setup != StartupSetup::Dfly {
+            return Err("--mtp requires a Hy4.1-flash or NemoChonk Flash checkpoint".into());
+        }
+    }
+    if setup != StartupSetup::Dfly {
+        for key in ["engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier"] {
             if !args.get(key).is_none() {
                 return Err(format!("--{} requires a Hy4.1-flash checkpoint", key.replace('_', "-")));
             }
@@ -179,7 +189,28 @@ fn validate_nemo_overlay_and_trunk<S: Startup>(
     Ok(())
 }
 
-fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckpt: &Path) -> Result<(), Early> {
+/// Store the absolute path of the sidecar option KEY in ARGS, and return it.
+fn resolve_sidecar<S: Startup>(m: &mut Main<S>, args: &mut Args, key: &str) -> Result<Option<String>, Early> {
+    let Some(raw) = args.str(key) else { return Ok(None) };
+    let flag = format!("--{}", key.replace('_', "-"));
+    if raw.is_empty() || raw.starts_with("--") || raw.chars().any(char::is_control) {
+        return Err(m.error(&format!("{flag} requires a valid path")));
+    }
+    let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
+    let path = normalize_path(&m.fs(&expanded).to_string_lossy());
+    if path.len() > 4096 {
+        return Err(m.error(&format!("{flag} path exceeds 4096 bytes")));
+    }
+    args.set(key, Arg::Str(path.clone()));
+    Ok(Some(path))
+}
+
+/// Check the layout, fill in the slot options, and return the engine options of the sidecars.
+fn configure_nemochonk_startup<S: Startup>(
+    m: &mut Main<S>,
+    args: &mut Args,
+    ckpt: &Path,
+) -> Result<Vec<String>, Early> {
     if let Some(dflash_raw) = args.str("dflash") {
         let dflash = m.expanduser(&dflash_raw).map_err(Flow::Raise)?;
         if dflash.is_empty() || dflash.len() > 4096 || dflash.chars().any(char::is_control) {
@@ -190,6 +221,9 @@ fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckp
             return Err(m.error("--dflash must be an existing directory"));
         }
         args.set("dflash", Arg::Str(normalize_path(&dflash_fs.to_string_lossy())));
+    }
+    for key in ["mtp", "vision_tower"] {
+        resolve_sidecar(m, args, key)?;
     }
     // Direct crucible-server starts bypass zero_config. Check the final options and current free memory too.
     let meminfo = std::fs::read_to_string("/proc/meminfo").map_err(|e| m.error(&format!("/proc/meminfo: {e}")))?;
@@ -204,11 +238,31 @@ fn configure_nemochonk_startup<S: Startup>(m: &mut Main<S>, args: &mut Args, ckp
     args.set("ctx", Arg::Int(layout.ctx));
     args.set("streams", Arg::Int(layout.streams));
     if args.int("conversation_cache_mib").is_none() {
-        args.set("conversation_cache_mib", Arg::Int(crate::cli::nemochonk::DEFAULT_CACHE_MIB));
+        args.set("conversation_cache_mib", Arg::Int(layout.cache));
     }
     args.set("prefill", Arg::Int(crate::cli::nemochonk::PREFILL));
     args.set("slot_checkpoints", Arg::None);
-    Ok(())
+    Ok(layout.flash.map_or_else(Vec::new, |sidecars| set_flash_options(m, args, &sidecars)))
+}
+
+/// Store what a Flash plan loads in ARGS for the later steps, and return the engine options.
+pub(super) fn set_flash_options<S: Startup>(
+    m: &mut Main<S>,
+    args: &mut Args,
+    sidecars: &crate::cli::nemochonk::flash::Sidecars,
+) -> Vec<String> {
+    if !sidecars.has_draft {
+        if args.int("mtp_window") != Some(0) {
+            m.say("crucible: this checkpoint has no MTP draft. Give the file with --mtp to use speculative decoding.");
+        }
+        args.set("mtp_window", Arg::Int(0));
+    }
+    // The vision setup trusts this path, so it must name only a tower that the plan loads.
+    args.set("vision_tower", sidecars.vision_tower.clone().map_or(Arg::None, Arg::Str));
+    if args.str("model_name").as_deref() == crate::cli::nemochonk::FAMILY.caps().default_model_name {
+        args.set("model_name", Arg::Str(crate::cli::nemochonk::flash::MODEL_NAME.into()));
+    }
+    sidecars.engine_options()
 }
 
 fn configure_hy4_startup<S: Startup>(
@@ -260,16 +314,7 @@ fn configure_hy4flash<S: Startup>(
 ) -> Result<crate::cli::memory_fit::hy4flash::Arena, Early> {
     use crate::cli::memory_fit::hy4flash::RESERVE_MIB;
     for (key, flag) in [("mtp", "--mtp"), ("engram_dir", "--engram-dir")] {
-        if let Some(raw) = args.str(key) {
-            if raw.is_empty() || raw.starts_with("--") || raw.chars().any(char::is_control) {
-                return Err(m.error(&format!("{flag} requires a valid path")));
-            }
-            let expanded = m.expanduser(&raw).map_err(Flow::Raise)?;
-            let path = normalize_path(&m.fs(&expanded).to_string_lossy());
-            if path.len() > 4096 {
-                return Err(m.error(&format!("{flag} path exceeds 4096 bytes")));
-            }
-            args.set(key, Arg::Str(path.clone()));
+        if let Some(path) = resolve_sidecar(m, args, key)? {
             options.extend([flag.into(), path]);
         }
     }
@@ -337,7 +382,7 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
         StartupSetup::Dfly => {
             hy4flash = Some(configure_hy4flash(m, args, &ckpt, &mut hy4_engine_options)?);
         }
-        StartupSetup::CheckedLayout => configure_nemochonk_startup(m, args, &ckpt)?,
+        StartupSetup::CheckedLayout => hy4_engine_options = configure_nemochonk_startup(m, args, &ckpt)?,
         StartupSetup::RoutedPrefill => {
             if let Some(rows) = args.int("prefill") {
                 let env = m.s.env("CRUCIBLE_MOE_TOP_K");

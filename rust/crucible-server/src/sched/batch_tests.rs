@@ -4458,6 +4458,26 @@ fn nemochonk_dflash_count_rounds_validates_pass_rows_and_preserves_telemetry() {
 }
 
 #[test]
+fn nemochonk_ready_layout_must_match_the_checkpoint() {
+    for (nemochonk_flash, layers, hidden, valid) in
+        [(false, 72, 3072, true), (true, 92, 5632, true), (false, 92, 5632, false), (true, 72, 3072, false)]
+    {
+        let ready = v(&format!(
+            r#"{{"event":"ready","protocol":"batch-v1","context":128,"streams":1,"slot_contexts":[128],"prefill_rows":16,"max_spec":3,"model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":{layers},"hidden":{hidden}}}}}"#
+        ));
+        let mut check = ReadyCheck {
+            streams: 1,
+            expected_contexts: vec![128],
+            requested_layout: (1, 128, 0),
+            nemochonk_flash,
+            ..Default::default()
+        };
+        let mut config = EngineConfig { context: 128, stop_ids: vec![2], ..Default::default() };
+        assert_eq!(check.validate(&mut config, &ready).is_ok(), valid, "{nemochonk_flash} {layers}");
+    }
+}
+
+#[test]
 fn nano_prefill_adapt_is_opt_in_and_sends_the_chunk_rows() {
     for (setting, arch_is_nano, every, rows) in
         [(0, true, 8, None), (512, true, 2, Some(512)), (768, true, 2, Some(768)), (512, false, 8, None)]

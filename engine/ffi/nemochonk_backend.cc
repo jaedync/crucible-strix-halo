@@ -3,6 +3,10 @@
 #include "nemochonk_backend.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/forward.h"
+#include "../model/nemochonk/flash_forward.h"
+#ifdef __HIPCC__
+#include "../model/nemochonk/flash_gpu.h"
+#endif
 
 namespace crucible::ffi {
 std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
@@ -15,6 +19,19 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     throw Failure(CRUCIBLE_E_CONFIG, e.what());
   }
   try {
+    // Nano ships its own consolidated index. An unrelated config.json must
+    // not redirect a Nano checkpoint to the Flash loader.
+    if (std::filesystem::is_regular_file(cfg.checkpoint+"/model.safetensors.index.json") &&
+        !std::filesystem::is_regular_file(cfg.checkpoint+"/consolidated.safetensors.index.json")) {
+#ifdef __HIPCC__
+      using Flash = nemochonk::flash::Decoder<nemochonk::flash::Gpu,nemochonk::flash::GpuExecution>;
+#else
+      using Flash = nemochonk::flash::Decoder<nemochonk::flash::Host>;
+#endif
+      return std::make_unique<nemochonk::NemoEngine<Flash,true>>(cfg);
+    }
+    if (!cfg.mtp_file.empty() || !cfg.vision_tower.empty())
+      throw Failure(CRUCIBLE_E_CONFIG,"--mtp and --vision-tower require NemoChonk Flash");
     return std::make_unique<nemochonk::NemoEngine<nemochonk::Network>>(cfg);
   } catch (const nemochonk::NemoCapacityError& e) {
     throw Failure(CRUCIBLE_E_REFUSED,e.what());

@@ -172,7 +172,8 @@ fn validate_parsed_preflight(
     }
     let mem_reserve_mib = explicit_mem_reserve_gib.map(|g| g * 1024);
     let vision_mode = options::VisionMode::from_args(parsed);
-    if vision_mode == options::VisionMode::On {
+    // --vision-tower gives the tower that the checkpoint folder does not have. The layout check reads it.
+    if vision_mode == options::VisionMode::On && parsed.str("vision_tower").is_none() {
         if let Some(fault) = formats::tower_fault(ckpt) {
             if caps.prefix_vision_fault_with_family {
                 return Err(format!("{} --vision: {fault}", family.display_name()));
@@ -210,16 +211,17 @@ fn prepare_nemochonk_layout(
     }
     if !no_auto_fit {
         let mut layout = Vec::new();
-        let cache = nemochonk::DEFAULT_CACHE_MIB;
-        for (dest, value) in [("ctx", plan.ctx), ("streams", plan.streams), ("conversation_cache_mib", cache)] {
+        for (dest, value) in
+            [("ctx", plan.ctx), ("streams", plan.streams), ("conversation_cache_mib", plan.cache)]
+        {
             if parsed.get(dest).is_none() {
                 layout.extend([format!("--{}", dest.replace('_', "-")), value.to_string()]);
             }
         }
         out.splice(1..1, layout);
         notes.push(format!(
-            "crucible: NemoChonk Nano Preview, {} context tokens, shared KV pool, vision {}, \
-             {} estimated bytes before cache and reserve",
+            "crucible: {}, {} context tokens, shared KV pool, vision {}, {} estimated bytes before cache and reserve",
+            if plan.flash.is_some() { "NemoChonk Flash" } else { "NemoChonk Nano Preview" },
             plan.ctx,
             if plan.vision { "on" } else { "off" },
             plan.device
@@ -585,11 +587,11 @@ pub(super) fn prepare_for_backend(
         super::argv::drop_stream_hints(&mut out);
     }
     if family.startup_policy().setup == StartupSetup::Dfly
-        || ["mtp", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora"]
+        || ["mtp", "vision_tower", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora"]
             .iter().any(|key| !parsed.get(key).is_none())
     {
         crate::cli::run::validate_family_flags(family, &parsed)?;
-        for key in ["mtp", "engram_dir"] {
+        for key in ["mtp", "vision_tower", "engram_dir"] {
             if let Some(raw) = parsed.str(key) {
                 parsed.set(key, crate::cli::argparse::Arg::Str(resolve_cli_path(&raw)?));
             }

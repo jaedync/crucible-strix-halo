@@ -2985,3 +2985,35 @@ fn dsv41_draft_overlay_forwards_options_and_enforces_preflight() {
     assert_eq!(main(&mut spy_mtp0), Flow::Exit(2));
     assert!(spy_mtp0.stderr.contains("--mtp-window 0"), "{}", spy_mtp0.stderr);
 }
+
+#[test]
+fn nemochonk_flash_start_options_name_the_sidecar_files_and_disable_a_missing_draft() {
+    use crate::cli::nemochonk::flash::tests::{host, parse, write_draft, write_pack, write_tower, PackKind};
+    use crate::cli::argparse::Arg;
+    use crate::cli::nemochonk::{flash, preflight};
+    let dir = write_pack("start", PackKind::Cglab);
+    let start = |flags: &[&str]| {
+        let mut args = parse(&dir.0, flags);
+        args.set("mtp_window", Arg::Int(4096));
+        args.set("model_name", Arg::Str("nemochonk-nano-95b-a7b-preview".into()));
+        let sidecars = preflight(&dir.0, &args, &host(128, 124)).unwrap().flash.unwrap();
+        let parser = options::parser("crucible", "test", 80);
+        let mut spy = SpyStartup::new(vec!["crucible".into()]);
+        let engine = family_init::set_flash_options(&mut Main { s: &mut spy, parser }, &mut args, &sidecars);
+        (engine, args, spy.stderr + &spy.stdout)
+    };
+    let (engine, args, _) = start(&[]);
+    assert_eq!(engine, ["--no-mtp"]);
+    assert_eq!(args.int("mtp_window"), Some(0));
+    assert_eq!(args.str("model_name").as_deref(), Some(flash::MODEL_NAME));
+
+    let (mtp, tower) = (dir.0.join("draft.st"), dir.0.join(flash::TOWER_FILE));
+    write_draft(&mtp);
+    write_tower(&tower);
+    let (mtp, tower) = (mtp.to_str().unwrap(), tower.to_str().unwrap());
+    let (engine, args, _) = start(&["--mtp", mtp]);
+    assert_eq!(engine, ["--mtp", mtp, "--vision-tower", tower]);
+    assert_eq!(args.int("mtp_window"), Some(4096));
+    // The vision setup reads the path of a tower that the search found.
+    assert_eq!(args.str("vision_tower").as_deref(), Some(tower));
+}

@@ -337,6 +337,8 @@ pub struct ReadyCheck {
     /// (streams, context, conversation_cache_mib)
     pub requested_layout: (i64, i64, i64),
     pub requested_state_dir: Option<String>,
+    /// The checkpoint is NemoChonk Flash, not Nano.
+    pub nemochonk_flash: bool,
     // Results:
     pub memory_fit: Option<MemoryFit>,
     pub prefill_rows: Option<i64>,
@@ -376,6 +378,7 @@ impl ReadyCheck {
             short_ctx: options.short_ctx,
             requested_layout: (options.streams, options.context, options.conversation_cache_mib),
             requested_state_dir: options.state_dir.clone(),
+            nemochonk_flash: crate::cli::nemochonk::is_flash(Path::new(&options.checkpoint)),
             ..Self::default()
         }
     }
@@ -416,6 +419,7 @@ impl ReadyCheck {
         if nano || config.markers == [35, 9, 2] {
             use crate::cli::nemochonk::{MAX_STREAMS, PREFILL};
             let model = &config.model;
+            let (name, layers, hidden) = if self.nemochonk_flash { ("Flash", 92, 5632) } else { ("Nano", 72, 3072) };
             // One slot keeps the 16-row grid. Peers need the actual pass size for scheduling.
             let valid_rows = match self.streams {
                 1 => rows == Some(PREFILL),
@@ -426,9 +430,9 @@ impl ReadyCheck {
                 || !config.model_reported
                 || !valid_rows
                 || self.short_streams != 0
-                || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, 72, 3072)
+                || (model.vocab, model.eos, model.layers, model.hidden) != (262144, 2, layers, hidden)
             {
-                return Err(SchedError::protocol("The engine did not report a valid NemoChonk Nano layout."));
+                return Err(SchedError::protocol(&format!("The engine did not report a valid NemoChonk {name} layout.")));
             }
         }
         // These plugins resolve --prefill 0 to their default grids before reporting ready.

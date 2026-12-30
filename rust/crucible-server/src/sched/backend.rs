@@ -236,7 +236,7 @@ pub fn engine_environment(environ: &Environ, checkpoint: Option<&Path>) -> (Envi
 
 /// server/backend.py: family_stop_ids
 pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
-    if crucible_chat::nemochonk::is_nano(checkpoint) {
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
         vec![i64::from(crucible_chat::nemochonk::EOS)]
     } else if is_hy4(checkpoint) {
         HY4_STOP_IDS.to_vec()
@@ -275,7 +275,7 @@ pub fn family_stop_ids(checkpoint: &Path) -> Vec<i64> {
 
 /// server/backend.py: family_markers
 pub fn family_markers(checkpoint: &Path) -> [i64; 3] {
-    if crucible_chat::nemochonk::is_nano(checkpoint) {
+    if crucible_chat::nemochonk::is_nemochonk(checkpoint) {
         use crucible_chat::nemochonk::{END_THINK, EOS, TOOL_CALLS};
         [END_THINK, TOOL_CALLS, EOS].map(i64::from)
     } else if is_hy4(checkpoint) {

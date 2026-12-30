@@ -1,0 +1,221 @@
+#pragma once
+#include "flash_forward.h"
+#include "flash_linear_gpu.h"
+#include "vision_gpu.h"
+
+namespace crucible::nemochonk {
+
+namespace flash {
+// The unquantized gates, indexer and decay projections in both packs are
+// FP16, not BF16. Keep FP32 accumulators and the wave32 reduction order.
+static __global__ void HalfProjection(float* y, const float* x, const __half* w, int in, int out) {
+  const int row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
+  if (row >= out) return;
+  x += size_t(blockIdx.y)*in;
+  y += size_t(blockIdx.y)*out;
+  float sum = 0;
+  for (int i=lane; i<in; i+=32) sum = fmaf(RoundBf(x[i]),__half2float(w[size_t(row)*in+i]),sum);
+  for (int d=16;d;d/=2) sum += __shfl_xor(sum,d,32);
+  if (!lane) y[row] = sum;
+}
+
+static __global__ void RankLogits(vector_ops::Router op, int top, int denom, int count) {
+  __shared__ int ranked[kMaxRouteK];
+  op = op.Row(blockIdx.x,top);
+  vector_ops::RankRow<true>(op,ranked,count);
+  if (!threadIdx.x) op.FinishRanks(ranked,top,denom);
+}
+struct Expand {
+  float* dst;
+  const uint16_t* src;
+  __device__ void operator()(int i) const { dst[i] = UnpackBf(src[i]); }
+};
+
+struct GpuExecution {
+  using Ops = GpuOps;
+  static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v2" : "hip-panel-v2"; }
+  static constexpr int kStride = State::kMaxSegments+1;
+  explicit GpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)),
+      pages((size_t(capacity)/64+2)*sizeof(int32_t)) {}
+  Scratch* Work() { return reinterpret_cast<Scratch*>(workspace.Data()); }
+  float* Hidden() { return reinterpret_cast<float*>(hidden.Data()); }
+  static void Upload(float* dst, const float* src, int n) { Buffer::Upload(dst,src,n*sizeof(float)); }
+  static void Fetch(float* dst, const float* src, int n) { Buffer::Fetch(dst,src,n*sizeof(float)); }
+  static void Copy(float* dst, const float* src, int n) { Buffer::Copy(dst,src,n*sizeof(float)); }
+  static constexpr auto Gdp = gpu_flash_gdp;
+  void Begin(const State& state, int end) {
+    captured_ = 0;
+    const int last = state.HasDraft() ? State::kDraftLayer : State::kDsaLayers-1;
+    const size_t n = (end+63)/64;
+    Require(n <= state.BoundPageCount(), "Flash attention exceeds the bound page table");
+    Buffer::Upload(pages.Data(),state.PageIds(),n*sizeof(int32_t));
+    for (int l=0; l<=last; ++l) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
+    Buffer::Upload(segments.Data(),table.data(),size_t(last+1)*kStride*sizeof(void*));
+  }
+  void CaptureRows(int n) {
+    if (n && !saved_.Data()) saved_.Allocate(3*State::kGdpBankBytes);
+    captured_ = n;
+  }
+  void Capture(int row, int layer, float* bank) {
+    if (row >= captured_) return;
+    constexpr auto bytes = State::kGdpFloats*sizeof(float);
+    Buffer::Copy(saved_.Data()+row*State::kGdpBankBytes+layer*bytes,bank,bytes);
+  }
+  bool Restore(size_t kept, float* bank) {
+    if (!kept || kept>size_t(captured_)) return false;
+    Buffer::Fetch(bank,saved_.Data()+(kept-1)*State::kGdpBankBytes,State::kGdpBankBytes);
+    captured_ = 0;
+    return true;
+  }
+  const int* Select(float* mix, const float* logits, const float* bias, MoeRoute route) {
+    const MoeRoutingConfig cfg{route.top_k,kTop,route.alpha_norm};
+    auto* ids = reinterpret_cast<int*>(indices.Data());
+    RankLogits<<<1,kExperts>>>({ids,mix,logits,bias},route.top_k,cfg.DenomTopK(),cfg.SelectTopK());
+    HIP_OK(hipGetLastError());
+    return ids;
+  }
+  template<bool Draft>
+  void Dsa(float* y, const float* q, const float* k, const float* v, const float* iq,
+           const float* ik, const float* iw, const State&, int layer, int pos) {
+    auto** ptr = reinterpret_cast<void**>(segments.Data()) + layer*kStride;
+    gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data()),dsa.Data(),pos,Draft);
+  }
+  std::array<void*,(State::kDsaLayers+1)*kStride> table{};
+  Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
+  Buffer hidden{size_t(kDim)*kExactChunk*sizeof(float)}, saved_;
+  int captured_ = 0;
+};
+
+// Use large slabs to bound both tail waste and the number of ROCm buffer
+// objects. A compact expert consumes only its own trellis and scale bytes.
+class Gpu : public Host {
+  struct Projection {
+    const uint8_t* data;
+    const uint16_t *su = nullptr, *sv = nullptr;
+    const uint8_t* scales = nullptr;
+  };
+ public:
+  Gpu(const std::string& root, bool draft, const std::string& mtp, const std::string& tower)
+      : Host(root,draft,mtp,tower) {
+    for (const auto& [key,v] : Vectors()) vectors_[key] = Store(v,VectorLength(key));
+    for (const auto& [key,v] : Biases()) biases_[key] = Store(v,kExperts);
+    if (HasVision()) BindVision([&](const std::string& key) { return Vector(key); });
+    UploadMatrices();
+    ExpertTables(draft);
+    ReleaseMappings();
+    if (HasVision()) vision_workspace_.Init(kDim);
+    AllocatePanel();
+  }
+  const uint16_t* Vector(const std::string& key) const { return vectors_.at(key); }
+  const float* Bias(const std::string& key) const { return biases_.at(key); }
+  void Embed(float* x, int token) const {
+    vector_ops::Gpu::Each(kDim,Expand{x,Vector("tok_embeddings.weight")+size_t(token)*kDim});
+  }
+  std::vector<float> Image(const uint8_t* rgb, int h, int w) {
+    return gpu::GpuEncodeVisionImage(vision,vision_workspace_,rgb,h,w,kVisionLayers,kVisionHidden,kVisionHeads,kVisionInner,kDim);
+  }
+  void Experts(const std::string& p, const int* ids, int count, const float* x, float* y, bool draft) const {
+    float* mid = reinterpret_cast<float*>(intermediate_.Data());
+    if (draft) {
+      const auto* t = draft_table_;
+      gpu_experts(mid,x,t,t+kExperts,ids,count,kExpert,kRank,true);
+      GpuOps::Activate(mid,count*kExpert,true);
+      gpu_experts(y,mid,t+2*kExperts,t+3*kExperts,ids,count,kRank,kExpert,false);
+    } else {
+      const auto* t = targets_.at(p);
+      GpuExpertRows(mid,x,t,ids,count,kRank,kExpert,true);
+      GpuOps::Activate(mid,count*kExpert,true);
+      GpuExpertRows(y,mid,t+kExperts,ids,count,kExpert,kRank,false);
+    }
+  }
+  void AllocatePanel();
+  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
+  void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&);
+  void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1) const {
+    const auto& w = MatrixAt(key);
+    Require(w.in == in && w.out == out, "invalid Flash GPU dimensions");
+    const auto& p = projections_.at(&w);
+    if (w.k>0) {
+      const auto* tiles = reinterpret_cast<const uint32_t*>(p.data);
+      if (rows >= 16) GpuPanel(y,x,tiles,p.su,p.sv,rows,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()));
+      else GpuLinear(y,x,tiles,p.su,p.sv,rows,in,out,w.k,nullptr);
+    } else if (p.scales) {
+      throw std::logic_error("use routed execution for MXFP4");
+    } else if (w.k<0) {
+      HalfProjection<<<dim3((out+3)/4,rows),128>>>(y,x,reinterpret_cast<const __half*>(p.data),in,out);
+      HIP_OK(hipGetLastError());
+    } else {
+      gpu_linear(y,x,reinterpret_cast<const uint16_t*>(p.data),nullptr,rows,out,in);
+    }
+  }
+ private:
+  template<class T> const T* Store(const T* src, size_t count) {
+    const size_t bytes = count*sizeof(T);
+    const auto block = plan_.Place(bytes);
+    if (block.capacity) slabs_.emplace_back(block.capacity);
+    auto* dst = slabs_[block.index].Data()+block.offset;
+    Buffer::Upload(dst,src,bytes);
+    return reinterpret_cast<const T*>(dst);
+  }
+  void UploadMatrices() {
+    // Pack the 1 GiB output first. Release its staging before the rest of the weights are resident.
+    const Matrix* output = &MatrixAt("output");
+    {
+      std::vector<uint32_t> staging;
+      projections_.emplace(output,Pack(*output,staging));
+    }
+    std::vector<const Matrix*> order;
+    for (const auto& [key,w] : Matrices()) if (&w != output) order.push_back(&w);
+    std::sort(order.begin(),order.end(),[](auto a,auto b){ return std::less{}(a->data,b->data); });
+    std::vector<uint32_t> staging;
+    for (const auto* w : order) projections_.emplace(w,Pack(*w,staging));
+  }
+  void ExpertTables(bool draft) {
+    std::vector<ExpertView> table(2*kExperts);
+    for (auto l : Layers()) {
+      if (l.kind != 'E') continue;
+      auto prefix = l.Prefix(false);
+      for (int i=0;i<2*kExperts;++i) {
+        auto key=prefix+"experts."+std::to_string(i%kExperts)+(i<kExperts ? ".w1" : ".w2");
+        const auto& w=MatrixAt(key);
+        const auto& p=projections_.at(&w);
+        table[i]={reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,w.in,w.out,w.k};
+      }
+      targets_[prefix]=Store(table.data(),table.size());
+    }
+    if (!draft) return;
+    std::vector<const uint8_t*> packed(4*kExperts);
+    for (int i=0;i<2*kExperts;++i) {
+      const auto name="mtp_layers.0.experts."+std::to_string(i%kExperts)+(i<kExperts ? ".w1" : ".w2");
+      const auto& w=MatrixAt(name);
+      const int offset=(i/kExperts)*2*kExperts+i%kExperts;
+      packed[offset]=projections_.at(&w).data;
+      packed[offset+kExperts]=projections_.at(&w).scales;
+    }
+    draft_table_ = Store(packed.data(),packed.size());
+  }
+  Projection Pack(const Matrix& w, std::vector<uint32_t>& staging) {
+    const size_t elements = size_t(w.in)*w.out;
+    if (w.k>0) {
+      staging.resize(elements/256*TileDwords(w.k));
+      exl3_host::RepackTrellisToCrucible(w.data,w.in,w.out,w.k,staging.data());
+      auto* tiles = Store(staging.data(),staging.size());
+      return {reinterpret_cast<const uint8_t*>(tiles),Store(w.suh.data(),w.in),Store(w.svh.data(),w.out)};
+    }
+    if (!w.scales) return {Store(w.data,elements*2)};
+    return {Store(w.data,elements/2),nullptr,nullptr,Store(w.scales,elements/32)};
+  }
+  std::deque<Buffer> slabs_;
+  WeightSlabs plan_;
+  std::unordered_map<std::string,const ExpertView*> targets_;
+  const uint8_t* const* draft_table_ = nullptr;
+  Buffer intermediate_{size_t(kMaxRouteK)*kExpert*sizeof(float)};
+  std::unordered_map<const Matrix*,Projection> projections_;
+  std::unordered_map<std::string,const uint16_t*> vectors_;
+  std::unordered_map<std::string,const float*> biases_;
+  gpu::VisionGpuWorkspace vision_workspace_;
+  Buffer panel_, xh_{size_t(kExactChunk)*kDense*2};
+};
+}  // namespace flash
+}  // namespace crucible::nemochonk
+#include "flash_prefill.h"

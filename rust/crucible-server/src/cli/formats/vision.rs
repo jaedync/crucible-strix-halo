@@ -43,6 +43,10 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if crate::cli::nemochonk::is_nano(checkpoint) {
         return None;
     }
+    if crate::cli::nemochonk::is_flash(checkpoint) {
+        return (!crate::cli::nemochonk::flash::has_tower(checkpoint))
+            .then_some(crate::vision::NEMOCHONK_FLASH_TOWER_MISSING);
+    }
     if is_glm5next(checkpoint) {
         return match glm5next_config(checkpoint) {
             Ok(cfg) if cfg.vision.is_some() => None,
@@ -111,6 +115,9 @@ pub fn has_runnable_vision_tower(checkpoint: &Path) -> bool {
     }
     if crate::cli::nemochonk::is_nano(checkpoint) {
         return true;
+    }
+    if crate::cli::nemochonk::is_flash(checkpoint) {
+        return crate::cli::nemochonk::flash::has_tower(checkpoint);
     }
     if is_deepseekv41(checkpoint) {
         if !deepseekv41_config(checkpoint).is_ok_and(|cfg| cfg.has_vision) {

@@ -77,8 +77,8 @@ pub fn read_template_sources(root: &Path) -> Result<(Value, String)> {
 
 /// Detect the model from local metadata, not the checkpoint directory name.
 pub fn model_family(root: &Path) -> &'static str {
-    if crate::nemochonk::is_nano(root) {
-        return "nemochonk";
+    if crate::nemochonk::is_nemochonk(root) {
+        return crate::nemochonk::FAMILY_NAME;
     }
     let k4mc = read_regular_utf8_bounded(&root.join("crucible_pack.json"), MAX_CONFIG_BYTES)
         .ok()

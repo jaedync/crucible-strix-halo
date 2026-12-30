@@ -421,18 +421,8 @@ fn ready_check_accepts_inkling2_plugin_batch_v1_ready_event() {
         streams: 2,
         requested_prefill: Some(128),
         expected_contexts: vec![32, 32],
-        free_contexts: vec![],
-        requested_state_dir: None,
-        state_disk: false,
-        stage_job: false,
-        prefill_rows: None,
-        prefill_interleave: false,
-        prefill_batch: false,
-        prefill_batch_rows: None,
         requested_layout: (2, 32, 0),
-        short_streams: 0,
-        short_ctx: 0,
-        memory_fit: None,
+        ..ReadyCheck::default()
     };
     check.validate(&mut cfg, &ready).unwrap();
     assert_eq!(check.prefill_rows, Some(128));

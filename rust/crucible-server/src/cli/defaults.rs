@@ -131,8 +131,10 @@ impl FamilyId {
             settings.set("spec", Field::Num(Num::Int(dflash_spec)));
             settings.set("max_spec", Field::Num(Num::Int(dflash_spec)));
         } else if matches!(self, Self::NemoChonk | Self::Hy4Flash) {
+            let flash = self == Self::NemoChonk && super::nemochonk::is_flash(checkpoint);
             let (spec, max_spec) = match (args.int("mtp_window"), args.int("streams")) {
                 (Some(0), _) => (0, 0),
+                _ if flash => (super::nemochonk::flash::MTP_DEPTH, super::nemochonk::flash::MTP_DEPTH),
                 (_, Some(1)) => (caps.max_spec, caps.max_spec),
                 _ => (caps.default_spec, caps.max_spec),
             };

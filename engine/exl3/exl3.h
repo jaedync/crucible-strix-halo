@@ -11,6 +11,7 @@
 #include "../model/flashnext/geometry.h"
 #include "decode_support.h"
 #include "lookahead.h"
+#include "transform.h"
 
 namespace crucible {
 
@@ -213,7 +214,7 @@ __global__ void __launch_bounds__(256) LinOutKernel(const LinJob* __restrict__ j
 // CB: the codebook tag (codebook.h). mul24 lanes own one column and 8 rows of a tile (TilePos), so their dots
 // read 4 dwords of x and their sum adds lanes L and L + 16; kCbMul24Int8 scales the sum by kMul24Step.
 template <int K, int R, int CACHE = 0, bool Front = false, bool Sched = false, int CB = kCbMul1,
-          int FusedWaves = 0, int PF = kPrefetch>
+          int FusedWaves = 0, int PF = kPrefetch, bool PreciseMul1 = false>
 __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& item,
                                             uint32_t* xs, bool in = false) {
   const int lane = threadIdx.x & 31;
@@ -233,13 +234,19 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
       const int r = i / blocks, blk = i % blocks;
       const int c0 = a0 * 16 + blk * 128 + lane * 4;
       const float* src = job.src + (size_t)r * job.lds + c0;
-      float v[4];
-      LinInLane<false, (FusedWaves != 0)>(src, job.suh + c0, v);
       const int offset = interleave ? ((blk * 8 + lane / 4) * R + r) * 16 + (lane % 4) * 4
                                     : r * span * 16 + blk * 128 + lane * 4;
       __half* dst = reinterpret_cast<__half*>(xs) + offset;
+      if constexpr (PreciseMul1) {
+        // The scalar reference rounds the normalized sum to FP32 before converting to half.
+        float v[4] = {src[0],src[1],src[2],src[3]};
+        exl3::TransformIn(v,reinterpret_cast<const uint16_t*>(job.suh+c0),reinterpret_cast<uint16_t*>(dst));
+      } else {
+        float v[4];
+        LinInLane<false, (FusedWaves != 0)>(src, job.suh + c0, v);
 #pragma unroll
-      for (int c = 0; c < 4; ++c) dst[c] = __float2half(v[c] * kHadNorm);
+        for (int c = 0; c < 4; ++c) dst[c] = __float2half(v[c] * kHadNorm);
+      }
     }
   } else {
     const uint32_t* xg = reinterpret_cast<const uint32_t*>(job.xh);
@@ -267,9 +274,9 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
       dst[1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kEffCache);
       dst[2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kEffCache);
     };
-    float acc[R][2];
-#pragma unroll
-    for (int r = 0; r < R; ++r) acc[r][0] = acc[r][1] = 0.f;
+    static_assert(!PreciseMul1 || CB == kCbMul1);
+    // Two independent sums halve the dot2 rounding chain for wide mul1 inputs.
+    float acc[R][2] = {}, upper[R][2] = {};
     auto dots = [&](int a, const __half2 (&P)[4]) {
       if constexpr (IsMul24(CB)) {
         // Rows 8 h .. 8 h + 7 of column lane % 16 (h = lane / 16): x halves 8 h + 2 i, + 1 are dword 4 h + i.
@@ -294,10 +301,11 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
         uint32_t xa = xr[q], xb = xr[4 + q];
         __half2 ha = *reinterpret_cast<__half2*>(&xa);
         __half2 hb = *reinterpret_cast<__half2*>(&xb);
+        auto& high = PreciseMul1 ? upper[r] : acc[r];
         acc[r][0] = Dot2(P[0], ha, acc[r][0]);
-        acc[r][0] = Dot2(P[1], hb, acc[r][0]);
+        high[0] = Dot2(P[1], hb, high[0]);
         acc[r][1] = Dot2(P[2], ha, acc[r][1]);
-        acc[r][1] = Dot2(P[3], hb, acc[r][1]);
+        high[1] = Dot2(P[3], hb, high[1]);
       }
     };
     uint32_t ring[PF][3];
@@ -348,6 +356,7 @@ __device__ __forceinline__ void LinGemvBody(const LinJob& job, const GemvItem& i
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
           float v = acc[r][c];
+          if constexpr (PreciseMul1) v += upper[r][c];
           v = v + __shfl_xor(v, 1);
           v = v + __shfl_xor(v, 2);
           acc[r][c] = v;

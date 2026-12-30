@@ -1,4 +1,4 @@
-//! Nano Preview text protocol. The v15 tokenizer puts controls before the byte ranks.
+//! NemoChonk text protocol (Nano Preview and Flash). The v15 tokenizer puts controls before the byte ranks.
 //! Never scan content for delimiters: `[THINK]` in a document is not token 34.
 mod output;
 mod prompt;
@@ -7,7 +7,7 @@ pub use output::{dropped_controls, Delta, Parser};
 pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segment};
 
 use crate::fs_bounded::{
-    is_file_too_large, read_regular_file_bounded, MAX_PARAMS_BYTES, MAX_TOKENIZER_JSON_BYTES,
+    is_file_too_large, read_regular_file_bounded, MAX_CONFIG_BYTES, MAX_PARAMS_BYTES, MAX_TOKENIZER_JSON_BYTES,
 };
 use crate::tiktoken::Tiktoken;
 use crate::{Error, Result};
@@ -72,6 +72,78 @@ pub fn is_nano(root: &Path) -> bool {
         && p["converted"]["PackMxfp4RoutedExperts"] == true
 }
 
+/// The family name also identifies the nested text layout in HF configs.
+pub const FAMILY_NAME: &str = "nemochonk";
+
+/// The 92 sublayers of Flash: `M` GDP, `*` sparse attention, `E` MoE and `-` dense FFN.
+pub const FLASH_PATTERN: &str =
+    "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
+
+/// The text fields of a Flash config: the root of `mistral_large5`, or `text_config` of `nemochonk`.
+fn flash_text_config(config: &serde_json::Value) -> Option<&serde_json::Value> {
+    match config["model_type"].as_str()? {
+        "mistral_large5" => Some(config),
+        FAMILY_NAME => Some(&config["text_config"]),
+        _ => None,
+    }
+}
+
+fn flash_config(root: &Path) -> std::result::Result<serde_json::Value, String> {
+    let bytes = read_regular_file_bounded(&root.join("config.json"), MAX_CONFIG_BYTES).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// True for an EXL3 pack of Flash 422B. Like [`is_nano`], this only names the model.
+pub fn is_flash(root: &Path) -> bool {
+    if !root.join("tekken.json").is_file() {
+        return false;
+    }
+    let Ok(config) = flash_config(root) else { return false };
+    flash_text_config(&config).is_some_and(|text| {
+        text["hidden_size"] == 5632
+            && text["vocab_size"] == VOCAB
+            && text["hybrid_layer_pattern"] == FLASH_PATTERN
+            && config["quantization_config"]["quant_method"] == "exl3"
+    })
+}
+
+/// Check the dimensions that set the KV and state sizes of Flash. The engine checks the complete schema.
+pub fn check_flash_config(root: &Path) -> std::result::Result<(), String> {
+    let fault = |why: String| format!("NemoChonk Flash config.json: {why}");
+    let config = flash_config(root).map_err(fault)?;
+    let text = flash_text_config(&config).ok_or_else(|| fault("unsupported model_type".into()))?;
+    for (key, want) in [("codebook", "mul1"), ("out_scales", "auto")] {
+        let value = &config["quantization_config"][key];
+        if value != want {
+            return Err(fault(format!("quantization_config.{key} is {value}, not {want:?}")));
+        }
+    }
+    for (flat, nested, want) in [
+        ("num_attention_heads", "num_attention_heads", 32),
+        ("num_key_value_heads", "num_key_value_heads", 1),
+        ("head_dim", "head_dim", 256),
+        ("max_position_embeddings", "max_position_embeddings", 1_048_576),
+        ("index_head_dim", "dsa_head_dim", 128),
+        ("linear_num_key_heads", "gdp_n_qk_heads", 40),
+        ("linear_num_value_heads", "gdp_n_v_heads", 40),
+        ("linear_key_head_dim", "gdp_qk_head_dim", 128),
+        ("linear_value_head_dim", "gdp_v_head_dim", 64),
+        ("linear_conv_kernel_dim", "gdp_conv_kernel_size", 4),
+        ("n_routed_experts", "moe_num_experts", 512),
+    ] {
+        let key = if config["model_type"] == FAMILY_NAME { nested } else { flat };
+        if text[key] != want {
+            return Err(fault(format!("{key} is {}, not {want}", text[key])));
+        }
+    }
+    Ok(())
+}
+
+/// True for each checkpoint that uses this protocol.
+pub fn is_nemochonk(root: &Path) -> bool {
+    is_nano(root) || is_flash(root)
+}
+
 #[derive(Deserialize)]
 struct Merge<'a> {
     rank: u32,
@@ -125,7 +197,7 @@ impl Tekken {
             || format!("{:x}", Sha256::digest(pattern.as_bytes()))
                 != "0305512d98da83b06fc2e2373d1608122f5ffcd4dd22a97ba3230fc6905cdee9"
         {
-            return Err(Error::Tokenizer("expected Nano Preview tekken.json v15 (n4-v6)".into()));
+            return Err(Error::Tokenizer("expected NemoChonk tekken.json v15 (n4-v6)".into()));
         }
         let mut specials = Vec::with_capacity(SPECIALS as usize);
         for token in data.special_tokens {

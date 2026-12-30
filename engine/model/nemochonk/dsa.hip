@@ -37,15 +37,31 @@ __device__ __forceinline__ float wave_max(float x) {
   return x;
 }
 
-// One wave per 128-value group: K0, K1, V0, V1, IK, IQ0..IQ3.
+template<bool Mtp, int Heads> struct DeviceRows {
+  Row<Mtp>* flat;
+  void* const* segments;
+  const int32_t* pages;
+  __device__ Row<Mtp>& operator[](int pos) const {
+    if constexpr (Heads == 4) return flat[pos];
+    const int p = pos+int(Mtp), id = pages[p>>6];
+    return static_cast<Row<Mtp>*>(segments[id>>10])[(id&1023)*64+(p&63)];
+  }
+};
+
+// One wave per 128-value group: K0, K1, V0, V1, IK, one per IQ head.
 // For a short prefix every row participates, so only IK needs to be cached.
-template <bool Mtp>
-__global__ void __launch_bounds__(288) prepare(
+template <bool Mtp, int Heads, bool Teach = false>
+__global__ void __launch_bounds__((5+Heads)*32) prepare(
     const float* k, const float* v, const float* iq, const float* ik,
-    const float* iw, Row<Mtp>* rows, DeviceWork* work, int pos) {
+    const float* iw, DeviceRows<Mtp,Heads> rows, DeviceWork* work, int pos) {
   const int t = threadIdx.x, lane = t % 32, wave = t / 32;
-  if (pos < topk) {
-    for (int i = t; i <= pos; i += 288) work->w.selected[i] = i;
+  if constexpr (Teach) {
+    pos += blockIdx.x;
+    k += size_t(blockIdx.x)*256;
+    v += size_t(blockIdx.x)*256;
+    ik += size_t(blockIdx.x)*128;
+  } else if (pos < topk) {
+    for (int i = t; i <= pos; i += (5+Heads)*32) work->w.selected[i] = i;
     if (wave >= 5) return;
   } else if (t == 0) {
     work->prefix = 0;
@@ -88,22 +104,22 @@ __global__ void __launch_bounds__(288) prepare(
     } else if (wave == 4) {
       row.index.scale = scale;
     } else {
-      work->w.weights[wave - 5] = iw[wave - 5] * scale * index_scale;
+      work->w.weights[wave - 5] = iw[wave - 5] * scale * (Heads == 4 ? index_scale : 1.f/32);
     }
   }
 }
 
-// Each wave reads exactly one index vector per iteration. All four query
+// Each wave reads exactly one index vector per iteration. All query
 // heads reuse the same four FP8 values in each lane.
-template <bool Mtp>
+template <bool Mtp, int Heads>
 __global__ void __launch_bounds__(threads) score_rows(
-    const Row<Mtp>* rows, const DeviceWork* work, uint32_t* keys, int n) {
+    DeviceRows<Mtp,Heads> rows, const DeviceWork* work, uint32_t* keys, int n) {
   const int t = threadIdx.x, lane = t % 32;
   __shared__ float lut[256];
   lut[t] = unpack_fp8(uint8_t(t));
-  float q[4][4];
+  float q[Heads][4];
 #pragma unroll
-  for (int h = 0; h < 4; ++h)
+  for (int h = 0; h < Heads; ++h)
 #pragma unroll
     for (int j = 0; j < 4; ++j) q[h][j] = work->w.iq[h][lane * 4 + j];
   __syncthreads();
@@ -116,7 +132,7 @@ __global__ void __launch_bounds__(threads) score_rows(
     for (int j = 0; j < 4; ++j) k[j] = lut[(word >> (j * 8)) & 255u];
     float score = 0;
 #pragma unroll
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < Heads; ++h) {
       // The signed products must round independently before the head sum.
 #pragma clang fp contract(off)
       float dot = 0;
@@ -235,9 +251,9 @@ __global__ void __launch_bounds__(threads) gather(DeviceWork* work, const uint32
 }
 
 // Each block dequantizes one key once for all sixteen query heads.
-template <bool Mtp>
+template <bool Mtp, int Heads>
 __global__ void __launch_bounds__(threads) qk_logits(
-    const float* q, const Row<Mtp>* rows, DeviceWork* work) {
+    const float* q, DeviceRows<Mtp,Heads> rows, DeviceWork* work) {
   const int t = threadIdx.x, lane = t % 32;
   const int i = blockIdx.x;
   const auto& row = rows[work->w.selected[i]];
@@ -295,9 +311,9 @@ __global__ void __launch_bounds__(threads) softmax(DeviceWork* work, int count) 
   }
 }
 
-template <bool Mtp>
+template <bool Mtp, int Heads>
 __global__ void __launch_bounds__(threads) weighted_values(
-    float* y, const Row<Mtp>* rows, const DeviceWork* work, int count) {
+    float* y, DeviceRows<Mtp,Heads> rows, const DeviceWork* work, int count) {
   const int t = threadIdx.x, lane = t % 32, wave = t / 32;
   const int h = blockIdx.y, d = blockIdx.x * 32 + lane;
   __shared__ float partial[8][32];
@@ -338,18 +354,18 @@ void check_launch() {
     throw crucible::FatalError(crucible::FatalKind::kDevice, 1, hipGetErrorString(status));
 }
 
-template <bool Mtp>
+template <bool Mtp, int Heads = 4>
 void launch(float* y, const float* q, const float* k, const float* v,
             const float* iq, const float* ik, const float* iw,
-            void* cache, void* scratch, int pos) {
-  auto* rows = static_cast<Row<Mtp>*>(cache);
+            void* cache, void* scratch, int pos, void* const* segments = nullptr, const int32_t* pages = nullptr) {
+  DeviceRows<Mtp,Heads> rows{static_cast<Row<Mtp>*>(cache),segments,pages};
   auto* work = static_cast<DeviceWork*>(scratch);
   const int n = pos + 1;
-  prepare<Mtp><<<1, 288>>>(k, v, iq, ik, iw, rows, work, pos);
+  prepare<Mtp,Heads><<<1, (5+Heads)*32>>>(k, v, iq, ik, iw, rows, work, pos);
   check_launch();
   if (n > topk) {
     auto* keys = score_keys(scratch);
-    score_rows<Mtp><<<std::min((n + 7) / 8, 4096), threads>>>(rows, work, keys, n);
+    score_rows<Mtp,Heads><<<std::min((n + 7) / 8, 4096), threads>>>(rows, work, keys, n);
     check_launch();
     const int tiles = (n + kIndexTile - 1) / kIndexTile;
     const int blocks = std::min(tiles, hist_blocks);
@@ -365,12 +381,14 @@ void launch(float* y, const float* q, const float* k, const float* v,
     check_launch();
   }
   const int count = std::min(n, topk);
-  qk_logits<Mtp><<<count, threads>>>(q, rows, work);
-  check_launch();
-  softmax<<<16, threads>>>(work, count);
-  check_launch();
-  weighted_values<Mtp><<<dim3(8, 16), threads>>>(y, rows, work, count);
-  check_launch();
+  for (int first = 0; first < Heads*4; first += 16) {
+    qk_logits<Mtp,Heads><<<count, threads>>>(q+first*256, rows, work);
+    check_launch();
+    softmax<<<16, threads>>>(work, count);
+    check_launch();
+    weighted_values<Mtp,Heads><<<dim3(8, 16), threads>>>(y+first*256, rows, work, count);
+    check_launch();
+  }
 }
 
 }  // namespace
@@ -383,4 +401,17 @@ void gpu_dsa(float* y, const float* q, const float* k, const float* v,
   else launch<false>(y, q, k, v, iq, ik, iw, cache, scratch, pos);
 }
 
+void gpu_flash_teach(const float* k, const float* v, const float* ik, void* const* segments,
+                     const int32_t* pages, int pos, int count) {
+  DeviceRows<true,8> rows{nullptr,segments,pages};
+  prepare<true,8,true><<<count,5*32>>>(k,v,nullptr,ik,nullptr,rows,nullptr,pos);
+  check_launch();
+}
+
+void gpu_flash_dsa(float* y, const float* q, const float* k, const float* v,
+                   const float* iq, const float* ik, const float* iw, void* const* segments,
+                   const int32_t* pages, void* scratch, int pos, bool draft) {
+  if (draft) launch<true,8>(y,q,k,v,iq,ik,iw,nullptr,scratch,pos,segments,pages);
+  else launch<false,8>(y,q,k,v,iq,ik,iw,nullptr,scratch,pos,segments,pages);
+}
 }  // namespace crucible::nemochonk

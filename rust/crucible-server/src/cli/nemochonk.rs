@@ -1,10 +1,11 @@
-//! Nano Preview admission for the shared KV pool. Four header hashes bind the memory plan to all 60,861
+//! Nano Preview admission for the shared KV pool. [`flash`] holds the Flash 422B plan.
+//! Four header hashes bind the Nano memory plan to all 60,861
 //! tensor names, shapes, dtypes and offsets at revision 9cd610c3f4de49ebdaed5ca745acee74757713d6.
 //! The hashes include the eight-byte length. No tensor data enters the server process here.
 use super::family::FamilyId;
 use super::options::{Args, VisionMode};
 use super::uma_fit::{budget_for_family, reserve_mib_for_class, HostMemory, MemoryClass, UmaBudget};
-pub use crucible_chat::nemochonk::is_nano;
+pub use crucible_chat::nemochonk::{is_flash, is_nano, is_nemochonk};
 use crucible_chat::{pyjson, Value};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -40,6 +41,8 @@ const GDP_CHECKPOINT: u64 = 31_666_176;
 pub const PAGE_BUDGET_BYTES: u64 = PAGE_TOKENS * (DSA_ROWS + 4); // 64 * 6,440 = 412,160 B per unified KV page.
 const DSA_SCRATCH: u64 = 262_144;
 mod draft_fit;
+pub mod flash;
+pub(super) const FAMILY: FamilyId = FamilyId::NemoChonk;
 const DFLASH_DEFAULT_GLOBAL_WINDOW: u64 = 4096;
 const DFLASH_MAX_CONFIG_BYTES: u64 = MIB;
 
@@ -476,9 +479,7 @@ impl Admission<'_> {
             cache: super::memory_fit::checkpoint_peak(self.cache_mib as u64 * MIB, GDP_CHECKPOINT)
                 + self.dflash.map_or(0, |df| df.snapshot_bytes()), reserve,
         };
-        let available = self.host.mem_available_kb
-            .and_then(|_| budget_for_family(self.host, FamilyId::NemoChonk))
-            .ok_or("NemoChonk: cannot determine available UMA memory")?;
+        let available = available_bytes(self.host)?;
         // LoadDFlash releases the FP32 host weights before CreateSession allocates the remaining slots.
         if let Some(df) = self.dflash {
             let load = base.saturating_add(df.load_bytes).saturating_add(reserve);
@@ -571,6 +572,10 @@ pub(super) struct Layout {
     pub device: u64,
     pub vision: bool,
     pub vision_degraded: bool,
+    /// The conversation cache for a start that does not set one.
+    pub cache: i64,
+    /// The draft and tower files of a Flash start.
+    pub flash: Option<flash::Sidecars>,
 }
 
 /// Target multi-stream default by host UMA memory class (auto-fitted downward on tight memory).
@@ -595,14 +600,9 @@ pub(super) fn preflight(root: &Path, args: &Args, host: &HostMemory) -> Result<L
     preflight_with_trunk_env(root, args, host, std::env::var_os("CRUCIBLE_NEMO_TRUNK").as_deref())
 }
 
-fn preflight_with_trunk_env(
-    root: &Path,
-    args: &Args,
-    host: &HostMemory,
-    trunk_env: Option<&std::ffi::OsStr>,
-) -> Result<Layout, String> {
-    let explicit_streams = args.int("streams");
-    if let Some(s) = explicit_streams {
+/// Refuse the slot options that no NemoChonk engine has.
+fn check_slot_options(args: &Args) -> Result<(), String> {
+    if let Some(s) = args.int("streams") {
         check_streams(s)?;
     }
     super::run::validate_family_flags(FamilyId::NemoChonk, args)?;
@@ -626,6 +626,67 @@ fn preflight_with_trunk_env(
             return Err(format!("NemoChonk does not support --{}.", key.replace('_', "-")));
         }
     }
+    Ok(())
+}
+
+/// The memory to keep free, in MiB. DEFAULT applies without a reserve option.
+fn resolve_reserve(args: &Args, default: i64) -> Result<i64, String> {
+    let mem_reserve_mib = match args.int("memory_reserve_gib") {
+        Some(g) if (1..=128).contains(&g) => Some(g * 1024),
+        Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
+        None => None,
+    };
+    let explicit_host = args.int("host_reserve_mib");
+    let explicit_adm = args.int("admission_reserve_mib");
+    let host_reserve = explicit_host.or(mem_reserve_mib).unwrap_or(default);
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
+        return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
+    }
+    let admission_reserve = explicit_adm.or(mem_reserve_mib).unwrap_or(host_reserve);
+    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&admission_reserve) {
+        return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
+    }
+    // An explicit --admission-reserve-mib without --host-reserve-mib wins over --memory-reserve-gib or the default.
+    Ok(if explicit_adm.is_some() && explicit_host.is_none() {
+        admission_reserve
+    } else {
+        admission_reserve.max(host_reserve)
+    })
+}
+
+fn available_bytes(host: &HostMemory) -> Result<u64, String> {
+    host.mem_available_kb
+        .and_then(|_| budget_for_family(host, FAMILY))
+        .ok_or_else(|| "NemoChonk: cannot determine available UMA memory".into())
+}
+
+fn resolve_resume(args: &Args, cache_mib: i64) -> bool {
+    let replay = args.int("session_replay").unwrap_or(i64::from(cache_mib != 0));
+    args.int("slot_resume").unwrap_or(replay) != 0
+}
+
+fn resolve_vision_mode(args: &Args) -> VisionMode {
+    match VisionMode::from_args(args) {
+        VisionMode::Auto if super::options::vision_required_by_flags(args) => VisionMode::On,
+        mode => mode,
+    }
+}
+
+fn preflight_with_trunk_env(
+    root: &Path,
+    args: &Args,
+    host: &HostMemory,
+    trunk_env: Option<&std::ffi::OsStr>,
+) -> Result<Layout, String> {
+    check_slot_options(args)?;
+    if is_flash(root) {
+        return flash::preflight(root, args, host);
+    }
+    for key in ["mtp", "vision_tower"] {
+        if args.str(key).is_some() {
+            return Err(format!("--{} requires a NemoChonk Flash checkpoint, not Nano", key.replace('_', "-")));
+        }
+    }
     let dflash = if let Some(raw) = args.str("dflash") {
         if args.str("draft_overlay").is_some() {
             return Err("NemoChonk cannot combine --dflash with --draft-overlay.".into());
@@ -641,40 +702,12 @@ fn preflight_with_trunk_env(
         }
         None
     };
-    let mem_reserve_mib = match args.int("memory_reserve_gib") {
-        Some(g) if (1..=128).contains(&g) => Some(g * 1024),
-        Some(_) => return Err("--memory-reserve-gib must be in [1,128] GiB".into()),
-        None => None,
-    };
+    let reserve = resolve_reserve(args, reserve_mib_for_class(host.class))?;
     // The context limit applies to each request, independent of the engine step width.
     let ctx = args.int("ctx").unwrap_or(MAX_CONTEXT);
-    let explicit_host = args.int("host_reserve_mib");
-    let explicit_adm = args.int("admission_reserve_mib");
-    let host_reserve = explicit_host
-        .or(mem_reserve_mib)
-        .unwrap_or_else(|| reserve_mib_for_class(host.class));
-    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&host_reserve) {
-        return Err("--host-reserve-mib must be in [1024,131072] MiB".into());
-    }
-    let admission_reserve = explicit_adm.or(mem_reserve_mib).unwrap_or(host_reserve);
-    if !(1024..=super::run::MAX_CONVERSATION_CACHE_MIB).contains(&admission_reserve) {
-        return Err("NemoChonk requires --admission-reserve-mib in [1024,131072] MiB".into());
-    }
-    // An explicit --admission-reserve-mib without --host-reserve-mib wins over --memory-reserve-gib or class default.
-    let reserve = if explicit_adm.is_some() && explicit_host.is_none() {
-        admission_reserve
-    } else {
-        admission_reserve.max(host_reserve)
-    };
     let cache = args.int("conversation_cache_mib").unwrap_or(DEFAULT_CACHE_MIB);
-    let replay = args.int("session_replay").unwrap_or(i64::from(cache != 0));
-    let resume = args.int("slot_resume").unwrap_or(replay) != 0;
-    let mode = match super::options::VisionMode::from_args(args) {
-        super::options::VisionMode::Auto if super::options::vision_required_by_flags(args) => {
-            super::options::VisionMode::On
-        }
-        mode => mode,
-    };
+    let resume = resolve_resume(args, cache);
+    let mode = resolve_vision_mode(args);
     let (_, _, min_segments) = args.kv_pool_controls()?;
     let cli_trunk = args.str("trunk");
     let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
@@ -682,9 +715,9 @@ fn preflight_with_trunk_env(
     let fit = Admission {
         host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
     };
-    let (streams, device, vision, vision_degraded) = fit.select(explicit_streams, mode)?;
+    let (streams, device, vision, vision_degraded) = fit.select(args.int("streams"), mode)?;
     check_snapshot(root)?;
-    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded })
+    Ok(Layout { ctx, streams, reserve, device, vision, vision_degraded, cache: DEFAULT_CACHE_MIB, flash: None })
 }
 
 pub fn admit_for_vision_mode(
