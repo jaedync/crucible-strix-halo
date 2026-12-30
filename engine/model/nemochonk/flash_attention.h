@@ -7,10 +7,10 @@ namespace crucible::nemochonk::flash::attention {
 using namespace dsa_detail;
 // Keep the same FP8 codes, radix cutoff, chronological tie order and
 // reduction trees as gpu_flash_dsa. Each query sees only its causal prefix.
-constexpr int kBlock=64, kLimit=32768, kHeads=32, kThreads=256;
+constexpr int kBlock=64, kPanelContext=32768, kHeads=32, kThreads=256;
 struct Query {
   float iq[8][128], weights[8];
-  uint32_t keys[kLimit];
+  uint32_t keys[kPanelContext];
   int selected[topk];
   float logits[kHeads][topk], denom[kHeads];
 };
@@ -93,7 +93,7 @@ static __global__ void Score(Cache cache,Query* scratch,int pos) {
   }
 }
 
-// Both halves of the packed count fit up to kLimit keys. The last lane
+// Both halves of the packed count fit up to kPanelContext keys. The last lane
 // publishes the inclusive sum for the next chronological tile.
 __device__ __forceinline__ uint32_t Prefix(uint32_t x,uint32_t* sums) {
   const int wave=threadIdx.x/32, lane=threadIdx.x%32;
@@ -144,25 +144,36 @@ static __global__ void Select(Query* scratch,int pos) {
   }
 }
 
-// Each wave reuses a key across four heads. Splitting over keys keeps
-// the FMA sequence and the lane-XOR tree identical to the one-row path.
+// Each wave reuses both the decoded keys and the queries. Every dot and
+// its lane-XOR tree still run in the same order as the one-row kernel.
 static __global__ void Logits(Cache cache,Query* scratch,const float* q,int pos) {
   const int t=threadIdx.x, lane=t%32, r=blockIdx.z, h=blockIdx.y*4;
-  const int i=blockIdx.x*8+t/32;
-  if (i>pos+r) return;
+  const int first=blockIdx.x*32+(t/32)*4, last=min(pos+r,topk-1);
+  if (first>last) return;
   auto& query=scratch[r];
-  const auto& key=cache[query.selected[i]];
-  float dots[4]={};
+  const Row<false>* keys[4];
+#pragma unroll
+  for (int i=0;i<4;i++) keys[i]=&cache[query.selected[min(first+i,last)]];
+  float dots[4][4]={};
 #pragma unroll
   for (int d=lane;d<256;d+=32) {
-    const float x=unpack_fp8(key.kv[0][d])*key.scales[0][d/128];
+    float x[4];
 #pragma unroll
-    for (int j=0;j<4;j++) dots[j]=fmaf(q[r*8192+(h+j)*256+d],x,dots[j]);
+    for (int i=0;i<4;i++) x[i]=unpack_fp8(keys[i]->kv[0][d])*keys[i]->scales[0][d/128];
+#pragma unroll
+    for (int j=0;j<4;j++) {
+      const float u=q[r*8192+(h+j)*256+d];
+#pragma unroll
+      for (int i=0;i<4;i++) dots[j][i]=fmaf(u,x[i],dots[j][i]);
+    }
   }
 #pragma unroll
   for (int j=0;j<4;j++) {
-    const float score=Sum(dots[j]);
-    if (!lane) query.logits[h+j][i]=score/16.f;
+#pragma unroll
+    for (int i=0;i<4;i++) {
+      const float s=Sum(dots[j][i]);
+      if (!lane && first+i<=last) query.logits[h+j][first+i]=s/16.f;
+    }
   }
 }
 static __global__ void Normalize(Query* scratch,int pos) {
@@ -203,37 +214,50 @@ static __global__ void Normalize(Query* scratch,int pos) {
 
 static __global__ void Values(float* y,Cache cache,const Query* scratch,int pos) {
   const int t=threadIdx.x, lane=t%32, wave=t/32, r=blockIdx.z;
-  const int d=blockIdx.x*32+lane, h=blockIdx.y*4, n=min(topk,pos+r+1);
+  const int d=blockIdx.x*128+lane*4, h=blockIdx.y*4, n=min(topk,pos+r+1);
   const auto& query=scratch[r];
-  __shared__ float lut[256], partial[4][8][32];
+  __shared__ float lut[256], partial[4][8][128];
   lut[t]=unpack_fp8(uint8_t(t));
   __syncthreads();
-  float acc[4][2]={};
+  float acc[4][4][2]={};
   for (int i=wave;i<n;i+=16) {
 #pragma unroll
     for (int j=0;j<2;j++) {
       const int s=i+8*j;
       if (s<n) {
         const auto& row=cache[query.selected[s]];
-        const float v=lut[row.kv[1][d]]*row.scales[1][d/128];
+        uint32_t word;
+        __builtin_memcpy(&word,row.kv[1]+d,4);
+        float x[4];
 #pragma unroll
-        for (int a=0;a<4;a++) acc[a][j]=fmaf(query.logits[h+a][s],v,acc[a][j]);
+        for (int z=0;z<4;z++) x[z]=lut[(word>>(z*8))&255u]*row.scales[1][d/128];
+#pragma unroll
+        for (int a=0;a<4;a++) {
+          const float weight=query.logits[h+a][s];
+#pragma unroll
+          for (int z=0;z<4;z++) acc[a][z][j]=fmaf(weight,x[z],acc[a][z][j]);
+        }
       }
     }
   }
 #pragma unroll
-  for (int a=0;a<4;a++) partial[a][wave][lane]=acc[a][0]+acc[a][1];
+  for (int a=0;a<4;a++)
+#pragma unroll
+    for (int z=0;z<4;z++) partial[a][wave][z*32+lane]=acc[a][z][0]+acc[a][z][1];
   __syncthreads();
-  if (wave<4) {
+  const int head=wave/2;
+#pragma unroll
+  for (int j=0;j<2;j++) {
+    const int z=(wave%2)*2+j;
     float sum=0;
 #pragma unroll
-    for (int j=0;j<8;j++) sum+=partial[wave][j][lane];
-    y[r*8192+(h+wave)*256+d]=sum/query.denom[h+wave];
+    for (int a=0;a<8;a++) sum+=partial[head][a][z*32+lane];
+    y[r*8192+(h+head)*256+d+z]=sum/query.denom[h+head];
   }
 }
 inline void Panel(float* y,const float* q,const float* k,const float* v,const float* iq,const float* ik,
                   const float* iw,void* const* segments,const int32_t* pages,Query* scratch,int pos,int rows) {
-  if (rows<=0 || pos<0 || pos>kLimit-rows) throw std::invalid_argument("invalid Flash attention panel");
+  if (rows<=0 || pos<0 || pos>kPanelContext-rows) throw std::invalid_argument("invalid Flash attention panel");
   const Cache cache{segments,pages};
   for (int b=0;b<rows;b+=kBlock) {
     const int n=std::min(kBlock,rows-b), start=pos+b;
@@ -245,11 +269,11 @@ inline void Panel(float* y,const float* q,const float* k,const float* v,const fl
     }
     Select<<<n,256>>>(scratch,start);
     HIP_OK(hipGetLastError());
-    Logits<<<dim3((std::min(topk,start+n)+7)/8,8,n),256>>>(cache,scratch,q+b*8192,start);
+    Logits<<<dim3((std::min(topk,start+n)+31)/32,8,n),256>>>(cache,scratch,q+b*8192,start);
     HIP_OK(hipGetLastError());
     Normalize<<<dim3(kHeads,n),256>>>(scratch,start);
     HIP_OK(hipGetLastError());
-    Values<<<dim3(8,8,n),256>>>(y+b*8192,cache,scratch,start);
+    Values<<<dim3(2,8,n),256>>>(y+b*8192,cache,scratch,start);
     HIP_OK(hipGetLastError());
   }
 }

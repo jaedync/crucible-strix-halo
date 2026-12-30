@@ -5,8 +5,7 @@
 
 // Layer-major prompt execution. Exact mode retains the single-row schedule.
 namespace crucible::nemochonk::flash {
-struct PanelBuffers {
-  static constexpr int rows = groups::kRows;
+template<int rows> struct PanelStorage {
   float wide[rows*3*kDim], x[rows*kDim], shortcut[rows*kDim], update[rows*kDim];
   float q[rows*8192], k[rows*kKWidth], v[rows*kVWidth], gate[rows*kGateWidth];
   float beta[rows*120], decay[rows*40], heads[rows*8192];
@@ -14,19 +13,69 @@ struct PanelBuffers {
   float logits[rows*kExperts], down[rows*kRank], experts[rows*kTop*kRank];
   // The attention and FFN sublayers never overlap on the default stream.
   union {
-    float inner[groups::kRoutes*kExpert];
+    float inner[rows*kTop*kExpert];
     attention::Query queries[attention::kBlock];
   };
   float mixture[rows*kRank], routed[rows*kDim], mix[rows*kTop];
-  int ids[groups::kRoutes];
+  int ids[rows*kTop];
   groups::Plan plan;
 };
+using PanelBuffers=PanelStorage<groups::kRows>;
+using VerifyBuffers=PanelStorage<kPackedRows>;
+// Verification uses only the first 32 rows. Its extra prefix banks fit in
+// the same allocation as prompt scratch, including at C=5 and depth 3.
+struct VerifySpace {
+  VerifyBuffers data;
+  alignas(256) float banks[Batch::kExtra][State::kGdpLayers*State::kGdpFloats];
+};
+static_assert(sizeof(VerifySpace)<=sizeof(PanelBuffers));
 static_assert(sizeof(PanelBuffers) < (768ULL<<20));
 
-class PromptPanel {
+static __global__ void JoinTeacher(float* dst, const float* embeds, const float* previous) {
+  const int row = blockIdx.y, c = blockIdx.x*256+threadIdx.x;
+  dst[2*row*kDim+c] = embeds[row*kDim+c];
+  dst[(2*row+1)*kDim+c] = previous[row*kDim+c];
+}
+
+static __global__ void BroadcastDraft(float* out,const float* down) {
+  const int c=blockIdx.x*256+threadIdx.x;
+  out[blockIdx.y*kRank+c]=down[blockIdx.y/kTop*kRank+c];
+}
+
+inline void DraftInput(Gpu& w,auto& a,int m) {
+  GpuOps::Norm(a.x,a.x,w.Vector("mtp_norm_e"),nullptr,m,kDim,true);
+  GpuOps::Norm(a.temp,a.temp,w.Vector("mtp_norm_h"),nullptr,m,kDim,true);
+  JoinTeacher<<<dim3(kDim/256,m),256>>>(a.inner,a.x,a.temp);
+  HIP_OK(hipGetLastError());
+  w.Apply("mtp_linear",a.inner,a.wide,2*kDim,kDim,m);
+  GpuOps::Round(a.wide,m*kDim);
+  GpuOps::Norm(a.x,a.wide,w.Vector("mtp_layers.0.attention_norm.weight"),nullptr,m,kDim,true);
+}
+inline void DraftKeys(Gpu& w,auto& a,int m) {
+  DraftInput(w,a,m);
+  const std::string p="mtp_layers.0.attention.";
+  w.Apply(p+"wk",a.x,a.k,kDim,256,m);
+  w.Apply(p+"wv",a.x,a.v,kDim,256,m);
+  w.Apply(p+"indexer.wk",a.x,a.ik,kDim,128,m);
+  GpuOps::Round(a.ik,m*128);
+  GpuOps::Norm(a.ik,a.ik,w.Vector(p+"indexer.k_norm.weight"),w.Vector(p+"indexer.k_norm.bias"),m,128);
+}
+
+template<class Storage> class PromptPanel {
  public:
-  PromptPanel(Gpu& weights, GpuExecution& exec, State& state, int rows, int pos, PanelBuffers& data, const Batch* packed)
+  PromptPanel(Gpu& weights, GpuExecution& exec, State& state, int rows, int pos, Storage& data, const Batch* packed)
       : w(weights), runtime(exec), state(state), m(rows), pos(pos), a(data), batch(packed) {}
+  void Propose() {
+    const std::string p="mtp_layers.0.";
+    DraftInput(w,a,m);
+    Attention<true>(p+"attention.",State::kDraftLayer);
+    GpuOps::Add(a.wide,a.wide,a.update,m*kDim,false);
+    GpuOps::Norm(a.x,a.wide,w.Vector(p+"ffn_norm.weight"),nullptr,m,kDim,true);
+    GpuOps::Round(a.wide,m*kDim);
+    Mixture(p,true);
+    GpuOps::Add(a.wide,a.wide,a.update,m*kDim,false);
+    GpuOps::Norm(runtime.Hidden(),a.wide,w.Vector("mtp_norm"),nullptr,m,kDim,true);
+  }
   void Run(std::span<const int> tokens, const std::vector<const float*>& overrides) {
     for (int i=0;i<m;++i) {
       auto* dst=a.wide+3*i*kDim;
@@ -88,7 +137,7 @@ class PromptPanel {
     w.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }
-  void Attention(const std::string& p, int layer) {
+  template<bool Draft=false> void Attention(const std::string& p, int layer) {
     w.Apply(p+"wq",a.x,a.q,kDim,8192,m,batch!=nullptr);
     w.Apply(p+"wk",a.x,a.k,kDim,256,m,batch!=nullptr);
     w.Apply(p+"wv",a.x,a.v,kDim,256,m,batch!=nullptr);
@@ -108,13 +157,13 @@ class PromptPanel {
       GpuOps::Round(a.iq,m*1024);
       GpuOps::Round(a.iw,m*8);
     }
-    if (!batch && m>=16 && pos+m<=attention::kLimit) {
+    if (!Draft && !batch && m>=16 && pos+m<=attention::kPanelContext) {
       auto** table=reinterpret_cast<void**>(runtime.segments.Data())+layer*GpuExecution::kStride;
       attention::Panel(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,table,reinterpret_cast<int32_t*>(runtime.pages.Data()),
                        a.queries,pos,m);
     } else {
       for (int i=0;i<m;++i)
-        runtime.Dsa<false>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
+        runtime.Dsa<Draft>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
                            a.iw+i*8,state,layer,batch ? batch->rows[i].pos : pos+i,
                            batch ? batch->windows[batch->rows[i].window].pages : 0);
     }
@@ -127,24 +176,29 @@ class PromptPanel {
     w.Apply(p+"w2",a.inner,a.update,width,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }
-  void Mixture(const std::string& p) {
-    w.Apply(p+"gate",a.shortcut,a.logits,kDim,kExperts,m,batch!=nullptr);
-    w.Apply(p+"routed_expert_down_proj",a.shortcut,a.down,kDim,kRank,m,batch!=nullptr);
+  void Mixture(const std::string& p,bool draft=false) {
+    const auto* src=draft ? a.x : a.shortcut;
+    w.Apply(p+"gate",src,a.logits,kDim,kExperts,m,batch!=nullptr);
+    w.Apply(p+"routed_expert_down_proj",src,a.down,kDim,kRank,m,batch!=nullptr);
     RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
     HIP_OK(hipGetLastError());
-    w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
+    if (draft) {
+      BroadcastDraft<<<dim3(kRank/256,m*kTop),256>>>(a.experts,a.down);
+      HIP_OK(hipGetLastError());
+      w.DraftExperts(a.experts,a.inner,a.ids,m*kTop);
+    } else w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
     GpuOps::Mix(a.mixture,a.experts,a.mix,kRank,m);
     GpuOps::Norm(a.mixture,a.mixture,w.Vector(p+"routed_expert_norm.weight"),nullptr,m,kRank,true);
     w.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim,m,batch!=nullptr);
     GpuOps::Round(a.routed,m*kDim);
     Dense(p+"shared.",kExpert);
-    GpuOps::Add(a.update,a.update,a.routed,m*kDim,false);
+    GpuOps::Add(a.update,a.update,a.routed,m*kDim,draft);
   }
   Gpu& w;
   GpuExecution& runtime;
   State& state;
   int m, pos;
-  PanelBuffers& a;
+  Storage& a;
   const Batch* batch;
 };
 
@@ -152,14 +206,8 @@ inline void Gpu::AllocatePanel() { panel_.Allocate(sizeof(PanelBuffers)); }
 
 // Committed draft rows need only the cache. Their queries and FFN outputs
 // never feed another step. Each input is paired with the previous target.
-static __global__ void JoinTeacher(float* dst, const float* embeds, const float* previous) {
-  const int row = blockIdx.y, c = blockIdx.x*256+threadIdx.x;
-  dst[2*row*kDim+c] = embeds[row*kDim+c];
-  dst[(2*row+1)*kDim+c] = previous[row*kDim+c];
-}
-
 inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos, int capacity,
-                       const std::vector<const float*>& overrides, int first_hidden, int page) {
+                       const std::vector<const float*>& overrides) {
   CheckPass(tokens,pos,capacity,groups::kRows);
   const int first = pos ? 0 : 1;
   const int m = int(tokens.size())-first;
@@ -173,27 +221,68 @@ inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos,
     } else Embed(a.x+r*kDim,tokens[i]);
   }
   if (pos) exec.Copy(a.temp,exec.Work()->previous,kDim);
-  if (m>int(pos>0)) exec.Copy(a.temp+int(pos>0)*kDim,exec.Hidden()+first_hidden*kDim,(m-int(pos>0))*kDim);
-  GpuOps::Norm(a.x,a.x,Vector("mtp_norm_e"),nullptr,m,kDim,true);
-  GpuOps::Norm(a.temp,a.temp,Vector("mtp_norm_h"),nullptr,m,kDim,true);
-  JoinTeacher<<<dim3(kDim/256,m),256>>>(a.inner,a.x,a.temp);
-  HIP_OK(hipGetLastError());
-  Apply("mtp_linear",a.inner,a.update,2*kDim,kDim,m);
-  GpuOps::Round(a.update,m*kDim);
-  const std::string p = "mtp_layers.0.attention.";
-  GpuOps::Norm(a.x,a.update,Vector("mtp_layers.0.attention_norm.weight"),nullptr,m,kDim,true);
-  Apply(p+"wk",a.x,a.k,kDim,256,m);
-  Apply(p+"wv",a.x,a.v,kDim,256,m);
-  Apply(p+"indexer.wk",a.x,a.ik,kDim,128,m);
-  GpuOps::Round(a.ik,m*128);
-  GpuOps::Norm(a.ik,a.ik,Vector(p+"indexer.k_norm.weight"),Vector(p+"indexer.k_norm.bias"),m,128);
+  if (m>int(pos>0)) exec.Copy(a.temp+int(pos>0)*kDim,exec.Hidden(),(m-int(pos>0))*kDim);
+  DraftKeys(*this,a,m);
   auto** table = reinterpret_cast<void**>(exec.segments.Data()) + State::kDraftLayer*GpuExecution::kStride;
-  gpu_flash_teach(a.k,a.v,a.ik,table,reinterpret_cast<int32_t*>(exec.pages.Data())+page,pos+first-1,m);
+  gpu_flash_teach(a.k,a.v,a.ik,table,reinterpret_cast<int32_t*>(exec.pages.Data()),pos+first-1,m);
+}
+
+inline void Gpu::PrepareRollback(Batch& batch) {
+  auto* space=reinterpret_cast<VerifySpace*>(panel_.Data());
+  for (int i=0;i<batch.count;i++) {
+    auto& row=batch.rows[i];
+    if (row.capture==-2) row.snapshot=batch.windows[row.window].spare;
+    if (row.capture>=0) row.snapshot=space->banks[row.capture];
+  }
+}
+
+inline void Gpu::DraftRows(GpuExecution& exec, State& state, const Batch& batch) {
+  auto& a=reinterpret_cast<VerifySpace*>(panel_.Data())->data;
+  for (int i=0;i<batch.count;i++) {
+    const auto& row=batch.rows[i];
+    const auto* h=row.previous<0 ? batch.windows[row.window].anchor : exec.Hidden()+row.previous*kDim;
+    exec.Copy(a.temp+i*kDim,h,kDim);
+    Embed(a.x+i*kDim,batch.tokens[i]);
+  }
+  // Gather every surviving predecessor before reusing Hidden for the new step.
+  PromptPanel(*this,exec,state,batch.count,0,a,&batch).Propose();
+}
+
+inline void Gpu::TeachCommitted(GpuExecution& exec, const Batch& batch) {
+  auto& a=reinterpret_cast<VerifySpace*>(panel_.Data())->data;
+  int n=0;
+  for (size_t i=0;i<batch.inputs.size();i++) {
+    const auto& r=batch.inputs[i];
+    if (!r.mtp) continue;
+    const auto& w=batch.windows[i];
+    for (int j=int(r.pos==0);j<w.kept;j++,n++) {
+      Embed(a.x+n*kDim,batch.tokens[w.first+j]);
+      exec.Copy(a.temp+n*kDim,j ? exec.Hidden()+(w.first+j-1)*kDim : w.anchor,kDim);
+    }
+  }
+  if (!n) return;
+  DraftKeys(*this,a,n);
+  auto** table=reinterpret_cast<void**>(exec.segments.Data())+State::kDraftLayer*GpuExecution::kStride;
+  int off=0;
+  for (size_t i=0;i<batch.inputs.size();i++) {
+    const auto& r=batch.inputs[i];
+    const auto& w=batch.windows[i];
+    const int count=w.kept-int(r.pos==0);
+    if (!r.mtp || !count) continue;
+    gpu_flash_teach(a.k+off*256,a.v+off*256,a.ik+off*128,table,
+                    reinterpret_cast<int32_t*>(exec.pages.Data())+w.pages,std::max(0,r.pos-1),count);
+    off+=count;
+  }
 }
 
 inline void Gpu::Panel(GpuExecution& exec, State& state, std::span<const int> tokens, int pos,
                        const std::vector<const float*>& overrides, const Batch* batch) {
-  auto& workspace=*reinterpret_cast<PanelBuffers*>(panel_.Data());
-  PromptPanel(*this,exec,state,int(tokens.size()),pos,workspace,batch).Run(tokens,overrides);
+  if (batch) {
+    auto& a=reinterpret_cast<VerifySpace*>(panel_.Data())->data;
+    PromptPanel(*this,exec,state,int(tokens.size()),pos,a,batch).Run(tokens,overrides);
+  } else {
+    auto& a=*reinterpret_cast<PanelBuffers*>(panel_.Data());
+    PromptPanel(*this,exec,state,int(tokens.size()),pos,a,nullptr).Run(tokens,overrides);
+  }
 }
 }  // namespace crucible::nemochonk::flash

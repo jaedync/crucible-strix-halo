@@ -3,11 +3,33 @@
 #include "../../engine/model/nemochonk/flash_ops.h"
 #include "../../engine/model/nemochonk/flash_attention.h"
 #include "../../engine/model/nemochonk/flash_scan.h"
+#include "../../engine/model/nemochonk/flash_half.h"
 #include <random>
 
 namespace {
 using namespace crucible::nemochonk;
 using fixture::Buffer;
+
+void CheckHalfPanel() {
+  constexpr int in=flash::kDim;
+  std::mt19937 rng(783);
+  std::vector<float> x(in*67);
+  for (auto& v:x) v=std::uniform_real_distribution<float>(-2,2)(rng);
+  Buffer<float> input(x);
+  for (int out : {8,40,120,512,1024}) {
+    std::vector<uint16_t> w(in*out);
+    for (auto& v:w) v=crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-1,1)(rng));
+    Buffer<uint16_t> weights(w);
+    auto* data=reinterpret_cast<const __half*>(weights.ptr);
+    for (int n : {1,4,8,16,17,32,67}) {
+      Buffer<float> expected(n*out),actual(n*out);
+      flash::HalfProjection<<<dim3((out+3)/4,n),128>>>(expected.ptr,input.ptr,data,in,out);
+      NK_CHECK(hipGetLastError());
+      flash::ProjectHalf(actual.ptr,input.ptr,data,in,out,n);
+      Require(!std::memcmp(expected.Get().data(),actual.Get().data(),n*out*4),"Flash half projection bits differ");
+    }
+  }
+}
 
 void CheckScan() {
   constexpr int n=79, size=flash::kGdpHeads*64*128+3*flash::kConvChannels;
@@ -15,7 +37,9 @@ void CheckScan() {
   std::vector<float> inputs(n*flash::kKWidth), initial(size);
   for (float& v:inputs) v=float(int(rng()%510)-255)/128;
   for (float& v:initial) v=float(int(rng()%250)-125)/128;
-  Buffer<uint16_t> taps(std::vector<uint16_t>(4*flash::kKWidth,0x3f80));
+  std::vector<uint16_t> coefficients(4*flash::kKWidth);
+  for (auto& v : coefficients) v=crucible::exl3_host::F32ToBf16Bits(float(int(rng()%256)-128)/256.f);
+  Buffer<uint16_t> taps(coefficients);
   Buffer<float> x(inputs),ref(initial),bank(initial),y(n*flash::kGateWidth),want(n*flash::kGateWidth);
   auto* w=taps.ptr;
   auto* p=x.ptr;
@@ -126,6 +150,7 @@ void CheckTeacher() {
 int main() {
   CheckGdp();
   CheckScan();
+  CheckHalfPanel();
   CheckDsa<false>();
   CheckDsa<true>();
   CheckTeacher();

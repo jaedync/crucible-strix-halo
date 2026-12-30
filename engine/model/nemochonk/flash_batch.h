@@ -9,14 +9,16 @@ namespace crucible::nemochonk::flash {
 struct Batch {
   static constexpr int kExtra=10;  // five simultaneous depth-three windows
   struct Window {
-    int first=0, size=1, depth=0, kept=0, pages=0;
+    int first=0, size=1, depth=0, kept=0, pages=0, feedback=-1;
     int ids[4]{};
     float* bank=nullptr;
+    float* anchor=nullptr;
     float* spare=nullptr;
   };
   struct Row {
     int window, pos, capture;
     float* snapshot=nullptr;
+    int previous=-1;
   };
   explicit Batch(std::span<const DecodeRow> inputs) : inputs(inputs) {
     Require(!inputs.empty() && inputs.size()<=kMaxSlots,"invalid Flash batch size");
@@ -39,6 +41,16 @@ struct Batch {
     const float minimum=inputs.size()>1 ? 2.f+step : 1.f+step;
     w.ids[w.size++]=token;
     if (!(lead>=minimum)) w.depth=w.size-1;
+  }
+  void DraftStep(int step) {
+    count=0;
+    for (size_t i=0;i<inputs.size();i++) {
+      if (!Wants(int(i),step)) continue;
+      auto& w=windows[i];
+      rows[count]={int(i),inputs[i].pos+step-1,-1,nullptr,w.feedback};
+      tokens[count]=w.ids[step];
+      w.feedback=count++;
+    }
   }
   void Pack() {
     count=extra=0;

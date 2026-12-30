@@ -86,7 +86,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
         Batch batch(rows);
         ProposePacked(batch);
         batch.Pack();
-        exec_.Bind(batch,*this);
+        w_.PrepareRollback(batch);
         w_.Panel(exec_,*this,std::span(batch.tokens).first(batch.count),0,{},&batch);
         PackedHead(batch.count);
         logit_rows_=batch.count;
@@ -200,57 +200,43 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void ProposePacked(Batch& batch) {
     const int n=int(batch.inputs.size());
-    std::array<int,kMaxSlots> feedback{};
     for (int i=0;i<n;i++) {
       const auto& r=batch.inputs[i];
       const auto& w=batch.windows[i];
       Require(r.token>=0 && r.token<kVocab && r.pos>=0 && r.pos<Capacity()-w.depth &&
-              (!r.mtp || HasDraft()) && (!w.depth || (r.pos>0 && HasDraft())),"invalid Flash decode window");
+              (!r.mtp || this->HasDraft()) && (!w.depth || (r.pos>0 && this->HasDraft())),"invalid Flash decode window");
     }
+    exec_.Bind(batch,*this);
     for (int step=0;step<3;step++) {
-      int count=0;
-      for (int i=0;i<n;i++) {
-        if (!batch.Wants(i,step)) continue;
-        const auto& r=batch.inputs[i];
-        Select(r.slot);
-        exec_.Begin(*this,r.pos+step+1);
-        if (!step) exec_.Upload(a_->previous,Anchor(),kDim);
-        Draft(batch.windows[i].ids[step],step?exec_.Hidden()+feedback[i]*kDim:a_->previous,r.pos+step-1,-1);
-        // Survivors compact in request order. No destination can overwrite
-        // the feedback of a later live slot.
-        feedback[i]=count++;
-        exec_.Copy(exec_.Hidden()+feedback[i]*kDim,a_->feedback,kDim);
-      }
-      if (!count) break;
+      batch.DraftStep(step);
+      if (!batch.count) break;
+      w_.DraftRows(exec_,*this,batch);
       constexpr int vocab=Projections::kProposalRows;
-      scores_.resize(size_t(count)*vocab);
-      w_.ProposeHead(exec_.Scores(),exec_.Hidden(),count);
-      exec_.Fetch(scores_.data(),exec_.Scores(),count*vocab);
-      for (int i=0;i<n;i++) if (batch.Wants(i,step)) {
-        const auto* p=scores_.data()+size_t(feedback[i])*vocab;
+      if (scores_.size()<size_t(batch.count)*vocab) scores_.resize(size_t(batch.count)*vocab);
+      w_.ProposeHead(exec_.Scores(),exec_.Hidden(),batch.count);
+      exec_.Fetch(scores_.data(),exec_.Scores(),batch.count*vocab);
+      for (int i=0;i<batch.count;i++) {
+        const auto* p=scores_.data()+size_t(i)*vocab;
         int top=0;
         float second=-INFINITY;
         for (int t=1;t<vocab;t++) {
           if (p[t]>p[top]) { second=p[top]; top=t; }
           else second=std::max(second,p[t]);
         }
-        batch.Append(i,top,p[top]-second);
+        batch.Append(batch.rows[i].window,top,p[top]-second);
       }
     }
     logit_rows_=0;
   }
   void CommitPacked(const Batch& batch) {
+    w_.TeachCommitted(exec_,batch);
     for (int i=0;i<int(batch.inputs.size());i++) {
       const auto& r=batch.inputs[i];
       const auto& w=batch.windows[i];
       const int last=w.first+w.kept-1;
       Select(r.slot);
       if (w.kept<w.size) exec_.Copy(w.bank,batch.rows[last].snapshot,State::kGdpBankBytes/sizeof(float));
-      if (r.mtp) {
-        if (r.pos) exec_.Upload(a_->previous,Anchor(),kDim);
-        w_.Teach(exec_,batch.Input(i).first(w.kept),r.pos,Capacity(),{},w.first,w.pages);
-      }
-      exec_.Copy(Anchor(),exec_.Hidden()+last*kDim,kDim);
+      exec_.Copy(w.anchor,exec_.Hidden()+last*kDim,kDim);
     }
     Synchronize();
     // Match the scalar API: only the final slot's committed logits remain.

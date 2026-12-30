@@ -2,24 +2,12 @@
 #include "flash_forward.h"
 #include "flash_groups.h"
 #include "flash_bundle.h"
+#include "flash_half.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
 
 namespace flash {
-// The unquantized gates, indexer and decay projections in both packs are
-// FP16, not BF16. Keep FP32 accumulators and the wave32 reduction order.
-static __global__ void HalfProjection(float* y, const float* x, const __half* w, int in, int out) {
-  const int row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
-  if (row >= out) return;
-  x += size_t(blockIdx.y)*in;
-  y += size_t(blockIdx.y)*out;
-  float sum = 0;
-  for (int i=lane; i<in; i+=32) sum = fmaf(RoundBf(x[i]),__half2float(w[size_t(row)*in+i]),sum);
-  for (int d=16;d;d/=2) sum += __shfl_xor(sum,d,32);
-  if (!lane) y[row] = sum;
-}
-
 static __global__ void RankLogits(vector_ops::Router op, int top, int denom, int count) {
   __shared__ int ranked[kMaxRouteK];
   op = op.Row(blockIdx.x,top);
@@ -60,18 +48,13 @@ struct GpuExecution {
       auto& w=batch.windows[i];
       const auto& r=batch.inputs[i];
       state.Select(r.slot);
-      const size_t n=(r.pos+w.size+63)/64;
+      const size_t n=(r.pos+w.depth+1+63)/64;
       Require(n<=state.BoundPageCount(),"Flash batch exceeds the bound page table");
       w.bank=state.Gdp(0);
-      if (w.size>1) w.spare=state.ReservePrefix();
+      w.anchor=state.Anchor();
+      if (w.depth) w.spare=state.ReservePrefix();
       w.pages=int(ids.size());
       ids.insert(ids.end(),state.PageIds(),state.PageIds()+n);
-    }
-    if (batch.extra && !extra_.Data()) extra_.Allocate(Batch::kExtra*State::kGdpBankBytes);
-    for (int i=0;i<batch.count;i++) {
-      auto& row=batch.rows[i];
-      if (row.capture==-2) row.snapshot=batch.windows[row.window].spare;
-      if (row.capture>=0) row.snapshot=reinterpret_cast<float*>(extra_.Data()+row.capture*State::kGdpBankBytes);
     }
     Buffer::Upload(pages.Data(),ids.data(),ids.size()*sizeof(int32_t));
     const int layers=State::kDsaLayers+int(state.HasDraft());
@@ -110,7 +93,7 @@ struct GpuExecution {
   std::array<void*,(State::kDsaLayers+1)*kStride> table{};
   Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
   Buffer hidden{size_t(kDim)*groups::kRows*sizeof(float)}, saved_;
-  Buffer scores_{size_t(kPackedRows)*kVocab*sizeof(float)}, extra_;
+  Buffer scores_{size_t(kPackedRows)*kVocab*sizeof(float)};
   int captured_ = 0;
 };
 
@@ -179,9 +162,17 @@ class Gpu : public Host {
     }
     linear_gpu::RunBundle(bundle,x,rows);
   }
+  void PrepareRollback(Batch&);
+  void DraftRows(GpuExecution&, State&, const Batch&);
+  void TeachCommitted(GpuExecution&, const Batch&);
+  void DraftExperts(float* y,float* mid,const int* ids,int slots) const {
+    const auto* t=draft_table_;
+    gpu_experts(mid,y,t,t+kExperts,ids,slots,kExpert,kRank,false);
+    GpuOps::Activate(mid,slots*kExpert,true);
+    gpu_experts(y,mid,t+2*kExperts,t+3*kExperts,ids,slots,kRank,kExpert,false);
+  }
   void AllocatePanel();
-  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&, int first_hidden=0,
-             int page=0);
+  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
   void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&, const Batch* = nullptr);
   void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1, bool decode = false) const {
     const auto& w = MatrixAt(key);
@@ -196,8 +187,7 @@ class Gpu : public Host {
     } else if (p.scales) {
       throw std::logic_error("use routed execution for MXFP4");
     } else if (w.k<0) {
-      HalfProjection<<<dim3((out+3)/4,rows),128>>>(y,x,reinterpret_cast<const __half*>(p.data),in,out);
-      HIP_OK(hipGetLastError());
+      ProjectHalf(y,x,reinterpret_cast<const __half*>(p.data),in,out,rows);
     } else {
       gpu_linear(y,x,reinterpret_cast<const uint16_t*>(p.data),nullptr,rows,out,in);
     }

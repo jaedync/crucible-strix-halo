@@ -15,7 +15,7 @@ constexpr int kOutput=12;
 struct Trace {
   std::vector<int> ids;
   std::vector<std::string> logits;
-  std::string snapshot;
+  std::string snapshot, target;
   bool operator==(const Trace&) const = default;
 };
 std::string Digest(const void* data,size_t bytes) {
@@ -45,6 +45,9 @@ Trace Finish(Net& net,int slot,int end,Trace trace) {
   std::vector<uint8_t> state(net.SnapshotBytes(end,true));
   net.Transfer(end,state.data(),false,true);
   trace.snapshot=Digest(state.data(),state.size());
+  state.resize(net.SnapshotBytes(end,false));
+  net.Transfer(end,state.data(),false,false);
+  trace.target=Digest(state.data(),state.size());
   return trace;
 }
 void Prepare(Net& net,int slot,std::span<const int> ids) {
@@ -59,7 +62,7 @@ void Prepare(Net& net,int slot,std::span<const int> ids) {
   }
 }
 void Check(Net& net,int n,int depth,const std::vector<Trace>& oracle,
-           std::vector<std::vector<uint8_t>>& initial,const std::vector<int>& root) {
+           std::vector<std::vector<uint8_t>>& initial,const std::vector<int>& root,bool mixed=false) {
   std::vector<Trace> result(n);
   std::vector<int> next=root,pos(n);
   for (int i=0;i<n;i++) {
@@ -72,7 +75,8 @@ void Check(Net& net,int n,int depth,const std::vector<Trace>& oracle,
     std::vector<DecodeRow> rows;
     for (int i=0;i<n;i++) {
       int slot=(passes+i)%n, left=kOutput-int(result[slot].ids.size());
-      if (left) rows.push_back({slot,next[slot],pos[slot],std::min(depth,left-1),true});
+      const bool mtp=!mixed || slot%2==0;
+      if (left) rows.push_back({slot,next[slot],pos[slot],mtp?std::min(depth,left-1):0,mtp});
     }
     if (rows.empty()) break;
     ++passes;
@@ -95,9 +99,10 @@ void Check(Net& net,int n,int depth,const std::vector<Trace>& oracle,
     const auto got=Finish(net,i,pos[i],std::move(result[i]));
     Require(got.ids==oracle[i].ids,"seeded Flash token mismatch");
     Require(got.logits==oracle[i].logits,"Flash logit bits differ");
-    Require(got.snapshot==oracle[i].snapshot,"Flash committed state differs");
+    Require(got.target==oracle[i].target,"Flash target state differs");
+    if (!mixed || i%2==0) Require(got.snapshot==oracle[i].snapshot,"Flash committed draft state differs");
   }
-  std::cout<<"exact C="<<n<<" depth="<<depth<<" rows="<<n*kOutput<<" passes="<<passes
+  std::cout<<"exact C="<<n<<" depth="<<depth<<" mixed="<<mixed<<" rows="<<n*kOutput<<" passes="<<passes
            <<" rejected="<<rejected<<std::endl;
 }
 }  // namespace
@@ -128,6 +133,7 @@ int main(int argc,char** argv) try {
     oracle.push_back(Finish(net,i,pos,std::move(trace)));
     std::cout<<"oracle="<<i<<" state="<<oracle.back().snapshot<<std::endl;
   }
-  for (int c : {1,4,8}) for (int depth : {0,1,2,3}) Check(net,c,depth,oracle,initial,root);
+  for (int c=1;c<=8;c++) for (int depth : {0,1,2,3}) Check(net,c,depth,oracle,initial,root);
+  Check(net,8,3,oracle,initial,root,true);
   return 0;
 } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
