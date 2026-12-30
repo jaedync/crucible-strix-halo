@@ -360,15 +360,15 @@ void TestRouterWmma(hipStream_t stream) {
 }
 
 // P2c: Wht128 iu4 Lightning Indexer GPU verification:
-//   1) Exact 0-ULP integer WMMA parity of Dsv41Iu4IndexKernel vs host INT4 reference (causal lengths + cand_mask +
+//   1) Exact 0-ULP integer WMMA parity of Dsv41Iu4IndexReuseKernel vs host INT4 reference (causal lengths + cand_mask +
 //      non-multiple-of-256 tail keys);
 //   2) Per-tile FP32 fallback isolation for extreme/non-finite query rows and key blocks;
-//   3) End-to-end RunIu4Index top-K recall >= 0.975 and score-mass capture >= 0.999 vs Dsv41TiledIndexKernel at 4K keys.
+//   3) End-to-end RunIu4Index top-K recall >= 0.975 and score-mass capture >= 0.999 vs Dsv41TiledIndexReuseKernel at 4K keys.
 void TestIndexerIu4(hipStream_t stream) {
   constexpr int rows = 8, heads = 32, dim = 128;
   const float w_scale = (1.0f / std::sqrt(float(dim))) * (1.0f / std::sqrt(float(heads)));
 
-  // Part 1: Direct Dsv41Iu4IndexKernel 0-ULP check on known packed nibbles, non-multiple-of-256 cols, causal + mask.
+  // Part 1: Direct Dsv41Iu4IndexReuseKernel 0-ULP check on known packed nibbles, non-multiple-of-256 cols, causal + mask.
   {
     constexpr int cols = 539;
     std::mt19937 rng(45211u);
@@ -394,11 +394,11 @@ void TestIndexerIu4(hipStream_t stream) {
 
     for (bool masked : {false, true}) {
       HIP_OK(hipMemsetAsync(d_out, 0xFF, static_cast<size_t>(rows) * cols * sizeof(float), stream));
-      hipLaunchKernelGGL(Dsv41Iu4IndexKernel,
-                         dim3(static_cast<unsigned>((cols + kIu4KeysPerBlock - 1) / kIu4KeysPerBlock),
-                              static_cast<unsigned>(rows)),
+      hipLaunchKernelGGL(Dsv41Iu4IndexReuseKernel,
+                         dim3(static_cast<unsigned>(rows),
+                              static_cast<unsigned>((cols + kIu4KeysPerBlock - 1) / kIu4KeysPerBlock)),
                          dim3(256), 0, stream, reinterpret_cast<const uint8_t*>(d_codes), d_w, d_scales, d_lens,
-                         masked ? d_mask : nullptr, cols, w_scale, d_out);
+                         masked ? d_mask : nullptr, rows, cols, w_scale, d_out);
       std::vector<float> h_got(static_cast<size_t>(rows) * cols);
       HIP_OK(hipMemcpyAsync(h_got.data(), d_out, h_got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
       HIP_OK(hipStreamSynchronize(stream));
@@ -410,7 +410,7 @@ void TestIndexerIu4(hipStream_t stream) {
             CHECK(std::isinf(h_got[off]) && h_got[off] < 0.0f);
             continue;
           }
-          // Match exact 4-way FMA + parity reduction order of Dsv41Iu4IndexKernel.
+          // Match exact 4-way FMA + parity reduction order of Dsv41Iu4IndexReuseKernel.
           float sum_p[2] = {0.0f, 0.0f};
           for (int parity = 0; parity < 2; ++parity) {
             float p[4] = {};
@@ -439,7 +439,7 @@ void TestIndexerIu4(hipStream_t stream) {
     std::printf("  indexer_iu4 direct kernel (cols=%d, masked=0/1): 0-ULP PASS\n", cols);
   }
 
-  // Part 2: End-to-end RunIu4Index recall + extreme/NaN tile fallback vs Dsv41TiledIndexKernel at cols=4096.
+  // Part 2: End-to-end RunIu4Index recall + extreme/NaN tile fallback vs Dsv41TiledIndexReuseKernel at cols=4096.
   {
     constexpr int cols = 4096;
     constexpr int kTopics = 12;
@@ -489,8 +489,8 @@ void TestIndexerIu4(hipStream_t stream) {
     auto* d_got = reinterpret_cast<float*>(arena.AllocBytes(static_cast<size_t>(rows) * cols * sizeof(float)));
     const Dsv41KvBank bank(d_k);
 
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((cols + 7) / 8, rows), dim3(256), 0, stream, d_q, d_w, bank, d_lens,
-                       nullptr, cols, w_scale, d_ref);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((rows + 7) / 8, (cols + 7) / 8), dim3(256), 0, stream, d_q,
+                       d_w, bank, d_lens, nullptr, rows, cols, w_scale, d_ref);
     RunIu4Index(d_q, d_w, bank, d_lens, nullptr, rows, cols, w_scale, d_scratch, d_got, stream);
 
     std::vector<float> h_ref(static_cast<size_t>(rows) * cols), h_got(static_cast<size_t>(rows) * cols);
@@ -498,7 +498,7 @@ void TestIndexerIu4(hipStream_t stream) {
     HIP_OK(hipMemcpyAsync(h_got.data(), d_got, h_got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));
 
-    // Fallback row 7 and fallback key block 4 (keys 32..39) must be 0-ULP identical to Dsv41TiledIndexKernel.
+    // Fallback row 7 and fallback key block 4 (keys 32..39) must be 0-ULP identical to Dsv41TiledIndexReuseKernel.
     CHECK(std::memcmp(h_ref.data() + static_cast<size_t>(7) * cols, h_got.data() + static_cast<size_t>(7) * cols,
                       static_cast<size_t>(cols) * sizeof(float)) == 0);
     for (int r = 0; r < rows; ++r) {
@@ -671,6 +671,129 @@ void TestIndexerIu4(hipStream_t stream) {
     CHECK(std::memcmp(h_tu.data(), h_tp.data(), h_tu.size() * sizeof(int)) == 0);
     std::printf("  indexer_iu4 +256B LPDDR5X stride stagger (s=%d m=%d b=%d, masked+cand): 0-ULP + canary PASS\n",
                 s_pad, m_pad, b_pad);
+  }
+
+  // Row-fastest reuse (W2-20, W5-38), hoisted key pack (W5-30), persistent non-finite fallback (W5-29),
+  // candidate-only Level-2 IU4+float scoring, and exact sampled-threshold dense filtering (abs-7 Rank 1).
+  {
+    constexpr int kRows = 8;
+    constexpr int kCols = 16384;
+    constexpr int kTopK = 512;
+    constexpr int kBlkSz = 8;
+    constexpr int kNumBlks = (kCols + kBlkSz - 1) / kBlkSz;
+    constexpr int kCandB = 256;
+    std::mt19937 rng2(20261230);
+    std::normal_distribution<float> nd(0.0f, 0.45f);
+    std::vector<float> hq(static_cast<size_t>(kRows) * kIu4IndexHeads * kIu4IndexHeadDim);
+    std::vector<float> hw(static_cast<size_t>(kRows) * kIu4IndexHeads);
+    std::vector<uint16_t> hk(static_cast<size_t>(kCols) * kIu4IndexHeadDim);
+    for (float& v : hq) v = nd(rng2);
+    for (float& v : hw) v = nd(rng2);
+    for (uint16_t& v : hk) v = crucible::exl3_host::F32ToBf16Bits(nd(rng2));
+    std::vector<int> hlens(kRows);
+    for (int r = 0; r < kRows; ++r) hlens[r] = kCols - (kRows - 1 - r);
+
+    const size_t sc_floats = std::max(Iu4IndexFloats(kRows, kCols) + 2u, Iu4CandIndexFloats(kRows, kCols, kCandB));
+    Dsv41DeviceArena a2((128u << 20) + sc_floats * 4u + static_cast<size_t>(kRows) * kCols * 16u);
+    auto* d_q = a2.UploadVector(hq);
+    auto* d_w = a2.UploadVector(hw);
+    auto* d_k = a2.UploadVector(hk);
+    auto* d_lens = a2.UploadVector(hlens);
+    auto* d_scr = reinterpret_cast<float*>(a2.AllocBytes(sc_floats * sizeof(float)));
+    auto* d_ref = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCols * sizeof(float)));
+    auto* d_new = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCols * sizeof(float)));
+    auto* d_ref2 = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCols * sizeof(float)));
+    auto* d_new2 = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCols * sizeof(float)));
+    auto* d_cblk = reinterpret_cast<int*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCandB * sizeof(int)));
+    auto* d_ccnt = reinterpret_cast<int*>(a2.AllocBytes(static_cast<size_t>(kRows) * sizeof(int)));
+    auto* d_bscr = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kNumBlks * sizeof(float)));
+    auto* d_mask = reinterpret_cast<uint8_t*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCols));
+    auto* d_cscr = reinterpret_cast<float*>(a2.AllocBytes(static_cast<size_t>(kRows) * kCandB * kBlkSz * sizeof(float)));
+    auto* d_tk_ref = reinterpret_cast<int*>(a2.AllocBytes(static_cast<size_t>(kRows) * kTopK * sizeof(int)));
+    auto* d_tk_new = reinterpret_cast<int*>(a2.AllocBytes(static_cast<size_t>(kRows) * kTopK * sizeof(int)));
+
+    const Dsv41KvBank bank(d_k);
+    const float w_scale = 1.0f / std::sqrt(float(kIu4IndexHeadDim * kIu4IndexHeads));
+
+    // (a) W2-20 Dsv41TiledIndexReuseKernel vs scalar Dsv41IndexerScoreKernel (0-ULP).
+    hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(kCols, kRows), dim3(256), 0, stream,
+                       d_q, d_w, bank, d_lens, nullptr, kRows, kCols, kIu4IndexHeads, kIu4IndexHeadDim, w_scale,
+                       d_ref, kCols, 0);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((kRows + 7) / 8, (kCols + 7) / 8), dim3(256), 0, stream,
+                       d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_new, kCols, 0);
+    CHECK(SameBits(d_ref, d_new, static_cast<size_t>(kRows) * kCols, stream));
+
+    // (b) W5-30 + W5-38 hoisted IU4 key pack & row-reuse (0-ULP).
+    RunIu4Index(d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_scr, d_new, stream, kCols, 0,
+                sc_floats, /*pack_keys=*/true, kRows);
+    RunIu4Index(d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_scr, d_new2, stream, kCols, 0,
+                sc_floats, /*pack_keys=*/false, kRows);
+    CHECK(SameBits(d_new, d_new2, static_cast<size_t>(kRows) * kCols, stream));
+
+    // (c) Candidate-only Level-2 (both float Dsv41CandTiledIndexKernel and IU4 RunIu4CandIndex) == dense masked top-K!
+    hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3((kNumBlks + 255) / 256, kRows), dim3(256), 0, stream,
+                       d_new, d_lens, kRows, kCols, kBlkSz, d_bscr, kCols, kNumBlks);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_bscr, nullptr, 0, kRows, kNumBlks, kCandB, kCandB, 1, d_cblk, d_ccnt, kNumBlks);
+    hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_cblk, d_ccnt, kCandB, 0, kRows, kCols, kBlkSz, d_mask, kCols);
+    // Float dense masked vs float cand-only:
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((kRows + 7) / 8, (kCols + 7) / 8), dim3(256), 0, stream,
+                       d_q, d_w, bank, d_lens, d_mask, kRows, kCols, w_scale, d_ref2, kCols, kCols);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_ref2, d_lens, 0, kRows, kCols, kTopK, kTopK, 0, d_tk_ref, nullptr, kCols);
+    hipLaunchKernelGGL(Dsv41CandTiledIndexKernel, dim3(kRows, kCandB), dim3(256), 0, stream,
+                       d_q, d_w, bank, d_lens, d_cblk, d_ccnt, kCandB, 0, kRows, kCandB, kCols, w_scale,
+                       d_cscr, kCandB * kBlkSz);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_cscr, d_lens, d_cblk, d_ccnt, kCandB, kBlkSz, 0, kRows, kCols, kTopK, kTopK,
+                       d_tk_new, kCandB * kBlkSz, 0);
+    {
+      std::vector<int> a(static_cast<size_t>(kRows) * kTopK), b(static_cast<size_t>(kRows) * kTopK);
+      HIP_OK(hipMemcpyAsync(a.data(), d_tk_ref, a.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(b.data(), d_tk_new, b.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(int)) == 0);
+    }
+    // IU4 dense masked vs IU4 cand-only:
+    RunIu4Index(d_q, d_w, bank, d_lens, d_mask, kRows, kCols, w_scale, d_scr, d_ref2, stream, kCols, kCols,
+                sc_floats, true, kRows);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_ref2, d_lens, 0, kRows, kCols, kTopK, kTopK, 0, d_tk_ref, nullptr, kCols);
+    RunIu4CandIndex(d_q, d_w, bank, d_lens, d_cblk, d_ccnt, kCandB, 0, kRows, kCandB, kCols, w_scale,
+                    d_scr, d_cscr, kCandB * kBlkSz, stream);
+    hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(kRows), dim3(256), 0, stream,
+                       d_cscr, d_lens, d_cblk, d_ccnt, kCandB, kBlkSz, 0, kRows, kCols, kTopK, kTopK,
+                       d_tk_new, kCandB * kBlkSz, 0);
+    {
+      std::vector<int> a(static_cast<size_t>(kRows) * kTopK), b(static_cast<size_t>(kRows) * kTopK);
+      HIP_OK(hipMemcpyAsync(a.data(), d_tk_ref, a.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipMemcpyAsync(b.data(), d_tk_new, b.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(int)) == 0);
+    }
+
+    // (d) W5-29 forced non-finite/overflow key fallback in RunIu4Index == exact Dsv41TiledIndexReuseKernel!
+    std::vector<uint16_t> hk_nan = hk;
+    hk_nan[17 * kIu4IndexHeadDim + 3] = 0x7FC0u;   // BF16 NaN
+    hk_nan[1000 * kIu4IndexHeadDim + 5] = 0x7F80u; // BF16 +Inf
+    HIP_OK(hipMemcpyAsync(d_k, hk_nan.data(), hk_nan.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+    RunIu4Index(d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_scr, d_new, stream, kCols, 0,
+                sc_floats, true, kRows);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((kRows + 7) / 8, (kCols + 7) / 8), dim3(256), 0, stream,
+                       d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_ref, kCols, 0);
+    // For the non-finite tiles (17 and 1000), fallback MUST match float Dsv41TiledIndexReuseKernel bit-for-bit!
+    std::vector<float> h_nf_ref(static_cast<size_t>(kRows) * kCols), h_nf_new(static_cast<size_t>(kRows) * kCols);
+    HIP_OK(hipMemcpyAsync(h_nf_ref.data(), d_ref, h_nf_ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(h_nf_new.data(), d_new, h_nf_new.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    for (int r = 0; r < kRows; ++r) {
+      for (int c : {17, 1000}) {
+        const size_t idx = static_cast<size_t>(r) * kCols + static_cast<size_t>(c);
+        CHECK(std::memcmp(&h_nf_ref[idx], &h_nf_new[idx], sizeof(float)) == 0);
+      }
+    }
+    std::printf("  indexer W2-20/W5-29/W5-30/W5-38/CandOnly (incl. NaN/Inf fallback): 0-ULP PASS\n");
   }
 }
 

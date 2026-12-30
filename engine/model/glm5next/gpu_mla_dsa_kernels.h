@@ -1419,56 +1419,7 @@ __global__ void __launch_bounds__(256) Glm5NextRestoreVerifyKernel(
   }
 }
 
-// BF16 DSA Lightning Indexer block scoring with optional causal partial-tail override row (SCRATCH=0).
-// All 8 warps compute heads in parallel with zero inner barriers.
-// Grid: n_blocks blocks, Block: 256 threads.
-__global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
-    const float* __restrict__ q_idx_hxd, const float* __restrict__ weights_proj_h,
-    const uint16_t* __restrict__ k_pool_bf16_bxd, const float* __restrict__ tail_override_f32_d,
-    int tail_block_idx, int n_blocks, int n_heads, int dim, float* __restrict__ out_scores_b,
-    uint16_t* const* __restrict__ kpool_segs = nullptr, const int32_t* __restrict__ page_ids = nullptr,
-    int kpool = 4, int blk_shift = 0) {
-  const int b = static_cast<int>(blockIdx.x);
-  if (b >= n_blocks || dim <= 0 || dim > kMlaMaxHeadDim) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int lane = tid & 31;
-  const int warp = tid >> 5;
-  const bool use_override = (tail_override_f32_d != nullptr && b == tail_block_idx);
-  const uint16_t* kb = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, dim, blk_shift);
-  const float inv_sqrt_d = rsqrtf(static_cast<float>(dim));
-  const float inv_sqrt_h = rsqrtf(static_cast<float>(n_heads));
-
-  __shared__ float s_k[kMlaMaxHeadDim];
-  __shared__ float s_red[8];
-  for (int d = tid; d < dim; d += 256) {
-    s_k[d] = use_override ? tail_override_f32_d[d] : DsaBf16ToF32(kb[d]);
-  }
-  __syncthreads();
-
-  float warp_sum = 0.0f;
-  for (int h = warp; h < n_heads; h += 8) {
-    const float* qh = q_idx_hxd + static_cast<size_t>(h) * static_cast<size_t>(dim);
-    float dot = 0.0f;
-    for (int d = lane; d < dim; d += 32) {
-      dot = fmaf(qh[d], s_k[d], dot);
-    }
-    dot = MlaWarpReduceSumF(dot);
-    if (lane == 0) {
-      const float scaled = dot * inv_sqrt_d;
-      if (scaled > 0.0f) warp_sum = fmaf(weights_proj_h[h] * inv_sqrt_h, scaled, warp_sum);
-    }
-  }
-  if (lane == 0) s_red[warp] = warp_sum;
-  __syncthreads();
-  if (tid == 0) {
-    float total = 0.0f;
-    for (int w = 0; w < 8; ++w) total += s_red[w];
-    out_scores_b[b] = total;
-  }
-}
-
-// Persistent device scratch for O(N) multi-CU 4-pass radix DSA top-K selection: 3,088 B (4 KiB reserved).
+// Persistent device scratch for O(N) multi-CU 4-pass radix & exact sampled-threshold DSA top-K: 3,100 B (4 KiB reserved).
 // Callers must zero-initialize scratch->hist[256] once before the first call; Glm5NextDsaRadixStepKernel
 // clears hist[256] after every pass so subsequent calls need no host memset.
 struct Glm5NextDsaRadixScratch {
@@ -1478,7 +1429,11 @@ struct Glm5NextDsaRadixScratch {
   int gt_count;
   int eq_needed;
   int cand_blocks[kDsaMaxSelectedBlocks];
+  uint32_t sample_thresh;
+  int sample_cand_count;
+  int sample_overflow;
 };
+static_assert(sizeof(Glm5NextDsaRadixScratch) <= 4096u);
 
 // Multi-CU pass A: accumulates the radix histogram over complete pools matching the prefix.
 // Grid: min(64, ceil(n_blocks / 256)) blocks, Block: 256 threads (SCRATCH=0).
@@ -2387,13 +2342,21 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
       const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[col16 * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
+      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (abs-5 Rank 1, 0-ULP exact).
+      const int col_base = warp * 64 + 4 * col16;
+      Bf16x16 b[4];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const auto* ptr = reinterpret_cast<const uint2*>(&s_kv[(kb + 2 * k) * kStride + col_base]);
+        const uint2 ev = ptr[0], od = ptr[kStride / 4];
+        reinterpret_cast<unsigned*>(&b[0])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b[1])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x07060302u);
+        reinterpret_cast<unsigned*>(&b[2])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b[3])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x07060302u);
+      }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
-        const int col_r = (warp * 4 + ni) * 16 + col16;
-        Bf16x16 b;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_kv[(kb + k) * kStride + col_r]);
-        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
+        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[ni], acc_o[ni]);
       }
     }
     __syncthreads();
@@ -2402,7 +2365,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
   // Final normalize by 1 / l and write out_olat_txnhxr.
 #pragma unroll
   for (int ni = 0; ni < 4; ++ni) {
-    const int col_r = (warp * 4 + ni) * 16 + col16;
+    const int col_r = warp * 64 + 4 * col16 + ni;
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
       const int lt = row0 + 2 * z;
@@ -2879,13 +2842,21 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
       const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[col16 * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
+      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (abs-5 Rank 1, 0-ULP exact).
+      const int col_base = warp * 64 + 4 * col16;
+      Bf16x16 b[4];
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const auto* ptr = reinterpret_cast<const uint2*>(&s_kv[(kb + 2 * k) * kStride + col_base]);
+        const uint2 ev = ptr[0], od = ptr[kStride / 4];
+        reinterpret_cast<unsigned*>(&b[0])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b[1])[k] = __builtin_amdgcn_perm(od.x, ev.x, 0x07060302u);
+        reinterpret_cast<unsigned*>(&b[2])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x05040100u);
+        reinterpret_cast<unsigned*>(&b[3])[k] = __builtin_amdgcn_perm(od.y, ev.y, 0x07060302u);
+      }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
-        const int col_r = (warp * 4 + ni) * 16 + col16;
-        Bf16x16 b;
-#pragma unroll
-        for (int k = 0; k < 16; ++k) b[k] = static_cast<short>(s_kv[(kb + k) * kStride + col_r]);
-        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc_o[ni]);
+        acc_o[ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b[ni], acc_o[ni]);
       }
     }
     __syncthreads();
@@ -2893,7 +2864,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
 
 #pragma unroll
   for (int ni = 0; ni < 4; ++ni) {
-    const int col_r = (warp * 4 + ni) * 16 + col16;
+    const int col_r = warp * 64 + 4 * col16 + ni;
 #pragma unroll
     for (int z = 0; z < 8; ++z) {
       const int lh = row0 + 2 * z;

@@ -339,8 +339,8 @@ static void TestTiledIndexer(hipStream_t stream) {
     const uint8_t* m = masked ? candidate : nullptr;
     hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(keys, rows), dim3(256), 0, stream, q, w, k,
                        lengths, m, rows, keys, heads, width, 0.015625f, expected);
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, q, w, packed,
-                       lengths, m, keys, 0.015625f, actual);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((rows + 7) / 8, (keys + 7) / 8), dim3(256), 0, stream, q,
+                       w, packed, lengths, m, rows, keys, 0.015625f, actual);
     HIP_OK(hipMemcpyAsync(ref.data(), expected, ref.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipMemcpyAsync(got.data(), actual, got.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
     HIP_OK(hipStreamSynchronize(stream));

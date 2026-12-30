@@ -1886,6 +1886,189 @@ static void RunPluginTurnEndSuite(const fs::path& base, const std::string& plugi
 }
 
 // Issue #431: session start allocates the FP16 tile, so the first wide prefill of a warm process does not.
+// 0-ULP parity of GQA-16 grouped decode attention (Decode1, SplitKv, SlotsExact) vs baseline 1-head-per-block kernels.
+template <typename Kv>
+static void TestDecodeGqa16Parity(hipStream_t stream) {
+  constexpr int kQHeads = 32;
+  constexpr int kKvHeads = 2;
+  constexpr int kHeadDim = 128;
+  constexpr int kMaxLen = 1024;
+  constexpr int kMaxSplits = 16;
+  constexpr float kScale = 0.0883883476f;  // 1 / sqrt(128)
+
+  uint32_t s = 0x51a7c321u;
+  auto nextf = [&](float amp) {
+    s = s * 1664525u + 1013904223u;
+    return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * amp;
+  };
+
+  std::vector<float> hq(kQHeads * kHeadDim);
+  std::vector<float> hgate(kQHeads * kHeadDim);
+  std::vector<Kv> hk(size_t(kMaxLen) * kKvHeads * kHeadDim);
+  std::vector<Kv> hv(size_t(kMaxLen) * kKvHeads * kHeadDim);
+  for (float& v : hq) v = nextf(0.4f);
+  for (float& v : hgate) v = nextf(0.6f);
+  for (size_t i = 0; i < hk.size(); ++i) {
+    const float kf = nextf(0.35f), vf = nextf(0.35f);
+    if constexpr (std::is_same_v<Kv, uint16_t>) {
+      hk[i] = crucible::exl3_host::F32ToBf16Bits(kf);
+      hv[i] = crucible::exl3_host::F32ToBf16Bits(vf);
+    } else {
+      hk[i] = kf;
+      hv[i] = vf;
+    }
+  }
+
+  float *dq = nullptr, *dgate = nullptr, *dout_ref = nullptr, *dout_new = nullptr;
+  float *dm_ref = nullptr, *dl_ref = nullptr, *do_ref = nullptr;
+  float *dm_new = nullptr, *dl_new = nullptr, *do_new = nullptr;
+  Kv *dk = nullptr, *dv = nullptr;
+  int* dpos = nullptr;
+  HIP_OK(hipMalloc(&dq, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dgate, hgate.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dout_ref, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dout_new, hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dm_ref, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&dl_ref, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&do_ref, size_t(kQHeads) * kMaxSplits * kHeadDim * sizeof(float)));
+  HIP_OK(hipMalloc(&dm_new, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&dl_new, size_t(kQHeads) * kMaxSplits * sizeof(float)));
+  HIP_OK(hipMalloc(&do_new, size_t(kQHeads) * kMaxSplits * kHeadDim * sizeof(float)));
+  HIP_OK(hipMalloc(&dk, hk.size() * sizeof(Kv)));
+  HIP_OK(hipMalloc(&dv, hv.size() * sizeof(Kv)));
+  HIP_OK(hipMalloc(&dpos, sizeof(int)));
+  HIP_OK(hipMemcpyAsync(dq, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dgate, hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dk, hk.data(), hk.size() * sizeof(Kv), hipMemcpyHostToDevice, stream));
+  HIP_OK(hipMemcpyAsync(dv, hv.data(), hv.size() * sizeof(Kv), hipMemcpyHostToDevice, stream));
+
+  MuseKvView<Kv> kv{};
+  kv.k = dk;
+  kv.v = dv;
+  MuseKvView<Kv> empty_stage{};
+
+  std::vector<float> href(hq.size()), hnew(hq.size());
+
+  // 1. MuseAttnDecode1Gqa16Kernel<Kv, false/true> vs MuseAttnDecode1Kernel (fast) and MuseAttnExactKernel (exact).
+  for (int seq_len : {1, 15, 31, 32, 33, 127, 256, 1024}) {
+    const int pos = seq_len - 1;
+    HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
+    for (bool is_full : {true, false}) {
+      const int swa_cap = 256;
+      const int swa_win = 128;
+      for (bool use_pos_dev : {false, true}) {
+        const int* pdev = use_pos_dev ? dpos : nullptr;
+        hipLaunchKernelGGL((MuseAttnDecode1Kernel<Kv>), dim3(kQHeads), dim3(32), 0, stream,
+                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_ref, pdev);
+        hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, false>), dim3(kQHeads / 16), dim3(512), 0, stream,
+                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_new, pdev);
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+
+        hipLaunchKernelGGL((MuseAttnExactKernel<Kv>), dim3(kQHeads, 1), dim3(32), 0, stream,
+                           dq, dgate, kv, empty_stage, static_cast<const float*>(nullptr),
+                           static_cast<const float*>(nullptr), kQHeads, kKvHeads, kHeadDim, kScale, pos,
+                           swa_cap, swa_win, is_full, true, dout_ref,
+                           static_cast<const crucible::dflash::TreePaths*>(nullptr), pdev);
+        hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, true>), dim3(kQHeads / 16), dim3(512), 0, stream,
+                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dout_new, pdev);
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+
+  // 2. MuseAttnSplitKvGqa16Kernel<Kv> vs MuseAttnSplitKvKernel<Kv> (combined via MuseAttnSplitKvReduceKernel).
+  for (int seq_len : {64, 513, 1024}) {
+    const int pos = seq_len - 1;
+    HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
+    for (int n_splits : {2, 8, 16}) {
+      for (bool is_full : {true, false}) {
+        const int swa_cap = 256, swa_win = 128;
+        const int k_min = is_full ? 0 : std::max(0, pos - swa_win + 1);
+        hipLaunchKernelGGL((MuseAttnSplitKvKernel<Kv>), dim3(kQHeads, n_splits), dim3(32), 0, stream,
+                           dq, kv, kQHeads, kKvHeads, kHeadDim, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
+                           do_ref, dm_ref, dl_ref, dpos, swa_win);
+        hipLaunchKernelGGL(MuseAttnSplitKvReduceKernel, dim3(kQHeads), dim3(32), 0, stream,
+                           do_ref, dm_ref, dl_ref, dgate, kHeadDim, n_splits, true, dout_ref);
+
+        hipLaunchKernelGGL((MuseAttnSplitKvGqa16Kernel<Kv>), dim3(kQHeads / 16, n_splits), dim3(512), 0, stream,
+                           dq, kv, kQHeads, kKvHeads, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
+                           do_new, dm_new, dl_new, dpos, swa_win);
+        hipLaunchKernelGGL(MuseAttnSplitKvReduceKernel, dim3(kQHeads), dim3(32), 0, stream,
+                           do_new, dm_new, dl_new, dgate, kHeadDim, n_splits, true, dout_new);
+
+        HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        CHECK(std::memcmp(href.data(), hnew.data(), href.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+
+  // 3. MuseAttnSlotsExactGqa16Kernel<Kv> vs MuseAttnSlotsExactKernel<Kv> across 4 heterogeneous slots.
+  constexpr int kSlots = 4;
+  float *dq4 = nullptr, *dg4 = nullptr, *do4_ref = nullptr, *do4_new = nullptr;
+  HIP_OK(hipMalloc(&dq4, size_t(kSlots) * hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dg4, size_t(kSlots) * hgate.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&do4_ref, size_t(kSlots) * hq.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&do4_new, size_t(kSlots) * hq.size() * sizeof(float)));
+  for (int b = 0; b < kSlots; ++b) {
+    HIP_OK(hipMemcpyAsync(dq4 + size_t(b) * hq.size(), hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemcpyAsync(dg4 + size_t(b) * hgate.size(), hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice, stream));
+  }
+  SlotKvViews8<Kv> kvs{}, stages{};
+  SlotMeta8 meta{};
+  const int lens[kSlots] = {1, 33, 255, 512};
+  for (int b = 0; b < kSlots; ++b) {
+    kvs.slot[b] = kv;
+    meta.pos[b] = lens[b] - 1;
+    meta.swa_cap[b] = 256;
+    meta.max_ctx[b] = kMaxLen;
+  }
+  for (bool is_full : {true, false}) {
+    hipLaunchKernelGGL((MuseAttnSlotsExactKernel<Kv>), dim3(kQHeads, kSlots), dim3(32), 0, stream,
+                       dq4, dg4, kvs, stages, meta, 1, kQHeads, kKvHeads, kHeadDim, kScale, 128, is_full, true,
+                       do4_ref, static_cast<const crucible::dflash::TreePaths*>(nullptr),
+                       static_cast<const SlotMeta8*>(nullptr));
+    hipLaunchKernelGGL((MuseAttnSlotsExactGqa16Kernel<Kv>), dim3(kQHeads / 16, kSlots), dim3(512), 0, stream,
+                       dq4, dg4, kvs, meta, kQHeads, kKvHeads, kScale, 128, is_full, true, do4_new,
+                       static_cast<const SlotMeta8*>(nullptr));
+    std::vector<float> href4(size_t(kSlots) * hq.size()), hnew4(size_t(kSlots) * hq.size());
+    HIP_OK(hipMemcpyAsync(href4.data(), do4_ref, href4.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipMemcpyAsync(hnew4.data(), do4_new, hnew4.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    CHECK(std::memcmp(href4.data(), hnew4.data(), href4.size() * sizeof(float)) == 0);
+  }
+
+  HIP_OK(hipFree(dq4));
+  HIP_OK(hipFree(dg4));
+  HIP_OK(hipFree(do4_ref));
+  HIP_OK(hipFree(do4_new));
+  HIP_OK(hipFree(dq));
+  HIP_OK(hipFree(dgate));
+  HIP_OK(hipFree(dout_ref));
+  HIP_OK(hipFree(dout_new));
+  HIP_OK(hipFree(dm_ref));
+  HIP_OK(hipFree(dl_ref));
+  HIP_OK(hipFree(do_ref));
+  HIP_OK(hipFree(dm_new));
+  HIP_OK(hipFree(dl_new));
+  HIP_OK(hipFree(do_new));
+  HIP_OK(hipFree(dk));
+  HIP_OK(hipFree(dv));
+  HIP_OK(hipFree(dpos));
+  std::printf("[MUSE-GQA16-%s] Decode1 + SplitKv + SlotsExact 0-ULP parity OK\n",
+              std::is_same_v<Kv, uint16_t> ? "BF16" : "FP32");
+}
+
 static void TestStartupFp16Tile() {
   const auto& g = kMuseGlimmerTiny;
   const uint32_t tile_words = 0;
@@ -1930,6 +2113,8 @@ int main(int argc, char** argv) {
   TestVerifyFront(stream);
   TestSpecGqa4<uint16_t>(stream);
   TestSpecGqa4<float>(stream);
+  TestDecodeGqa16Parity<uint16_t>(stream);
+  TestDecodeGqa16Parity<float>(stream);
   HIP_OK(hipStreamDestroy(stream));
 
   std::string plugin_path;

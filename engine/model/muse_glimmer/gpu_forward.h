@@ -7,6 +7,7 @@
 #include "../../gfx1151/graph.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
+#include "gpu_decode_gqa16.h"
 #include "gpu_spec_attn_gqa4.h"
 #include "gpu_vision_attention.h"
 
@@ -212,6 +213,7 @@ inline void EnqueueMuseForwardSingleBody(
           pos0, st.swa_cap, dl.is_full, write_to_kv, bf16_act, d_tree, pos_dev);
       HIP_OK(hipGetLastError());
 
+      const bool gqa16_decode = (g.head_dim == 128 && (g.q_heads % 16) == 0 && (g.GqaRatio() % 16) == 0);
       if (!exact && R == 1 && !stage) {
         const int k_min = dl.is_full ? 0 : std::max(0, pos0 - g.sliding_window + 1);
         const int k_len = pos0 + 1 - k_min;
@@ -219,12 +221,23 @@ inline void EnqueueMuseForwardSingleBody(
             ? (dl.is_full ? graph_kv_splits : std::min(graph_kv_splits, MuseGraphKvSplitBucket(g.sliding_window)))
             : MuseGraphKvSplitBucket(k_len);
         if (splits > 0) {
-          MuseAttnSplitKvKernel<Kv><<<dim3(g.q_heads, splits), 32, 0, stream>>>(
-              ws.q, cache, g.q_heads, g.kv_heads, g.head_dim, attn_scale,
-              k_min, pos0 + 1, st.swa_cap, dl.is_full, splits,
-              ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, pos_dev, g.sliding_window);
+          if (gqa16_decode) {
+            MuseAttnSplitKvGqa16Kernel<Kv><<<dim3(g.q_heads / 16, splits), 512, 0, stream>>>(
+                ws.q, cache, g.q_heads, g.kv_heads, attn_scale,
+                k_min, pos0 + 1, st.swa_cap, dl.is_full, splits,
+                ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, pos_dev, g.sliding_window);
+          } else {
+            MuseAttnSplitKvKernel<Kv><<<dim3(g.q_heads, splits), 32, 0, stream>>>(
+                ws.q, cache, g.q_heads, g.kv_heads, g.head_dim, attn_scale,
+                k_min, pos0 + 1, st.swa_cap, dl.is_full, splits,
+                ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, pos_dev, g.sliding_window);
+          }
           MuseAttnSplitKvReduceKernel<<<g.q_heads, 32, 0, stream>>>(
               ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, ws.gate, g.head_dim, splits, bf16_act, ws.attn);
+        } else if (gqa16_decode) {
+          MuseAttnDecode1Gqa16Kernel<Kv, false><<<g.q_heads / 16, 512, 0, stream>>>(
+              ws.q, ws.gate, cache, g.q_heads, g.kv_heads, attn_scale,
+              pos0, st.swa_cap, g.sliding_window, dl.is_full, bf16_act, ws.attn, pos_dev);
         } else if (g.head_dim == 128) {
           MuseAttnDecode1Kernel<Kv><<<g.q_heads, 32, 0, stream>>>(
               ws.q, ws.gate, cache, g.q_heads, g.kv_heads, attn_scale,
@@ -254,6 +267,10 @@ inline void EnqueueMuseForwardSingleBody(
               ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
               R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
         }
+      } else if (gqa16_decode && R == 1 && !stage && !d_tree) {
+        MuseAttnDecode1Gqa16Kernel<Kv, true><<<g.q_heads / 16, 512, 0, stream>>>(
+            ws.q, ws.gate, cache, g.q_heads, g.kv_heads, attn_scale,
+            pos0, st.swa_cap, g.sliding_window, dl.is_full, bf16_act, ws.attn, pos_dev);
       } else {
         MuseAttnExactKernel<Kv><<<dim3(g.q_heads, R), 32, 0, stream>>>(
             ws.q, ws.gate, cache, staging,
@@ -580,6 +597,11 @@ inline void EnqueueMuseForwardSlotsBody(
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
+      } else if (!staged && rows_per_slot == 1 && !d_trees && g.head_dim == 128 &&
+                 (g.q_heads % 16) == 0 && (g.GqaRatio() % 16) == 0) {
+        MuseAttnSlotsExactGqa16Kernel<Kv><<<dim3(g.q_heads / 16, B), 512, 0, stream>>>(
+            ws.q, ws.gate, caches, meta, g.q_heads, g.kv_heads,
+            attn_scale, g.sliding_window, dl.is_full, bf16_act, ws.attn, meta_dev);
       } else {
         MuseAttnSlotsExactKernel<Kv><<<dim3(g.q_heads, R), 32, 0, stream>>>(
             ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, g.head_dim,

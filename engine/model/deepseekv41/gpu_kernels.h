@@ -1640,27 +1640,6 @@ Dsv41BuildAttnIdxsKernel(const int* __restrict__ shared_topk_raw, int index_topk
   }
 }
 
-// Expands persistent device candidate block IDs into per-chunk uint8 cand_mask[rc, mask_stride] on GPU.
-__global__ void __launch_bounds__(256)
-Dsv41ExpandCandMaskKernel(const int* __restrict__ cand_blocks, const int* __restrict__ cand_counts,
-                          int cand_stride, int r0, int rc, int end_comp, int block_size,
-                          uint8_t* __restrict__ out_mask, int mask_stride = 0) {
-  const int i = static_cast<int>(blockIdx.x);
-  if (i >= rc) return;
-  const size_t stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : end_comp);
-  uint8_t* row_m = out_mask + static_cast<size_t>(i) * stride;
-  for (int p = static_cast<int>(threadIdx.x); p < end_comp; p += 256) row_m[p] = 0u;
-  __syncthreads();
-  const int cnt = cand_counts[r0 + i];
-  const int* blks = cand_blocks + static_cast<size_t>(r0 + i) * static_cast<size_t>(cand_stride);
-  for (int j = static_cast<int>(threadIdx.x); j < cnt; j += 256) {
-    const int b = blks[j];
-    const int p0 = b * block_size;
-    const int p1 = (p0 + block_size < end_comp) ? (p0 + block_size) : end_comp;
-    for (int p = p0; p < p1; ++p) row_m[p] = 1u;
-  }
-}
-
 __device__ __forceinline__ uint32_t Dsv41FloatOrderKey(float x) {
   if (isnan(x)) return 0u;
   const uint32_t u = __float_as_uint(x);
