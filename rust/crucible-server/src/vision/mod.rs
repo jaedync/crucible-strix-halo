@@ -4,10 +4,12 @@
 //! the port of Pillow in pil/, so the RGB bytes (and their digest, the key of the engine's conversation cache) are
 //! the bytes that the Python server sends.
 
+mod b64;
 mod muse;
 pub mod pil;
 pub mod pixel_files;
 
+pub use b64::b64decode;
 pub use muse::{MAX_PROMPT_PATCHES as MUSE_MAX_PROMPT_PATCHES, MUSE_GLIMMER_VISION};
 
 use crate::error::ApiError;
@@ -735,68 +737,6 @@ pub fn image_digest(height: i64, width: i64, rgb: &[u8]) -> String {
     hasher.update((width as u32).to_le_bytes());
     hasher.update(rgb);
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// base64.b64decode(payload, validate=False) of CPython 3.14 (binascii.a2b_base64, not strict): characters outside
-/// the alphabet are skipped, "=" counts only after two data characters of a quad, and a quad left open is an error
-/// unless a complete pad sequence closed it. Data after a pad sequence goes on in the same quad.
-pub fn b64decode(payload: &str) -> Option<Vec<u8>> {
-    if !payload.is_ascii() {
-        return None;
-    }
-    let value = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let cap = payload.len() / 4 * 3 + 3;
-    let mut out = Vec::new();
-    out.try_reserve_exact(cap).ok()?;
-    let (mut quad_pos, mut leftchar, mut pads, mut padded) = (0u8, 0u8, 0u32, false);
-    for c in payload.bytes() {
-        if c == b'=' {
-            if quad_pos >= 2 {
-                pads += 1;
-                if u32::from(quad_pos) + pads >= 4 {
-                    padded = true;
-                }
-            }
-            continue;
-        }
-        let Some(v) = value(c) else { continue };
-        pads = 0;
-        padded = false;
-        match quad_pos {
-            0 => {
-                quad_pos = 1;
-                leftchar = v;
-            }
-            1 => {
-                quad_pos = 2;
-                out.push((leftchar << 2) | (v >> 4));
-                leftchar = v & 0x0f;
-            }
-            2 => {
-                quad_pos = 3;
-                out.push((leftchar << 4) | (v >> 2));
-                leftchar = v & 0x03;
-            }
-            _ => {
-                quad_pos = 0;
-                out.push((leftchar << 6) | v);
-                leftchar = 0;
-            }
-        }
-    }
-    if quad_pos != 0 && !padded {
-        return None;
-    }
-    Some(out)
 }
 
 /// decode_url: a data: URL or bare base64 -> VisionImage. The server never fetches remote URLs.

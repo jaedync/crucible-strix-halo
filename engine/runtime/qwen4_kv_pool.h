@@ -1223,7 +1223,7 @@ class QsaUnifiedKvController {
                                         [](const PageKey&, size_t) { return false; });
     if (keys.empty()) return;
     uint32_t parent_node = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-    std::vector<uint8_t> page_buf(static_cast<size_t>(opts_.page_payload_bytes));
+    nemochonk::KvPageSpillStore::PageReload reload(*spill_store_, keys, static_cast<size_t>(opts_.page_payload_bytes));
     const PoolClock clk = NowClock();
     for (size_t i = 0; i < keys.size(); ++i) {
       const auto& key = keys[i];
@@ -1231,11 +1231,12 @@ class QsaUnifiedKvController {
       // Do not count the cold ancestors of this prefix as space for its next page.
       const uint32_t reload_matched = uint32_t(plan.cold_matched_pages + i);
       if (NeedsLowWaterExpand(1, reload_matched)) EnsurePagesOrExpand(1, reload_matched);
-      if (!spill_store_->TryReloadPage(key, page_buf.data(), page_buf.size())) break;
+      const uint8_t* payload = reload.Next();
+      if (!payload) break;
       const auto restore = [&](int32_t pid) {
         // Allocation already evicted the old leaf, even if the copy fails.
         ReclaimEvictedCheckpoints();
-        slab_.RestoreKvPage(pid, page_buf.data());
+        slab_.RestoreKvPage(pid, payload);
       };
       if (!kv_pool_->RestoreColdPageAfter(parent_node, key, blk, clk, restore)) break;
     }

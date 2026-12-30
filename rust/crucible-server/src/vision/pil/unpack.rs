@@ -101,7 +101,48 @@ pub fn la16b(out: &mut [u8], input: &[u8], pixels: usize) {
 
 /// ImagingUnpackRGB: the fourth byte is 255.
 pub fn rgb(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 3, |p| [p[0], p[1], p[2], 255]);
+    let done = rgb_vector(&mut out[..4 * pixels], &input[..3 * pixels]);
+    quads(&mut out[4 * done..], &input[3 * done..], pixels - done, 3, |p| [p[0], p[1], p[2], 255]);
+}
+
+/// The first pixels with vector code when the CPU has it. Returns the number of pixels that it wrote.
+fn rgb_vector(out: &mut [u8], input: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU has AVX2.
+        return unsafe { rgb_avx2(out, input) };
+    }
+    let _ = (out, input);
+    0
+}
+
+/// Eight pixels at a time. Returns the number of pixels that it wrote.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn rgb_avx2(out: &mut [u8], input: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    const PIXELS: usize = 8;
+    #[rustfmt::skip]
+    let spread = _mm256_setr_epi8(
+        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
+    );
+    let opaque = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    let mut done = 0;
+    for quads in out.as_chunks_mut::<{ 4 * PIXELS }>().0 {
+        // Two loads of 16 bytes, 12 bytes apart: the last pixels of a row can be too near the end of the input.
+        let Some(bytes) = input[3 * done..].first_chunk::<28>() else { break };
+        // SAFETY: both loads are inside the 28 bytes, the store is inside the 32 bytes, and none needs alignment.
+        unsafe {
+            let low = _mm_loadu_si128(bytes.as_ptr().cast());
+            let high = _mm_loadu_si128(bytes.as_ptr().add(12).cast());
+            let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high);
+            let pixels = _mm256_or_si256(_mm256_shuffle_epi8(packed, spread), opaque);
+            _mm256_storeu_si256(quads.as_mut_ptr().cast(), pixels);
+        }
+        done += PIXELS;
+    }
+    done
 }
 
 pub fn rgb16b(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -170,5 +211,20 @@ pub fn i16b(out: &mut [u8], input: &[u8], pixels: usize) {
     for i in 0..pixels {
         out[i * 2] = input[i * 2 + 1];
         out[i * 2 + 1] = input[i * 2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rgb_equals_the_scalar_code_for_each_width() {
+        for pixels in 0..=70 {
+            // Slices of the exact size: a read past the last pixel has no bytes to find.
+            let input: Vec<u8> = (0..3 * pixels).map(|i| (i * 37 + 11) as u8).collect();
+            let mut out = vec![0; 4 * pixels];
+            super::rgb(&mut out, &input, pixels);
+            let expected: Vec<u8> = input.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+            assert_eq!(out, expected, "{pixels} pixels");
+        }
     }
 }

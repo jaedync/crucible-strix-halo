@@ -351,9 +351,9 @@ bool StateDisk<Snapshot>::CommitWriteIndex(StateMeta& meta, const std::vector<St
   // Pre-compute Prune candidates, ladder rungs, and victim iterators without mutating any existing StateMeta::rung.
   using IndexIt = typename std::map<std::string, StateMeta>::iterator;
   std::vector<IndexIt> older_its;
+  const StateMeta* const below = BelowLocked(committed);
   for (auto it = index_.begin(); it != index_.end(); ++it) {
-    if (it->first != committed.name && !it->second.shared && !staged_.contains(it->first) &&
-        Extends(committed, it->second)) {
+    if (Links::OnChain(below, it->second) && !it->second.shared && !staged_.contains(it->first)) {
       older_its.push_back(it);
     }
   }
@@ -394,14 +394,9 @@ bool StateDisk<Snapshot>::CommitWriteIndex(StateMeta& meta, const std::vector<St
   if (const auto old = index_.find(committed.name); old != index_.end()) Forget(old);
   committed.used = ++tick_;
   committed.revision = ++revision_;
-  committed.superseded = false;
-  for (auto& [other_name, other] : index_) {
-    if (other_name == committed.name) continue;
-    if (Extends(committed, other)) other.superseded = true;
-    else if (Extends(other, committed)) committed.superseded = true;
-  }
   bytes_ += committed.file_bytes;
   index_.insert(new_entry.extract(new_entry.begin()));
+  LinkLocked(committed);
   if (options_.ladder) {
     for (size_t i = 0; i < older_its.size(); ++i) older_its[i]->second.rung = rung[i];
   }

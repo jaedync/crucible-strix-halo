@@ -263,11 +263,9 @@ class BatchConversationCache {
   std::pair<size_t, int> PeekTailState(std::span<const int> ids, const ConversationPolicy& policy) const {
     std::pair<size_t, int> best{0, 0};
     if (ids.size() < 2) return best;
-    cache_.ForEach(policy, [&](std::span<const int> key, const Entry& entry) {
-      if (!entry.snapshot->resume.prompt_only && key.size() < ids.size() && key.size() > best.first &&
-          std::equal(key.begin(), key.end(), ids.begin()))
-        best = {key.size(), entry.snapshot->resume.replay};
-    });
+    const Item* item = cache_.LongestPrefix(ids, policy, ids.size() - 1);
+    while (item && item->snapshot->snapshot->resume.prompt_only) item = item->prefix.Get();
+    if (item) best = {item->ids.size(), item->snapshot->snapshot->resume.replay};
     return best;
   }
   // with slot frontiers the host heads are the sessions without a slot. Protect no more of them than the
@@ -398,17 +396,18 @@ class BatchConversationCache {
   // A slot resume copies nothing from the host, so it marks the session's newest host entry that the prompt extends
   // as used: that session stays live.
   void Touch(std::span<const int> ids, const ConversationPolicy& policy) {
+    const Item* const tip = cache_.LongestPrefix(ids, policy);
+    if (!tip) return;
     Item* best = nullptr;
     const double now = Now();
     cache_.ForEach([&](Item& item) {
-      if (item.policy != policy || item.ids.size() > ids.size() || !std::equal(item.ids.begin(), item.ids.end(), ids.begin()))
-        return;
+      if (!cache_.OnChain(tip, item)) return;
       // Every host entry of the session is in use: the longest one is often the slot's copy, which is never a head,
       // so a head that only the copy refreshed would go stale while its session runs.
       item.active_at = now;
-      if (!best || item.ids.size() > best->ids.size()) best = &item;
+      if (&item == tip) best = &item;
     });
-    if (best) best->used = ++tick_, best->active = ++clock_, best->proven = true;
+    best->used = ++tick_, best->active = ++clock_, best->proven = true;
   }
   // Whether the entry with exactly this key has left probation.
   bool Proven(std::span<const int> ids, const ConversationPolicy& policy) {
@@ -734,8 +733,9 @@ class BatchConversationCache {
     return out;
   }
  private:
-  using Item = typename PrefixCache<Entry, ConversationPolicy>::Entry;
-  using DeferredEviction = typename PrefixCache<Entry, ConversationPolicy>::DeferredEviction;
+  using Cache = PrefixCache<Entry, ConversationPolicy>;
+  using Item = typename Cache::Entry;
+  using DeferredEviction = typename Cache::DeferredEviction;
   struct Supersession {
     std::set<const Item*> marked;
     DeferredEviction fallback;
@@ -944,25 +944,21 @@ class BatchConversationCache {
     return i;
   }
   void Try(size_t tokens) { ++attempts_; last_ = {tokens, false, {}}; }
-  // The longest entry that `hist` extends. It runs once per tail save, as Supersede does.
+  // The longest entry that `ids` extends, or null. Its chain holds the other entries that `ids` extends.
+  const Item* Below(std::span<const int> ids, const ConversationPolicy& policy) const {
+    return ids.empty() ? nullptr : cache_.LongestPrefix(ids, policy, ids.size() - 1);
+  }
+  // The number of the longest entry that `hist` extends (0: none). It runs once per tail save, as Supersede does.
   uint64_t Parent(std::span<const int> hist, const ConversationPolicy& policy) const {
-    uint64_t parent = 0;
-    size_t longest = 0;
-    cache_.ForEach(policy, [&](std::span<const int> ids, const Entry& entry) {
-      if (ids.size() > longest && ids.size() < hist.size() && std::equal(ids.begin(), ids.end(), hist.begin()))
-        parent = entry.serial, longest = ids.size();
-    });
-    return parent;
+    const Item* const parent = Below(hist, policy);
+    return parent ? parent->snapshot->serial : 0;
   }
   // Whether `ids` extends a proven state. A save asks before Admit, which can evict that state: in a full cache a
   // session's next frontier evicts the frontier that it supersedes, and the new one then landed on probation.
   bool ExtendsProven(std::span<const int> ids, const ConversationPolicy& policy) {
-    bool proven = false;
-    cache_.ForEach([&](Item& item) {
-      proven |= item.proven && item.policy == policy && item.ids.size() < ids.size() &&
-                std::equal(item.ids.begin(), item.ids.end(), ids.begin());
-    });
-    return proven;
+    const Item* item = Below(ids, policy);
+    while (item && !item->proven) item = item->prefix.Get();
+    return item != nullptr;
   }
   bool Refuse(const char* reason) { last_.refused = reason; refusal_ = reason; return false; }
   // Insert replaces exact keys even when no eviction is necessary. A session must not
@@ -978,9 +974,9 @@ class BatchConversationCache {
   template<class Accept>
   Supersession Supersede(std::span<const int> ids, const ConversationPolicy& policy, Accept accept) {
     Supersession replaced;
+    const Item* const tip = Below(ids, policy);
     cache_.ForEach([&](Item& item) {
-      if (item.policy != policy || item.ids.size() >= ids.size() ||
-          !std::equal(item.ids.begin(), item.ids.end(), ids.begin()) || !accept(*item.snapshot)) return;
+      if (!cache_.OnChain(tip, item) || !accept(*item.snapshot)) return;
       if (!replaced.fallback.entry || item.ids.size() > replaced.fallback.entry->ids.size())
         replaced.fallback.entry = &item;
       if (item.superseded) return;
@@ -1028,16 +1024,9 @@ class BatchConversationCache {
     item.active_at = Now();
     return last_.saved = true;
   }
-  // Whether `prefix` is a prefix of `longer`. The tail of the shorter key is compared first, at the same offsets (M1,
-  // review): two conversations that share a long system prompt then fail in a few compares instead of one per token.
-  // The result is exact: a prefix matches at every offset, so a mismatch in its tail proves that it is not a prefix.
-  static bool Extends(const Item& longer, const Item& prefix) {
-    if (longer.policy != prefix.policy || prefix.ids.size() >= longer.ids.size()) return false;
-    const size_t size = prefix.ids.size();
-    for (size_t i = size > 8 ? size - 8 : 0; i < size; ++i)
-      if (prefix.ids[i] != longer.ids[i]) return false;
-    return std::equal(prefix.ids.begin(), prefix.ids.end(), longer.ids.begin());
-  }
+  // Whether `prefix` is a shorter prefix of `longer` (both in the cache). The cache compared the tokens when it took them
+  // in, so a plan compares no tokens.
+  static bool Extends(const Item& longer, const Item& prefix) { return Cache::Extends(longer, prefix); }
   // A hit shows the client repeated this state: it becomes its session's resume point, and the Session entries that
   // it extends leave first. A tail stays protected only from its first hit on.
   std::shared_ptr<const Entry> Confirm(Item* hit) {
@@ -1090,8 +1079,7 @@ class BatchConversationCache {
   // Reads only (MakeRoom); a save never takes it. The disk probe runs for live points only, in a read's eviction plan.
   bool OnDisk(const Item& item) const { return reading_ && durable_ && durable_(item.ids, item.policy) == 1; }
   bool Held(const Item& item) const {
-    return !held_.empty() && item.policy.tenant == held_tenant_ && item.ids.size() <= held_.size() &&
-           std::equal(item.ids.begin(), item.ids.end(), held_.begin());
+    return !held_.empty() && item.policy.tenant == held_tenant_ && IsTokenPrefix(item.ids, held_);
   }
   double Now() const {
     return clock_now_ ? clock_now_()
@@ -1280,6 +1268,8 @@ class BatchConversationCache {
     const auto plan = Plan();
     // Review M1: the waiting resume points that the floor does not back (they do not extend it) and that the disk does
     // not keep. They outlast the floor (kWaitingAlone). Each other waiting point outlasts it as before.
+    const Item* const incoming_tip =
+        incoming_policy ? cache_.LongestPrefix(incoming_key, *incoming_policy) : nullptr;
     std::set<const Item*> alone;
     if (shared_floor_)
       for (const auto& [item, tier] : plan)
@@ -1293,9 +1283,7 @@ class BatchConversationCache {
           // frontier before any peer branch exists), speculative saves never evict Shared prefixes,
           // and a Session disk read keeps Shared prefixes intact.
           if (incoming == CacheRetention::Session && item.snapshot->retention == CacheRetention::Shared &&
-              (reading_ || speculative ||
-               (incoming_policy && item.policy == *incoming_policy && item.ids.size() <= incoming_key.size() &&
-                std::equal(item.ids.begin(), item.ids.end(), incoming_key.begin()))))
+              (reading_ || speculative || cache_.OnChain(incoming_tip, item)))
             return int(kKept);
           // A speculative save never takes a client prompt's state that waits for its session's next turn, nor the
           // Shared floor (load-miss: the tail of short-1 turn 1 took the system prefix, then left itself).
@@ -1347,7 +1335,7 @@ class BatchConversationCache {
     });
   }
   std::shared_ptr<SnapshotMemoryLedger> ledger_;
-  PrefixCache<Entry, ConversationPolicy> cache_;
+  Cache cache_;
   std::function<size_t()> staged_, queued_;  // the staged reads and the writer's queue (Outside)
   const size_t live_;
   bool slot_frontiers_ = false;

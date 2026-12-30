@@ -2,6 +2,7 @@
 // an index section and a resume section) and the block file header. Pure functions on host bytes; CPU only.
 #pragma once
 #include "conversation_resume.h"
+#include "prefix_links.h"
 #include "sha256.h"
 #include "snapshot_bytes.h"
 #include "state_blocks.h"
@@ -214,6 +215,7 @@ struct StateMeta {
   bool superseded = false;  // index only: a longer state on disk extends this one (its own branch moved on)
   bool rung = false;        // index only: the branch ladder keeps this older state (state_disk.h Prune)
   uint64_t revision = 0;    // index only: a name can be reused while a reader holds the old file open
+  PrefixLink<StateMeta> prefix{};  // index only: the longest other state that this one extends (prefix_links.h)
 };
 // One block of a state file's list: its digest, its size and the snapshot ranges that it fills.
 struct StateBlockEntry {

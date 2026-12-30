@@ -6,6 +6,7 @@
 #include "../switches.h"
 #include "batch_admission.h"
 #include "kv_page_pool.h"
+#include "kv_read_ahead.h"
 #include "kv_reload_buffer.h"
 #include "kv_spill_storage.h"
 #include "kv_write_ledger.h"
@@ -946,6 +947,49 @@ class KvPageSpillStore {
     return true;
   }
 
+  // Reloads the pages of keys in order. Threads read and verify the next pages early, but the disk index changes only when
+  // the caller takes a page. The index, its LRU order and the counters are then those of one TryReloadPage per page, also
+  // when the caller stops early. The caller keeps the store and the keys alive.
+  class PageReload {
+   public:
+    PageReload(KvPageSpillStore& store, std::span<const PageKey> keys, size_t page_bytes)
+        : store_(store), keys_(keys), page_bytes_(page_bytes) {
+      if (page_bytes != store.cfg_.page_payload_bytes) return;
+      // A direct read fills whole blocks.
+      const size_t item_bytes = (kHeaderBytes + page_bytes + kDigestBytes + KvReadAhead::kAlign - 1) &
+                                ~(KvReadAhead::kAlign - 1);
+      const auto limits = KvReadAhead::LimitsFor(keys.size(), item_bytes);
+      if (!limits.threads) return;
+      ahead_.emplace(keys.size(), item_bytes, limits, [this](size_t item, std::span<uint8_t> out) {
+        return store_.ReadPageAhead(keys_[item], page_bytes_, out);
+      });
+    }
+    PageReload(const PageReload&) = delete;
+    PageReload& operator=(const PageReload&) = delete;
+
+    // The payload of the next page, valid until the next call. Null: a miss, or no page is left.
+    const uint8_t* Next() {
+      if (taken_ == keys_.size()) return nullptr;
+      const PageKey& key = keys_[taken_++];
+      const uint8_t* file = ahead_ ? ahead_->Next() : nullptr;
+      // The cap can evict a page after a thread read it. Such a page is a miss, as it is for TryReloadPage.
+      if (file && store_.TouchDiskEntry(store_.PageFileStem(key) + ".kvp")) {
+        store_.pages_reloaded_.fetch_add(1, std::memory_order_relaxed);
+        return file + kHeaderBytes;
+      }
+      own_.resize(page_bytes_);
+      return store_.TryReloadPage(key, own_.data(), own_.size()) ? own_.data() : nullptr;
+    }
+
+   private:
+    KvPageSpillStore& store_;
+    const std::span<const PageKey> keys_;
+    const size_t page_bytes_;
+    size_t taken_ = 0;
+    std::vector<uint8_t> own_;
+    std::optional<KvReadAhead> ahead_;  // last: its threads end before the other members
+  };
+
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
     const auto copy = [&](std::span<const uint8_t> payload) { out.assign(payload.begin(), payload.end()); };
     return ReloadFile(PageFileStem(key) + ".gdp", kGdpMagic, key, expected_bytes, copy);
@@ -1217,19 +1261,21 @@ class KvPageSpillStore {
     }
   }
 
-  void TouchDiskEntry(const std::string& name) {
+  // false: the page is not on disk.
+  bool TouchDiskEntry(const std::string& name) {
     std::lock_guard<std::mutex> lock(disk_mu_);
-    if (auto it = disk_map_.find(name); it != disk_map_.end()) {
-      if (it->second.is_protected) {
-        protected_lru_.splice(protected_lru_.end(), protected_lru_, it->second.it);
-      } else {
-        const auto node = it->second.it;
-        protected_lru_.splice(protected_lru_.end(), probation_lru_, node);
-        it->second.is_protected = true;
-        protected_used_bytes_ += node->bytes;
-        DemoteProtectedToCapLocked();
-      }
+    const auto it = disk_map_.find(name);
+    if (it == disk_map_.end()) return false;
+    if (it->second.is_protected) {
+      protected_lru_.splice(protected_lru_.end(), protected_lru_, it->second.it);
+    } else {
+      const auto node = it->second.it;
+      protected_lru_.splice(protected_lru_.end(), probation_lru_, node);
+      it->second.is_protected = true;
+      protected_used_bytes_ += node->bytes;
+      DemoteProtectedToCapLocked();
     }
+    return true;
   }
 
   // Removes the file that a reload found gone or wrong. Not when the worker wrote the page again since the reload began
@@ -1242,24 +1288,56 @@ class KvPageSpillStore {
     ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
   }
 
+  std::optional<uint64_t> DiskGeneration(const std::string& name) {
+    std::lock_guard<std::mutex> lock(disk_mu_);
+    const auto it = disk_map_.find(name);
+    return it == disk_map_.end() ? std::nullopt : std::optional(it->second.it->generation);
+  }
+
+  // Reads the file of one page into whole blocks on a thread of PageReload. It pins no memory, because the threads share
+  // the lock budget of the process with reload_. A bad file stays: the caller reads it again and decides.
+  bool ReadPageAhead(const PageKey& key, size_t payload_bytes, std::span<uint8_t> blocks) {
+    if (payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
+    const std::string name = PageFileStem(key) + ".kvp";
+    if (!DiskGeneration(name)) return false;
+    const auto file = blocks.first(kHeaderBytes + payload_bytes + kDigestBytes);
+    return ReadVerifiedFile(name, kKvMagic, key, payload_bytes, file, [&](int fd) {
+             return ReadDirect(fd, blocks, file.size()) || ReadAll(fd, file.data(), file.size());
+           }) == FileState::Good;
+  }
+
+  // Reads the file into aligned blocks past the page cache. false: the file system or the file does not allow it, and
+  // the descriptor is again at the start for a normal read.
+  static bool ReadDirect(int fd, std::span<uint8_t> blocks, size_t bytes) {
+    const int flags = ::fcntl(fd, F_GETFL);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_DIRECT) != 0) return false;
+    size_t got = 0;
+    while (got < bytes && got % KvReadAhead::kAlign == 0) {
+      const ssize_t n = ::pread(fd, blocks.data() + got, blocks.size() - got, static_cast<off_t>(got));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      got += static_cast<size_t>(n);
+    }
+    return got == bytes || (::fcntl(fd, F_SETFL, flags), false);
+  }
+
   template <class Publish>
   bool ReloadFile(const std::string& name, const char magic[8], const PageKey& key, size_t payload_bytes,
                   Publish publish) {
     if (payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
-    uint64_t generation = 0;
-    {
-      std::lock_guard<std::mutex> lock(disk_mu_);
-      const auto it = disk_map_.find(name);
-      if (it == disk_map_.end()) return false;
-      generation = it->second.it->generation;
-    }
+    const auto generation = DiskGeneration(name);
+    if (!generation) return false;
     KvReloadBuffer::Lease lease(reload_, kHeaderBytes + payload_bytes + kDigestBytes);
-    const FileState state = ReadVerifiedFile(name, magic, key, payload_bytes, lease);
+    const FileState state = ReadVerifiedFile(name, magic, key, payload_bytes, lease.Bytes(), [&](int fd) {
+      if (lease.ReadFixed(fd)) return true;
+      errno = EIO;  // no bytes: a lost read can still write to the lease
+      return !lease.Bytes().empty() && ReadAll(fd, lease.Bytes().data(), lease.Bytes().size());
+    });
     if (state == FileState::Good) {
       TouchDiskEntry(name);
       publish(lease.Bytes().subspan(kHeaderBytes, payload_bytes));
     }
-    if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, generation);
+    if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, *generation);
     return state == FileState::Good;
   }
 
@@ -1335,9 +1413,10 @@ class KvPageSpillStore {
   // Unread: an error of the system says nothing about the file.
   enum class FileState { Good, GoneOrWrong, Unread };
 
+  // read_file(fd) fills buf. false with errno, or with errno 0 when the file ends early.
+  template <class ReadFile>
   FileState ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
-                             size_t expected_payload_bytes, KvReloadBuffer::Lease& lease) {
-    const auto buf = lease.Bytes();
+                             size_t expected_payload_bytes, std::span<uint8_t> buf, ReadFile read_file) {
     const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     // ELOOP: a link has the name.
     if (fd < 0) return errno == ENOENT || errno == ELOOP ? FileState::GoneOrWrong : FileState::Unread;
@@ -1347,10 +1426,7 @@ class KvPageSpillStore {
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) != buf.size()) {
       return FileState::GoneOrWrong;
     }
-    if (!lease.ReadFixed(fd)) {
-      if (lease.Bytes().empty()) return FileState::Unread;
-      if (!ReadAll(fd, buf.data(), buf.size())) return errno ? FileState::Unread : FileState::GoneOrWrong;
-    }
+    if (!read_file(fd)) return errno ? FileState::Unread : FileState::GoneOrWrong;
     if (std::memcmp(buf.data(), magic, 8) != 0) return FileState::GoneOrWrong;
     if (GetU32(buf.data() + 8) != expected_payload_bytes) return FileState::GoneOrWrong;
     if (std::memcmp(buf.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||

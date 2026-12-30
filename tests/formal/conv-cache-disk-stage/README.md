@@ -130,7 +130,7 @@ At commit `1b73316106ffbbd78a0feb08565e4d0b84495ac0` on Linux x86_64:
 | `disk-keeps-rope-drop` | `batch_state_disk.h` | Allow YaRN tenants through `DiskKeepsRope` |
 | `direct-refusal-policy` | `batch_state_disk.h` | Admit `"policy"` refusals in `BatchDiskTier::DirectRefusal` |
 | `direct-skip-short-check` | `batch_state_disk.h` | Skip `MinTokens()` check in `BatchDiskTier::SpillDirect` |
-| `prefix-find-skip-tenant` | `conversation_cache.h` | Omit `it->policy != policy` check in `PrefixCache::FindEntry` |
+| `prefix-find-skip-tenant` | `conversation_cache.h` | Drop the policy check in `PrefixCache::SameGroup`, so a find can cross tenants |
 | `reserve-host-drop-budget` | `conversation_cache.h` | Zero out budget excess in `PrefixCache::ReserveHost` |
 
 ## Reproduce

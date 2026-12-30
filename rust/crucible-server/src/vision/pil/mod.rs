@@ -16,6 +16,7 @@ pub mod jpeg;
 mod orientation;
 pub mod png;
 pub mod resample;
+mod unfilter;
 pub mod unpack;
 pub mod webp;
 mod zlib;
