@@ -23,6 +23,7 @@ void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -53,7 +54,7 @@ const fs::path& Base() {
   return base;
 }
 
-std::unique_ptr<KvPageSpillStore> NewStore(const std::string& name, uint64_t cap_files) {
+std::unique_ptr<KvPageSpillStore> NewStore(const std::string& name, uint64_t cap_files, uint64_t payload = kPayload) {
   const fs::path root = Base() / name;
   fs::remove_all(root);
   fs::create_directories(root);
@@ -61,7 +62,7 @@ std::unique_ptr<KvPageSpillStore> NewStore(const std::string& name, uint64_t cap
   SpillStoreConfig config;
   config.state_dir = root.string();
   config.max_disk_bytes = cap_files * kFile;
-  config.page_payload_bytes = kPayload;
+  config.page_payload_bytes = payload;
   config.runtime_identity = KvPageSpillStore::ComputeRuntimeIdentity("engine");
   config.log = [](const std::string&) {};
   return std::make_unique<KvPageSpillStore>(config);
@@ -272,6 +273,27 @@ void WrongPageSizeIsAMiss() {
   assert(store->PagesReloadedTotal() == 0 && store->HasPage(Key(1)));
 }
 
+// A page size that no file of the store can have (another size than the store, or more than the 32-bit size field of a
+// file) is a miss that costs no memory and starts no thread.
+void UnusablePageSizeAllocatesNothing() {
+  constexpr uint64_t kTooLarge = uint64_t(std::numeric_limits<uint32_t>::max()) + 1;
+  const std::vector<PageKey> keys{Key(1), Key(2), Key(3)};
+  for (const auto& [store_bytes, page_bytes] : {std::pair<uint64_t, uint64_t>{kPayload, kPayload / 2},
+                                                {kPayload, kTooLarge}, {kTooLarge, kTooLarge}}) {
+    auto store = NewStore("unusable", 8, store_bytes);
+    bool allocated = false;
+    allocations_left = 0;
+    try {
+      KvPageSpillStore::PageReload reload(*store, keys, page_bytes);
+      for (size_t i = 0; i <= keys.size(); ++i) assert(!reload.Next());
+    } catch (const std::bad_alloc&) {
+      allocated = true;
+    }
+    allocations_left = -1;
+    assert(!allocated);
+  }
+}
+
 // The writer replaces and evicts pages while restores run. A page that comes back always has the right bytes, and the
 // index still lists exactly the files on disk.
 void RestoreBesideTheWriter() {
@@ -324,6 +346,7 @@ int main() {
   StartNeedsNoMemory();
   EvictedPageIsAMiss();
   WrongPageSizeIsAMiss();
+  UnusablePageSizeAllocatesNothing();
   RestoreBesideTheWriter();
   fs::remove_all(Base());
   std::puts("kv_read_ahead_test passed");

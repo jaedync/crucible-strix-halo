@@ -7,24 +7,22 @@ fn paeth_takes_every_predictor() {
     // Every (a, b, c), one per row: the second pixel sees a on its left, b above and c above on the left.
     for bpp in [3, 4, 6, 8] {
         for a in 0..=255u8 {
-            let (mut row, mut previous) = (Vec::new(), Vec::new());
             for b in 0..=255u8 {
-                row.clear();
-                previous.clear();
                 for c in (0..=255u8).step_by(bpp) {
-                    let above: Vec<u8> = (0..bpp).map(|i| c.wrapping_add(i as u8)).collect();
+                    let above: [u8; 8] = std::array::from_fn(|i| c.wrapping_add(i as u8));
+                    let mut previous = [b; 16];
+                    previous[..bpp].copy_from_slice(&above[..bpp]);
                     // Filter 4 with zero raw bytes copies the predictor, so set the left pixel to a first.
-                    previous.clear();
-                    previous.extend_from_slice(&above);
-                    previous.extend(std::iter::repeat_n(b, bpp));
-                    row.clear();
-                    row.extend(above.iter().map(|&up| a.wrapping_sub(up)));
-                    row.extend(std::iter::repeat_n(7, bpp));
-                    let mut expected = row.clone();
-                    assert!(scalar(4, &mut expected, &previous, bpp));
-                    assert!(unfilter(4, &mut row, &previous, bpp));
+                    let mut row = [7u8; 16];
+                    for (raw, up) in row.iter_mut().zip(&above[..bpp]) {
+                        *raw = a.wrapping_sub(*up);
+                    }
+                    let mut expected = row;
+                    let previous = &previous[..2 * bpp];
+                    assert!(scalar(4, &mut expected[..2 * bpp], previous, bpp));
+                    assert!(unfilter(4, &mut row[..2 * bpp], previous, bpp));
                     assert_eq!(row, expected, "bpp {bpp} a {a} b {b} c {c}");
-                    assert_eq!(expected[..bpp], vec![a; bpp]);
+                    assert!(expected[..bpp].iter().all(|&v| v == a));
                 }
             }
         }
