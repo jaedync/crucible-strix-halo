@@ -29,8 +29,9 @@ inline std::string FlashTower(const ffi::LoadConfig& cfg) {
 }
 
 inline void CheckFlashProfile() {
-  if (SwitchText("CRUCIBLE_ABLATE") || SwitchText("CRUCIBLE_ABLATE_MODE") ||
-      SwitchText("CRUCIBLE_ROUTER_BIAS") || SwitchText("CRUCIBLE_NEMO_ROUTER_BIAS"))
+  const auto enabled = [](const char* value) { return value && *value; };
+  if (enabled(SwitchText("CRUCIBLE_ABLATE")) || enabled(SwitchText("CRUCIBLE_ABLATE_MODE")) ||
+      enabled(SwitchText("CRUCIBLE_ROUTER_BIAS")))
     throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk Flash does not support ablation or router bias sidecars");
 }
 

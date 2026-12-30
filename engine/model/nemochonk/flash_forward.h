@@ -74,6 +74,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
     return w_.Image(rgb,h,w);
   }
   void Readout() override {
+    CloseWindow();
     scores_.resize(kVocab);
     exec_.Upload(a_->temp,Anchor(),kDim);
     Head(a_->temp,scores_.data());

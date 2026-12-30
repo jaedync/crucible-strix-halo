@@ -64,7 +64,9 @@ void MemoryPlan() {
   crucible::ffi::LoadConfig cfg;
   cfg.vision_tower = "external";
   assert(FlashTower(cfg) == "external");
-  for (const auto name : {"CRUCIBLE_ABLATE", "CRUCIBLE_ABLATE_MODE", "CRUCIBLE_NEMO_ROUTER_BIAS", "CRUCIBLE_ROUTER_BIAS"}) {
+  for (const auto name : {"CRUCIBLE_ABLATE", "CRUCIBLE_ABLATE_MODE", "CRUCIBLE_ROUTER_BIAS"}) {
+    assert(setenv(name,"",1) == 0);
+    CheckFlashProfile();
     assert(setenv(name,"test",1) == 0);
     Refuses([] { CheckFlashProfile(); });
     assert(unsetenv(name) == 0);

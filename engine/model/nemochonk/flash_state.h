@@ -304,6 +304,11 @@ class State : public Model {
   // The execution workspace is shared even though each slot owns its GDP bank.
   virtual void DiscardPass() {}
   virtual bool RestoreCaptured(std::span<const int>, int) { return false; }
+  void CloseWindow() {
+    if (saved_slot_ >= 0) slots_[saved_slot_]->saved_valid = false;
+    saved_slot_ = -1;
+    DiscardPass();
+  }
   void StoreAnchor(const float* hidden) {
     Synchronize();
     std::memcpy(AnchorOf(Current()), hidden, kAnchorBytes);
@@ -371,11 +376,6 @@ class State : public Model {
       std::memset(s->live.get(), 0, kCheckpointBytes);
       slots_[i] = std::move(s);
     }
-  }
-  void CloseWindow() {
-    if (saved_slot_ >= 0) slots_[saved_slot_]->saved_valid = false;
-    saved_slot_ = -1;
-    DiscardPass();
   }
   void StateReplaced(Slot& s) {
     CloseWindow();

@@ -82,5 +82,17 @@ int main(int argc, char** argv) {
     model.Commit(one,2,true);
     model.Readout();
     assert(std::equal(accepted.begin(),accepted.end(),model.Logits(0).begin()));
+    // Readout replaces the verification logits with a single anchor row.
+    model.Save();
+    model.Target(ids,3,2);
+    model.Readout();
+    bool rejected = false;
+    try { model.Rollback(one,3); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected && model.LogitRows() == 1);
+    rejected = false;
+    try { model.Commit(ids,3,false); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected);
   }
 }
