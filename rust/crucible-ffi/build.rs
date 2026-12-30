@@ -24,9 +24,13 @@ const FFI_FILES: [&str; 15] = [
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
-const XGR_PATCHES: [(&str, &str); 2] = [
+const XGR_PATCHES: [(&str, &str); 6] = [
     ("json_schema_converter.cc", "0001-bounded-string-control-characters.patch"),
     ("grammar_matcher.cc", "0002-single-leaf-replay.patch"),
+    ("grammar_functor.cc", "0003-xml-bounded-repeat-functor.patch"),
+    ("compiled_grammar.cc", "0004-xml-bounded-repeat-bitsets.patch"),
+    ("grammar_parser.cc", "0005-repeat-bound-overflow.patch"),
+    ("grammar_compiler.cc", "0006-compile-dfa-and-parser-reuse.patch"),
 ];
 
 fn main() {

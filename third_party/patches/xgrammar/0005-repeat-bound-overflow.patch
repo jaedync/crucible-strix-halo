@@ -1,0 +1,16 @@
+Crucible patch 5 for xgrammar v0.2.9: reject repetition bounds above INT32_MAX in the EBNF
+parser (from xgrammar PR #1196). Test: tests/constraint_guard_test.cpp.
+
+--- a/third_party/xgrammar/cpp/grammar_parser.cc
++++ b/third_party/xgrammar/cpp/grammar_parser.cc
+@@ -946,6 +946,10 @@
+     ReportParseError("Expect integer, but got " + Peek().lexeme);
+   }
+   int64_t num = std::any_cast<int64_t>(Peek().value);
++  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
++  if (num > kMaxInt32) {
++    ReportParseError("Repetition bound exceeds " + std::to_string(kMaxInt32));
++  }
+   Consume();
+   return num;
+ }

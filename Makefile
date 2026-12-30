@@ -135,9 +135,13 @@ DEPFILES_CONSTRAINT := $(addsuffix .d,$(CONSTRAINT_OBJECTS))
 # third_party/patches/ that tools/vendor_patch.py applies to a copy under build/patched/ (exact context, no fuzz). The
 # copy compiles with the include dir of its upstream folder and the upstream path in __FILE__, so its object is the object
 # of the patched file in place.
-XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc)
-XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch
+XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc grammar_functor.cc compiled_grammar.cc grammar_parser.cc grammar_compiler.cc)
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
+XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch
+XGR_PATCH_grammar_functor := third_party/patches/xgrammar/0003-xml-bounded-repeat-functor.patch
+XGR_PATCH_compiled_grammar := third_party/patches/xgrammar/0004-xml-bounded-repeat-bitsets.patch
+XGR_PATCH_grammar_parser := third_party/patches/xgrammar/0005-repeat-bound-overflow.patch
+XGR_PATCH_grammar_compiler := third_party/patches/xgrammar/0006-compile-dfa-and-parser-reuse.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
@@ -145,6 +149,14 @@ build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schem
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
 build/patched/$(XGR_DIR)/cpp/grammar_matcher.cc: $(XGR_DIR)/cpp/grammar_matcher.cc $(XGR_PATCH_grammar_matcher) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_matcher) $@ --path $<
+build/patched/$(XGR_DIR)/cpp/grammar_functor.cc: $(XGR_DIR)/cpp/grammar_functor.cc $(XGR_PATCH_grammar_functor) tools/vendor_patch.py
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_functor) $@ --path $<
+build/patched/$(XGR_DIR)/cpp/compiled_grammar.cc: $(XGR_DIR)/cpp/compiled_grammar.cc $(XGR_PATCH_compiled_grammar) tools/vendor_patch.py
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_compiled_grammar) $@ --path $<
+build/patched/$(XGR_DIR)/cpp/grammar_parser.cc: $(XGR_DIR)/cpp/grammar_parser.cc $(XGR_PATCH_grammar_parser) tools/vendor_patch.py
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_parser) $@ --path $<
+build/patched/$(XGR_DIR)/cpp/grammar_compiler.cc: $(XGR_DIR)/cpp/grammar_compiler.cc $(XGR_PATCH_grammar_compiler) tools/vendor_patch.py
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_compiler) $@ --path $<
 $(patsubst %.cc,build/%.o,$(XGR_PATCHED)): build/%.o: build/patched/%.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@

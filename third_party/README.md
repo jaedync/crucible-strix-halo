@@ -37,6 +37,10 @@ The copy compiles with `-iquote` and `-fmacro-prefix-map=build/patched/=`.
 
 1. `0001-bounded-string-control-characters.patch` (`cpp/json_schema_converter.cc`): excludes raw control characters (`U+0000` to `U+001F`) from length-bounded strings (`maxLength`, `minLength`) so `json.loads` accepts the output. Tested by `tests/constraint_test.cpp` (rejects raw TAB).
 2. `0002-single-leaf-replay.patch` (`cpp/grammar_matcher.cc`): reuses the last mask for a single parser state with the same continuation. Test: `tests/constraint_guard_test.cpp`.
+3. `0003-xml-bounded-repeat-functor.patch` (`cpp/grammar_functor.cc`): keeps whole-rule bounded Unicode repetitions with literal caller delimiters as counted repeat edges. Test: `tests/constraint_guard_test.cpp`.
+4. `0004-xml-bounded-repeat-bitsets.patch` (`cpp/compiled_grammar.cc`): builds repeat-interior bitsets for whole-rule bounded Unicode repetitions and leaves delimiter crossings on Earley replay. Test: `tests/constraint_guard_test.cpp`.
+5. `0005-repeat-bound-overflow.patch` (`cpp/grammar_parser.cc`): rejects repetition bounds above `INT32_MAX` during EBNF parsing. Test: `tests/constraint_guard_test.cpp`.
+6. `0006-compile-dfa-and-parser-reuse.patch` (`cpp/grammar_compiler.cc`): reuses parser state and a per-batch configuration DFA during eager mask compilation. Test: `tests/constraint_guard_test.cpp`.
 
 Logging: the wrapper sets `XGRAMMAR_LOG_CUSTOMIZE=1`, drops warnings so schema text never enters logs, and converts fatal checks into `std::runtime_error` mapped to fixed error codes.
 
