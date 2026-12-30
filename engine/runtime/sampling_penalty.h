@@ -415,33 +415,46 @@ inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double l
 struct NucleusMass { std::vector<Candidate> high; double sum = 0; };
 inline constexpr double kNucleusCutoff = 1e-5;
 
+// Add exp(gap / temperature) of each value to the mass, in input order. With kSkip, leave out the gaps below lowest.
+// Out of line: each loop then gets its own registers, so the one without a test is as fast as a plain softmax.
+template <bool kSkip>
+[[gnu::noinline]] void AddWeights(std::span<const float> values, size_t first, std::span<const int> mapping, double peak,
+                                  double temperature, double lowest, NucleusMass& mass) {
+  double sum = mass.sum;
+  for (size_t i = 0; i < values.size(); ++i) {
+    const double gap = double(values[i]) - peak;
+    if (kSkip && gap < lowest) continue;
+    const double w = std::exp(gap / temperature);
+    sum += w;
+    if (w >= kNucleusCutoff) mass.high.push_back({mapping.empty() ? int(first + i) : mapping[first + i], w});
+  }
+  mass.sum = sum;
+}
+
 // Preserve the full softmax sum in input order. Some weights cannot change a bit of that sum, so they need no exp:
 //   - below -kExpUnderflow the weight exp(z) is +0.0;
 //   - below log(sum) - 38 the weight is under exp(-38) < 0.57 * 2^-54 of the sum. That is less than half an ulp,
 //     and the addition rounds back to the sum. The sum only grows, so an earlier bound stays valid.
-// Such a weight is also far below the cutoff: the sum is at most 2^31.
+// Such a weight is also far below the cutoff: the sum is at most 2^31. Both bounds leave room for the rounding of
+// the product with the temperature.
 inline NucleusMass GatherNucleus(const LogitRow& row, const Options& o, std::span<const int> mapping, double peak) {
   constexpr double kAbsorbed = 38;
-  constexpr size_t kBlock = 256;  // values between two updates of the bound
-  std::vector<Candidate> high;
-  double sum = 0, bound = -kExpUnderflow;
-  double z[kBlock];
+  constexpr size_t kBlock = 1024;  // values between two updates of the bound
+  constexpr size_t kProbe = 32;    // distance of the values that choose the loop
+  NucleusMass mass;
   for (LogitRuns runs(row); runs.Next();) {
-    const size_t first = runs.First();
-    const std::span<const float> values = runs.Values();
-    for (size_t j = 0; j < values.size(); j += kBlock) {
-      const size_t n = std::min(kBlock, values.size() - j);
-      for (size_t k = 0; k < n; ++k) z[k] = (double(values[j + k]) - peak) / o.temperature;
-      if (sum > 0) bound = std::max(bound, std::log(sum) - kAbsorbed);
-      for (size_t k = 0; k < n; ++k) {
-        if (z[k] < bound) continue;
-        const double w = std::exp(z[k]);
-        sum += w;
-        if (w >= kNucleusCutoff) high.push_back({mapping.empty() ? int(first + j + k) : mapping[first + j + k], w});
-      }
+    for (size_t j = 0; j < runs.Values().size(); j += kBlock) {
+      const auto values = runs.Values().subspan(j, std::min(kBlock, runs.Values().size() - j));
+      const double bound = mass.sum > 0 ? std::max(-kExpUnderflow, std::log(mass.sum) - kAbsorbed) : -kExpUnderflow;
+      const double lowest = bound * o.temperature;
+      // The test costs a few percent where it skips almost nothing. The two loops give the same bits.
+      size_t skips = 0;
+      for (size_t i = 0; i < values.size(); i += kProbe) skips += double(values[i]) - peak < lowest;
+      const auto add = skips * kProbe * 16 < values.size() ? AddWeights<false> : AddWeights<true>;
+      add(values, runs.First() + j, mapping, peak, o.temperature, lowest, mass);
     }
   }
-  return {std::move(high), sum};
+  return mass;
 }
 
 // Below the cutoff a token cannot enter the prefix if the retained weights already cross top_p. Otherwise replay.

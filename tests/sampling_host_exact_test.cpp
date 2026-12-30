@@ -185,7 +185,7 @@ void PenalizedRows(int trials) {
 void SkippedWeights(int trials) {
   Random random{std::mt19937_64(826)};
   for (int trial = 0; trial < trials; ++trial) {
-    const size_t n = trial % 4 ? 1 + random.Below(64) : 1024;
+    const size_t n = trial % 4 ? 1 + random.Below(64) : 2048;  // the half-ulp bound starts in the second 1024
     Options o;
     o.temperature = random.Pick({0.01, 0.05, 0.2, 0.7, 1.0});
     o.top_p = random.Pick({0.05, 0.5, 0.95, 0.999999, 1.0});
@@ -200,9 +200,9 @@ void SkippedWeights(int trials) {
     }
     row[random.OneIn(3) ? n - 1 : random.Below(n)] = peak;
     if (random.OneIn(4)) {  // one weight of 1, then weights of about half an ulp: each can move the sum by one bit
-      row.assign(1024, -float(kInf));
-      row[random.Below(256)] = peak;
-      for (size_t i = 256; i < row.size(); ++i) row[i] = float(peak - (35.5 + random.Unit() * 3) * o.temperature);
+      row.assign(2048, -float(kInf));
+      row[random.Below(1024)] = peak;
+      for (size_t i = 1024; i < row.size(); ++i) row[i] = float(peak - (35.5 + random.Unit() * 3) * o.temperature);
     }
     const auto actual = GatherNucleus(LogitRow(row), o, {}, peak);
     const auto expected = reference::GatherNucleus(row, o, peak);
