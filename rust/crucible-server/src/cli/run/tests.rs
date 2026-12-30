@@ -1422,13 +1422,9 @@ fn dflash_and_no_ple_qsa_replay_match_both_phases_in_run_main() {
         .unwrap();
         let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host_96.clone());
         let flow = main(&mut spy);
-        if streams == "1" {
-            assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
-            assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
-        } else {
-            assert_eq!(flow, Flow::Exit(2));
-            assert!(spy.stderr.contains("--dflash-tree"));
-        }
+        assert_eq!(flow, Flow::Return(0), "{}", spy.stderr);
+        assert_eq!(spy.backend_step_width, Some(1));
+        assert!(spy.engine_options.iter().any(|o| o == "--dflash-tree"));
     }
     let argv = ["crucible", "--offline", "--no-state-dir", ink_s, "--dflash", ink_s].map(String::from);
     let prepared = super::super::zero_config::prepare_serve_with(&argv, None, &host_96, &Default::default(), &Default::default()).unwrap();
@@ -2084,9 +2080,9 @@ fn the_tokenizer_reuses_pieces_where_the_engine_can_continue_a_conversation() {
         ("dsv41", DSV41, off, true, true),
         ("glm5", GLM5, off, true, true),
         ("muse", MUSE, &[], false, true),
-        ("muse-off", MUSE, off, false, false),
+        ("muse-off", MUSE, off, true, true),
         ("inkling", INKLING, &[], false, true),
-        ("inkling-off", INKLING, off, false, false),
+        ("inkling-off", INKLING, off, true, true),
         ("hy4", r#"{"model_type":"hy_v4_flash"}"#, &[], false, false),
     ] {
         let dir = Scratch::new(&format!("pieces-{tag}"));
@@ -2140,12 +2136,12 @@ fn muse_glimmer_dflash_tree_caps_streams_at_8() {
     ]);
     assert_eq!(main(&mut spy_ok), Flow::Return(0), "stderr={}", spy_ok.stderr);
 
-    let mut spy_bad = SpyStartup::new(vec![
+    let mut oversized = SpyStartup::new(vec![
         "crucible".into(), ckpt.clone(), "--no-update-check".into(),
         "--dflash".into(), ckpt, "--dflash-tree".into(), "--streams".into(), "9".into(),
     ]);
-    assert_eq!(main(&mut spy_bad), Flow::Exit(2), "expected --streams 9 with --dflash-tree to be rejected");
-    assert!(spy_bad.stderr.contains("--dflash-tree"), "stderr={}", spy_bad.stderr);
+    assert_eq!(main(&mut oversized), Flow::Return(0), "{}", oversized.stderr);
+    assert_eq!(oversized.backend_step_width, Some(1));
 }
 
 #[test]
@@ -2491,6 +2487,8 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
         ("qwen4_moe", r#"{"model_type":"qwen4_moe","hidden_size":2048}"#),
         ("flashnext", r#"{"model_type":"qwen4_exp"}"#),
         ("glm", r#"{"model_type":"glm5_next"}"#),
+        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
+        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
         ("dsv41", r#"{"model_type":"deepseek_v41","text_config":{"model_type":"deepseek_v41_text"}}"#),
     ];
     for &(tag, cfg) in paged_cases {
@@ -2552,20 +2550,6 @@ fn prefill_checkpoint_interval_cli_validation_and_forwarding() {
     ]);
     assert_eq!(main(&mut spy_split), Flow::Exit(2), "split QSA should fail");
 
-    // Non-paged families (Inkling 2 Mini, Muse-Glimmer) reject positive interval.
-    for &(tag, cfg) in &[
-        ("inkling", r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#),
-        ("muse", r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#),
-    ] {
-        let dir = Scratch::new(&format!("pf-ckpt-nonpaged-{tag}"));
-        std::fs::write(dir.0.join("config.json"), cfg).unwrap();
-        let mut spy_np = SpyStartup::new(vec![
-            "crucible".into(), dir.0.to_string_lossy().into_owned(),
-            "--no-update-check".into(), "--no-vision".into(),
-            "--prefill-checkpoint-interval".into(), "4096".into(),
-        ]);
-        assert_eq!(main(&mut spy_np), Flow::Exit(2), "{tag} non-paged should fail");
-    }
 }
 
 #[test]
@@ -2629,7 +2613,7 @@ fn plugin_families_skip_extend_tool_tails_by_default_and_inkling_defaults_cache_
         assert_eq!(spy_on.service_extend_tool_tails, Some(true), "{tag} must honor explicit --extend-tool-tails 1");
     }
 
-    // Inkling with --no-auto-fit has the same defaults. An explicit 0 turns the cache and session replay off.
+    // The paged pool remains active at zero, but Inkling needs a host checkpoint for replay.
     let ink = Scratch::new("inkling-no-auto-fit-cache");
     std::fs::write(ink.0.join("config.json"), r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
     let ink_s = ink.0.to_string_lossy().into_owned();

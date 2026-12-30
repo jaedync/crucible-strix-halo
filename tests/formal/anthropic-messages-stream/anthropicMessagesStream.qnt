@@ -218,7 +218,7 @@ module anthropicMessagesStream {
   val closedAtDelta = seen.closed and (not(success) or seen.k == "")
   val thinkingOmitted = p != "omit" or (seen.privateOk and s.blocks.indices().forall(i =>
     s.blocks[i].kind != "thinking" or s.blocks[i].pieces == [""]))
-  // docs/OPENAI_CLIENTS.md:232 and docs/SERVER.md:466. Check presence separately from payload.
+  // docs/OPENAI_CLIENTS.md:232 and docs/SERVER.md:471. Check presence separately from payload.
   pure def ofKind(bs: List[Block], k: str): List[Block] =
     bs.foldl([], (xs, b) => if (b.kind == k) xs.append(b) else xs)
   val omittedShape = p != "omit" or not(ids.indices().exists(i => THOUGHT.contains(ids[i]))) or {

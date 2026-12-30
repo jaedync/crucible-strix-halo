@@ -78,7 +78,7 @@ fn submit(s: &mut Scripted, index: usize) -> Arc<SchedJob> {
 
 #[test]
 fn two_rounds_before_any_reply_finishes() {
-    for (width, capacity) in [(1, 1), (4, 4), (16, 16), (4, 1)] {
+    for (width, capacity) in [(1, 1), (4, 4), (8, 8), (16, 16), (4, 1)] {
         let mut s = engine(width, capacity);
         let jobs: Vec<_> = (0..33).map(|i| submit(&mut s, i)).collect();
         for _ in 0..2000 {

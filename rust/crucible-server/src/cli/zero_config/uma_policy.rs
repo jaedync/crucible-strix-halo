@@ -41,10 +41,6 @@ impl EffectiveLayout {
         u64::try_from(self.reserve_mib).unwrap_or(0).saturating_mul(1u64 << 20)
     }
 
-    fn full_streams(&self) -> i64 {
-        self.streams - self.short_streams
-    }
-
     fn validate_strict_bounds(&self, label: &str, max_pos: i64) -> Result<(), String> {
         if self.ctx <= 0 {
             return Err(format!("{label} requested --ctx {} must be positive", self.ctx));
@@ -73,21 +69,15 @@ impl EffectiveLayout {
             budget as f64 / (1u64 << 30) as f64,
         )
     }
+}
 
-    fn format_refusal(&self, label: &str, need: u64, budget: u64, host_label: &str, hint: &str) -> String {
-        format!(
-            "{label} UMA memory fit refused: {} full x {} ctx + {} short x {} ctx + {} MiB cache + \
-             {} MiB reserve needs {:.1} GiB, exceeding {:.1} GiB {host_label} budget. {hint}",
-            self.full_streams(),
-            self.ctx,
-            self.short_streams,
-            self.short_ctx,
-            self.cache_mib,
-            self.reserve_mib,
-            need as f64 / (1u64 << 30) as f64,
-            budget as f64 / (1u64 << 30) as f64,
-        )
-    }
+// An explicit probation setting, including zero, needs a cache in the batch protocol.
+pub(super) fn requires_cache(parsed: &options::Args) -> bool {
+    !parsed.get("state_dir").is_none()
+        || ["cache_probation", "slot_resume", "slot_checkpoints"].iter().any(|key| !parsed.get(key).is_none())
+        || ["session_replay", "extend_tool_tails", "cache_idle_minutes", "prefill_checkpoint_interval"]
+            .iter()
+            .any(|key| parsed.int(key).is_some_and(|n| n != 0))
 }
 
 // Keep the selected context and vision mode. Step down streams or cache in the family's preferred order.
@@ -113,14 +103,8 @@ pub(super) fn step_down_paged_defaults(
     };
     let has_cache_at_zero = paged_pool && caps.has_cache_at_zero;
     let host_reserve_needs_cache = !(paged_pool && caps.host_reserve_without_cache);
-    // Match run.rs and batch_backend.rs: any explicit --cache-probation (0 or 1) requires a cache when !has_cache_at_zero.
     let needs_nonzero_cache = !has_cache_at_zero
-        && ((host_reserve_needs_cache && !parsed.get("host_reserve_mib").is_none())
-            || !parsed.get("state_dir").is_none()
-            || !parsed.get("cache_probation").is_none()
-            || ["session_replay", "extend_tool_tails", "cache_idle_minutes"]
-                .iter()
-                .any(|key| parsed.int(key).is_some_and(|n| n != 0)));
+        && ((host_reserve_needs_cache && !parsed.get("host_reserve_mib").is_none()) || requires_cache(parsed));
     let initial_cache = cache.unwrap_or(rec.conversation_cache_mib);
     let cache_candidates: Vec<i64> = std::iter::once(initial_cache)
         .chain(
@@ -292,113 +276,42 @@ fn check_glm_uma_fit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn check_inkling_uma_fit(
+fn check_bf16_uma_fit(
     host: &HostMemory,
     fp: &uma_fit::CheckpointFootprint,
     moe: &MoeFit,
     rec: &mut uma_fit::UmaDefaults,
     flags: &PreFlightFlags,
+    parsed: &options::Args,
     run: memory_fit::GlmRun,
     inject_ctx: bool,
 ) -> FitCheck {
-    let Some(ref cfg) = fp.inkling2_config else {
-        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
-    };
-    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
-        return FitCheck::Ok;
-    };
     let label = fp.family.display_name();
-    let mut eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
-    if eff.ctx <= 0 {
-        return FitCheck::HardError(format!("{label} requested --ctx {} must be positive", eff.ctx));
-    }
-    if eff.ctx > cfg.max_position_embeddings {
-        return FitCheck::HardError(format!(
-            "{label} requested --ctx {} exceeds model_max_length {}",
-            eff.ctx, cfg.max_position_embeddings
-        ));
-    }
-    if eff.short_streams < 0 || eff.short_streams > eff.streams {
-        return FitCheck::HardError(format!(
-            "{label} --short-streams {} out of range for --streams {}",
-            eff.short_streams, eff.streams
-        ));
-    }
-    if eff.short_streams > 0 && (eff.short_ctx <= 0 || eff.short_ctx > eff.ctx) {
-        return FitCheck::HardError(format!(
-            "{label} --short-ctx {} must be in 1..={} when --short-streams > 0",
-            eff.short_ctx, eff.ctx
-        ));
-    }
-    if fp.weights_bytes > 0 {
-        let mut layout = uma_fit::UmaDefaults {
-            class: host.class,
-            streams: eff.streams,
-            ctx: eff.ctx,
-            short_streams: eff.short_streams,
-            short_ctx: eff.short_ctx,
-            conversation_cache_mib: eff.cache_mib,
-            host_reserve_mib: eff.reserve_mib,
-        };
-        let mut fit = layout.inkling_fit(budget, fp, cfg, *moe, run.exact);
-        if !flags.has_cache_mib {
-            // The user chose the slots. Only the default cache can give way to them.
-            for mib in uma_fit::SMALLER_CACHES_MIB {
-                if fit.is_err() && mib < layout.conversation_cache_mib {
-                    layout.conversation_cache_mib = mib;
-                    fit = layout.inkling_fit(budget, fp, cfg, *moe, run.exact);
-                }
-            }
-            eff.cache_mib = layout.conversation_cache_mib;
-            rec.conversation_cache_mib = layout.conversation_cache_mib;
-        }
-        if let Err(need) = fit {
-            return FitCheck::HardError(eff.format_refusal(
-                label,
-                need,
-                budget,
-                host.class.label(),
-                "Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
-            ));
-        }
-    }
-    FitCheck::Ok
-}
-
-fn check_muse_glimmer_uma_fit(
-    run: memory_fit::GlmRun,
-    host: &HostMemory,
-    fp: &uma_fit::CheckpointFootprint,
-    moe: &MoeFit,
-    rec: &uma_fit::UmaDefaults,
-    flags: &PreFlightFlags,
-    inject_ctx: bool,
-) -> FitCheck {
-    let Some(ref cfg) = fp.muse_glimmer_config else {
-        return FitCheck::HardError(format!("{} needs a valid config.json", fp.family.display_name()));
+    let Some(max_ctx) = fp.bf16_max_context() else {
+        return FitCheck::HardError(format!("{label} needs a valid config.json"));
     };
-    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
-        return FitCheck::Ok;
-    };
-    let label = fp.family.display_name();
     let eff = EffectiveLayout::from_flags(flags, rec, inject_ctx);
-    if let Err(msg) = eff.validate_strict_bounds(label, cfg.max_position_embeddings) {
+    if let Err(msg) = eff.validate_strict_bounds(label, max_ctx) {
         return FitCheck::HardError(msg);
     }
-    if fp.weights_bytes > 0 {
-        let plan = crate::cli::muse_fit::Layout {
-            full: (eff.full_streams(), eff.ctx), short: (eff.short_streams, eff.short_ctx), cache_mib: eff.cache_mib,
-            prefill_rows: moe.prefill.unwrap_or(0), draft: moe.muse_draft(), exact: run.exact, vision: run.vision,
+    let Some(budget) = uma_fit::budget_for_family(host, fp.family) else {
+        return FitCheck::Ok;
+    };
+    if fp.weights_bytes == 0 {
+        return FitCheck::Ok;
+    }
+    let check = |streams, conversation_cache_mib| {
+        let layout = uma_fit::UmaDefaults {
+            class: host.class, streams, ctx: eff.ctx, short_streams: eff.short_streams, short_ctx: eff.short_ctx,
+            conversation_cache_mib, host_reserve_mib: eff.reserve_mib,
         };
-        if let Err(need) = plan.fits(budget, fp.weights_bytes, eff.reserve_bytes(), cfg) {
-            return FitCheck::HardError(eff.format_refusal(
-                label,
-                need,
-                budget,
-                host.class.label(),
-                "Lower --streams/--ctx/--conversation-cache-mib or pass --no-auto-fit.",
-            ));
+        layout.bf16_fit(budget, fp, *moe, run)
+    };
+    if let Err(need) = check(eff.streams, eff.cache_mib) {
+        if step_down_paged_defaults(fp.family, rec, parsed, |n, mib| check(n, mib).is_ok()) {
+            return FitCheck::Ok;
         }
+        return FitCheck::UmaRefused(eff.paged_refusal(label, need, budget, host.class.label()));
     }
     FitCheck::Ok
 }
@@ -493,8 +406,9 @@ pub(super) fn check_family_uma_fit(
         }
         UmaSizing::DeepseekV41 => check_deepseek_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
         UmaSizing::Glm => check_glm_uma_fit(host, fp, rec, flags, parsed, run, inject_ctx, kv_delta),
-        UmaSizing::Inkling => check_inkling_uma_fit(host, fp, moe, rec, flags, run, inject_ctx),
-        UmaSizing::MuseGlimmer => check_muse_glimmer_uma_fit(run, host, fp, moe, rec, flags, inject_ctx),
+        UmaSizing::Inkling | UmaSizing::MuseGlimmer => {
+            check_bf16_uma_fit(host, fp, moe, rec, flags, parsed, run, inject_ctx)
+        }
         UmaSizing::Qsa | UmaSizing::DenseQsa => check_qsa_uma_fit(host, fp, qsa, run.vision),
     }
 }

@@ -40,9 +40,11 @@
 #include "../runtime/sampling_penalty.h"
 #include "backend.h"
 #include "plugin_batch_serve.h"
+#include "full_kv_session.h"
 
 namespace crucible::ffi::inkling2 {
 
+static_assert(crucible::inkling2::KvPages::kRows == kKvPageTokens);
 inline constexpr int kInkling2MaxServeStreams = 8;
 inline constexpr int kInkling2MaxPrefillRows = 4096;
 // Keep the reported workspace grid for admission. Ten 128-row tiles limit the wait for a fast pass.
@@ -335,8 +337,29 @@ struct Inkling2Request {
     return rows;
   }
 
-  // Records input tokens whose rows the last pass committed. Call it before Commit moves the route.
+  FullKvLease lease;
+  std::vector<int> kv_tokens;
+
+  // The same token with a different routing policy has different KV. Encode
+  // the route per row, including a thinking prefix that ends within a page.
+  int Key(int token, crucible::inkling2::Inkling2Route route) const {
+    return token + state.geom.vocab * (2 * route.top_k + int(route.alpha_norm));
+  }
+  std::vector<int> PromptKeys() const {
+    const auto current = RouteFor(phase);
+    const auto thinking = RouteFor(sampling::Phase::Thinking);
+    const size_t split = size_t(std::max(0, RoutedPrefix()));
+    std::vector<int> keys;
+    keys.reserve(req.ids.size());
+    for (int t : req.ids) keys.push_back(Key(t, keys.size() < split ? thinking : current));
+    return keys;
+  }
+
   void AppendRows(std::span<const int> tokens) {
+    if (lease.slot >= 0) {
+      for (int token : tokens) kv_tokens.push_back(Key(token, state.route));
+      return;
+    }
     if (!caching) return;
     for (const int token : tokens) kv_rows.push_back({token, state.route});
   }
@@ -459,7 +482,7 @@ struct Inkling2HostRequest : Inkling2Request<crucible::inkling2::Inkling2State> 
 
   Inkling2HostRequest(uint64_t req_id, uint64_t gen, OpenRequest r, const crucible::inkling2::Inkling2Geometry& g,
                       int ctx, const crucible::inkling2::Inkling2MtpWeights* mtp_w)
-      : Inkling2Request(req_id, gen, std::move(r), g, ctx) {
+      : Inkling2Request(req_id, gen, std::move(r), g, ctx, true) {
     if (mtp_w && req.spec > 0 && ctx <= mtp_w->geom.max_context) {
       mtp_state.emplace(mtp_w->geom, ctx);
     }
@@ -487,22 +510,22 @@ class Inkling2Session : public SessionBackend {
   virtual PrefillResult PrefillChunk(uint64_t id) = 0;
 };
 
-class Inkling2HostSession final : public Inkling2Session {
+class Inkling2HostSession final : public FullKvSession<Inkling2Session, Inkling2HostRequest> {
  public:
   Inkling2HostSession(const crucible::inkling2::Inkling2Weights& weights, int slots, int context,
                       std::vector<float>* last_logits,
                       const crucible::inkling2::Inkling2MtpWeights* mtp_weights = nullptr, int cache_mib = 0,
-                      int prefill_rows = PrefillRows(0, true))
-      : cache_(cache_mib),
-        weights_(weights),
+                      int prefill_rows = PrefillRows(0, true), const SessionConfig& sc = {},
+                      const std::string& identity = {})
+      : weights_(weights),
         mtp_weights_(mtp_weights),
         info_{slots, context, prefill_rows},
-        last_logits_(last_logits) {}
+        last_logits_(last_logits) {
+    InitPool(FullKvShape(weights.geom, context, sizeof(float)), sc, slots, cache_mib, identity);
+  }
 
   SessionInfo Info() const override { return info_; }
-  bool Poisoned() const override { return poisoned_; }
-
-  size_t CacheBytes() const { return cache_.UsedBytes(); }
+  size_t CacheBytes() const { return paged_->Checkpoints().TotalBytes(); }
 
   int ActiveSlotMaxContext(uint64_t id) const {
     auto it = requests_.find(id);
@@ -512,23 +535,9 @@ class Inkling2HostSession final : public Inkling2Session {
 
   Events Open(uint64_t id, const OpenRequest& request) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
-    if (int(requests_.size()) >= info_.slots) {
-      throw Failure(CRUCIBLE_E_REFUSED, "inkling2 host session: all slots are busy");
-    }
     const int slot_ctx = ResolveSlotContext(request, info_.context);
     ValidateOpenRequest(request, weights_.geom.unpadded_vocab, slot_ctx, weights_.geom.MaxRouteK());
-    if (requests_.contains(id)) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id");
-    }
-    const uint64_t gen = next_generation_++;
-    auto& r = requests_.try_emplace(id, id, gen, request, weights_.geom, slot_ctx, mtp_weights_).first->second;
-    try {
-      cache_.TryRestore(r, [&r](const auto& snapshot) { snapshot.Restore(r.state, r.Mtp()); });
-    } catch (...) {
-      requests_.erase(id);
-      throw;
-    }
-    return {OpenedEvent(id, gen, slot_ctx, r.cached_tokens)};
+    return Admit(Start(id, next_generation_++, request, slot_ctx, weights_.geom, slot_ctx, mtp_weights_));
   }
 
   PrefillResult PrefillChunk(uint64_t id) override {
@@ -542,11 +551,9 @@ class Inkling2HostSession final : public Inkling2Session {
     bool mutated = false;
     try {
       std::vector<float> logits;
-      const size_t restored = cache_.TryRestore(r, [&](const auto& snapshot) {
-        mutated = true;
-        snapshot.Restore(r.state, r.Mtp());
-      });
-      r.PrefillChunk(info_.pass_rows, [&](const auto& slice, bool last) {
+      mutated = true;
+      const size_t restored = TryLateRestore(r);
+      r.PrefillChunk(PrefillLimit(r, info_.pass_rows), [&](const auto& slice, bool last) {
         const int rows = int(slice.size());
         std::optional<crucible::inkling2::Inkling2TapCollector> taps;
         std::function<void(int, const std::vector<float>&)> on_app_cb;
@@ -554,11 +561,11 @@ class Inkling2HostSession final : public Inkling2Session {
           taps.emplace(mtp_weights_->geom, rows);
           on_app_cb = [&](int app, const std::vector<float>& h) { taps->RecordApp(app, h, 0, rows); };
         }
-        mutated = true;
         auto output = crucible::inkling2::ForwardTokens(weights_, slice, &r.state, false, on_app_cb);
         if (taps) crucible::inkling2::WarmMtpContext(*mtp_weights_, taps->Data(), rows, r.Mtp());
         if (last) logits = std::move(output);
       });
+      AfterPrefill(r);
       const size_t pos = size_t(r.state.pos);
       if (pos < r.req.ids.size()) {
         last_logits_->clear();
@@ -568,17 +575,15 @@ class Inkling2HostSession final : public Inkling2Session {
       const float* last_row = logits.data() + logits.size() - vocab;
       last_logits_->assign(last_row, last_row + vocab);
       r.prefilled = true;
-      Capture(r);
-      return {pos, EmitSampled(r, last_row, vocab), restored};
+      return {pos, Complete(EmitSampled(r, last_row, vocab)), restored};
     } catch (...) {
       if (mutated) poisoned_ = true;
       throw;
     }
   }
 
-  Events Step(const std::vector<uint64_t>& ids) override {
+  Events RunStep(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
-    ValidateStepIds(ids);
     Events out;
     const int vocab = weights_.geom.unpadded_vocab;
     std::vector<float> step_logits;
@@ -615,10 +620,9 @@ class Inkling2HostSession final : public Inkling2Session {
     return out;
   }
 
-  Events VerifyStep(const std::vector<uint64_t>& ids) override {
+  Events RunVerifyStep(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
-    ValidateStepIds(ids);
-    if (!mtp_weights_) return Step(ids);
+    if (!mtp_weights_) return RunStep(ids);
     bool any_spec = false;
     for (uint64_t id : ids) {
       const auto& r = requests_.at(id);
@@ -627,14 +631,14 @@ class Inkling2HostSession final : public Inkling2Session {
         break;
       }
     }
-    if (!any_spec) return Step(ids);
+    if (!any_spec) return RunStep(ids);
     Events out;
     std::vector<float> agg_logits;
     agg_logits.reserve(ids.size() * size_t(weights_.geom.unpadded_vocab));
     for (uint64_t id : ids) {
       auto it = requests_.find(id);
       if (it == requests_.end()) continue;
-      Events sub = (it->second.mtp_state && it->second.req.spec > 0) ? SpecStep(id) : Step({id});
+      Events sub = (it->second.mtp_state && it->second.req.spec > 0) ? RunSpecStep(id) : RunStep({id});
       agg_logits.insert(agg_logits.end(), last_logits_->begin(), last_logits_->end());
       out.insert(out.end(), sub.begin(), sub.end());
     }
@@ -642,7 +646,7 @@ class Inkling2HostSession final : public Inkling2Session {
     return out;
   }
 
-  Events SpecStep(uint64_t id) override {
+  Events RunSpecStep(uint64_t id) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "inkling2 host session: session is poisoned");
     auto it = requests_.find(id);
     if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
@@ -651,7 +655,7 @@ class Inkling2HostSession final : public Inkling2Session {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
     }
     if (!mtp_weights_ || !r.mtp_state || r.req.spec <= 0 || r.MaySwitchRoute()) {
-      return Step({id});
+      return RunStep({id});
     }
     if (r.req.spec > crucible::inkling2::kInkling2MaxSpecDrafts) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: spec depth out of range");
@@ -659,7 +663,7 @@ class Inkling2HostSession final : public Inkling2Session {
     const int remaining = r.req.max_tokens - r.generated;
     const int room_ctx = r.state.max_ctx - r.state.pos;
     if (remaining <= 1 || room_ctx <= 1 || mtp_weights_->geom.block_size > r.mtp_state->max_ctx - r.mtp_state->pos) {
-      return Step({id});
+      return RunStep({id});
     }
 
     const double t0 = SteadyNowSeconds();
@@ -691,43 +695,8 @@ class Inkling2HostSession final : public Inkling2Session {
     }
   }
 
-  void Settle() override {}
-
-  void Close(uint64_t id) override {
-    // The node frees the slot also when the capture throws.
-    auto node = requests_.extract(id);
-    if (!node.empty()) Capture(node.mapped());
-  }
-
  private:
-  void ValidateStepIds(const std::vector<uint64_t>& ids) const {
-    if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: empty step request_ids");
-    std::set<uint64_t> seen;
-    for (uint64_t id : ids) {
-      if (!seen.insert(id).second) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: duplicate request id in step");
-      }
-      auto it = requests_.find(id);
-      if (it == requests_.end()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: unknown request");
-      if (!it->second.prefilled) {
-        throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "inkling2 host session: request not prefilled");
-      }
-    }
-  }
-
-  void Capture(Inkling2HostRequest& r) {
-    using Snapshot = crucible::inkling2::Inkling2HostSnapshot;
-    if (poisoned_ || !cache_.Wants(r)) return;
-    const auto* mtp = r.Mtp();
-    cache_.Capture(r, Snapshot::Bytes(r.state, mtp), mtp ? mtp->pos : 0,
-                   [&] { return std::optional(Snapshot::Save(r.state, mtp)); });
-  }
-
-  void Finish(Inkling2HostRequest& r, bool stopped, Events& out) {
-    Capture(r);
-    out.push_back(r.Done(stopped));
-    requests_.erase(r.id);
-  }
+  void Finish(Inkling2HostRequest& r, bool stopped, Events& out) { out.push_back(r.Done(stopped)); }
 
   Events EmitSampled(Inkling2HostRequest& r, const float* row_logits, int vocab) {
     Events out;
@@ -744,14 +713,11 @@ class Inkling2HostSession final : public Inkling2Session {
     return out;
   }
 
-  Inkling2SessionCache<crucible::inkling2::Inkling2HostSnapshot> cache_;
   const crucible::inkling2::Inkling2Weights& weights_;
   const crucible::inkling2::Inkling2MtpWeights* mtp_weights_ = nullptr;
   SessionInfo info_;
   std::vector<float>* last_logits_ = nullptr;
   uint64_t next_generation_ = 1;
-  bool poisoned_ = false;
-  std::map<uint64_t, Inkling2HostRequest> requests_;
 };
 
 class Inkling2HostEngine final : public EngineBackend {
@@ -770,6 +736,7 @@ class Inkling2HostEngine final : public EngineBackend {
     }
     try {
       st::Checkpoint ck(config.checkpoint);
+      identity_ = FullKvPackIdentity(config.checkpoint, ck);
       summary_ = crucible::inkling2::ValidatePack(ck, geom_);
       if (summary_.format == crucible::inkling2::PackFormat::kDenseBf16) {
         dense_weights_ = std::make_unique<crucible::inkling2::Inkling2Weights>(
@@ -809,7 +776,7 @@ class Inkling2HostEngine final : public EngineBackend {
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<Inkling2HostSession>(*dense_weights_, slots, info_.context, &last_logits_,
-                                                 mtp_weights_.get(), config.cache_mib, info_.prefill_rows);
+                                                 mtp_weights_.get(), config.cache_mib, info_.prefill_rows, config, identity_);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -826,6 +793,7 @@ class Inkling2HostEngine final : public EngineBackend {
   }
 
  private:
+  std::string identity_;
   crucible::inkling2::Inkling2Geometry geom_;
   crucible::inkling2::PackSummary summary_;
   std::unique_ptr<crucible::inkling2::Inkling2Weights> dense_weights_;
@@ -869,8 +837,7 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     while (args.Next()) {
       if (args.Is("--conversation-cache-mib") || args.Is("--cache-mib")) {
         start.session.cache_mib = args.Int(0, kServeMaxCacheMib);
-      } else if (!ParseCommonServeFlag(args, kLimits, start)) {
-        // This family ignores a flag that it does not know.
+      } else if (!ParseCommonServeFlag(args, kLimits, start) && !ParsePagedServeFlag(args, start)) {
         ParseDraftServeFlag(args, kCaps.family, bool(factory), start);
       }
     }
@@ -879,6 +846,7 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     }
     CheckShortStreams(kCaps.family, start, "strictly less than --streams");
     start.session.slots = start.streams;
+    CheckPagedServeStart(kCaps.family, start.session);
     StartEngine(
         [&]() -> std::unique_ptr<EngineBackend> {
           if (factory) return factory(start.load, start.draft_dir, start.draft_tree);
@@ -891,7 +859,8 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     slots_ = SlotTable(contexts);
     Emit(FormatReadyHead(kCaps, info_, info_.context, contexts) + (info_.ablate_request ? R"(,"ablate_request":1)" : "") +
          R"(,"output_sampling":1,"tool_sampling":1,"think_moe_top_k_max":)" + std::to_string(max_route_k_) +
-         R"(,"ping":true,"cache_tail":false)" + FormatReadyTail(kCaps, info_));
+         R"(,"ping":true,"cache_tail":false,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" +
+         FormatReadyTail(kCaps, info_));
   }
 
  private:
@@ -901,7 +870,7 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     cmd = ParseStrictBatchEnvelope(line, {.label = kCaps.request.label,
                                           .max_ids = kInkling2MaxServeStreams,
                                           .max_every = 47,
-                                          .every_text = "prefill interval must be 1 to 47 layers"});
+                                          .every_text = "prefill interval must be 1 to 47 layers", .kv_pool = true});
   }
   PlainOpen ParseOpen(std::string_view json) const {
     return {ParseInkling2ServeRequest(json, info_.vocab, max_route_k_)};

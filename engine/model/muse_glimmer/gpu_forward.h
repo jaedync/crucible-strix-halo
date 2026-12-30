@@ -200,14 +200,13 @@ inline void EnqueueMuseForwardSingleBody(
     LaunchLayerQkvGate(dl, ws.h, R, ws, stream, force_exact);
 
     WithKvType(st.kv_format, [&]<class Kv>() {
-      Kv* kv_k = dl.is_full ? st.FullK<Kv>(l) : st.SwaK<Kv>(l);
-      Kv* kv_v = dl.is_full ? st.FullV<Kv>(l) : st.SwaV<Kv>(l);
-      Kv* st_k = (!dl.is_full && stage) ? stage->SwaK<Kv>(l) : nullptr;
-      Kv* st_v = (!dl.is_full && stage) ? stage->SwaV<Kv>(l) : nullptr;
+      const auto cache = st.LayerKv<Kv>(l);
+      MuseKvView<Kv> staging{};
+      if (!dl.is_full && stage) staging = {stage->SwaK<Kv>(l), stage->SwaV<Kv>(l)};
       const bool write_to_kv = dl.is_full || (stage != nullptr) || (R == 1);
 
       MuseQkNormRopeKernel<Kv><<<dim3(g.q_heads + g.kv_heads, R), 64, 0, stream>>>(
-          ws.q, ws.k, ws.v, kv_k, kv_v, st_k, st_v,
+          ws.q, ws.k, ws.v, cache, staging,
           g.q_heads, g.kv_heads, g.head_dim, g.rms_norm_eps, dl.use_rope, g.rope_theta,
           pos0, st.swa_cap, dl.is_full, write_to_kv, bf16_act, d_tree, pos_dev);
       HIP_OK(hipGetLastError());
@@ -220,47 +219,43 @@ inline void EnqueueMuseForwardSingleBody(
             : MuseGraphKvSplitBucket(k_len);
         if (splits > 0) {
           MuseAttnSplitKvKernel<Kv><<<dim3(g.q_heads, splits), 32, 0, stream>>>(
-              ws.q, kv_k, kv_v, g.q_heads, g.kv_heads, g.head_dim, attn_scale,
+              ws.q, cache, g.q_heads, g.kv_heads, g.head_dim, attn_scale,
               k_min, pos0 + 1, st.swa_cap, dl.is_full, splits,
               ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, pos_dev, g.sliding_window);
           MuseAttnSplitKvReduceKernel<<<g.q_heads, 32, 0, stream>>>(
               ws.split_kv_out, ws.split_kv_m, ws.split_kv_l, ws.gate, g.head_dim, splits, bf16_act, ws.attn);
         } else if (g.head_dim == 128) {
           MuseAttnDecode1Kernel<Kv><<<g.q_heads, 32, 0, stream>>>(
-              ws.q, ws.gate, kv_k, kv_v, g.q_heads, g.kv_heads, attn_scale,
+              ws.q, ws.gate, cache, g.q_heads, g.kv_heads, attn_scale,
               pos0, st.swa_cap, g.sliding_window, dl.is_full, bf16_act, ws.attn, pos_dev);
         } else {
           MuseAttnExactKernel<Kv><<<dim3(g.q_heads, 1), 32, 0, stream>>>(
-              ws.q, ws.gate, kv_k, kv_v, nullptr, nullptr, nullptr, nullptr,
+              ws.q, ws.gate, cache, {}, nullptr, nullptr,
               g.q_heads, g.kv_heads, g.head_dim, attn_scale,
               pos0, st.swa_cap, g.sliding_window, dl.is_full, bf16_act, ws.attn, nullptr, pos_dev);
         }
       } else if (!exact && stage != nullptr && g.head_dim == 128) {
-        SlotKvPtrs8<Kv> ks{}, vs{}, sks{}, svs{};
+        SlotKvViews8<Kv> caches{{cache}}, stages{{staging}};
         SlotMeta8 meta{};
-        ks.ptr[0] = kv_k;
-        vs.ptr[0] = kv_v;
-        sks.ptr[0] = st_k;
-        svs.ptr[0] = st_v;
         meta.pos[0] = pos0;
         meta.swa_cap[0] = st.swa_cap;
         meta.max_ctx[0] = st.max_ctx;
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, 1, (R + 15) / 16), 128, 0, stream>>>(
-            ws.q, ws.gate, ks, vs, sks, svs, meta, R, g.q_heads, g.kv_heads, attn_scale,
+            ws.q, ws.gate, caches, stages, meta, R, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_tree, meta_dev);
       } else if (!exact && R >= 2 && stage == nullptr && g.head_dim == 128) {
         if ((g.q_heads % 4) == 0 && (g.GqaRatio() % 4) == 0) {
           MuseAttnPrefillGqa4Kernel<Kv><<<dim3(g.q_heads / 4, (R + 15) / 16), 128, 0, stream>>>(
-              ws.q, ws.gate, kv_k, kv_v, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
+              ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
               R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
         } else {
           MuseAttnPrefillWmmaKernel<Kv><<<dim3(g.q_heads, (R + 15) / 16), 128, 0, stream>>>(
-              ws.q, ws.gate, kv_k, kv_v, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
+              ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
               R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
         }
       } else {
         MuseAttnExactKernel<Kv><<<dim3(g.q_heads, R), 32, 0, stream>>>(
-            ws.q, ws.gate, kv_k, kv_v, st_k, st_v,
+            ws.q, ws.gate, cache, staging,
             write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
             g.q_heads, g.kv_heads, g.head_dim, attn_scale,
             pos0, st.swa_cap, g.sliding_window, dl.is_full, bf16_act, ws.attn, d_tree, pos_dev);
@@ -270,7 +265,7 @@ inline void EnqueueMuseForwardSingleBody(
       if (!write_to_kv) {
         const int copy_rows = std::min(R, st.swa_cap);
         MuseCommitSwaChunkKernel<Kv><<<dim3((g.KvDim() + 255) / 256, copy_rows), 256, 0, stream>>>(
-            ws.k, ws.v, kv_k, kv_v, R, pos0, st.swa_cap, g.KvDim());
+            ws.k, ws.v, cache.k, cache.v, R, pos0, st.swa_cap, g.KvDim());
         HIP_OK(hipGetLastError());
       }
     });
@@ -468,6 +463,7 @@ inline void EnqueueMuseForwardSingle(
     key.pos_dev = uintptr_t(ws.pos_dev);
     key.meta_dev = uintptr_t(meta_dev);
     key.slot_kv[0] = uintptr_t(st.kv_arena.base);
+    key.slot_page_table[0] = uintptr_t(st.page_table);
     key.slot_stage[0] = stage ? uintptr_t(stage->swa_arena.base) : 0u;
     key.slot_max_ctx[0] = st.max_ctx;
     key.slot_swa_cap[0] = st.swa_cap;
@@ -563,30 +559,29 @@ inline void EnqueueMuseForwardSlotsBody(
     LaunchLayerQkvGate(dl, ws.h, R, ws, stream, force_exact);
 
     WithKvType(fmt, [&]<class Kv>() {
-      SlotKvPtrs8<Kv> ks{}, vs{}, sks{}, svs{};
+      SlotKvViews8<Kv> caches{}, stages{};
       for (int b = 0; b < B; ++b) {
-        ks.ptr[b] = dl.is_full ? slots[size_t(b)]->FullK<Kv>(l) : slots[size_t(b)]->SwaK<Kv>(l);
-        vs.ptr[b] = dl.is_full ? slots[size_t(b)]->FullV<Kv>(l) : slots[size_t(b)]->SwaV<Kv>(l);
+        caches.slot[b] = slots[size_t(b)]->LayerKv<Kv>(l);
         if (!dl.is_full && staged) {
-          sks.ptr[b] = stagings[size_t(b)]->SwaK<Kv>(l);
-          svs.ptr[b] = stagings[size_t(b)]->SwaV<Kv>(l);
+          const auto& stage = *stagings[size_t(b)];
+          stages.slot[b] = {stage.SwaK<Kv>(l), stage.SwaV<Kv>(l)};
         }
       }
       MuseQkNormRopeSlotsKernel<Kv><<<dim3(g.q_heads + g.kv_heads, R), 64, 0, stream>>>(
-          ws.q, ws.k, ws.v, ks, vs, sks, svs, meta, rows_per_slot,
+          ws.q, ws.k, ws.v, caches, stages, meta, rows_per_slot,
           g.q_heads, g.kv_heads, g.head_dim, g.rms_norm_eps, dl.use_rope, g.rope_theta,
           dl.is_full, bf16_act, d_trees, meta_dev);
       if (staged && UseMuseSpecGqa4(g, B, rows_per_slot, exact)) {
         MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(g.q_heads / 4, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
-            ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
+            ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
       } else if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
-            ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
+            ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
       } else {
         MuseAttnSlotsExactKernel<Kv><<<dim3(g.q_heads, R), 32, 0, stream>>>(
-            ws.q, ws.gate, ks, vs, sks, svs, meta, rows_per_slot, g.q_heads, g.kv_heads, g.head_dim,
+            ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, g.head_dim,
             attn_scale, g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
       }
       HIP_OK(hipGetLastError());
@@ -716,6 +711,7 @@ inline void EnqueueMuseForwardSlots(
     key.meta_dev = uintptr_t(ws.meta_dev);
     for (int b = 0; b < B; ++b) {
       key.slot_kv[size_t(b)] = uintptr_t(slots[size_t(b)]->kv_arena.base);
+      key.slot_page_table[size_t(b)] = uintptr_t(slots[size_t(b)]->page_table);
       key.slot_stage[size_t(b)] = staged ? uintptr_t(stagings[size_t(b)]->swa_arena.base) : 0u;
       key.slot_max_ctx[size_t(b)] = slots[size_t(b)]->max_ctx;
       key.slot_swa_cap[size_t(b)] = slots[size_t(b)]->swa_cap;
@@ -768,14 +764,13 @@ inline void CompactTreeGpu(MuseDeviceState& st, MuseVerifyStaging& stage, MuseDF
   const auto& g = st.geom;
   const int kv = g.KvDim();
   const int n_swa = g.TotalSlidingLayers();
-  const int n_full = g.TotalFullLayers();
-  const dim3 grid((kv + 255) / 256, 2 * g.layers);
+  const dim3 grid((kv + 255) / 256, g.layers);
   paths.Compact(last, [&](int dst, int src) {
     WithKvType(st.kv_format, [&]<class Kv>() {
       MuseCompactTreeKernel<Kv><<<grid, 256, 0, stream>>>(
           reinterpret_cast<Kv*>(stage.swa_k), reinterpret_cast<Kv*>(stage.swa_v),
           reinterpret_cast<Kv*>(st.full_k), reinterpret_cast<Kv*>(st.full_v),
-          n_swa, n_full, kv, stage.max_rows, st.max_ctx, st.pos, dst, src);
+          st.page_table, n_swa, kv, stage.max_rows, st.max_ctx, st.pos, dst, src);
     });
     HIP_OK(hipGetLastError());
     if (taps.rows) {

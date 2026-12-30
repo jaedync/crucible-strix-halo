@@ -712,11 +712,11 @@ fn opt_in_state_dir_even_with_free_space() {
 
 #[test]
 fn opt_in_setup_only_recommends_supported_disk_tiers() {
-    for family in ["qwen4", "flashnext", "nemochonk", "glm5next", "deepseekv41"] {
+    for family in ["qwen4", "flashnext", "nemochonk", "glm5next", "deepseekv41", "inkling2", "muse_glimmer"] {
         assert!(suggest_state_dir(family, None));
         assert!(!suggest_state_dir(family, Some("yarn:2")));
     }
-    assert!(!suggest_state_dir("inkling2", None));
+    assert!(!suggest_state_dir("hy4", None));
     assert!(!suggest_state_dir("unknown", None));
 }
 
@@ -1228,7 +1228,7 @@ fn dsv41_expert_store_path_resolves_relative_and_absolute() {
 }
 
 #[test]
-fn muse_glimmer_prepare_serve_refuses_oversized_layout_on_64g() {
+fn muse_glimmer_prepare_serve_prices_a_shared_context_on_64g() {
     let dir = std::env::temp_dir().join(format!("crucible-zc-mg-oversized-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1255,8 +1255,11 @@ fn muse_glimmer_prepare_serve_refuses_oversized_layout_on_64g() {
         "--streams", "8", "--ctx", "1048576",
     ]
     .map(String::from);
-    let err = prepare_serve_with(&argv, None, &host_64, &Default::default(), &Default::default())
-        .expect_err("oversized 8x1M Muse-Glimmer on 64 GB host must be refused");
+    prepare_serve_with(&argv, None, &host_64, &Default::default(), &Default::default()).unwrap();
+    let mut raised = argv.to_vec();
+    raised.push("--kv-min-segments=256".into());
+    let err = prepare_serve_with(&raised, None, &host_64, &Default::default(), &Default::default())
+        .expect_err("256 shared segments exceed the budget");
     assert!(err.contains("Muse-Glimmer"), "err={err}");
     let bad = ["crucible", "--offline", "--no-auto-mtp", dir.to_str().unwrap(), "--prefill=8192"].map(String::from);
     let err = prepare_serve_with(&bad, None, &host_64, &Default::default(), &Default::default()).unwrap_err();

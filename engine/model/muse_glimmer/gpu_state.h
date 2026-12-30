@@ -45,7 +45,8 @@ struct MuseDFlashBatchMeta8 {
 // Per-request device KV cache:
 //   - 39 SWA-2048 ring layers (fixed size: TotalSlidingLayers * swa_cap * 2 * KvDim * elem_bytes)
 //   - 13 Global full-attention layers (TotalFullLayers * max_ctx * 2 * KvDim * elem_bytes)
-// Layout inside kv_arena:
+// Paged states keep only SWA in kv_arena. The pool owns the full pages.
+// Flat layout inside kv_arena:
 //   [swa_k: TotalSlidingLayers * swa_cap * KvDim]
 //   [swa_v: TotalSlidingLayers * swa_cap * KvDim]
 //   [full_k: TotalFullLayers * max_ctx * KvDim]
@@ -57,12 +58,14 @@ struct MuseDeviceState {
   int pos = 0;
   KvFormat kv_format = KvFormat::kBf16;
   DeviceArena kv_arena;
+  DeviceArena table_arena;
+  uint8_t** page_table = nullptr;
   void* swa_k = nullptr;
   void* swa_v = nullptr;
   void* full_k = nullptr;
   void* full_v = nullptr;
 
-  MuseDeviceState(const MuseGlimmerGeometry& g, int ctx, KvFormat fmt = KvFormat::kBf16)
+  MuseDeviceState(const MuseGlimmerGeometry& g, int ctx, KvFormat fmt = KvFormat::kBf16, bool paged = false)
       : geom(g), max_ctx(ctx), swa_cap(std::min(g.sliding_window, ctx)), kv_format(fmt) {
     if (!g.IsValid() || ctx <= 0 || ctx > g.max_context) {
       throw std::invalid_argument("muse_glimmer: invalid device state geometry or context");
@@ -70,14 +73,20 @@ struct MuseDeviceState {
     const size_t eb = KvElementBytes(fmt);
     const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), eb);
     const size_t swa_bytes = CheckedMul3(size_t(g.TotalSlidingLayers()), size_t(swa_cap), kv_row_b);
-    const size_t full_bytes = CheckedMul3(size_t(g.TotalFullLayers()), size_t(max_ctx), kv_row_b);
+    const size_t full_bytes = paged ? 0 : CheckedMul3(size_t(g.TotalFullLayers()), size_t(max_ctx), kv_row_b);
     const size_t arena_bytes = CheckedAddBytes(
         CheckedMulBytes(2, Align256(swa_bytes)), CheckedMulBytes(2, Align256(full_bytes)));
     kv_arena = DeviceArena(arena_bytes);
     swa_k = kv_arena.AllocBytes(swa_bytes);
     swa_v = kv_arena.AllocBytes(swa_bytes);
-    full_k = kv_arena.AllocBytes(full_bytes);
-    full_v = kv_arena.AllocBytes(full_bytes);
+    if (paged) {
+      table_arena = DeviceArena(CheckedMulBytes(MuseKvTableEntries(ctx), sizeof(*page_table)));
+      page_table = reinterpret_cast<uint8_t**>(table_arena.base);
+      HIP_OK(hipMemset(table_arena.base, 0, table_arena.capacity));
+    } else {
+      full_k = kv_arena.AllocBytes(full_bytes);
+      full_v = kv_arena.AllocBytes(full_bytes);
+    }
     HIP_OK(hipMemset(kv_arena.base, 0, kv_arena.capacity));
   }
 
@@ -96,12 +105,12 @@ struct MuseDeviceState {
     return reinterpret_cast<Kv*>(swa_v) + size_t(geom.SlidingLayerIndex(layer)) * size_t(swa_cap) * size_t(geom.KvDim());
   }
   template <class Kv>
-  Kv* FullK(int layer) const noexcept {
-    return reinterpret_cast<Kv*>(full_k) + size_t(geom.FullLayerIndex(layer)) * size_t(max_ctx) * size_t(geom.KvDim());
-  }
-  template <class Kv>
-  Kv* FullV(int layer) const noexcept {
-    return reinterpret_cast<Kv*>(full_v) + size_t(geom.FullLayerIndex(layer)) * size_t(max_ctx) * size_t(geom.KvDim());
+  MuseKvView<Kv> LayerKv(int layer) const noexcept {
+    const int visit = geom.FullLayerIndex(layer);
+    if (visit < 0) return {SwaK<Kv>(layer), SwaV<Kv>(layer)};
+    if (page_table) return {nullptr, nullptr, page_table, visit};
+    const size_t off = size_t(visit) * max_ctx * geom.KvDim();
+    return {static_cast<Kv*>(full_k) + off, static_cast<Kv*>(full_v) + off};
   }
 };
 
@@ -156,12 +165,21 @@ struct MuseDFlashDeviceState {
   int pending_pos0 = 0;
   int pending_count = 0;
 
-  explicit MuseDFlashDeviceState(const MuseGlimmerDFlashGeometry& g) : geom(g) {
+  struct Plan {
+    size_t kv_bytes, pending_bytes;
+    size_t Total() const { return CheckedAddBytes(CheckedMulBytes(2, Align256(kv_bytes)), Align256(pending_bytes)); }
+  };
+  static Plan Size(const MuseGlimmerDFlashGeometry& g) {
     if (!g.IsValid()) throw std::invalid_argument("muse_glimmer dflash: invalid device state geometry");
     const size_t kv_row_b = CheckedMulBytes(size_t(g.KvDim()), sizeof(uint16_t));
-    const size_t kv_bytes = CheckedMul3(size_t(g.layers), size_t(g.sliding_window), kv_row_b);
-    const size_t pend_bytes = CheckedMul3(size_t(kPendingCap), size_t(g.FeatureWidth()), sizeof(float));
-    arena = DeviceArena(CheckedAddBytes(CheckedMulBytes(2, Align256(kv_bytes)), Align256(pend_bytes)));
+    return {CheckedMul3(size_t(g.layers), size_t(g.sliding_window), kv_row_b),
+            CheckedMul3(size_t(kPendingCap), size_t(g.FeatureWidth()), sizeof(float))};
+  }
+
+  explicit MuseDFlashDeviceState(const MuseGlimmerDFlashGeometry& g) : geom(g) {
+    const auto plan = Size(g);
+    const auto [kv_bytes, pend_bytes] = plan;
+    arena = DeviceArena(plan.Total());
     k = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
     v = reinterpret_cast<uint16_t*>(arena.AllocBytes(kv_bytes));
     pending_taps = reinterpret_cast<float*>(arena.AllocBytes(pend_bytes));
@@ -235,7 +253,9 @@ struct MusePrefixCache {
   void Capture(const std::array<uint8_t, 32>& tenant, const std::vector<int>& prompt_tokens,
                const MuseDeviceState& st, const MuseDFlashDeviceState* df, hipStream_t stream,
                bool refresh = false) {
-    if (max_bytes == 0 || prompt_tokens.empty() || st.pos <= 0 || size_t(st.pos) != prompt_tokens.size()) return;
+    // Paged requests reuse full pages through the pool, not flat snapshots.
+    if (st.page_table || max_bytes == 0 || prompt_tokens.empty() || st.pos <= 0 ||
+        size_t(st.pos) != prompt_tokens.size()) return;
     const MuseGlimmerDFlashGeometry* dg = (df && df->end == st.pos) ? &df->geom : nullptr;
     const size_t need = SnapshotBytes(st.geom, st.pos, st.kv_format, dg);
     // Reuse or replace an existing exact cached prefix for the same tenant (upgrading if DFlash state is newly present).
@@ -322,7 +342,7 @@ struct MusePrefixCache {
   // for longer wrapped snapshots, only full snapshot prefix matches are reused.
   int RestoreBestPrefix(const std::array<uint8_t, 32>& tenant, const std::vector<int>& prompt_tokens,
                         MuseDeviceState& st, MuseDFlashDeviceState* df, hipStream_t stream) {
-    if (entries.empty() || prompt_tokens.size() < 2) return 0;
+    if (st.page_table || entries.empty() || prompt_tokens.size() < 2) return 0;
     const int max_usable = std::min(int(prompt_tokens.size()) - 1, st.max_ctx - 1);
     if (max_usable < 1) return 0;
     auto best = entries.end();

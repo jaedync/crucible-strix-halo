@@ -165,7 +165,7 @@ struct PackedFlashPanel {
       values[i] = {};
       if (first + key <= last) {
         bool staged = false;
-        const int64_t row = FlashKvRow(first + key, pos, capacity, full, chunk_k != nullptr, &staged);
+        const int64_t row = full ? key : FlashKvRow(first + key, pos, capacity, false, chunk_k != nullptr, &staged);
         const int64_t off = row * (staged && pitch ? pitch : width) + int64_t(head) * kFlashHd + col * 8;
         __builtin_memcpy(&packed, (staged ? chunk_k : k) + off, sizeof(packed));
         __builtin_memcpy(&values[i], (staged ? chunk_v : v) + off, sizeof(packed));
@@ -204,7 +204,7 @@ __device__ __forceinline__ void FlashAttentionTile(
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
-    bool bf16_act, float* __restrict__ attn_gated_out, int chunk_pitch, int tile, int parts, int slice) {
+    bool bf16_act, float* __restrict__ attn_gated_out, int chunk_pitch, int tile, int parts, int slice, KvPages pages) {
   constexpr int HD = kFlashHd, BQ = kFlashBq, BN = kFlashBn, NT = 32 * G;
   constexpr int SLOTS = BQ + BN;  // 47 used, one pad row.
   constexpr bool kScoreLo = Prec != kFlashPlain && Prec != kFlashRounded, kValueLo = Prec == kFlashFull;
@@ -314,9 +314,12 @@ __device__ __forceinline__ void FlashAttentionTile(
     const int dlo = pos_min - k0 - (BN - 1);
     const bool need_bias = dlo < rel_ext;
     // Stage K (swizzled) and V^T for 32 keys, and rel_proj columns for the 47 distances of this tile.
+    // Full tiles start at multiples of BN, even when the split stride skips tiles.
+    static_assert(KvPages::kRows % BN == 0);
+    const auto base = pages.Row(kv_k, kv_v, is_full ? k0 : 0, kv_dim);
     PackedFlashPanel<G> panel;
     if constexpr (PackedPanel) {
-      panel.Load(sm, kv_k, kv_v, k_chunk, v_chunk, k0, range.k_max, pos0, kv_cap, is_full,
+      panel.Load(sm, base.k, base.v, k_chunk, v_chunk, k0, range.k_max, pos0, kv_cap, is_full,
                  kv_dim, chunk_pitch, kvh);
     } else {
 #pragma clang loop unroll_count(1)
@@ -328,14 +331,14 @@ __device__ __forceinline__ void FlashAttentionTile(
         if (pk <= range.k_max) {
           bool from_chunk = false;
           // Split decode reads only the full cache. Keep ring and staged addresses out of VGPRs.
-          const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
+          const int64_t row = Split || is_full ? kk : FlashKvRow(pk, pos0, kv_cap, false, staged, &from_chunk);
           const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
           if constexpr (kPacked) {
-            packed = *reinterpret_cast<const uint2*>((from_chunk ? k_chunk : kv_k) + off);
+            packed = *reinterpret_cast<const uint2*>((from_chunk ? k_chunk : base.k) + off);
           } else {
-            kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : kv_k) + off);
+            kv = *reinterpret_cast<const float4*>((from_chunk ? k_chunk : base.k) + off);
             if constexpr (!FlashSmem<G, Prec, Bf16>::kOverlapKv) {
-              vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+              vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : base.v) + off);
             }
           }
         }
@@ -488,10 +491,10 @@ __device__ __forceinline__ void FlashAttentionTile(
           uint2 packed = make_uint2(0, 0);
           if (pk <= range.k_max) {
             bool from_chunk = false;
-            const int64_t row = Split ? int64_t(pk) : FlashKvRow(pk, pos0, kv_cap, is_full, staged, &from_chunk);
+            const int64_t row = Split || is_full ? kk : FlashKvRow(pk, pos0, kv_cap, false, staged, &from_chunk);
             const int64_t off = row * (from_chunk && chunk_pitch ? chunk_pitch : kv_dim) + int64_t(kvh) * HD + c4 * 4;
-            if constexpr (kPacked) packed = *reinterpret_cast<const uint2*>((from_chunk ? v_chunk : kv_v) + off);
-            else vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : kv_v) + off);
+            if constexpr (kPacked) packed = *reinterpret_cast<const uint2*>((from_chunk ? v_chunk : base.v) + off);
+            else vv = *reinterpret_cast<const float4*>((from_chunk ? v_chunk : base.v) + off);
           }
           uint16_t vh[4], vl[4];
           if constexpr (kPacked) {
@@ -580,12 +583,13 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
-    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0) {
+    bool bf16_act, float* __restrict__ attn_gated_out, const int* pos_dev = nullptr, int chunk_pitch = 0,
+    KvPages pages = {}) {
   const int parts = Split ? int(gridDim.z) - n_tokens + 1 : 1;
   constexpr bool packed_panel = !Split && std::is_same_v<Kv, uint16_t>;
   FlashAttentionTile<G, DR, Prec, Bf16, Split, packed_panel>(q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks,
       gate_lin, n_tokens, Split ? DevicePosition(pos_arg, pos_dev) : pos_arg, q_heads, rel_ext, sliding_window,
-      kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, gridDim.y - 1 - blockIdx.y, parts, blockIdx.z);
+      kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, gridDim.y - 1 - blockIdx.y, parts, blockIdx.z, pages);
 }
 
 // The fused path needs the Mini shape: head_dim 128, 3 query heads per KV head, d_rel 16.
@@ -599,11 +603,11 @@ inline void LaunchInklingAttnFlashT(
     const std::type_identity_t<Kv>* v_chunk,
     const float* rel, const float* rel_proj, const float* sinks, const float* gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext, int sliding_window, int kv_cap,
-    bool is_full, bool bf16_act, float* out, hipStream_t stream, int chunk_pitch = 0) {
+    bool is_full, bool bf16_act, float* out, hipStream_t stream, int chunk_pitch = 0, KvPages pages = {}) {
   const dim3 grid(kv_heads, (n_tokens + kFlashBq - 1) / kFlashBq);
   InklingAttnFlashKernel<3, 16, Prec, Bf16, false, Kv><<<grid, 96, 0, stream>>>(
       q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks, gate_lin, n_tokens, pos0, q_heads, rel_ext,
-      sliding_window, kv_cap, is_full, bf16_act, out, nullptr, chunk_pitch);
+      sliding_window, kv_cap, is_full, bf16_act, out, nullptr, chunk_pitch, pages);
 }
 
 
@@ -637,7 +641,7 @@ template <class Kv>
 inline void LaunchSplitFlash(const float* q, const Kv* k, const Kv* v, const float* rel,
                              const float* proj, const float* sinks, const float* gate, int n, int pos,
                              const int* pos_dev, int heads, int kv_heads, int ext, int capacity, int splits,
-                             bool bf16_act, float* parts, float* out, hipStream_t stream) {
+                             bool bf16_act, float* parts, float* out, hipStream_t stream, KvPages pages = {}) {
   if (n < 1 || n > 8 || splits < 2 || splits > kMaxSplits || !parts) {
     throw std::invalid_argument("inkling2: invalid split attention shape or workspace");
   }
@@ -645,7 +649,7 @@ inline void LaunchSplitFlash(const float* q, const Kv* k, const Kv* v, const flo
   if (packed && !bf16_act) throw std::invalid_argument("inkling2: packed split attention needs rounded queries");
   InklingAttnFlashKernel<3, 16, packed ? kFlashRounded : kFlashFull, true, true, Kv><<<dim3(kv_heads, 1, splits + n - 1), 96, 0, stream>>>(
       q, k, v, nullptr, nullptr, rel, proj, nullptr, nullptr, n, pos, heads, ext, 0, capacity, true,
-      false, parts, pos_dev);
+      false, parts, pos_dev, 0, pages);
   HIP_OK(hipGetLastError());
   InklingAttnSplitKvCombineKernel<<<dim3(heads, n), 128, 0, stream>>>(
       parts, sinks, gate, heads, splits, bf16_act, out);

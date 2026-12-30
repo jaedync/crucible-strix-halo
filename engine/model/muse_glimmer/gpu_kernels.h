@@ -73,8 +73,8 @@ __device__ __forceinline__ float4 LoadKv4(const Kv* p) {
 }
 
 template <class Kv>
-struct SlotKvPtrs8 {
-  Kv* ptr[kMaxSlotBatch] = {};
+struct SlotKvViews8 {
+  MuseKvView<Kv> slot[kMaxSlotBatch] = {};
 };
 
 // ---- Target Kernels: Embedding, Norms, PostNorm+Add+Tap+NextNorm ------------------------------
@@ -288,17 +288,13 @@ __device__ __forceinline__ void MuseWeightlessHeadNormRopeDev(
 
 // Single-slot Q/K norm + RoPE + KV write (sequential, staged linear verify, or rooted tree verify).
 // Grid: (q_heads + kv_heads, rows), Block: 64 (head_dim == 128).
-// When write_to_kv == true:
-//   - if is_full: writes row r into kv_k[pos0 + r] / kv_v[pos0 + r]
-//   - if !is_full && stage_k != nullptr: writes row r into stage_k[r] / stage_v[r]
-//   - if !is_full && stage_k == nullptr: writes row r into kv_k[(pos0 + r) % swa_cap] (used only when rows == 1)
+// The tree row, not its depth, selects the physical destination before compaction.
 // When write_to_kv == false (SWA prefill chunk rows > 1): keeps normalized K and rounded V in k/v workspaces
 //   (rounded to Kv precision if Kv is uint16_t so prefill == serial bit-for-bit!).
 template <class Kv>
 __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
     float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
-    Kv* __restrict__ kv_k, Kv* __restrict__ kv_v,
-    Kv* __restrict__ stage_k, Kv* __restrict__ stage_v,
+    MuseKvView<Kv> cache, MuseKvView<Kv> stage,
     int q_heads, int kv_heads, int head_dim, float eps, bool use_rope, float theta,
     int pos0, int swa_cap, bool is_full, bool write_to_kv, bool bf16_act,
     const dflash::TreePaths* __restrict__ tree = nullptr,
@@ -340,21 +336,9 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
     vp[i + half] = DecodeKv(vb_q);
     return;
   }
-  Kv* dk = nullptr;
-  Kv* dv = nullptr;
-  if (is_full) {
-    const size_t off = size_t(p0 + r) * kv_dim + size_t(h) * head_dim;
-    dk = kv_k + off;
-    dv = kv_v + off;
-  } else if (stage_k) {
-    const size_t off = size_t(r) * kv_dim + size_t(h) * head_dim;
-    dk = stage_k + off;
-    dv = stage_v + off;
-  } else {
-    const size_t off = size_t((p0 + r) % swa_cap) * kv_dim + size_t(h) * head_dim;
-    dk = kv_k + off;
-    dv = kv_v + off;
-  }
+  const auto row = cache.Current(p0, r, swa_cap, kv_dim, is_full, stage);
+  Kv* dk = row.k + size_t(h) * head_dim;
+  Kv* dv = row.v + size_t(h) * head_dim;
   dk[i] = ka_q;
   dk[i + half] = kb_q;
   dv[i] = va_q;
@@ -367,8 +351,7 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
 template <class Kv>
 __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
     float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, int head_dim,
     float eps, bool use_rope, float theta, bool is_full, bool bf16_act,
     const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -404,21 +387,9 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
   if (!live) return;
   const float va = MuseMaybeBf16(vp[i], bf16_act);
   const float vb = MuseMaybeBf16(vp[i + half], bf16_act);
-  Kv* dk = nullptr;
-  Kv* dv = nullptr;
-  if (is_full) {
-    const size_t off = size_t(pos0 + r) * kv_dim + size_t(h) * head_dim;
-    dk = kv_ks.ptr[b] + off;
-    dv = kv_vs.ptr[b] + off;
-  } else if (stage_ks.ptr[b]) {
-    const size_t off = size_t(r) * kv_dim + size_t(h) * head_dim;
-    dk = stage_ks.ptr[b] + off;
-    dv = stage_vs.ptr[b] + off;
-  } else {
-    const size_t off = size_t((pos0 + r) % swa_cap) * kv_dim + size_t(h) * head_dim;
-    dk = kv_ks.ptr[b] + off;
-    dv = kv_vs.ptr[b] + off;
-  }
+  const auto row = caches.slot[b].Current(pos0, r, swa_cap, kv_dim, is_full, stages.slot[b]);
+  Kv* dk = row.k + size_t(h) * head_dim;
+  Kv* dv = row.v + size_t(h) * head_dim;
   dk[i] = EncodeKv<Kv>(a);
   dk[i + half] = EncodeKv<Kv>(bval);
   dv[i] = EncodeKv<Kv>(va);
@@ -454,8 +425,7 @@ __global__ void __launch_bounds__(256) MuseCommitSwaChunkKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnExactKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
-    const Kv* __restrict__ stage_k, const Kv* __restrict__ stage_v,
+    MuseKvView<Kv> cache, MuseKvView<Kv> stage,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int q_heads, int kv_heads, int head_dim, float attn_scale,
     int pos0, int swa_cap, int sliding_window, bool is_full, bool bf16_act,
@@ -495,13 +465,14 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
   const int prefix_end = min(p0_val, row_pos + 1);
   for (int p = k_min; p < prefix_end; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -513,40 +484,23 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
     if (pk < k_min) continue;
     const int k_row = tree ? int(tree->key[r][rank]) : rank;
     float d = 0.0f, vv[4] = {};
-    if (is_full) {
-      const size_t off = size_t(p0_val + k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
+    if (ws_k && !is_full && !stage.k) {
+      const size_t base = size_t(k_row) * kv_dim + off;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (j < per) {
-          d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-          vv[j] = DecodeKv(kv_v[off + j]);
-        }
-      }
-    } else if (stage_k) {
-      const size_t off = size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (j < per) {
-          d = fmaf(qv[j], DecodeKv(stage_k[off + j]), d);
-          vv[j] = DecodeKv(stage_v[off + j]);
-        }
-      }
-    } else if (ws_k) {
-      const size_t off = size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        if (j < per) {
-          d = fmaf(qv[j], ws_k[off + j], d);
-          vv[j] = ws_v[off + j];
+          d = fmaf(qv[j], ws_k[base + j], d);
+          vv[j] = ws_v[base + j];
         }
       }
     } else {
-      const size_t off = size_t((p0_val + k_row) % swa_cap) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+      const auto row = cache.Current(p0_val, k_row, swa_cap, kv_dim, is_full, stage);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         if (j < per) {
-          d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-          vv[j] = DecodeKv(kv_v[off + j]);
+          d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+          vv[j] = DecodeKv(row.v[off + j]);
         }
       }
     }
@@ -570,7 +524,7 @@ __global__ void __launch_bounds__(32) MuseAttnExactKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     int q_heads, int kv_heads, float attn_scale,
     int pos0, int swa_cap, int sliding_window, bool is_full, bool bf16_act,
     float* __restrict__ out, const int* __restrict__ pos_dev = nullptr) {
@@ -588,9 +542,10 @@ __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
   float m = -INFINITY, l = 0.0f;
   for (int p = k_min; p <= p0; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * HD + size_t(lane) * 4u;
-    const float4 kv = LoadKv4(kv_k + off);
-    const float4 vv = LoadKv4(kv_v + off);
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * HD + size_t(lane) * 4u;
+    const float4 kv = LoadKv4(row.k + off);
+    const float4 vv = LoadKv4(row.v + off);
     const float d = fmaf(qv.x, kv.x, fmaf(qv.y, kv.y, fmaf(qv.z, kv.z, qv.w * kv.w)));
     const float sc = crucible::WaveSum(d) * attn_scale;
     const float m_new = fmaxf(m, sc);
@@ -617,7 +572,7 @@ __global__ void __launch_bounds__(32) MuseAttnDecode1Kernel(
 // Grid: (q_heads, splits), Block: 32.
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnSplitKvKernel(
-    const float* __restrict__ q, const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    const float* __restrict__ q, MuseKvView<Kv> cache,
     int q_heads, int kv_heads, int head_dim, float attn_scale,
     int k_min, int k_end, int swa_cap, bool is_full, int splits,
     float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l,
@@ -648,13 +603,14 @@ __global__ void __launch_bounds__(32) MuseAttnSplitKvKernel(
   float m = -INFINITY, l = 0.0f;
   for (int p = p0; p < p1; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     const float sc = crucible::WaveSum(d) * attn_scale;
@@ -716,8 +672,7 @@ __global__ void __launch_bounds__(32) MuseAttnSplitKvReduceKernel(
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, int head_dim,
     float attn_scale, int sliding_window, bool is_full, bool bf16_act,
     float* __restrict__ out, const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -737,10 +692,7 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   const int row_pos = pos0 + depth_r;
   const int k_min = is_full ? 0 : max(0, row_pos - sliding_window + 1);
   const size_t q_base = (size_t(r_glob) * q_heads + h) * head_dim + size_t(lane) * per;
-  const Kv* kv_k = kv_ks.ptr[b];
-  const Kv* kv_v = kv_vs.ptr[b];
-  const Kv* st_k = stage_ks.ptr[b];
-  const Kv* st_v = stage_vs.ptr[b];
+  const auto cache = caches.slot[b];
 
   float qv[4] = {}, acc[4] = {};
 #pragma unroll
@@ -762,13 +714,14 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   const int prefix_end = min(pos0, row_pos + 1);
   for (int p = k_min; p < prefix_end; ++p) {
     const size_t slot = is_full ? size_t(p) : size_t(p % swa_cap);
-    const size_t off = slot * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per;
+    const auto row = cache.At(slot, kv_dim);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kv_k[off + j]), d);
-        vv[j] = DecodeKv(kv_v[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -777,18 +730,14 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const int pk = pos0 + rank;
     if (pk < k_min) continue;
     const int k_row = tree ? int(tree->key[r][rank]) : rank;
-    const size_t off = is_full ? (size_t(pos0 + k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per)
-                               : (st_k ? (size_t(k_row) * kv_dim + size_t(kvh) * head_dim + size_t(lane) * per)
-                                       : (size_t((pos0 + k_row) % swa_cap) * kv_dim + size_t(kvh) * head_dim +
-                                          size_t(lane) * per));
-    const Kv* kp = (!is_full && st_k) ? st_k : kv_k;
-    const Kv* vp = (!is_full && st_k) ? st_v : kv_v;
+    const auto row = cache.Current(pos0, k_row, swa_cap, kv_dim, is_full, stages.slot[b]);
+    const size_t off = size_t(kvh) * head_dim + size_t(lane) * per;
     float d = 0.0f, vv[4] = {};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       if (j < per) {
-        d = fmaf(qv[j], DecodeKv(kp[off + j]), d);
-        vv[j] = DecodeKv(vp[off + j]);
+        d = fmaf(qv[j], DecodeKv(row.k[off + j]), d);
+        vv[j] = DecodeKv(row.v[off + j]);
       }
     }
     attend(d, vv);
@@ -804,12 +753,12 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
 }
 
 // Fast BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Attention (head_dim == 128, !NumericsExact).
-// Supports both SWA (reading prefix from kv_k/kv_v and current chunk from ws_k/ws_v) and Global Full.
+// Supports both SWA (reading prefix from the ring and current chunk from ws_k/ws_v) and Global Full.
 // Grid: (q_heads, ceil(n_tokens / 16)), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int n_tokens, int pos0, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, int swa_cap, bool is_full, bool bf16_act, float* __restrict__ out) {
@@ -873,9 +822,10 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
             vv = *reinterpret_cast<const float4*>(ws_v + off);
           } else {
             const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-            const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-            kv = LoadKv4(kv_k + off);
-            vv = LoadKv4(kv_v + off);
+            const auto row = cache.At(slot, kv_dim);
+            const size_t off = size_t(kvh) * HD + lane * 4;
+            kv = LoadKv4(row.k + off);
+            vv = LoadKv4(row.v + off);
           }
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
@@ -978,7 +928,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    const Kv* __restrict__ kv_k, const Kv* __restrict__ kv_v,
+    MuseKvView<Kv> cache,
     const float* __restrict__ ws_k, const float* __restrict__ ws_v,
     int n_tokens, int pos0, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, int swa_cap, bool is_full, bool bf16_act, float* __restrict__ out) {
@@ -1044,8 +994,9 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
           kv = *reinterpret_cast<const float4*>(ws_k + off);
         } else {
           const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          kv = LoadKv4(kv_k + off);
+          const auto row = cache.At(slot, kv_dim);
+          const size_t off = size_t(kvh) * HD + lane * 4;
+          kv = LoadKv4(row.k + off);
         }
         kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
       }
@@ -1085,8 +1036,9 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
           vv = *reinterpret_cast<const float4*>(ws_v + off);
         } else {
           const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          vv = LoadKv4(kv_v + off);
+          const auto row = cache.At(slot, kv_dim);
+          const size_t off = size_t(kvh) * HD + lane * 4;
+          vv = LoadKv4(row.v + off);
         }
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
@@ -1174,8 +1126,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
-    SlotKvPtrs8<Kv> kv_ks, SlotKvPtrs8<Kv> kv_vs,
-    SlotKvPtrs8<Kv> stage_ks, SlotKvPtrs8<Kv> stage_vs,
+    SlotKvViews8<Kv> caches, SlotKvViews8<Kv> stages,
     SlotMeta8 meta, int rows_per_slot, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, bool is_full, bool bf16_act, float* __restrict__ out,
     const dflash::TreePaths* __restrict__ trees = nullptr,
@@ -1194,10 +1145,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   const int q_row0 = b * rows_per_slot + r_tile0;
   const int pos0 = meta_dev ? meta_dev->pos[b] : meta.pos[b];
   const int swa_cap = meta_dev ? meta_dev->swa_cap[b] : meta.swa_cap[b];
-  const Kv* kv_k = kv_ks.ptr[b];
-  const Kv* kv_v = kv_vs.ptr[b];
-  const Kv* st_k = is_full ? nullptr : stage_ks.ptr[b];
-  const Kv* st_v = is_full ? nullptr : stage_vs.ptr[b];
+  const auto cache = caches.slot[b];
   const dflash::TreePaths* tree = trees ? &trees[b] : nullptr;
 
   __shared__ __align__(16) _Float16 s_q[BQ][HD];
@@ -1241,9 +1189,10 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
         H4 kh4 = {}, vh4 = {};
         if (pk < pos0) {
           const size_t slot = is_full ? size_t(pk) : size_t(pk % swa_cap);
-          const size_t off = slot * kv_dim + size_t(kvh) * HD + lane * 4;
-          const float4 kv = LoadKv4(kv_k + off);
-          const float4 vv = LoadKv4(kv_v + off);
+          const auto row = cache.At(slot, kv_dim);
+          const size_t off = size_t(kvh) * HD + lane * 4;
+          const float4 kv = LoadKv4(row.k + off);
+          const float4 vv = LoadKv4(row.v + off);
           kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
@@ -1329,9 +1278,10 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
     for (int kk = w; kk < BK; kk += 4) {
       H4 kh4 = {}, vh4 = {};
       if (kk < rows_per_slot) {
-        const size_t off = (is_full ? size_t(pos0 + kk) : size_t(kk)) * kv_dim + size_t(kvh) * HD + lane * 4;
-        const float4 kv = LoadKv4((is_full ? kv_k : st_k) + off);
-        const float4 vv = LoadKv4((is_full ? kv_v : st_v) + off);
+        const auto row = cache.Current(pos0, kk, swa_cap, kv_dim, is_full, stages.slot[b]);
+        const size_t off = size_t(kvh) * HD + lane * 4;
+        const float4 kv = LoadKv4(row.k + off);
+        const float4 vv = LoadKv4(row.v + off);
         kh4 = {(_Float16)kv.x, (_Float16)kv.y, (_Float16)kv.z, (_Float16)kv.w};
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
@@ -1456,28 +1406,25 @@ __global__ void __launch_bounds__(256) MuseLogitSoftcapKernel(
 }
 
 // Copies one lateral tree row (src -> dst) across all sliding staging layers and global full layers.
-// Grid: (ceil(kv_dim / 256), 2 * layers), Block: 256.
+// Grid: (ceil(kv_dim / 256), layers), Block: 256.
 template <class Kv>
 __global__ void __launch_bounds__(256) MuseCompactTreeKernel(
     Kv* __restrict__ swa_k, Kv* __restrict__ swa_v,
-    Kv* __restrict__ full_k, Kv* __restrict__ full_v,
-    int n_swa, int n_full, int kv_dim, int stage_rows, int max_ctx, int pos0, int dst, int src) {
+    Kv* __restrict__ full_k, Kv* __restrict__ full_v, uint8_t* const* pages,
+    int n_swa, int kv_dim, int stage_rows, int max_ctx, int pos0, int dst, int src) {
   const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
   if (c >= kv_dim) return;
   const int m = int(blockIdx.y);
   if (m < n_swa) {
-    Kv* base = swa_k + size_t(m) * stage_rows * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else if (m < 2 * n_swa) {
-    Kv* base = swa_v + size_t(m - n_swa) * stage_rows * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else if (m < 2 * n_swa + n_full) {
-    Kv* base = full_k + (size_t(m - 2 * n_swa) * max_ctx + pos0) * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
-  } else {
-    Kv* base = full_v + (size_t(m - 2 * n_swa - n_full) * max_ctx + pos0) * kv_dim + c;
-    base[size_t(dst) * kv_dim] = base[size_t(src) * kv_dim];
+    const size_t off = size_t(m) * stage_rows * kv_dim;
+    MuseKvView<Kv>{swa_k + off, swa_v + off}.CopyChannel(dst, src, kv_dim, c);
+    return;
   }
+  const int visit = m - n_swa;
+  const size_t off = size_t(visit) * max_ctx * kv_dim;
+  const auto cache = pages ? MuseKvView<Kv>{nullptr, nullptr, pages, visit}
+                           : MuseKvView<Kv>{full_k + off, full_v + off};
+  cache.CopyChannel(pos0 + dst, pos0 + src, kv_dim, c);
 }
 
 // Commits accepted prefix rows [0..keep) from verify staging into the wrapping SWA rings.

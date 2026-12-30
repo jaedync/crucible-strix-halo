@@ -257,6 +257,7 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
       conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
       slot_meta.pos[b] = st.pos;
       slot_meta.kv_cap[b] = kv_slot.capacity;
+      slot_meta.pages[b] = kv_slot.pages;
       if (lw.is_full && !crucible::NumericsExact() && SplitCount(ws, 1, st.pos) > 0) any_split = true;
     }
     auto attention = [&]<class Kv>() {
@@ -316,14 +317,16 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
           if (splits) {
             LaunchSplitFlash(ws.q_lin + rb * q_dim, kv_k_ptrs.ptr[b], kv_v_ptrs.ptr[b], split_rel, lw.rel_proj, sinks,
                              ws.gate_lin + rb * q_dim, 1, st.pos, device_pos, g.q_heads, g.kv_heads, rel_ext,
-                             kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim, stream);
+                             kv_slot.capacity, splits, bf16_act_rounding, ws.expert_gu, ws.attn_gated + rb * q_dim,
+                             stream, kv_slot.pages);
             continue;
           }
           auto attend = [&]<bool Mini>() {
             InklingAttnGatedKernel<Mini, Kv><<<dim3(g.q_heads, 1), 256, 0, stream>>>(
                 ws.q_lin + rb * q_dim, kv_k_ptrs.ptr[b], kv_v_ptrs.ptr[b], nullptr, nullptr, bias, sinks, ws.gate_lin + rb * q_dim,
                 1, st.pos, device_pos, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-                g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim);
+                g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated + rb * q_dim,
+                SerialRows{}, kv_slot.pages);
           };
           if (g.head_dim == 128) attend.template operator()<true>();
           else attend.template operator()<false>();
@@ -539,6 +542,7 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
   std::array<int, kInkling2MaxDecodeSlots> positions{};
   for (int i = 0; i < n; ++i) {
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
+    key.slot_page_table[i] = reinterpret_cast<uintptr_t>(slots[i]->page_table);
     key.slot_conv[i] = reinterpret_cast<uintptr_t>(slots[i]->conv_arena.base);
     key.slot_ctx[i] = slots[i]->max_ctx;
     key.slot_splits[i] = key.numerics_exact ? 0 : SplitCount(ws, 1, slots[i]->pos);
@@ -576,6 +580,7 @@ inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
   auto key = MakeKey(n, mode, bf16, *slots.front(), ws, nullptr, nullptr, capture, abl);
   for (int i = 0; i < n; ++i) {
     key.slot_kv[i] = reinterpret_cast<uintptr_t>(slots[i]->kv_arena.base);
+    key.slot_page_table[i] = reinterpret_cast<uintptr_t>(slots[i]->page_table);
     key.slot_conv[i] = reinterpret_cast<uintptr_t>(slots[i]->conv_arena.base);
     key.slot_ctx[i] = slots[i]->max_ctx;
     key.slot_splits[i] = key.numerics_exact ? 0 : SplitCount(ws, 1, slots[i]->pos);
@@ -806,6 +811,7 @@ inline void ForwardVerifySlotBatchOnDevice(
       conv_mlp_ptrs.ptr[b] = conv_slot.mlp;
       slot_meta.pos[b] = st.pos;
       slot_meta.kv_cap[b] = kv_slot.capacity;
+      slot_meta.pages[b] = kv_slot.pages;
     }
     auto attention = [&]<class Kv>() {
       SlotPointers<Kv> kv_k_ptrs{}, kv_v_ptrs{}, kv_k_dsts{}, kv_v_dsts{}, stage_swa_k{}, stage_swa_v{};

@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(96) InklingAttnVerifySlotsFlashKernel(
   for (int z = blockIdx.z; z < tiles; z += parts) {
     FlashAttentionTile<3, 16, precision, true, Split>(q + first * kFlashHd, k, v, chunk_k, chunk_v,
         rel + first * 16, proj, Split ? nullptr : sinks + first, Split ? nullptr : gate + first * kFlashHd,
-        rows, pos, heads, extent, window, cap, Full, true, out + first * pitch, 0, 0, parts, z);
+        rows, pos, heads, extent, window, cap, Full, true, out + first * pitch, 0, 0, parts, z, meta.pages[b]);
     if (z + parts < tiles) __syncthreads();
   }
 }
@@ -153,8 +153,9 @@ __global__ void __launch_bounds__(96) InklingAttnGatedSlotsGqa3Kernel(
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), lane = threadIdx.x & 31;
   const int pos = __builtin_amdgcn_readfirstlane(positions ? positions[b] : meta.pos[b]);
   const int cap = Full ? 0 : __builtin_amdgcn_readfirstlane(meta.kv_cap[b]);
-  const uint16_t* k = SlotAddress(ks, b) + kvh * 128;
-  const uint16_t* v = SlotAddress(vs, b) + kvh * 128;
+  const KvPages pages = meta.pages[b];
+  const uint16_t* k = SlotAddress(ks, b);
+  const uint16_t* v = SlotAddress(vs, b);
   const size_t first = (size_t(b) * gridDim.x + kvh) * 3;
   const size_t dim = size_t(gridDim.x) * 128, stride = 8 * dim;
   const int start = Full ? 0 : max(0, pos - window + 1);
@@ -168,9 +169,10 @@ __global__ void __launch_bounds__(96) InklingAttnGatedSlotsGqa3Kernel(
   for (int s = wave; s < 8; s += 3) {
     AttentionWave a[3]{};
     for (int pk = start + s; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos, pos + 1, cap, Full, false);
-      const uint16_t* kr = k + size_t(run.offset) * dim;
-      const uint16_t* vr = v + size_t(run.offset) * dim;
+      const auto run = AttentionSpan(pk, pos, pos + 1, cap, Full, false, pages.table);
+      const auto row = pages.Row(k, v, run.offset, dim);
+      const uint16_t* kr = row.k + kvh * 128;
+      const uint16_t* vr = row.v + kvh * 128;
       const float* bt = bias + first * extent;
       Gqa3Key current = LoadGqa3Key(kr, vr);
       int i = 0;
