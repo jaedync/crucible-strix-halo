@@ -26,11 +26,10 @@ inline size_t FrontTile(int b, int a, int A, int B, int S) {
          (b % kFrontCols) * kFrontTiles + a2 % kFrontTiles;
 }
 
-#if defined(__HIPCC__) || defined(__HIP__)
 #if defined(MODULAR_BUILD) && !defined(MODULAR_EXL3_TU)
 void LaunchFrontColumns(const uint32_t* src, uint32_t* dst, int A, int B, int T, int S, int g);
 void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T);
-#else
+#elif defined(__HIPCC__) || defined(__HIP__)
 // Engine-order copy of the 128 columns of block g (column blocks 8g..8g+7).
 __global__ void FrontColumnsKernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
                                    int A, int B, int T, int S, int g) {
@@ -70,6 +69,5 @@ void LaunchEngineToFront(const uint32_t* src, uint32_t* dst, int A, int B, int T
   EngineToFrontKernel<<<256, 256>>>(src, dst, A, B, T);
 }
 #endif
-#endif  // HIP
 
 }  // namespace crucible
