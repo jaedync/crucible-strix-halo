@@ -927,6 +927,37 @@ static void RunKvPoolReleaseOpCase(const std::string& ckpt_dir) {
   CHECK(serve.Finish() == 1);
 }
 
+static void RunSupportCase() {
+  using namespace crucible;
+  constexpr int vocab = 2048;
+  ffi::OpenRequest req;
+  req.ids = {1, 3};
+  req.phases.tool_start_ids = {2, 3};
+  req.phases.tool_end_ids = {4, 5};
+  req.phases.tool_sampling = sampling::Options{.temperature = .5, .top_p = .9, .seed = 456};
+  sampling::Options base{.temperature = 1, .top_p = .95, .seed = 123, .repetition_penalty = 1.2};
+  ffi::deepseekv41::Dsv41Sampler sampler(req, base, vocab);
+  sampling::HeadSupport packet{};
+  packet.temperature = 1;
+  packet.peak = 2;
+  packet.count = 2;
+  packet.items[0] = {1, 2};
+  packet.items[1] = {8, 1.8f};
+  const int ids[] = {2, 3, 4, 5, 0};
+  for (int i = 0; i < 5; ++i) {
+    std::vector<float> logits(vocab, -INFINITY);
+    logits[1] = 2;
+    logits[8] = 1.8f;
+    auto token = sampler.DrawSupport(req, packet, vocab, i, nullptr);
+    CHECK(token.has_value() == (i != 2 && i != 3));
+    const auto& o = req.phases.Active(base, sampler.Phase());
+    const auto ref = sampling::PenalizedDistribution(logits, o, sampler.history);
+    const int actual = token ? *token : sampler.Draw(req, logits, i);
+    CHECK(actual == ref.KeyedSample(o.seed, req.ids.size() + i));
+    sampler.Commit(req.phases, ids[i]);
+  }
+}
+
 static void RunGreedyDryCase() {
   using namespace crucible;
   ffi::OpenRequest req;
@@ -1005,6 +1036,7 @@ static void RunBoundedTokenizerReadCase() {
 
 int main() {
   RunGreedyDryCase();
+  RunSupportCase();
   RunBoundedTokenizerReadCase();
   crucible::deepseekv41::EngramIdentityMapForTest() = true;  // synthetic checkpoints have no tokenizer.json
   const fs::path base = fs::temp_directory_path() / ("crucible_dsv41_dspark_" + std::to_string(::getpid()));
