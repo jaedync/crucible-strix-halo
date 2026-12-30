@@ -25,6 +25,7 @@
 
 #include <engine/exl3/head_screen_policy.h>
 #include <engine/gfx1151/limits.h>
+#include <engine/layers/numerics.h>
 #include <engine/model/flashnext/geometry.h>
 #include <engine/runtime/bounds.h>
 #include <engine/runtime/draft_vocab.h>
@@ -87,8 +88,6 @@ template <typename T>
 static T* Scratch(size_t count) {
   return Zeros<T>(count);
 }
-
-[[maybe_unused]] static bool NumericsExact() { return false; }
 
 namespace crucible {
 struct DraftChoice {
