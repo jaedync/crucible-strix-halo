@@ -1965,6 +1965,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
         if (enable_vision) {
           vision_weights_ = std::make_shared<crucible::deepseekv41::Dsv41DeviceVisionWeights>(
               crucible::deepseekv41::LoadDeepseekV41GpuVisionWeights(config.checkpoint, cfg_));
+          vision_pack_ = CheckpointSha256(checkpoint_);
           vision_ws_ = std::make_shared<crucible::deepseekv41::Dsv41VisionGpuWorkspace>();
           vision_ws_->Init(cfg_);
         }
@@ -1995,7 +1996,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
                                                      model_mu_, shared_stream_, info_.context, info_.prefill_rows,
                                                      enable_dspark_, config, constraints_, spill_identity,
-                                                     expert_cache_bytes_, vision_weights_ ? CheckpointSha256(checkpoint_) : "");
+                                                     expert_cache_bytes_, vision_pack_);
     }
     return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows,
                                                     constraints_);
@@ -2014,6 +2015,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   uint64_t expert_cache_bytes_ = 0;
   EngineInfo info_;
   std::string checkpoint_;
+  std::string vision_pack_;
 };
 
 }  // namespace

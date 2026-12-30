@@ -2288,6 +2288,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
       try {
         device_weights_ = std::make_unique<crucible::glm5next::Glm5NextDeviceWeights>(
             crucible::glm5next::LoadGlm5NextGpuWeightsFromCheckpoint(config.checkpoint, cfg_));
+        if (device_weights_->vision.loaded) vision_pack_ = CheckpointSha256(checkpoint_path_);
         if ((mtp_enabled_ || screen) && !NumericsExact()) {
           using Mode = crucible::glm5next::Glm5NextHeadMode;
           if (screen) device_weights_->head_mode = forced ? Mode::kOn : Mode::kAuto;
@@ -2334,8 +2335,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
         BuildGlm5NextSpillIdentity(checkpoint_path_, cfg_, mtp_enabled_, vision_enabled_, ablation_);
     return std::make_unique<Glm5NextGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
                                                 mtp_enabled_, &logit_view_, config,
-                                                ablation_ ? &(*ablation_) : nullptr, spill_id,
-                                                device_weights_->vision.loaded ? CheckpointSha256(checkpoint_path_) : "");
+                                                ablation_ ? &(*ablation_) : nullptr, spill_id, vision_pack_);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -2357,6 +2357,7 @@ class Glm5NextGpuEngine final : public EngineBackend {
  private:
   crucible::glm5next::Glm5NextConfig cfg_;
   std::string checkpoint_path_;
+  std::string vision_pack_;
   bool mtp_enabled_ = true;
   bool vision_enabled_ = false;
   std::unique_ptr<crucible::glm5next::Glm5NextDeviceWeights> device_weights_;
