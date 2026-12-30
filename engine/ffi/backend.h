@@ -62,6 +62,7 @@ struct LoadConfig {
   // Optional external DFlash 2 drafter directory for NemoChonk (CLI --dflash / --dflash-tree).
   std::string dflash_dir;
   bool dflash_tree = false;
+  std::string mtp_file, vision_tower;
 };
 
 struct EngineInfo {

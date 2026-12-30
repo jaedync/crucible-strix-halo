@@ -1,0 +1,300 @@
+#pragma once
+#include "flash_ops.h"
+#include "flash_state.h"
+
+namespace crucible::nemochonk::flash {
+class Host : public Weights {
+ public:
+  using Weights::Weights;
+  void Embed(float* x, int token) const {
+    const auto* src = Vector("tok_embeddings.weight") + size_t(token)*kDim;
+    std::transform(src,src+kDim,x,linear_detail::bf16_value);
+  }
+  void Apply(const std::string& key, const float* x, float* y, int in, int out) const {
+    const auto& w = MatrixAt(key);
+    Require(w.in == in && w.out == out, "invalid projection dimensions");
+    ProjectCpu(w,x,y);
+  }
+  int Inner(const std::string& key) const { return MatrixAt(key+"w1").out; }
+  bool HasVision() const { return vision.loaded; }
+  std::vector<float> Image(const uint8_t* rgb, int h, int w) const {
+    return CpuEncodeVisionImage(vision,rgb,h,w,kVisionLayers,kVisionHidden,kVisionHeads,kVisionInner,kDim);
+  }
+};
+
+struct Scratch {
+  float wide[3*kDim], x[kDim], shortcut[kDim], update[kDim], residual[kDim];
+  float q[8192], k[kKWidth], v[kVWidth], gate[kGateWidth], beta[120], decay[40], heads[8192];
+  float iq[1024], ik[128], iw[8], temp[kDim], concat[2*kDim], feedback[kDim];
+  float logits[kExperts], down[kRank], inner[kDense], experts[kMaxRouteK*kRank];
+  float mixture[kRank], routed[kDim], mix[kMaxRouteK];
+  float previous[kDim], scores[kVocab];
+};
+
+struct CpuExecution {
+  using Ops = CpuOps;
+  static const char* Arithmetic() { return "cpu-v1"; }
+  explicit CpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)/4) {}
+  Scratch* Work() { return a.get(); }
+  float* Hidden() { return hidden.data(); }
+  static void Upload(float* dst, const float* src, int n) { std::copy_n(src,n,dst); }
+  static void Fetch(float* dst, const float* src, int n) { std::copy_n(src,n,dst); }
+  static void Copy(float* dst, const float* src, int n) { std::copy_n(src,n,dst); }
+  static void Begin(const State&, int) {}
+  static constexpr auto Select = Route;
+  static constexpr auto Gdp = cpu_gdp_heads<40,true>;
+  template<bool Draft>
+  void Dsa(float* y, const float* q, const float* k, const float* v, const float* iq,
+           const float* ik, const float* iw, const State& state, int layer, int pos) {
+    Attend<Draft>(y,q,k,v,iq,ik,iw,state.LayerSegments(layer),state.PageIds(),dsa.data(),pos);
+  }
+  std::unique_ptr<Scratch> a = std::make_unique<Scratch>();
+  std::vector<float> hidden = std::vector<float>(kDim*kExactChunk);
+  std::vector<uint32_t> dsa;
+};
+
+// Each row uses the same arithmetic for prefill, verify and replay. The session
+// owns acceptance. Only Commit publishes the target anchor and draft history.
+template<class Projections, class Exec = CpuExecution> class Decoder final : public State {
+ public:
+  using Ops = typename Exec::Ops;
+  template<class... Args> Decoder(int capacity, bool draft, Args&&... args)
+      : State(capacity,draft), w_(std::forward<Args>(args)...),
+        exec_(capacity), a_(exec_.Work()) {}
+  int PassRows() const override { return kExactChunk; }
+  bool IsFlash() const override { return true; }
+  bool HasVision() const override { return w_.HasVision(); }
+  std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
+    Require(rgb && h <= kVisionMaxImageSize && w <= kVisionMaxImageSize, "invalid Flash image");
+    return w_.Image(rgb,h,w);
+  }
+  void Readout() override {
+    scores_.resize(kVocab);
+    exec_.Upload(a_->temp,Anchor(),kDim);
+    Head(a_->temp,scores_.data());
+    logit_rows_ = 1;
+  }
+  std::span<const float> Logits(int row) override {
+    Require(row >= 0 && row < logit_rows_, "invalid Flash logit row");
+    return {scores_.data()+size_t(row)*kVocab,kVocab};
+  }
+  void Target(std::span<const int> tokens, int pos, int rows) override {
+    Require(!tokens.empty() && tokens.size() <= size_t(PassRows()) && pos >= 0 &&
+            pos <= Capacity()-int(tokens.size()) && rows >= 0 && rows <= int(tokens.size()), "invalid Flash pass");
+    exec_.Begin(*this,pos+int(tokens.size()));
+    pending_ = tokens.size();
+    if (rows) scores_.resize(size_t(rows)*kVocab);
+    const int first = int(tokens.size())-rows;
+#ifdef __HIPCC__
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      if (tokens.size()>=2 && !NumericsExact() && !DynamicRouted(int(tokens.size()))) {
+        exec_.CaptureRows(rows == int(tokens.size()) && rows <= 4 ? rows-1 : 0);
+        w_.Panel(exec_,*this,tokens,pos,overrides_);
+        for (int i=first;i<int(tokens.size());++i)
+          Head(exec_.Hidden()+size_t(i)*kDim,scores_.data()+size_t(i-first)*kVocab);
+        if (rows) logit_rows_ = rows;
+        return;
+      }
+    }
+#endif
+    for (int i=0;i<int(tokens.size());++i) {
+      float* h = exec_.Hidden()+size_t(i)*kDim;
+      Embed(a_->wide,tokens[i],i);
+      exec_.Copy(a_->wide+kDim,a_->wide,kDim);
+      exec_.Copy(a_->wide+2*kDim,a_->wide,kDim);
+      TargetRow(h,pos+i,RouteAt(i));
+      if (i >= first) Head(h,scores_.data()+size_t(i-first)*kVocab);
+    }
+    if (rows) logit_rows_ = rows;
+  }
+  void Rollback(std::span<const int> kept, int pos) override {
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      if (exec_.Restore(kept.size(),Gdp(0))) {
+        pending_ = kept.size();
+        logit_rows_ = int(pending_);
+        return;
+      }
+    }
+    State::Rollback(kept,pos);
+  }
+  void Commit(std::span<const int> tokens, int pos, bool mtp) override {
+    Require(!tokens.empty() && pending_ == tokens.size() && (!mtp || this->HasDraft()), "invalid Flash commit");
+    if (mtp) {
+      if (pos) exec_.Upload(a_->previous,Anchor(),kDim);
+      if constexpr (std::is_same_v<Exec,CpuExecution>) {
+        for (int i = pos ? 0 : 1; i < int(tokens.size()); ++i) {
+          const auto* h = i ? exec_.Hidden()+size_t(i-1)*kDim : a_->previous;
+          Draft(tokens[i],h,pos+i-1,i);
+        }
+      } else {
+        w_.Teach(exec_,tokens,pos,overrides_);
+      }
+    }
+    std::array<float,kDim> anchor;
+    exec_.Fetch(anchor.data(),exec_.Hidden()+(pending_-1)*kDim,kDim);
+    StoreAnchor(anchor.data());
+    pending_ = 0;
+  }
+  std::vector<int> Propose(int token, int pos, int depth) override {
+    Require(this->HasDraft() && depth>0 && depth<=3 && pos>0 && pos<=Capacity()-depth, "invalid Flash draft");
+    exec_.Begin(*this,pos+depth);
+    exec_.Upload(a_->previous,Anchor(),kDim);
+    std::vector<int> ids;
+    scores_.resize(kVocab);
+    for (int i=0;i<depth;++i) {
+      Draft(token,i ? a_->feedback : a_->previous,pos+i-1,-1);
+      Head(a_->feedback,scores_.data());
+      token = int(std::max_element(scores_.begin(),scores_.end()) - scores_.begin());
+      ids.push_back(token);
+    }
+    logit_rows_ = 0;
+    return ids;
+  }
+  void PrefillWithOverrides(std::span<const int> ids, int pos, int rows, bool mtp,
+                            std::span<const int> local, std::span<const float> embeds) override {
+    Require(local.size() <= ids.size() && embeds.size() == local.size()*kDim, "invalid Flash image overrides");
+    overrides_.assign(ids.size(),nullptr);
+    struct Clear { std::vector<const float*>& rows; ~Clear() { rows.clear(); } } clear{overrides_};
+    for (size_t i=0; i<local.size(); ++i) {
+      const size_t r = size_t(local[i]);
+      Require(r < ids.size() && !overrides_[r], "invalid Flash image row");
+      overrides_[r] = embeds.data()+i*kDim;
+    }
+    Prefill(ids,pos,rows,mtp);
+  }
+  std::string CheckpointIdentity() const override {
+    return w_.Identity()+"|"+Exec::Arithmetic();
+  }
+
+ private:
+  void Head(const float* h, float* dst) {
+    w_.Apply("output",h,a_->scores,kDim,kVocab);
+    exec_.Fetch(dst,a_->scores,kVocab);
+  }
+  void Embed(float* x, int token, int row) {
+    Require(token>=0 && token<kVocab, "invalid Flash token");
+    if (row>=0 && !overrides_.empty() && overrides_.at(row)) {
+      exec_.Upload(x,overrides_[row],kDim);
+      Ops::Round(x,kDim);
+    } else w_.Embed(x,token);
+  }
+  void Wide(float* x, const std::string& read, const std::string& norm) {
+    Ops::Read(x,a_->wide,w_.Vector(read),1,kDim);
+    Ops::Norm(x,x,w_.Vector(norm),nullptr,1,kDim);
+  }
+  void TargetRow(float* h, int pos, MoeRoute route) {
+    int gdp = 0, dsa = 0;
+    for (const auto l : Layers()) {
+      const auto p = l.Prefix(false);
+      const auto stem = p+(l.kind=='E' || l.kind=='-' ? "ffn" : "attention");
+      const auto connection = stem+"_connection.";
+      Wide(a_->x,connection+"reader.read_logit",stem+"_norm.weight");
+      if (size_t(l.index+1) < kLayers.size() && kLayers[l.index+1] == 'E')
+        Wide(a_->shortcut,p+"shortcut_moe_reader.read_logit",p+"shortcut_moe_pre_norm.weight");
+      switch (l.kind) {
+        case 'M': Recurrent(p+"attention.",gdp++); break;
+        case '*': Attention<false>(p+"attention.",dsa++,pos); break;
+        case '-': Dense(p+"ffn.",kDense); break;
+        case 'E': Mixture(p,route,false); break;
+      }
+      Ops::Write(a_->wide,a_->update,w_.Vector(connection+"writer.write_logit"),
+                    w_.Vector(connection+"writer.retention_logit"),1,kDim);
+    }
+    Wide(h,"wide_residual_readout.read_logit","norm.weight");
+  }
+  void Recurrent(const std::string& p, int layer) {
+    auto& a = *a_;
+    w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
+    w_.Apply(p+"wk",a.x,a.k,kDim,kKWidth);
+    w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
+    w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
+    w_.Apply(p+"w_decay",a.x,a.decay,kDim,40);
+    w_.Apply(p+"w_beta",a.x,a.beta,kDim,120);
+    exec_.Gdp(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),
+        w_.Vector(p+"kc"),w_.Vector(p+"vc"),w_.Vector(p+"A_log"),w_.Vector(p+"dt_bias"),
+        w_.Vector(p+"o_norm"),Gdp(layer));
+    w_.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim);
+    Ops::Round(a.update,kDim);
+  }
+  template<bool IsDraft> void Attention(const std::string& p, int layer, int pos) {
+    auto& a = *a_;
+    w_.Apply(p+"wq",a.x,a.q,kDim,8192);
+    w_.Apply(p+"wk",a.x,a.k,kDim,256);
+    w_.Apply(p+"wv",a.x,a.v,kDim,256);
+    Ops::Round(a.q,8192);
+    Ops::Round(a.k,256);
+    Ops::Round(a.v,256);
+    const auto idx = p+"indexer.";
+    w_.Apply(idx+"wk",a.x,a.ik,kDim,128);
+    Ops::Round(a.ik,128);
+    Ops::Norm(a.ik,a.ik,w_.Vector(idx+"k_norm.weight"),w_.Vector(idx+"k_norm.bias"),1,128);
+    if (pos >= dsa_detail::topk) {
+      Ops::Norm(a.temp,a.x,w_.Vector(idx+"q_input_norm.weight"),w_.Vector(idx+"q_input_norm.bias"),1,kDim);
+      w_.Apply(idx+"wq_b",a.temp,a.iq,kDim,1024);
+      w_.Apply(idx+"weights_proj",a.x,a.iw,kDim,8);
+      Ops::Round(a.iq,1024);
+      Ops::Round(a.iw,8);
+    }
+    (void)Row(layer,pos);
+    exec_.template Dsa<IsDraft>(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,*this,layer,pos);
+    w_.Apply(p+"wo",a.heads,a.update,8192,kDim);
+    Ops::Round(a.update,kDim);
+  }
+  void Dense(const std::string& p, int width) {
+    w_.Apply(p+"w1",a_->x,a_->inner,kDim,width);
+    Ops::Activate(a_->inner,width);
+    w_.Apply(p+"w2",a_->inner,a_->update,width,kDim);
+    Ops::Round(a_->update,kDim);
+  }
+  void Mixture(const std::string& p, MoeRoute route, bool draft) {
+    auto& a = *a_;
+    // Flash MTP has no shortcut norm. Both branches use the post-attention input.
+    const float* src = draft ? a.x : a.shortcut;
+    w_.Apply(p+"gate",src,a.logits,kDim,kExperts);
+    w_.Apply(p+"routed_expert_down_proj",src,a.down,kDim,kRank);
+    if constexpr (std::is_same_v<Exec,CpuExecution>) {
+      int selected[kMaxRouteK];
+      exec_.Select(selected,a.mix,a.logits,w_.Bias(p),route);
+      for (int j=0; j<route.top_k; ++j) {
+        auto e = p+"experts."+std::to_string(selected[j])+".";
+        const int inner = w_.Inner(e);
+        w_.Apply(e+"w1",a.down,a.inner,kRank,inner);
+        Ops::Activate(a.inner,inner,true);
+        w_.Apply(e+"w2",a.inner,a.experts+j*kRank,inner,kRank);
+      }
+    } else {
+      const int* ids = exec_.Select(a.mix,a.logits,w_.Bias(p),route);
+      w_.Experts(p,ids,route.top_k,a.down,a.experts,draft);
+    }
+    Ops::Mix(a.mixture,a.experts,a.mix,kRank,1,route.top_k);
+    Ops::Norm(a.mixture,a.mixture,w_.Vector(p+"routed_expert_norm.weight"),nullptr,1,kRank,true);
+    w_.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim);
+    Ops::Round(a.routed,kDim);
+    Dense(p+"shared.",kExpert);
+    Ops::Add(a.update,a.update,a.routed,kDim,draft);
+  }
+  void Draft(int token, const float* h, int pos, int row) {
+    auto& a = *a_;
+    const std::string p = "mtp_layers.0.";
+    Embed(a.concat,token,row);
+    Ops::Norm(a.concat,a.concat,w_.Vector("mtp_norm_e"),nullptr,1,kDim,true);
+    Ops::Norm(a.concat+kDim,h,w_.Vector("mtp_norm_h"),nullptr,1,kDim,true);
+    w_.Apply("mtp_linear",a.concat,a.residual,2*kDim,kDim);
+    Ops::Round(a.residual,kDim);
+    Ops::Norm(a.x,a.residual,w_.Vector(p+"attention_norm.weight"),nullptr,1,kDim,true);
+    Attention<true>(p+"attention.",kDraftLayer,pos);
+    Ops::Add(a.residual,a.residual,a.update,kDim,false);
+    Ops::Norm(a.x,a.residual,w_.Vector(p+"ffn_norm.weight"),nullptr,1,kDim,true);
+    Ops::Round(a.residual,kDim);
+    Mixture(p,{},true);
+    Ops::Add(a.residual,a.residual,a.update,kDim,false);
+    Ops::Norm(a.feedback,a.residual,w_.Vector("mtp_norm"),nullptr,1,kDim,true);
+  }
+  Projections w_;
+  Exec exec_;
+  Scratch* a_;
+  size_t pending_ = 0;
+  std::vector<float> scores_;
+  std::vector<const float*> overrides_;
+};
+}  // namespace crucible::nemochonk::flash

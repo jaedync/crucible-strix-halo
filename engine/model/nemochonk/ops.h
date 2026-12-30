@@ -215,11 +215,12 @@ __global__ void NormKernel(Normalize op) {
   float inv = op.Inv(Sum(sum));
   for (int i = first; i < end; i += kNormThreads) op.Store(i, mean, inv);
 }
+template<bool LogitBias = false>
 __device__ __forceinline__ void RankRow(Router op,int* ranked,int count) {
   __shared__ float scores[kExperts];
   __shared__ int order[kExperts];
   int t = threadIdx.x;
-  scores[t] = op.Score(t);
+  scores[t] = LogitBias ? op.logits[t]+op.bias[t] : op.Score(t);
   order[t] = t;
   __syncthreads();
   // Keep a total order for ties. Recompute the maximum only along the live lanes.

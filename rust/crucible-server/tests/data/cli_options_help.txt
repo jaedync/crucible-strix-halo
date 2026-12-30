@@ -25,8 +25,8 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--repetition-penalty 0.01..2]
                 [--output-sampling-preset {none,vendor-non-thinking}]
                 [--default-max-tokens 1..262144|max] [--max-body-mib N] [--vision | --no-vision]
-                [--vision-max-pixels VISION_MAX_PIXELS] [--vision-max-images N]
-                [--vision-max-image-mib N] [--thinking-answer-room auto|N]
+                [--vision-tower FILE] [--vision-max-pixels VISION_MAX_PIXELS]
+                [--vision-max-images N] [--vision-max-image-mib N] [--thinking-answer-room auto|N]
                 [--min-thinking-tokens N] [--max-thinking-tokens N] [--stream-tool-calls {on,off}]
                 [--end-of-turn-guard {on,off}] [--thinking-loop-guard {on,off}]
                 [--tool-loop-guard {on,off}] [--tool-call-retry] [--max-requests-per-client 0..64]
@@ -284,6 +284,8 @@ options:
                         Enabled automatically when the checkpoint has a runnable vision tower and
                         fits in UMA memory. Use --no-vision to disable image input and reclaim
                         RAM.
+  --vision-tower FILE   NemoChonk Flash: use this BF16 Pixtral tower. The default is vision-
+                        tower.safetensors in the checkpoint folder.
   --vision-max-pixels VISION_MAX_PIXELS
                         Downscale larger images to this pixel count. Default: the limit of the
                         model family (2560*1440 for Qwen4 and Flash-Next, 2048*2048 for
@@ -348,7 +350,8 @@ options:
                         Hy4.1-flash and NemoChonk, and 7 for other models. Set 0 to disable
                         lookup.
   --mtp FILE            Hy4.1-flash: use this EXL3 or BF16 DFly2-LC draft instead of
-                        mtp.safetensors.
+                        mtp.safetensors. NemoChonk Flash: use this MXFP4 model-mtp.safetensors
+                        draft, also with a pack that has no draft.
   --mtp-window 0..262144
                         MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next
                         (default 4096), 0 sets an unbounded full-prompt MTP window; send "spec": 0

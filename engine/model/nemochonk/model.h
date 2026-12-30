@@ -266,6 +266,7 @@ class Model {
     }
   }
   virtual int PassRows() const { return kChunk; }
+  virtual bool IsFlash() const { return false; }
   virtual bool SupportsLayerInterleave() const { return false; }
   template<class F> void WithLayerPause(LayerPause pause, F run) {
     struct Restore {

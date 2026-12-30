@@ -428,13 +428,20 @@ struct VisionGpuWorkspace {
   float* merged = nullptr;       // [3025, 2048] = 24.8 MB
   float* adapter_mid = nullptr;  // [3025, 3072] = 37.2 MB
 
-  void Init() {
-    if (arena.Data()) return;
-    arena.Allocate(kVisionWorkspaceBytes);
+  int adapter_width = 0;
+  void Init(int width = kWidth) {
+    Require(width >= kWidth && width <= 5632, "invalid vision adapter width");
+    if (arena.Data()) {
+      Require(width <= adapter_width, "vision workspace width mismatch");
+      return;
+    }
+    adapter_width = width;
+    const size_t budget = kVisionWorkspaceBytes + Aligned(size_t(kVisionMaxMergedTokens)*(width-kWidth)*sizeof(float));
+    arena.Allocate(budget);
     size_t off = 0;
     auto take = [&](size_t bytes) -> uint8_t* {
       const size_t aligned = Aligned(bytes);
-      Require(off + aligned <= kVisionWorkspaceBytes, "vision GPU workspace overflow");
+      Require(off + aligned <= budget, "vision GPU workspace overflow");
       uint8_t* p = arena.Data() + off;
       off += aligned;
       return p;
@@ -443,7 +450,7 @@ struct VisionGpuWorkspace {
     x = reinterpret_cast<float*>(take(nh * sizeof(float)));
     buf_h = reinterpret_cast<float*>(take(nh * sizeof(float)));
     // out doubles as sliced prefill override embed staging (up to kVisionMaxMergedTokens per slice).
-    const size_t out_floats = size_t(kVisionMaxMergedTokens) * size_t(kWidth);
+    const size_t out_floats = size_t(kVisionMaxMergedTokens) * size_t(width);
     out = reinterpret_cast<float*>(take(out_floats * sizeof(float)));
     rgb_u8 = take(size_t(kVisionMaxImageSize) * size_t(kVisionMaxImageSize) * 3u);
     override_rows = reinterpret_cast<int*>(take(size_t(kVisionMaxMergedTokens) * sizeof(int)));
@@ -451,7 +458,7 @@ struct VisionGpuWorkspace {
     const size_t phase_base = off;
     auto phase_take = [&](size_t& cur, size_t bytes) -> uint8_t* {
       const size_t aligned = Aligned(bytes);
-      Require(cur + aligned <= kVisionWorkspaceBytes, "vision GPU workspace phase overflow");
+      Require(cur + aligned <= budget, "vision GPU workspace phase overflow");
       uint8_t* p = arena.Data() + cur;
       cur += aligned;
       return p;
@@ -475,7 +482,7 @@ struct VisionGpuWorkspace {
       size_t cur = phase_base;
       unfold = reinterpret_cast<float*>(phase_take(cur, size_t(kVisionMaxMergedTokens) * size_t(kVisionHidden * 4) * sizeof(float)));
       merged = reinterpret_cast<float*>(phase_take(cur, size_t(kVisionMaxMergedTokens) * size_t(kVisionHidden) * sizeof(float)));
-      adapter_mid = reinterpret_cast<float*>(phase_take(cur, size_t(kVisionMaxMergedTokens) * size_t(kWidth) * sizeof(float)));
+      adapter_mid = reinterpret_cast<float*>(phase_take(cur, size_t(kVisionMaxMergedTokens) * size_t(width) * sizeof(float)));
     }
   }
 };
@@ -490,6 +497,7 @@ inline std::vector<float> GpuEncodeVisionImage(
   Require(height >= kVisionUnit && height <= kVisionMaxImageSize && (height % kVisionUnit) == 0 &&
           width >= kVisionUnit && width <= kVisionMaxImageSize && (width % kVisionUnit) == 0,
           "invalid vision image dimensions");
+  Require(text_dim > 0 && text_dim <= ws.adapter_width, "vision adapter exceeds workspace");
   Require(hidden % 128 == 0 && inner % 128 == 0 && text_dim % 128 == 0 && hidden / heads <= 128,
           "unsupported vision geometry for DensePanel");
 

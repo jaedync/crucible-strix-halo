@@ -1244,7 +1244,7 @@ pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 /// Detect the model family of `checkpoint` by parsing `config.json` (or K4-MC `config.k8.json`) once.
 ///
 /// Exact precedence order:
-/// 1. `NemoChonk` (`params.json`)
+/// 1. `NemoChonk` (`params.json` of Nano, or `config.json` of Flash)
 /// 2. `DeepseekV41`
 /// 3. `Glm`
 /// 4. `Inkling`
@@ -1256,7 +1256,7 @@ pub const GLM_BUDGET_RECLAIM_GIB: u64 = FamilyId::Glm.caps().budget_reclaim_gib;
 /// 10. `FlashNext`
 /// 11. `Unknown`
 pub fn detect_family(checkpoint: &Path) -> FamilyId {
-    if super::nemochonk::is_nano(checkpoint) {
+    if super::nemochonk::is_nemochonk(checkpoint) {
         return FamilyId::NemoChonk;
     }
     let cfg_path = formats::config_path(checkpoint, None);

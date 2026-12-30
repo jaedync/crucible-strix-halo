@@ -30,6 +30,18 @@ pub(super) fn vision_actions() -> Vec<Action> {
             required: false,
         },
         Action {
+            option_strings: vec!["--vision-tower".into()],
+            dest: "vision_tower".into(),
+            kind: Kind::Store,
+            convert: None,
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("FILE".into()),
+            help: Some("NemoChonk Flash: use this BF16 Pixtral tower. The default is vision-tower.safetensors in the checkpoint folder.".into()),
+            required: false,
+        },
+        Action {
             option_strings: vec!["--vision-max-pixels".into()],
             dest: "vision_max_pixels".into(),
             kind: Kind::Store,

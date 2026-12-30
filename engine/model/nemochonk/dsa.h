@@ -52,8 +52,8 @@ static_assert(sizeof(Row<true>) == dsa_row_bytes(true));
 
 struct Work {
   int selected[topk];  // Always in chronological order, not score order.
-  float iq[4][128];
-  float weights[4];
+  float iq[8][128];
+  float weights[8];
   float logits[16][topk];
 };
 static_assert(sizeof(Work) <= dsa_scratch_bytes(0));
@@ -182,15 +182,17 @@ inline Row<Mtp>& paged_row_mut(Row<Mtp>* rows, void* const* seg_ptrs, const int3
   return rows[size_t(phys) * 64 + size_t(sp & 63)];
 }
 
-template <bool Mtp>
+template <bool Mtp, int Heads = 4>
 inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, void* const* seg_ptrs, const int32_t* page_ids, int n,
                    const float* iq, const float* iw) {
   for (int i = 0; i < std::min(n, topk); ++i) w.selected[i] = i;
   if (n <= topk) return;
-  for (int h = 0; h < 4; ++h) {
+  static_assert(Heads == 4 || Heads == 8);
+  constexpr float factor = Heads == 4 ? index_scale : 1.f / 32;
+  for (int h = 0; h < Heads; ++h) {
     IndexKey query;
     query.scale = quantize(iq + h * 128, query.codes);
-    w.weights[h] = iw[h] * query.scale * index_scale;
+    w.weights[h] = iw[h] * query.scale * factor;
     for (int i = 0; i < 128; ++i) w.iq[h][i] = unpack_fp8(query.codes[i]);
   }
   // Use a heap here, independent of the GPU radix selector. The root is
@@ -200,7 +202,7 @@ inline void select(Work& w, uint32_t* keys, const Row<Mtp>* rows, void* const* s
   for (int i = 0; i < n; ++i) {
     const auto& key = paged_row_const(rows, seg_ptrs, page_ids, i).index;
     float score = 0;
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < Heads; ++h) {
       const float d = index_dot<128, 4>(w.iq[h], [&](int j) { return unpack_fp8(key.codes[j]); });
       // Round each product before the head reduction. Contracting the second
       // product with the sum breaks exact cancellation and changes top-k ties.

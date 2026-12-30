@@ -346,12 +346,15 @@ inline std::vector<size_t> ImagesToEncode(const std::vector<ImageInput>& images,
 
 // Collect (local_row, embed_ptr) overrides for all [IMG] tokens falling in [chunk_start, chunk_start + chunk_len).
 inline void CollectChunkOverrides(const std::vector<EncodedImageSpan>& spans, int chunk_start, int chunk_len,
-                                  std::vector<int>& local_rows, std::vector<float>& flat_embeds) {
+                                  std::vector<int>& local_rows, std::vector<float>& flat_embeds, int width = kWidth) {
   local_rows.clear();
   flat_embeds.clear();
   const int chunk_end = chunk_start + chunk_len;
   for (const auto& sp : spans) {
     if (sp.embeds.empty() || sp.end <= chunk_start || sp.offset >= chunk_end) continue;
+    if (width <= 0 || sp.grid_h <= 0 || sp.grid_w <= 0 ||
+        sp.embeds.size() != size_t(sp.grid_h)*sp.grid_w*width)
+      throw std::runtime_error("NemoChonk: invalid projected image dimensions");
     const int row_stride = sp.grid_w + 1;
     for (int r = 0; r < sp.grid_h; ++r) {
       const int row_pos = sp.offset + r * row_stride;
@@ -362,8 +365,8 @@ inline void CollectChunkOverrides(const std::vector<EncodedImageSpan>& spans, in
         if (pos < chunk_start || pos >= chunk_end) continue;
         local_rows.push_back(pos - chunk_start);
         const size_t img_idx = size_t(r) * size_t(sp.grid_w) + size_t(c);
-        const float* src = sp.embeds.data() + img_idx * size_t(kWidth);
-        flat_embeds.insert(flat_embeds.end(), src, src + kWidth);
+        const float* src = sp.embeds.data() + img_idx * size_t(width);
+        flat_embeds.insert(flat_embeds.end(), src, src + width);
       }
     }
   }

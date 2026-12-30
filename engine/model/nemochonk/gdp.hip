@@ -26,7 +26,7 @@ __device__ __forceinline__ float round_activation(float x) {
   return bf16((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
-__device__ __forceinline__ float filter(float x, const uint16_t* taps, float* history) {
+__device__ __forceinline__ float filter(float x, const uint16_t* taps, float* history, int channels) {
   x = round_activation(x);
   const float a = history[0], b = history[channels], c = history[2 * channels];
   history[0] = b;
@@ -55,11 +55,14 @@ __device__ __forceinline__ float wave_dot(const float* x, const float* y) {
 
 // One block owns a head. Each wave holds two entire state rows across all
 // three ordered Householder updates. No intermediate state leaves registers.
+template<int Heads>
 __global__ void __launch_bounds__(lanes * waves) gdp_kernel(
     float* __restrict__ y, const float* q, const float* k, const float* v, const float* gate,
     const float* decay, const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
     const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm,
     float* __restrict__ matrix, float* __restrict__ history) {
+  constexpr int q_size = Heads * key_dim, k_size = q_size * updates;
+  constexpr int stride = q_size + k_size + Heads * updates * value_dim;
   __shared__ float qk[1 + updates][key_dim], values[updates * value_dim], strength[updates], retention;
   __shared__ float gates[value_dim], gain[value_dim], result[value_dim];
   const int h = blockIdx.x, tid = threadIdx.x, wave = tid / lanes, lane = tid % lanes;
@@ -81,14 +84,14 @@ __global__ void __launch_bounds__(lanes * waves) gdp_kernel(
 #pragma unroll
     for (int i = 0; i < columns; ++i) {
       const int c = offset + i * lanes + lane;
-      vec[i] = filter(x[c], taps + 4 * c, prior + c);
+      vec[i] = filter(x[c], taps + 4 * c, prior + c, stride);
     }
     const float inv = 1.0f / sqrtf(wave_dot(vec, vec) + l2_eps);
 #pragma unroll
     for (int i = 0; i < columns; ++i) qk[wave][i * lanes + lane] = vec[i] * inv * (wave == 0 ? q_scale : 1.0f);
   } else if (tid < gate_begin) {
     const int c = h * updates * value_dim + tid - v_begin;
-    values[tid - v_begin] = filter(v[c], vc + 4 * c, history + q_size + k_size + c);
+    values[tid - v_begin] = filter(v[c], vc + 4 * c, history + q_size + k_size + c, stride);
   } else if (tid < logits_begin) {
     const int r = tid - gate_begin;
     gates[r] = swish(round_activation(gate[base + r]));
@@ -99,7 +102,8 @@ __global__ void __launch_bounds__(lanes * waves) gdp_kernel(
   } else if (tid == logits_begin + updates) {
     const float d = round_activation(decay[h]) + bf16(dt_bias[h]);
     const float softplus = d > 20.0f ? d : static_cast<float>(log1p(double(device_exp32(d))));
-    retention = device_exp32(-device_exp32(bf16(a_log[h])) * softplus);
+    const float log_decay = -device_exp32(bf16(a_log[h])) * softplus;
+    retention = device_exp32(Heads == 40 ? fmaxf(log_decay,-20.f) : log_decay);
   }
   __syncthreads();
 
@@ -148,7 +152,7 @@ void gpu_gdp(float* y, const float* q, const float* k, const float* v, const flo
              const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
              const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, void* state, void* /*scratch*/) {
   auto* matrix = static_cast<float*>(state);
-  hipLaunchKernelGGL(gdp_kernel, dim3(gdp_detail::heads), dim3(lanes * waves), 0, nullptr,
+  hipLaunchKernelGGL(gdp_kernel<gdp_detail::heads>, dim3(gdp_detail::heads), dim3(lanes * waves), 0, nullptr,
                      y, q, k, v, gate, decay, beta, qc, kc, vc, a_log, dt_bias, norm,
                      matrix, matrix + gdp_detail::matrix_size);
   const hipError_t status = hipGetLastError();
@@ -157,4 +161,13 @@ void gpu_gdp(float* y, const float* q, const float* k, const float* v, const flo
   }
 }
 
+void gpu_flash_gdp(float* y, const float* q, const float* k, const float* v, const float* gate, const float* decay,
+                   const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
+                   const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, float* state) {
+  constexpr int heads = 40;
+  gdp_kernel<heads><<<heads,lanes * waves>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,
+                                              state,state+heads*key_dim*value_dim);
+  const auto status = hipGetLastError();
+  if (status != hipSuccess) throw FatalError(FatalKind::kDevice,1,hipGetErrorString(status));
+}
 }  // namespace crucible::nemochonk

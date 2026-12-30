@@ -29,7 +29,7 @@ inline float round_bf16(float x) {
 }
 
 // Save the raw projection, not the filter result. Tap 3 multiplies this token.
-inline float convolve(float x, const uint16_t* taps, float* history) {
+inline float convolve(float x, const uint16_t* taps, float* history, int channels = gdp_detail::channels) {
   x = round_bf16(x);
   float sum = history[0] * from_bf16(taps[0]);
   sum = std::fma(history[channels], from_bf16(taps[1]), sum);
@@ -72,13 +72,17 @@ void gpu_gdp(float* y, const float* q, const float* k, const float* v, const flo
              const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
              const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, void* state, void* scratch);
 
-inline void cpu_gdp(float* y, const float* q, const float* k, const float* v, const float* gate, const float* decay,
+template<int Heads, bool Bounded>
+inline void cpu_gdp_heads(float* y, const float* q, const float* k, const float* v, const float* gate, const float* decay,
                     const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
-                    const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, void* state, void* /*scratch*/) {
+                    const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, void* state) {
+  constexpr int q_size = Heads * 128, k_size = q_size * 3;
+  constexpr int matrix_size = Heads * 64 * 128;
+  constexpr int stride = q_size + k_size + Heads * 3 * 64;
   using namespace gdp_detail;
   auto* matrix = static_cast<float*>(state);
   auto* history = matrix + matrix_size;
-  for (int h = 0; h < heads; ++h) {
+  for (int h = 0; h < Heads; ++h) {
     // Each head has one query and three independently normalized keys.
     float qk[1 + updates][key_dim];
     for (int j = 0; j <= updates; ++j) {
@@ -86,15 +90,16 @@ inline void cpu_gdp(float* y, const float* q, const float* k, const float* v, co
       float* vec = qk[j];
       for (int i = 0; i < key_dim; ++i) {
         const int c = base + i;
-        vec[i] = j == 0 ? convolve(q[c], qc + 4 * c, history + c)
-                        : convolve(k[c], kc + 4 * c, history + q_size + c);
+        vec[i] = j == 0 ? convolve(q[c], qc + 4 * c, history + c, stride)
+                        : convolve(k[c], kc + 4 * c, history + q_size + c, stride);
       }
       const float inv = 1.0f / std::sqrt(gdp_dot<key_dim>(vec, vec) + l2_eps);
       for (int i = 0; i < key_dim; ++i) vec[i] = vec[i] * inv * (j == 0 ? q_scale : 1.0f);
     }
     const float d = round_bf16(decay[h]) + from_bf16(dt_bias[h]);
     const float softplus = d > 20.0f ? d : static_cast<float>(std::log1p(double(exp32(d))));
-    const float retention = exp32(-exp32(from_bf16(a_log[h])) * softplus);
+    const float log_decay = -exp32(from_bf16(a_log[h])) * softplus;
+    const float retention = exp32(Bounded ? std::max(log_decay, -20.f) : log_decay);
     float strength[updates];
     for (int u = 0; u < updates; ++u) {
       strength[u] = 1.0f / (1.0f + exp32(-round_bf16(beta[h * updates + u])));
@@ -107,7 +112,7 @@ inline void cpu_gdp(float* y, const float* q, const float* k, const float* v, co
       for (int i = 0; i < key_dim; ++i) row[i] *= retention;
       for (int u = 0; u < updates; ++u) {
         const int c = (h * updates + u) * value_dim + r;
-        const float target = convolve(v[c], vc + 4 * c, history + q_size + k_size + c);
+        const float target = convolve(v[c], vc + 4 * c, history + q_size + k_size + c, stride);
         const float delta = strength[u] * (target - gdp_dot<key_dim>(row, qk[u + 1]));
         for (int i = 0; i < key_dim; ++i) row[i] = std::fma(delta, qk[u + 1][i], row[i]);
       }
@@ -119,4 +124,9 @@ inline void cpu_gdp(float* y, const float* q, const float* k, const float* v, co
   }
 }
 
+inline void cpu_gdp(float* y, const float* q, const float* k, const float* v, const float* gate, const float* decay,
+                    const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
+                    const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, void* state, void* /*scratch*/) {
+  cpu_gdp_heads<gdp_detail::heads,false>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,state);
+}
 }  // namespace crucible::nemochonk

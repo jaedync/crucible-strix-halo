@@ -4,6 +4,7 @@
 #include "plugin_batch_serve.h"
 #include "../layers/numerics.h"
 #include "../model/nemochonk/schema.h"
+#include "../model/nemochonk/flash_schema.h"
 #include "../model/nemochonk/tree.h"
 #include "../model/nemochonk/vision_cache.h"
 #include "../runtime/prefill_checkpoints.h"
@@ -86,6 +87,9 @@ Settings ParseArgs(const ServeConfig& config) {
       if (on != 0 && on != 1) throw std::runtime_error(flag + " must be 0 or 1");
       if (flag == "--slot-resume") session.slot_resume = on;
       else replay = on;
+    } else if (flag == "--mtp" || flag == "--vision-tower") {
+      if (value.empty()) throw std::runtime_error("missing path for " + flag);
+      (flag == "--mtp" ? load.mtp_file : load.vision_tower) = value;
     } else if (flag == "--vision") {
       const int on = ServeNumber<int>(value);
       if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
@@ -130,6 +134,12 @@ Settings ParseArgs(const ServeConfig& config) {
   CheckKvColdMaxIdle(session.kv_idle_shrink_seconds, session.kv_cold_max_idle_seconds);
   if (!seen.contains("--ctx")) load.context = kContextLimit;
   if (seen.contains("--no-mtp")) load.mtp_window = 0;
+  if (!load.mtp_file.empty() && (load.mtp_window == 0 || !load.dflash_dir.empty() || !load.draft_overlay.empty()))
+    throw std::runtime_error("--mtp requires an enabled native draft without overlays");
+  if (!load.vision_tower.empty()) {
+    if (seen.contains("--vision") && !load.vision) throw std::runtime_error("--vision-tower conflicts with --vision 0");
+    load.vision = true;
+  }
   if (replay && !session.cache_mib) throw std::runtime_error("session replay needs --conversation-cache-mib");
   if (!seen.contains("--slot-resume")) session.slot_resume = replay;
   if (!load.draft_overlay_sha256.empty() && load.draft_overlay.empty())
@@ -168,6 +178,7 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
          (info.ablate_request ? R"("ablate_request":1,)" : "") +
          (info.router_bias ? R"("router_bias":1,)" : "") +
          (info.route_dump ? R"("route_dump":1,)" : "") +
+         (info.hidden == nemochonk::flash::kDim ? R"("max_spec":)" + std::to_string(info.max_spec) + "," : "") +
          (info.has_dflash ? R"("has_dflash":true,"max_spec":)" +
                                 std::to_string(info.max_spec > 0 ? info.max_spec : nemochonk::kTreeDepth) + ","
                           : "") +
@@ -257,7 +268,8 @@ OpenRequest ParseRequest(std::string_view json, const EngineInfo& info) {
   if (r.pause_at >= std::max(1, r.max_tokens)) throw std::runtime_error("pause_at must be positive and below max_tokens");
   if (!fields.contains("default_stop")) r.default_stop = !fields.contains("stop_ids");
   if (r.default_stop && !r.stop_ids.empty()) throw std::runtime_error("default_stop cannot specify stop IDs");
-  const int max_spec = info.has_dflash && info.max_spec > 0 ? info.max_spec : nemochonk::kTreeDepth;
+  const int max_spec = info.hidden == nemochonk::flash::kDim || (info.has_dflash && info.max_spec > 0)
+      ? info.max_spec : nemochonk::kTreeDepth;
   if (r.spec < 0 || r.spec > max_spec)
     throw std::runtime_error("spec must be in [0," + std::to_string(max_spec) + "]");
   draft.spec = std::min(r.spec, 7);
@@ -381,6 +393,7 @@ class NemoServe final : public ServeBackend {
         no_mtp_(settings.load.mtp_window == 0) {
     if (!engine_) throw Failure(CRUCIBLE_E_ENGINE, "NemoChonk engine did not load");
     info_ = engine_->Info();
+    if (info_.hidden == nemochonk::flash::kDim) no_mtp_ = !info_.max_spec;
     if (info_.context != settings.load.context || info_.prefill_rows != kGrid || info_.eos < 0 ||
         info_.eos >= info_.vocab || info_.layers <= 0 || info_.hidden <= 0)
       throw Failure(CRUCIBLE_E_ENGINE, "invalid NemoChonk engine information");

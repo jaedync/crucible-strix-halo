@@ -261,6 +261,9 @@ class Session final : public SessionBackend {
 class Engine final : public EngineBackend {
  public:
   EngineInfo Info() const override {
+    if (!mock.load.vision_tower.empty())
+      return {262144,mock.load.context,16,2,92,5632,false,false,true,false,false,false,
+              mock.load.mtp_file.empty() ? 0 : 3};
     const bool df = !mock.load.dflash_dir.empty();
     return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
             mock.router_bias, mock.route_dump, df, df ? 15 : 0};
@@ -342,6 +345,14 @@ void Startup() {
   t.Send(R"({"op":"shutdown"})", "shutdown");
   CHECK(t.lines.size() == 1);
   CHECK(t.serve->Finish() == 0 && mock.settles == 1);
+  Test flash({"--streams", "1", "--mtp", "draft.safetensors", "--vision-tower", "tower.safetensors"});
+  CHECK(flash.lines.front().at("max_spec") == "3");
+  flash.Bad(R"({"op":"open","request_id":1,"request":{"ids":[9],"spec":4}})", "open", true);
+  CHECK(mock.load.mtp_file == "draft.safetensors" && mock.load.vision_tower == "tower.safetensors");
+  CHECK(mock.load.vision);
+  Test ar({"--streams", "1", "--vision-tower", "tower.safetensors"});
+  CHECK(ar.lines.front().at("max_spec") == "0");
+  ar.Bad(R"({"op":"open","request_id":1,"request":{"ids":[9],"spec":1}})", "open", true);
   Test vision({"--streams", "1", "--ctx", "65536", "--vision", "1"});
   CHECK(vision.lines[0].at("has_vision") == "true" && vision.lines[0].at("constraint") == "1" && mock.load.vision);
   vision.Send(R"({"op":"open","request_id":1,"request":{"ids":[1,3,10,10,12,10,10,13,4],"max_tokens":2,)"
@@ -382,7 +393,9 @@ void StartupErrors() {
   for (const auto& args : std::vector<std::vector<std::string>>{
            {"--kv-idle-shrink-seconds", "-1"}, {"--kv-cold-max-idle-seconds", "-1"},
            {"--streams", "1", "--kv-idle-shrink-seconds", "0", "--kv-cold-max-idle-seconds", "600"},
-           {"--kv-min-segments", "257"},
+           {"--kv-min-segments", "257"}, {"--streams", "1", "--mtp", ""}, {"--streams", "1", "--mtp", "draft", "--no-mtp"},
+           {"--streams", "1", "--vision-tower", "tower", "--vision", "0"},
+           {"--streams", "1", "--mtp", "draft", "--dflash", "draft"},
            {"--streams", "0"}, {"--streams", "17"}, {"--streams", "1x"}, {"--streams", "1", "--ctx"},
            {"--streams", "1", "--ctx", "0"}, {"--streams", "1", "--ctx", "1048577"},
            {"--streams", "1", "--prefill", "32"}, {"--streams", "1", "--mtp-window", "262145"},

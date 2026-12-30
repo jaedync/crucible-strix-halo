@@ -551,6 +551,14 @@ engine/runtime/qsa_kv_slab.h	engine/runtime/qsa_kv_slab.h	runtime	HIP dynamic pa
 engine/runtime/paged_snapshot_io.h	engine/runtime/paged_snapshot_io.h	runtime	64-token paged KV scatter/gather helpers bridging ConversationStateIO and QsaUnifiedKvController for native PD.	Tests: tests/pd_native_test.cpp.
 engine/runtime/meminfo.h	engine/runtime/meminfo.h	runtime	Start-time /proc/meminfo and DRM headroom readers shared by runtime admission and DeepSeek-V4.1 head screen. A leaf: standard library only.	Tests: tests/batch_admission_test.cpp.
 engine/model/nemochonk/schema.h	engine/model/nemochonk/schema.h	model/nemochonk	Checkpoint tensor names, types and dimensions.	Tests: tests/nemochonk/.
+engine/model/nemochonk/flash_schema.h	engine/model/nemochonk/flash_schema.h	model/nemochonk	Flash configuration and sublayer numbering.	Tests: tests/nemochonk/test_flash_loader.cc.
+engine/model/nemochonk/flash_weights.h	engine/model/nemochonk/flash_weights.h	model/nemochonk	Dual Flash tensor layouts, variable expert widths, MTP and vision sidecars.	Tests: tests/nemochonk/test_flash_loader.cc.
+engine/model/nemochonk/flash_ops.h	engine/model/nemochonk/flash_ops.h	model/nemochonk	Flash logit routing, EXL3 host projections and sparse attention.	Tests: tests/nemochonk/test_flash_ops.cc.
+engine/model/nemochonk/flash_state.h	engine/model/nemochonk/flash_state.h	model/nemochonk	Flash GDP, rollback, paged KV and checkpoint transfers.	Tests: tests/nemochonk/test_flash_state.cc.
+engine/model/nemochonk/flash_forward.h	engine/model/nemochonk/flash_forward.h	model/nemochonk	Shared Flash target and MTP schedule.	Tests: tests/nemochonk/test_flash_forward.cc.
+engine/model/nemochonk/flash_linear_gpu.h	engine/model/nemochonk/flash_linear_gpu.h	model/nemochonk	Wave32 Flash mixed-width trellis projection.	Tests: tests/nemochonk/test_flash_linear.hip.
+engine/model/nemochonk/flash_prefill.h	engine/model/nemochonk/flash_prefill.h	model/nemochonk	Flash layer-major WMMA prompts and variable expert groups.	Tests: tests/nemochonk/test_flash_linear.hip.
+engine/model/nemochonk/flash_gpu.h	engine/model/nemochonk/flash_gpu.h	model/nemochonk	Flash device weights, vision workspace and kernel dispatch.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/router_bias.h	engine/model/nemochonk/router_bias.h	model/nemochonk	Opt-in thinking-phase MoE router bias sidecar parsing, validation and load-time combination.	Tests: tests/nemochonk/test_router_bias.cc.
 engine/model/nemochonk/route_dump.h	engine/model/nemochonk/route_dump.h	model/nemochonk	Self-describing binary diagnostic route dump writer and reader for NemoChonk.	Tests: tests/nemochonk/test_router_bias.cc.
@@ -606,6 +614,7 @@ engine/model/nemochonk/vision.h	engine/model/nemochonk/vision.h	model/nemochonk	
 engine/model/nemochonk/vision_cache.h	engine/model/nemochonk/vision_cache.h	model/nemochonk	Image validation, staging and digest-verified prefix cache helpers.	Tests: tests/nemochonk/test_session.cc, tests/nemochonk/test_serve.cc.
 engine/model/nemochonk/vision_gpu.h	engine/model/nemochonk/vision_gpu.h	model/nemochonk	Zero-spill Wave32 HIP vision encoder, workspace and override scatter.	Tests: tests/nemochonk/test_vision.hip.
 engine/ffi/nemochonk_backend.h	engine/ffi/nemochonk_backend.h	ffi	Sampling, verification and session lifecycle.	Tests: tests/nemochonk/.
+engine/ffi/nemochonk_memory.h	engine/ffi/nemochonk_memory.h	ffi	NemoChonk family page geometry and UMA admission.	Tests: tests/nemochonk/test_flash_state.cc.
 engine/ffi/nemochonk_screen.h	engine/ffi/nemochonk_screen.h	ffi	GPU head screen certification for DRY loop guards and grammar constraints.	Tests: tests/nemochonk/test_session.cc.
 engine/ffi/nemochonk_cache.h	engine/ffi/nemochonk_cache.h	ffi	Tenant-scoped live slot and host snapshots.	Tests: tests/nemochonk/.
 engine/ffi/nemochonk_prompt_fifo.h	engine/ffi/nemochonk_prompt_fifo.h	ffi	Paged KV options, prompt FIFO admission and routed tenant history helpers for NemoChonk.	Tests: tests/nemochonk/test_session.cc.

@@ -477,7 +477,7 @@ fn resolve_catalog_family(dir: &Path, family: &str) -> FamilyId {
 fn has_mtp_assets(dir: &Path, fam: FamilyId) -> bool {
     match fam.catalog_policy().mtp_assets {
         MtpAssets::Dfly => formats::hy4flash_has_draft(dir),
-        MtpAssets::ShardFile(name) => dir.join(name).is_file(),
+        MtpAssets::ShardFile(name) => dir.join(name).is_file() || super::nemochonk::flash::has_draft(dir),
         MtpAssets::HeadFiles => has_mtp_head(dir),
         MtpAssets::HeadFilesOrConfig => {
             has_mtp_head(dir) || formats::deepseekv41_config(dir).is_ok_and(|cfg| cfg.num_nextn_predict_layers > 0)
@@ -513,7 +513,7 @@ fn has_vision_assets(dir: &Path, fam: FamilyId) -> bool {
         VisionTemplate::None => false,
         VisionTemplate::MuseGlimmer => formats::muse_glimmer_vision(dir),
         VisionTemplate::Hy4 => formats::hy4flash_vision(dir),
-        VisionTemplate::NemoChonk => super::nemochonk::is_nano(dir),
+        VisionTemplate::NemoChonk => super::nemochonk::is_nemochonk(dir) && formats::has_runnable_vision_tower(dir),
         VisionTemplate::DeepseekV41 => formats::deepseekv41_config(dir).is_ok_and(|c| c.has_vision),
         VisionTemplate::Qwen | VisionTemplate::FlashNext | VisionTemplate::Glm5Next => {
             if formats::tower_fault(dir).is_some() {
