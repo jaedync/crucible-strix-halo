@@ -4,7 +4,12 @@
 // rank in {1, 8, 13, 32, 64}, BF16/FP32 A and B_T, float/__half/PackedIndex inputs, all 5 epilogues
 // (plain FP32, plain/weighted __half, weighted shared-expert FP32, HC residual FP32 and FP16),
 // R=1..32 bit-exact row invariance, disk+Hadamard E2E, OOM rollback, and HIP_OK_CLEANUP teardown.
+#ifdef MODULAR_BUILD
+#define MODULAR_SKIP_SHARED_GLOBALS 1
+#endif
+#include "../engine/exl3/prefill_half.h"
 #include "../engine/layers/peft_lora_device.h"
+#include "../engine/layers/prefill_moe.h"
 
 #include <unistd.h>
 
@@ -637,7 +642,7 @@ void RunDiskHadamardEndToEndTest() {
   assert(gpu.HasGpuAllocations() && gpu.ActiveModules() == 4 && gpu.SkippedZeroModules() == 1);
   assert(gpu.Find(0, PeftLoraTarget::kShGate) == nullptr);  // zero-masked sparse-skip
   assert(gpu.Find(0, PeftLoraTarget::kGdnOut) != nullptr);
-  assert(gpu.Find(0, PeftLoraTarget::kShDown) != nullptr && gpu.Find(0, PeftLoraTarget::kShDown)->a_f32 != nullptr);
+  assert(gpu.Find(0, PeftLoraTarget::kShDown) != nullptr && gpu.Find(0, PeftLoraTarget::kShDown)->a_hilo != nullptr);
   assert(gpu.HasGdnLayer(0) && gpu.HasSharedDown(0) && !gpu.HasSharedGateUp(0) && gpu.HasQsaLayer(3) && gpu.HasLmHead());
 
   constexpr int R = 11;
@@ -723,15 +728,22 @@ void RunDevValidationAndFailClosedTests() {
   // 1. PeftLoraDev::Valid() fail-closed matrix.
   float dummy_f = 0.f;
   uint16_t dummy_u = 0u;
-  PeftLoraDev ok_dev{&dummy_f, nullptr, &dummy_u, nullptr, 64, 64, 8, 1.f};
+  PeftLoraDev ok_dev{&dummy_f, nullptr, nullptr, &dummy_u, nullptr, 64, 64, 8, 1.f};
   assert(ok_dev.Valid() && ok_dev.HasAnyPointer());
   {
     PeftLoraDev d = ok_dev;
     d.a_f32 = nullptr;
     assert(!d.Valid());
+    d.a_hilo = &dummy_u;
+    assert(d.Valid());
+    d.in_dim = 66;
+    assert(!d.Valid());  // a_hilo requires in_dim % 16 == 0
+    d.in_dim = 64;
     d.a_f32 = &dummy_f;
+    assert(!d.Valid());  // mutually exclusive A (a_f32 + a_hilo)
+    d.a_hilo = nullptr;
     d.a_bf16 = &dummy_u;
-    assert(!d.Valid());  // mutually exclusive A
+    assert(!d.Valid());  // mutually exclusive A (a_f32 + a_bf16)
   }
   {
     PeftLoraDev d = ok_dev;
@@ -819,7 +831,8 @@ void RunRaiiOomAndCleanupTests() {
     assert(threw && st.live.empty() && st.double_frees == 0 && !ms.HasGpuAllocations() && !ms.Valid());
   }
 
-  // 2. Full PeftLoraGpuStorage rollback on OOM across 2 active trunk modules + lm_head + mid scratch (7 allocs).
+  // 2. Full PeftLoraGpuStorage single contiguous 64-byte-aligned arena: OOM rollback, copy rollback, alignment,
+  //    non-overlapping slices, and Cyber-like byte accounting.
   PeftLoraHost host;
   host.cfg.r = 8;
   host.cfg.scale = 2.f;
@@ -837,9 +850,10 @@ void RunRaiiOomAndCleanupTests() {
   host.skipped_zero_modules = 1;
   host.has_trunk_targets = true;
 
-  for (int fail_at = 0; fail_at < 7; ++fail_at) {
+  // OOM on the single arena allocation.
+  {
     MockAllocState st;
-    st.fail_alloc_at = fail_at;
+    st.fail_alloc_at = 0;
     g_mock = &st;
     PeftLoraGpuStorage gpu;
     bool threw = false;
@@ -851,16 +865,61 @@ void RunRaiiOomAndCleanupTests() {
         threw = (e.Kind() == FatalKind::kDevice);
       }
     }
-    assert(threw && st.live.empty() && st.double_frees == 0 && !gpu.HasGpuAllocations() && gpu.Mid() == nullptr);
+    assert(threw && st.alloc_calls == 1 && st.live.empty() && st.double_frees == 0 &&
+           !gpu.HasGpuAllocations() && gpu.ArenaBytes() == 0 && gpu.Mid() == nullptr);
+  }
+  // H2D copy failure must roll back and free the single arena with zero leaks and zero double-frees.
+  {
+    MockAllocState st;
+    st.fail_copy_at = 0;
+    g_mock = &st;
+    PeftLoraGpuStorage gpu;
+    bool threw = false;
+    {
+      FatalScope scope(FatalMode::kThrow);
+      try {
+        gpu.Load(host, 32, nullptr, nullptr, MakeMockOps());
+      } catch (const FatalError& e) {
+        threw = (e.Kind() == FatalKind::kDevice);
+      }
+    }
+    assert(threw && st.alloc_calls == 1 && st.copy_calls == 1 && st.free_calls == 1 &&
+           st.live.empty() && st.double_frees == 0 && !gpu.HasGpuAllocations() &&
+           gpu.ArenaBytes() == 0 && gpu.Mid() == nullptr);
   }
 
-  // 3. HIP_OK_CLEANUP noexcept teardown under FatalMode::kRecord: records failures, zero throw, zero double-free.
+  // 3. Single contiguous arena layout (64-byte alignment + non-overlapping slices) and HIP_OK_CLEANUP teardown.
   {
     MockAllocState st;
     g_mock = &st;
     PeftLoraGpuStorage gpu;
     gpu.Load(host, 32, nullptr, nullptr, MakeMockOps());
-    assert(gpu.HasGpuAllocations() && st.live.size() == 7);
+    assert(gpu.HasGpuAllocations() && st.alloc_calls == 1 && st.copy_calls == 1 && st.live.size() == 1);
+    const uintptr_t arena_base = reinterpret_cast<uintptr_t>(*st.live.begin());
+    const uintptr_t arena_end = arena_base + gpu.ArenaBytes();
+    std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+    auto check_slice = [&](const void* ptr, size_t bytes) {
+      const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+      assert((p & (kPeftLoraArenaAlign - 1)) == 0u);
+      assert(p >= arena_base && p + bytes <= arena_end);
+      spans.emplace_back(p, p + bytes);
+    };
+    const PeftLoraDev* d0 = gpu.Find(0, PeftLoraTarget::kGdnOut);
+    const PeftLoraDev* d1 = gpu.Find(1, PeftLoraTarget::kShDown);
+    const PeftLoraDev* dlm = gpu.Find(-1, PeftLoraTarget::kLmHead);
+    assert(d0 && d1 && dlm && gpu.Mid());
+    check_slice(d0->a_bf16, size_t(8) * 128 * sizeof(uint16_t));
+    check_slice(d0->b_bf16_t, size_t(8) * 128 * sizeof(uint16_t));
+    check_slice(d1->a_hilo, size_t(8) * 64 * sizeof(float));
+    check_slice(d1->b_f32_t, size_t(8) * 128 * sizeof(float));
+    check_slice(dlm->a_bf16, size_t(8) * 128 * sizeof(uint16_t));
+    check_slice(dlm->b_f32_t, size_t(8) * 256 * sizeof(float));
+    check_slice(gpu.Mid(), size_t(32) * 8 * sizeof(float));
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+      assert(spans[i - 1].second <= spans[i].first);
+    }
+
     st.fail_free = true;
     const unsigned long before = RecordedDeviceFailures();
     {
@@ -869,8 +928,8 @@ void RunRaiiOomAndCleanupTests() {
       gpu.Free();  // idempotent second Free() must issue 0 frees and 0 double-frees
     }
     const unsigned long after = RecordedDeviceFailures();
-    assert(after - before == 7 && st.live.empty() && st.free_calls == 7 && st.double_frees == 0);
-    assert(!gpu.HasGpuAllocations() && gpu.Mid() == nullptr && gpu.ActiveModules() == 0);
+    assert(after - before == 1 && st.live.empty() && st.free_calls == 1 && st.double_frees == 0);
+    assert(!gpu.HasGpuAllocations() && gpu.ArenaBytes() == 0 && gpu.Mid() == nullptr && gpu.ActiveModules() == 0);
   }
 
   // 4. All-zero adapter allocates 0 GPU buffers while keeping valid identity metadata.
@@ -907,8 +966,443 @@ void RunRaiiOomAndCleanupTests() {
     assert(threw && st.alloc_calls == 0 && st.live.empty() && !gpu.HasGpuAllocations());
   }
 
+  // 6. Real Cyber F32 Qwen4-35B-A3B layout (30 GDN out_proj + 10 QSA o_proj + 24 sh_down, rank=32, decode mid=32):
+  //    exact single-arena footprint must remain < 38.0 MiB so ROCm 2 MiB BO rounding stays at 38.00 MiB (< 40 MiB).
+  {
+    PeftLoraHost cyber;
+    cyber.cfg.r = 32;
+    cyber.cfg.scale = 2.f;
+    cyber.geom = {40, 10, 2048, 2048, 4096, 32, 4096, 512, 2048, 512, 512, 248320};
+    cyber.sha256 = std::string(64, 'c');
+    cyber.trunk.resize(static_cast<size_t>(40) * kPeftLoraTrunkTargetCount);
+    cyber.layer_active_mask.assign(40, 0u);
+    for (int li = 0; li < 40; ++li) {
+      const bool is_qsa = ((li + 1) % 4 == 0);
+      const PeftLoraTarget t = is_qsa ? PeftLoraTarget::kQsaO : PeftLoraTarget::kGdnOut;
+      auto& m = cyber.trunk[static_cast<size_t>(li) * kPeftLoraTrunkTargetCount + static_cast<size_t>(t)];
+      m.layer = li;
+      m.target = t;
+      m.rank = 32;
+      m.in_dim = 4096;
+      m.out_dim = 2048;
+      m.scale = 2.f;
+      m.registered = true;
+      m.active = true;
+      m.a_is_bf16 = false;
+      m.b_is_bf16 = false;
+      m.a_f32.assign(static_cast<size_t>(32) * 4096, 0.01f);
+      m.b_f32_t.assign(static_cast<size_t>(32) * 2048, 0.01f);
+      if (li < 24) {
+        auto& sd = cyber.trunk[static_cast<size_t>(li) * kPeftLoraTrunkTargetCount +
+                               static_cast<size_t>(PeftLoraTarget::kShDown)];
+        sd.layer = li;
+        sd.target = PeftLoraTarget::kShDown;
+        sd.rank = 32;
+        sd.in_dim = 512;
+        sd.out_dim = 2048;
+        sd.scale = 2.f;
+        sd.registered = true;
+        sd.active = true;
+        sd.a_is_bf16 = false;
+        sd.b_is_bf16 = false;
+        sd.a_f32.assign(static_cast<size_t>(32) * 512, 0.01f);
+        sd.b_f32_t.assign(static_cast<size_t>(32) * 2048, 0.01f);
+      }
+    }
+    cyber.registered_modules = 190;
+    cyber.active_modules = 64;
+    cyber.skipped_zero_modules = 126;
+    cyber.has_trunk_targets = true;
+
+    MockAllocState st;
+    g_mock = &st;
+    PeftLoraGpuStorage gpu;
+    gpu.Load(cyber, 32, nullptr, nullptr, MakeMockOps());
+    assert(st.alloc_calls == 1 && st.copy_calls == 1 && gpu.ArenaBytes() == 39325696u &&
+           gpu.ArenaBytes() < 38u * 1024u * 1024u);
+    gpu.Free();
+    assert(st.free_calls == 1 && st.live.empty());
+  }
+
   g_mock = nullptr;
-  std::printf("PASS %-34s OOM rollback, HIP_OK_CLEANUP, all-zero sparse-skip\n", "raii_oom_cleanup_teardown");
+  std::printf("PASS %-34s single-arena 64B align, OOM/copy rollback, HIP_OK_CLEANUP\n",
+              "raii_oom_cleanup_teardown");
+}
+
+// Verifies fused HalfGemmOutLoraKernel against stock HalfGemmOutKernel + CPU reference for F32/BF16 B_T,
+// kEpiStore / kEpiResidual / kEpiResidualFp16, non-multiple-of-128 tail rows, and rank=32 and rank=48.
+void RunFusedHalfGemmOutLoraTest() {
+  constexpr int I = 256;
+  constexpr int O = kHidden;
+  constexpr int R = 135;
+  constexpr int kHStride = kWide + 64;
+
+  const std::vector<float> x_raw = RandValues(static_cast<size_t>(R) * I, 0.5f, 301u);
+  std::vector<__half> x_pk(static_cast<size_t>(R) * I);
+  std::vector<float> x_f32(static_cast<size_t>(R) * I);
+  for (int t = 0; t < R; ++t) {
+    for (int d = 0; d < I; ++d) {
+      const uint16_t hb = F32ToF16Rn(x_raw[static_cast<size_t>(t) * I + d]);
+      x_f32[static_cast<size_t>(t) * I + d] = F16BitsToF32(hb);
+      x_pk[PeftLoraPackedIndex(t, d, R)] = U16ToHalf(hb);
+    }
+  }
+  const std::vector<float> w_raw = RandValues(static_cast<size_t>(I) * O, 0.2f, 302u);
+  std::vector<__half> w_copy(static_cast<size_t>(I) * O);
+  for (size_t i = 0; i < w_raw.size(); ++i) w_copy[i] = U16ToHalf(F32ToF16Rn(w_raw[i]));
+  const std::vector<float> svh_raw = RandValues(O, 1.0f, 303u);
+  std::vector<__half> svh(O);
+  for (int i = 0; i < O; ++i) svh[i] = U16ToHalf(F32ToF16Rn(svh_raw[i] + 0.5f));
+  const std::vector<float> post = RandValues(static_cast<size_t>(R) * kStreams, 1.2f, 304u);
+  const std::vector<float> h_init_f32 = RandValues(static_cast<size_t>(R) * kHStride, 1.5f, 305u);
+  std::vector<uint16_t> h_init_f16(h_init_f32.size());
+  for (size_t i = 0; i < h_init_f32.size(); ++i) h_init_f16[i] = F32ToF16Rn(h_init_f32[i]);
+
+  __half* dx_pk = ToDevice(x_pk);
+  __half* dw_copy = ToDevice(w_copy);
+  __half* dsvh = ToDevice(svh);
+  float* dpost = ToDevice(post);
+  float* dy_base = nullptr;
+  HIP_OK(hipMalloc(&dy_base, static_cast<size_t>(R) * O * sizeof(float)));
+
+  const HalfGemmJob hjob{dx_pk, dw_copy, I, O, R, R};
+  const std::vector<Exl3GemmItem> hitems = HalfItems({hjob}, HalfGroupFor(O));
+  HalfGemmJob* dhjobs = ToDevice(std::vector<HalfGemmJob>{hjob});
+  Exl3GemmItem* dhitems = ToDevice(hitems);
+
+  LinJob ljob{};
+  ljob.svh = dsvh;
+  ljob.dst = dy_base;
+  ljob.aux = dpost;
+  ljob.I = I;
+  ljob.O = O;
+  ljob.R = R;
+  ljob.ldd = O;
+  ljob.epi = kEpiStore;
+  LinJob* dljob = ToDevice(std::vector<LinJob>{ljob});
+
+  HalfGemmOutKernel<kHalfKC><<<static_cast<int>(hitems.size()), 128>>>(dljob, dhjobs, dhitems,
+                                                                       static_cast<int>(hitems.size()));
+  HIP_OK(hipGetLastError());
+  HIP_OK(hipDeviceSynchronize());
+  std::vector<float> y_base(static_cast<size_t>(R) * O);
+  HIP_OK(hipMemcpy(y_base.data(), dy_base, y_base.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+  float* dH_f32 = nullptr;
+  uint16_t* dH_f16 = nullptr;
+  HIP_OK(hipMalloc(&dH_f32, h_init_f32.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dH_f16, h_init_f16.size() * sizeof(uint16_t)));
+
+  double worst_f32 = 0.0;
+  double worst_f16_ulp = 0.0;
+  for (int rank : {13, 32, 48}) {
+    for (bool b_bf16 : {false, true}) {
+      const PeftLoraModule mod = MakeSyntheticModule(I, O, rank, 64.0, false, false, b_bf16, 310u + rank + int(b_bf16));
+      PeftLoraModuleStorage storage;
+      storage.Upload(mod);
+      float* dmid = nullptr;
+      HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * rank * sizeof(float)));
+      LaunchPeftLoraProjAF16(storage.Dev(), dx_pk, I, dmid, R, 0, false, R, 0);
+
+      std::vector<float> y_total = y_base;
+      PeftLoraAddRef(mod, x_f32.data(), I, y_total.data(), O, R);
+
+      const void* b_ptr = b_bf16 ? static_cast<const void*>(storage.Dev().b_bf16_t)
+                                 : static_cast<const void*>(storage.Dev().b_f32_t);
+
+      // 1. kEpiResidualFp16
+      HIP_OK(hipMemcpy(dH_f16, h_init_f16.data(), h_init_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+      ljob.dst = reinterpret_cast<float*>(dH_f16);
+      ljob.ldd = kHStride;
+      ljob.epi = kEpiResidualFp16;
+      HIP_OK(hipMemcpy(dljob, &ljob, sizeof(LinJob), hipMemcpyHostToDevice));
+      if (b_bf16) {
+        HalfGemmOutLoraKernel<kHalfKC, true><<<static_cast<int>(hitems.size()), 128>>>(
+            dljob, dhjobs, dhitems, static_cast<int>(hitems.size()), dmid, b_ptr, rank);
+      } else {
+        HalfGemmOutLoraKernel<kHalfKC, false><<<static_cast<int>(hitems.size()), 128>>>(
+            dljob, dhjobs, dhitems, static_cast<int>(hitems.size()), dmid, b_ptr, rank);
+      }
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<uint16_t> got_f16(h_init_f16.size());
+      HIP_OK(hipMemcpy(got_f16.data(), dH_f16, got_f16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+      for (int t = 0; t < R; ++t) {
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = post[static_cast<size_t>(t) * kStreams + s];
+          for (int o = 0; o < O; ++o) {
+            const size_t idx = static_cast<size_t>(t) * kHStride + static_cast<size_t>(s) * O + o;
+            const float exp_f = std::fmaf(g, y_total[static_cast<size_t>(t) * O + o], F16BitsToF32(h_init_f16[idx]));
+            const float got_f = F16BitsToF32(got_f16[idx]);
+            const float exp_h = F16BitsToF32(F32ToF16Rn(exp_f));
+            const float ulp = F16UlpAt(exp_f);
+            const double err = std::fabs(double(got_f) - double(exp_h));
+            if (std::fabs(exp_f) >= 1e-2f) worst_f16_ulp = std::max(worst_f16_ulp, err / double(ulp));
+            if (err > double(ulp) + 1e-5) {
+              std::fprintf(stderr, "FAIL: HalfGemmOutLora F16 rank=%d bf16=%d t=%d s=%d o=%d err=%.3e ulp=%.3e\n",
+                           rank, int(b_bf16), t, s, o, err, ulp);
+              std::exit(1);
+            }
+          }
+        }
+      }
+
+      // 2. kEpiResidual (FP32)
+      HIP_OK(hipMemcpy(dH_f32, h_init_f32.data(), h_init_f32.size() * sizeof(float), hipMemcpyHostToDevice));
+      ljob.dst = dH_f32;
+      ljob.ldd = kHStride;
+      ljob.epi = kEpiResidual;
+      HIP_OK(hipMemcpy(dljob, &ljob, sizeof(LinJob), hipMemcpyHostToDevice));
+      if (b_bf16) {
+        HalfGemmOutLoraKernel<kHalfKC, true><<<static_cast<int>(hitems.size()), 128>>>(
+            dljob, dhjobs, dhitems, static_cast<int>(hitems.size()), dmid, b_ptr, rank);
+      } else {
+        HalfGemmOutLoraKernel<kHalfKC, false><<<static_cast<int>(hitems.size()), 128>>>(
+            dljob, dhjobs, dhitems, static_cast<int>(hitems.size()), dmid, b_ptr, rank);
+      }
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> got_f32(h_init_f32.size());
+      HIP_OK(hipMemcpy(got_f32.data(), dH_f32, got_f32.size() * sizeof(float), hipMemcpyDeviceToHost));
+      for (int t = 0; t < R; ++t) {
+        for (int s = 0; s < kStreams; ++s) {
+          const float g = post[static_cast<size_t>(t) * kStreams + s];
+          for (int o = 0; o < O; ++o) {
+            const size_t idx = static_cast<size_t>(t) * kHStride + static_cast<size_t>(s) * O + o;
+            const float exp_f = h_init_f32[idx] + g * y_total[static_cast<size_t>(t) * O + o];
+            worst_f32 = std::max(worst_f32, std::fabs(double(got_f32[idx]) - double(exp_f)));
+          }
+        }
+      }
+      HIP_OK(hipFree(dmid));
+    }
+  }
+  if (worst_f32 > 1e-5 || worst_f16_ulp > 1.0) {
+    std::fprintf(stderr, "FAIL: fused_half_gemm_out_lora worst_f32=%.3e worst_f16_ulp=%.2f\n", worst_f32,
+                 worst_f16_ulp);
+    std::exit(1);
+  }
+  HIP_OK(hipFree(dx_pk));
+  HIP_OK(hipFree(dw_copy));
+  HIP_OK(hipFree(dsvh));
+  HIP_OK(hipFree(dpost));
+  HIP_OK(hipFree(dy_base));
+  HIP_OK(hipFree(dhjobs));
+  HIP_OK(hipFree(dhitems));
+  HIP_OK(hipFree(dljob));
+  HIP_OK(hipFree(dH_f32));
+  HIP_OK(hipFree(dH_f16));
+  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, r={32,48}, F32/BF16)\n", "fused_half_gemm_out_lora",
+              worst_f32, worst_f16_ulp, R);
+}
+
+// Verifies fused PrefillMoeCombineLoraKernel and PrefillMoeCombineDynLoraKernel against stock combine + CPU ref.
+void RunFusedMoeCombineLoraTest() {
+  constexpr int R = 135;
+  constexpr int kHStride = kWide + 64;
+  constexpr int kTestExperts = 4;  // reuse first 4 routed expert IDs + kExperts shared slot
+
+  const std::vector<float> svh_raw = RandValues(kHidden, 0.8f, 401u);
+  std::vector<__half> svh(kHidden);
+  for (int i = 0; i < kHidden; ++i) svh[i] = U16ToHalf(F32ToF16Rn(svh_raw[i] + 0.5f));
+  __half* dsvh = ToDevice(svh);
+
+  const std::vector<float> post = RandValues(static_cast<size_t>(R) * kStreams, 1.2f, 402u);
+  const std::vector<float> h_init_f32 = RandValues(static_cast<size_t>(R) * kHStride, 1.5f, 403u);
+  std::vector<uint16_t> h_init_f16(h_init_f32.size());
+  for (size_t i = 0; i < h_init_f32.size(); ++i) h_init_f16[i] = F32ToF16Rn(h_init_f32[i]);
+
+  float* dpost = ToDevice(post);
+  float* dH_f32 = nullptr;
+  uint16_t* dH_f16 = nullptr;
+  float* dy_base = nullptr;
+  HIP_OK(hipMalloc(&dH_f32, h_init_f32.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dH_f16, h_init_f16.size() * sizeof(uint16_t)));
+  HIP_OK(hipMalloc(&dy_base, static_cast<size_t>(R) * kHidden * sizeof(float)));
+
+  double worst_f32 = 0.0;
+  double worst_f16_ulp = 0.0;
+
+  for (int top_k : {kTopK, 4}) {
+    const int slots = top_k + 1;
+    std::vector<int> selected(static_cast<size_t>(R) * top_k);
+    std::vector<int> counts(kExperts, 0);
+    for (int r = 0; r < R; ++r) {
+      for (int k = 0; k < top_k; ++k) {
+        const int e = (r * 3 + k) % kTestExperts;
+        selected[static_cast<size_t>(r) * top_k + k] = e;
+        counts[e]++;
+      }
+    }
+    std::vector<int> offsets(kExperts + 1, 0);
+    for (int e = 0; e < kExperts; ++e) offsets[e + 1] = offsets[e] + counts[e];
+    std::vector<int> cursor = offsets;
+    std::vector<int> inverse(static_cast<size_t>(R) * top_k);
+    for (int r = 0; r < R; ++r) {
+      for (int k = 0; k < top_k; ++k) {
+        const int e = selected[static_cast<size_t>(r) * top_k + k];
+        inverse[static_cast<size_t>(r) * top_k + k] = cursor[e]++;
+      }
+    }
+    const size_t total_pd_rows = static_cast<size_t>(offsets[kExperts]) + R;
+    const std::vector<float> pd_raw = RandValues(total_pd_rows * kHidden, 0.3f, 410u + top_k);
+    std::vector<__half> pd_h(pd_raw.size());
+    for (size_t i = 0; i < pd_raw.size(); ++i) pd_h[i] = U16ToHalf(F32ToF16Rn(pd_raw[i]));
+    const std::vector<float> wts = RandValues(static_cast<size_t>(R) * slots, 0.6f, 420u + top_k);
+
+    int* dsel = ToDevice(selected);
+    int* doff = ToDevice(offsets);
+    int* dinv = ToDevice(inverse);
+    __half* dpd = ToDevice(pd_h);
+    float* dwts = ToDevice(wts);
+
+    std::vector<LinJob> down_jobs(kExperts + 1);
+    for (int e = 0; e < kExperts; ++e) {
+      down_jobs[e].svh = dsvh;
+      down_jobs[e].partial = reinterpret_cast<float*>(dpd + static_cast<size_t>(offsets[e]) * kHidden);
+      down_jobs[e].O = kHidden;
+      down_jobs[e].R = counts[e];
+      down_jobs[e].S = 1;
+    }
+    down_jobs[kExperts].svh = dsvh;
+    down_jobs[kExperts].partial = reinterpret_cast<float*>(dpd + static_cast<size_t>(offsets[kExperts]) * kHidden);
+    down_jobs[kExperts].O = kHidden;
+    down_jobs[kExperts].R = R;
+    down_jobs[kExperts].S = 1;
+    LinJob* ddown = ToDevice(down_jobs);
+
+    PrefillMoe pm{};
+    pm.dispatch.rows = R;
+    pm.dispatch.top_k = top_k;
+    pm.dispatch.selected = dsel;
+    pm.dispatch.offsets = doff;
+    pm.inverse = dinv;
+    pm.down = ddown;
+    pm.top_k = top_k;
+
+#ifdef MODULAR_BUILD
+    LaunchPrefillMoeCombineModular(true, true, R, pm, dwts, nullptr, dy_base, kHidden, false);
+#else
+    const int blocks = (R * (kHidden / 128) + 7) / 8;
+    if (top_k == kTopK) PrefillMoeCombineKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+    else PrefillMoeCombineDynKernel<true, true><<<blocks, 256>>>(pm, dwts, nullptr, dy_base, kHidden);
+#endif
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> y_base(static_cast<size_t>(R) * kHidden);
+    HIP_OK(hipMemcpy(y_base.data(), dy_base, y_base.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    for (int rank : {32, 48}) {
+      for (bool b_bf16 : {false, true}) {
+        const PeftLoraModule mod =
+            MakeSyntheticModule(kMoeInter, kHidden, rank, 64.0, false, false, b_bf16, 430u + top_k + rank + int(b_bf16));
+        PeftLoraModuleStorage storage;
+        storage.Upload(mod);
+        const std::vector<float> x_raw = RandValues(static_cast<size_t>(R) * kMoeInter, 0.5f, 440u + rank);
+        std::vector<__half> x_pk(static_cast<size_t>(R) * kMoeInter);
+        std::vector<float> x_f32(static_cast<size_t>(R) * kMoeInter);
+        for (int r = 0; r < R; ++r) {
+          for (int d = 0; d < kMoeInter; ++d) {
+            const uint16_t hb = F32ToF16Rn(x_raw[static_cast<size_t>(r) * kMoeInter + d]);
+            x_f32[static_cast<size_t>(r) * kMoeInter + d] = F16BitsToF32(hb);
+            x_pk[PeftLoraPackedIndex(r, d, R)] = U16ToHalf(hb);
+          }
+        }
+        __half* dx_pk = ToDevice(x_pk);
+        float* dmid = nullptr;
+        HIP_OK(hipMalloc(&dmid, static_cast<size_t>(R) * rank * sizeof(float)));
+        LaunchPeftLoraProjAF16(storage.Dev(), dx_pk, kMoeInter, dmid, R, 0, false, R, 0);
+
+        std::vector<float> delta(static_cast<size_t>(R) * kHidden, 0.f);
+        PeftLoraAddRef(mod, x_f32.data(), kMoeInter, delta.data(), kHidden, R);
+
+        const void* b_ptr = b_bf16 ? static_cast<const void*>(storage.Dev().b_bf16_t)
+                                   : static_cast<const void*>(storage.Dev().b_f32_t);
+
+        // 1. H_FP16 = true
+        HIP_OK(hipMemcpy(dH_f16, h_init_f16.data(), h_init_f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+#ifdef MODULAR_BUILD
+        LaunchPrefillMoeCombineLoraModular(true, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16), kHStride,
+                                           true, dmid, b_ptr, rank, b_bf16);
+#else
+        DispatchPrefillMoeCombineLora(true, false, R, pm, dwts, dpost, reinterpret_cast<float*>(dH_f16), kHStride, true,
+                                      dmid, b_ptr, rank, b_bf16);
+#endif
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<uint16_t> got_f16(h_init_f16.size());
+        HIP_OK(hipMemcpy(got_f16.data(), dH_f16, got_f16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+        for (int r = 0; r < R; ++r) {
+          const float ws = wts[static_cast<size_t>(r) * slots + top_k];
+          for (int s = 0; s < kStreams; ++s) {
+            const float g = post[static_cast<size_t>(r) * kStreams + s];
+            for (int o = 0; o < kHidden; ++o) {
+              const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
+              const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
+                                         y_base[static_cast<size_t>(r) * kHidden + o]);
+              const float exp_f = std::fmaf(g, yt, F16BitsToF32(h_init_f16[idx]));
+              const float got_f = F16BitsToF32(got_f16[idx]);
+              const float exp_h = F16BitsToF32(F32ToF16Rn(exp_f));
+              const float ulp = F16UlpAt(exp_f);
+              const double err = std::fabs(double(got_f) - double(exp_h));
+              if (std::fabs(exp_f) >= 1e-2f) worst_f16_ulp = std::max(worst_f16_ulp, err / double(ulp));
+              if (err > double(ulp) + 1e-5) {
+                std::fprintf(stderr, "FAIL: MoeCombineLora F16 tk=%d rank=%d bf16=%d r=%d s=%d o=%d err=%.3e\n",
+                             top_k, rank, int(b_bf16), r, s, o, err);
+                std::exit(1);
+              }
+            }
+          }
+        }
+
+        // 2. H_FP16 = false (FP32)
+        HIP_OK(hipMemcpy(dH_f32, h_init_f32.data(), h_init_f32.size() * sizeof(float), hipMemcpyHostToDevice));
+#ifdef MODULAR_BUILD
+        LaunchPrefillMoeCombineLoraModular(true, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr, rank,
+                                           b_bf16);
+#else
+        DispatchPrefillMoeCombineLora(true, false, R, pm, dwts, dpost, dH_f32, kHStride, false, dmid, b_ptr, rank,
+                                      b_bf16);
+#endif
+        HIP_OK(hipGetLastError());
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> got_f32(h_init_f32.size());
+        HIP_OK(hipMemcpy(got_f32.data(), dH_f32, got_f32.size() * sizeof(float), hipMemcpyDeviceToHost));
+        for (int r = 0; r < R; ++r) {
+          const float ws = wts[static_cast<size_t>(r) * slots + top_k];
+          for (int s = 0; s < kStreams; ++s) {
+            const float g = post[static_cast<size_t>(r) * kStreams + s];
+            for (int o = 0; o < kHidden; ++o) {
+              const size_t idx = static_cast<size_t>(r) * kHStride + static_cast<size_t>(s) * kHidden + o;
+              const float yt = std::fmaf(ws, delta[static_cast<size_t>(r) * kHidden + o],
+                                         y_base[static_cast<size_t>(r) * kHidden + o]);
+              const float exp_f = h_init_f32[idx] + g * yt;
+              worst_f32 = std::max(worst_f32, std::fabs(double(got_f32[idx]) - double(exp_f)));
+            }
+          }
+        }
+        HIP_OK(hipFree(dx_pk));
+        HIP_OK(hipFree(dmid));
+      }
+    }
+    HIP_OK(hipFree(dsel));
+    HIP_OK(hipFree(doff));
+    HIP_OK(hipFree(dinv));
+    HIP_OK(hipFree(dpd));
+    HIP_OK(hipFree(dwts));
+    HIP_OK(hipFree(ddown));
+  }
+  if (worst_f32 > 1e-5 || worst_f16_ulp > 1.0) {
+    std::fprintf(stderr, "FAIL: fused_moe_combine_lora worst_f32=%.3e worst_f16_ulp=%.2f\n", worst_f32, worst_f16_ulp);
+    std::exit(1);
+  }
+  HIP_OK(hipFree(dsvh));
+  HIP_OK(hipFree(dpost));
+  HIP_OK(hipFree(dH_f32));
+  HIP_OK(hipFree(dH_f16));
+  HIP_OK(hipFree(dy_base));
+  std::printf("PASS %-34s max_f32=%.3e f16_ulp=%.2f (R=%d, native+dyn, r={32,48})\n", "fused_moe_combine_lora",
+              worst_f32, worst_f16_ulp, R);
 }
 
 }  // namespace
@@ -962,6 +1456,8 @@ int main() {
   RunDiskHadamardEndToEndTest();
   RunDevValidationAndFailClosedTests();
   RunRaiiOomAndCleanupTests();
+  RunFusedHalfGemmOutLoraTest();
+  RunFusedMoeCombineLoraTest();
 
   std::printf("peft_lora_gpu_test: OK\n");
   return 0;

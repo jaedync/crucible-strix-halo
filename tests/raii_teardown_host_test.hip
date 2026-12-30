@@ -1555,12 +1555,19 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::LiveEventCount() == 0);
   }
 
-  // Case 2b: Only peft_lora_ present (no other GPU resources) -> still syncs before freeing peft_lora_.
+  // Case 2b: Only peft_lora_ present (no other GPU resources) -> allocates 1 contiguous 64-byte-aligned arena
+  // and syncs before freeing it. Also check OOM and H2D copy failure rollback with zero leaks.
   mock_hip::ResetFaults();
   {
     EngineCleanupHarness eng;
     eng.peft_lora_.Load(active_peft, 8);
     CHECK(eng.peft_lora_.HasGpuAllocations());
+    CHECK(mock_hip::LiveDevCount() == 1);
+    const crucible::PeftLoraDev* d = eng.peft_lora_.Find(0, crucible::PeftLoraTarget::kGdnOut);
+    CHECK(d != nullptr && d->a_hilo != nullptr && d->b_f32_t != nullptr && eng.peft_lora_.Mid() != nullptr);
+    CHECK((reinterpret_cast<uintptr_t>(d->a_hilo) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((reinterpret_cast<uintptr_t>(d->b_f32_t) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((reinterpret_cast<uintptr_t>(eng.peft_lora_.Mid()) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
     mock_hip::ClearCallLog(true);
   }
   {
@@ -1572,6 +1579,20 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
       if (log[size_t(i)] == "hipFree" && idx_first_free < 0) idx_first_free = i;
     }
     CHECK(idx_dev_sync >= 0 && idx_first_free > idx_dev_sync);
+    CHECK(mock_hip::LiveDevCount() == 0 && mock_hip::double_frees.load() == 0);
+  }
+  for (int fault_kind = 0; fault_kind < 2; ++fault_kind) {
+    mock_hip::ResetFaults();
+    if (fault_kind == 0) mock_hip::fail_dev_malloc_after.store(0);
+    else mock_hip::fail_memcpy_after.store(0);
+    crucible::PeftLoraGpuStorage gpu;
+    bool threw = false;
+    try {
+      gpu.Load(active_peft, 8);
+    } catch (const FatalError& err) {
+      threw = (err.Kind() == FatalKind::kDevice);
+    }
+    CHECK(threw && !gpu.HasGpuAllocations() && gpu.ArenaBytes() == 0 && gpu.Mid() == nullptr);
     CHECK(mock_hip::LiveDevCount() == 0 && mock_hip::double_frees.load() == 0);
   }
 

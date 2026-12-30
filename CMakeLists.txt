@@ -1567,10 +1567,11 @@ add_custom_command(
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
           "${PEFT_LORA_GPU_TEST_OBJ}"
           "${LAYERS_TU_OBJ}"
+          "${PREFILL_MOE_GEMM_F32_OBJ}"
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${PEFT_LORA_GPU_TEST_BIN}"
-  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels
-          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}"
+  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels crucible_prefill_moe_gemm_f32
+          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}" "${PREFILL_MOE_GEMM_F32_OBJ}"
   COMMENT "LINK ${PEFT_LORA_GPU_TEST_BIN}"
   COMMAND_EXPAND_LISTS
 )

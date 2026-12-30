@@ -486,7 +486,14 @@
     draft_graph_.Clear();
 #endif
     if (!host.Valid()) return;
-    const int max_mid_rows = std::max(kPackedRows, pf_room_rows_);
+    const int max_pf_rows = std::max(kPackedRows, pf_room_rows_);
+    // pf_prompt_stacks_ (prefill_rows_ * kWide floats) is dead during Prefill/PrefillBatch trunk execution
+    // and only written via CopyPrefillStacks after trunk return; reuse it for bulk prefill mid scratch while
+    // keeping kPackedRows (32) inside the PEFT arena for decode, verify, lm_head, and interleaved decode.
+    const size_t pf_stack_floats = pf_prompt_stacks_ ? (static_cast<size_t>(prefill_rows_) * kWide) : 0u;
+    const size_t need_pf_mid = static_cast<size_t>(max_pf_rows) * static_cast<size_t>(host.cfg.r);
+    const int max_mid_rows =
+        (pf_prompt_stacks_ != nullptr && need_pf_mid <= pf_stack_floats) ? kPackedRows : max_pf_rows;
     std::vector<std::vector<float>> rotated_trunk_a(host.trunk.size());
     std::vector<uint8_t> sh_fast(static_cast<size_t>(host.geom.num_layers), 0u);
     std::vector<int> sh_fallback_layers;
@@ -534,7 +541,7 @@
         peft_sh_u_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * kMoeInter);
         peft_sh_mid_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * kMoeInter);
         peft_sh_y_ = crucible::Zeros<float>(static_cast<size_t>(kPackedRows) * kHidden);
-        peft_sh_w_ = crucible::Zeros<float>(static_cast<size_t>(max_mid_rows));
+        peft_sh_w_ = crucible::Zeros<float>(static_cast<size_t>(max_pf_rows));
       }
       if (any_exl3_sh_fallback) {
         for (auto& [r, plan] : plans_) {
@@ -635,15 +642,25 @@
     Build(G.sh_dn, {Job(L.moe.sd, SharedFallbackMid(), kMoeInter, SharedFallbackY(), kHidden, kEpiStore, nullptr, N)},
           N, true, 0, {}, 8, -1, 0, false, nullptr, 0, 0, /*tracked=*/false);
   }
+  float* PeftMidBuf(int R) const {
+    if (R <= peft_lora_.MidCapacityRows()) return peft_lora_.Mid();
+    const size_t need = static_cast<size_t>(R) * static_cast<size_t>(peft_lora_.Rank());
+    const size_t cap = static_cast<size_t>(prefill_rows_) * kWide;
+    if (pf_prompt_stacks_ == nullptr || need > cap) {
+      crucible::Fatal(crucible::FatalKind::kDevice, 1,
+                      "peft lora: prefill mid scratch exceeds pf_prompt_stacks_ capacity");
+    }
+    return pf_prompt_stacks_;
+  }
   void PeftAddF32If(int li, crucible::PeftLoraTarget target, const float* x, int x_ld, float* y, int y_ld, int R) {
     if (const auto* dev = peft_lora_.Find(li, target)) {
-      crucible::LaunchPeftLoraAddF32(*dev, x, x_ld, y, y_ld, peft_lora_.Mid(), R,
+      crucible::LaunchPeftLoraAddF32(*dev, x, x_ld, y, y_ld, PeftMidBuf(R), R,
                                      crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     }
   }
   void PeftAddF16If(int li, crucible::PeftLoraTarget target, const __half* x, int x_ld, float* y, int y_ld, int R) {
     if (const auto* dev = peft_lora_.Find(li, target)) {
-      crucible::LaunchPeftLoraAddF16(*dev, x, x_ld, y, y_ld, peft_lora_.Mid(), R,
+      crucible::LaunchPeftLoraAddF16(*dev, x, x_ld, y, y_ld, PeftMidBuf(R), R,
                                      crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     }
   }
@@ -678,10 +695,10 @@
     if (!dev) return;
     const int out_in = is_qsa ? kQsaOutWidth : kGdnValueWidth;
     if (ablated) {
-      crucible::LaunchPeftLoraAddF16(*dev, xh, out_in, abl_y_, kHidden, peft_lora_.Mid(), R,
+      crucible::LaunchPeftLoraAddF16(*dev, xh, out_in, abl_y_, kHidden, PeftMidBuf(R), R,
                                      crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0, NumericsExact());
     } else {
-      crucible::LaunchPeftLoraAddF16(*dev, xh, out_in, H_, kWide, peft_lora_.Mid(), R,
+      crucible::LaunchPeftLoraAddF16(*dev, xh, out_in, H_, kWide, PeftMidBuf(R), R,
                                      crucible::PeftLoraEpilogue::kHcResidualF32, post_, nullptr, 1, 0, 0,
                                      NumericsExact());
     }
@@ -712,6 +729,68 @@
       PeftAddF32If(li, crucible::PeftLoraTarget::kGdnB, x_, kHidden, pf_ab_ + kGdnHeads, 2 * kGdnHeads, R);
     }
   }
+  void ApplyPrefillLoopAttnIn(int li, bool is_qsa, bool half_x, int R) {
+    if (loop_active_passes_ <= 0 || li >= kLayers) return;
+    auto add_in = [&](float* dst, int dst_ld, LoopTarget t) {
+      if (half_x) LoopLoraAddF16(pf_x_, kHidden, dst, dst_ld, loop_pass_, li, t, R);
+      else LoopLoraAddF32(x_, kHidden, dst, dst_ld, loop_pass_, li, t, R);
+    };
+    if (is_qsa) {
+      add_in(q_, kQsaQWidth, LoopTarget::kQsaQ);
+      add_in(k_, kQsaKvWidth, LoopTarget::kQsaK);
+      add_in(v_, kQsaKvWidth, LoopTarget::kQsaV);
+    } else {
+      add_in(qkv_, kGdnQkvWidth, LoopTarget::kGdnQkv);
+      add_in(z_, kGdnValueWidth, LoopTarget::kGdnZ);
+    }
+  }
+  const crucible::PeftLoraDev* PeftPrefillAttnOutFusedDev(int li, bool is_qsa, bool bf16_attn, bool ablated,
+                                                          bool loop_out_lora, int first,
+                                                          const PrefillLinear& out_plan) const noexcept {
+    if (li >= kLayers || bf16_attn || ablated || loop_out_lora || first != 0 || NumericsExact() ||
+        !out_plan.CanFuseHalfLora()) {
+      return nullptr;
+    }
+    return peft_lora_.Find(li, is_qsa ? crucible::PeftLoraTarget::kQsaO : crucible::PeftLoraTarget::kGdnOut);
+  }
+  void PeftLaunchPrefillAttnOutProjA(const crucible::PeftLoraDev& dev, const __half* out, int out_in, bool direct,
+                                     int R, int row_off, int rows) {
+    if (rows <= 0) return;
+    const __half* src = direct ? out : (out + static_cast<size_t>(row_off) * out_in);
+    crucible::LaunchPeftLoraProjAF16(dev, src, out_in, PeftMidBuf(R) + static_cast<size_t>(row_off) * dev.rank,
+                                     rows, 0, false, direct ? R : 0, direct ? row_off : 0);
+  }
+  template <class Mark>
+  void PeftRunPrefillAttnOutFused(const crucible::PeftLoraDev& dev, const PrefillLinear& out_plan, const __half* out,
+                                  int out_in, bool direct, int R, bool proj_a_done, Mark lin) {
+    if (!proj_a_done) PeftLaunchPrefillAttnOutProjA(dev, out, out_in, direct, R, 0, R);
+    const void* b_ptr = dev.b_bf16_t ? static_cast<const void*>(dev.b_bf16_t) : static_cast<const void*>(dev.b_f32_t);
+    out_plan.RunWithLora(lin, direct, PeftMidBuf(R), b_ptr, dev.rank, dev.b_bf16_t != nullptr);
+  }
+  const crucible::PeftLoraDev* PeftPrefillShDownFusedDev(int li, bool sh_lora, bool peft_sh_fast,
+                                                         int R) const noexcept {
+    if (li >= kLayers || sh_lora || !peft_sh_fast || NumericsExact() || R <= crucible::kPeftLoraDecodeMaxRows) {
+      return nullptr;
+    }
+    return peft_lora_.Find(li, crucible::PeftLoraTarget::kShDown);
+  }
+  void LaunchPrefillMoeCombineLoraStep(bool half_pd, bool ablated, bool h_fp16, int R, const PrefillMoe& a, float* H,
+                                       int ldh, const crucible::PeftLoraDev& dev) {
+    float* const mid = PeftMidBuf(R);
+    const __half* sh_xd = a.xd + static_cast<size_t>(R) * static_cast<size_t>(moe_top_k_) * kMoeInter;
+    crucible::LaunchPeftLoraProjAF16(dev, sh_xd, kMoeInter, mid, R, 0, false, a.packed ? R : 0, 0);
+    const void* b_ptr = dev.b_bf16_t ? static_cast<const void*>(dev.b_bf16_t) : static_cast<const void*>(dev.b_f32_t);
+    const bool b_bf16 = dev.b_bf16_t != nullptr;
+#ifdef MODULAR_BUILD
+    LaunchPrefillMoeCombineLoraModular(half_pd, ablated, R, a, wts_, ablated ? nullptr : post_, ablated ? abl_y_ : H,
+                                       ablated ? kHidden : ldh, ablated ? false : h_fp16, mid, b_ptr, dev.rank,
+                                       b_bf16);
+#else
+    crucible::DispatchPrefillMoeCombineLora(half_pd, ablated, R, a, wts_, ablated ? nullptr : post_,
+                                            ablated ? abl_y_ : H, ablated ? kHidden : ldh, ablated ? false : h_fp16,
+                                            mid, b_ptr, dev.rank, b_bf16);
+#endif
+  }
   void PeftApplyPrefillAttnOut(int li, bool is_qsa, const __half* out, bool direct, bool ablated, bool h_fp16, int R,
                                int first = 0) {
     if (li >= kLayers) return;
@@ -723,15 +802,16 @@
     const __half* src = direct ? out : (out + static_cast<size_t>(first) * out_in);
     const int pk_rows = direct ? R : 0;
     const int pk_off = direct ? first : 0;
+    float* const mid = PeftMidBuf(nr);
     if (ablated) {
-      crucible::LaunchPeftLoraAddF16(*dev, src, out_in, abl_y_ + static_cast<size_t>(first) * kHidden, kHidden,
-                                     peft_lora_.Mid(), nr, crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0,
-                                     0, NumericsExact(), pk_rows, pk_off);
+      crucible::LaunchPeftLoraAddF16(*dev, src, out_in, abl_y_ + static_cast<size_t>(first) * kHidden, kHidden, mid,
+                                     nr, crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0,
+                                     NumericsExact(), pk_rows, pk_off);
     } else {
       const auto epi = h_fp16 ? crucible::PeftLoraEpilogue::kHcResidualF16 : crucible::PeftLoraEpilogue::kHcResidualF32;
-      crucible::LaunchPeftLoraAddF16(*dev, src, out_in, PrefillHAt(R, first), PrefillHStride(R), peft_lora_.Mid(), nr,
-                                     epi, post_ + static_cast<size_t>(first) * kStreams, nullptr, 1, 0, 0,
-                                     NumericsExact(), pk_rows, pk_off);
+      crucible::LaunchPeftLoraAddF16(*dev, src, out_in, PrefillHAt(R, first), PrefillHStride(R), mid, nr, epi,
+                                     post_ + static_cast<size_t>(first) * kStreams, nullptr, 1, 0, 0, NumericsExact(),
+                                     pk_rows, pk_off);
     }
   }
   void PeftApplyFp8SharedGu(int li, const float* x, float* sh_g, float* sh_u, int R) {
@@ -803,21 +883,18 @@
     if (!dev) return;
     const __half* sh_xd = a.xd + static_cast<size_t>(R) * static_cast<size_t>(moe_top_k_) * kMoeInter;
     const int w_stride = moe_top_k_ + 1, w_off = moe_top_k_;
-    crucible::LaunchPeftLoraProjAF16(*dev, sh_xd, kMoeInter, peft_lora_.Mid(), R, 0, NumericsExact(),
-                                     a.packed ? R : 0, 0);
+    float* const mid = PeftMidBuf(R);
+    crucible::LaunchPeftLoraProjAF16(*dev, sh_xd, kMoeInter, mid, R, 0, NumericsExact(), a.packed ? R : 0, 0);
     if (ablated) {
-      crucible::LaunchPeftLoraProjBAdd(*dev, peft_lora_.Mid(), abl_y_, kHidden, R,
-                                       crucible::PeftLoraEpilogue::kWeightedAddF32, nullptr, wts_, w_stride, w_off, 0,
-                                       NumericsExact());
+      crucible::LaunchPeftLoraProjBAdd(*dev, mid, abl_y_, kHidden, R, crucible::PeftLoraEpilogue::kWeightedAddF32,
+                                       nullptr, wts_, w_stride, w_off, 0, NumericsExact());
       if (abl_ext) {
-        crucible::LaunchPeftLoraProjBAdd(*dev, peft_lora_.Mid(), abl_ys_, kHidden, R,
-                                         crucible::PeftLoraEpilogue::kAddF32, nullptr, nullptr, 1, 0, 0,
-                                         NumericsExact());
+        crucible::LaunchPeftLoraProjBAdd(*dev, mid, abl_ys_, kHidden, R, crucible::PeftLoraEpilogue::kAddF32, nullptr,
+                                         nullptr, 1, 0, 0, NumericsExact());
       }
     } else {
       const auto epi = h_fp16 ? crucible::PeftLoraEpilogue::kHcResidualF16 : crucible::PeftLoraEpilogue::kHcResidualF32;
-      crucible::LaunchPeftLoraProjBAdd(*dev, peft_lora_.Mid(), H, ldh, R, epi, post_, wts_, w_stride, w_off, 0,
-                                       NumericsExact());
+      crucible::LaunchPeftLoraProjBAdd(*dev, mid, H, ldh, R, epi, post_, wts_, w_stride, w_off, 0, NumericsExact());
     }
   }
   void RunSharedExpertFallbackDecode(int li, const LayerGroups& G, int R, float* dst, int ldd, bool to_hc,

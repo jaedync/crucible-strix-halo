@@ -124,6 +124,27 @@ class PeftLoraPathsTest(unittest.TestCase):
         self.assertIn("float* gdn_ab_delta_ = nullptr;", batch_fwd)
         self.assertNotIn("const float* gdn_ab_delta_", batch_fwd)
 
+    def test_peft_lora_gpu_storage_uses_single_aligned_arena_and_prefill_fuses_proj_b(self):
+        dev = (ROOT / "engine/layers/peft_lora_device.h").read_text()
+        self.assertIn("inline constexpr size_t kPeftLoraArenaAlign = 64;", dev)
+        storage_load = _slice(dev, "void Load(const PeftLoraHost& host,", "const PeftLoraDev* Find(")
+        self.assertEqual(storage_load.count("ops_.alloc("), 1)
+        self.assertIn("AlignUpArena(", storage_load)
+
+        prefill_inc = (ROOT / "engine/runtime/prefill_engine.inc").read_text()
+        pf_block = _slice(prefill_inc, "void Engine::PrefillBlock(", "void Engine::PrefillMoeHalf(")
+        self.assertIn("PeftPrefillAttnOutFusedDev(", pf_block)
+        self.assertIn("PeftRunPrefillAttnOutFused(", pf_block)
+        pf_moe = _slice(prefill_inc, "void Engine::PrefillMoeHalf(", "void Engine::BeginPrefillJoin(")
+        self.assertIn("PeftPrefillShDownFusedDev(", pf_moe)
+        self.assertIn("LaunchPrefillMoeCombineLoraStep(", pf_moe)
+
+        batch_fwd = (ROOT / "engine/runtime/batch_forward.h").read_text()
+        attn_gate = _slice(batch_fwd, "PeftPrefillAttnOutFusedDev(", "PeftLaunchPrefillAttnOutProjA(")
+        self.assertIn("NumericsExact()", attn_gate)
+        moe_gate = _slice(batch_fwd, "PeftPrefillShDownFusedDev(", "LaunchPrefillMoeCombineLoraStep(")
+        self.assertIn("NumericsExact()", moe_gate)
+
 
 if __name__ == "__main__":
     unittest.main()

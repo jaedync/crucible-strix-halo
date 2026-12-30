@@ -426,20 +426,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
     P.input.Run(true,true,lin,false,half_x ? pf_x_ : nullptr,
                 prefill::GdnPrepEpi{qkv_,pf_gdn_.q,pf_gdn_.k,L.gdn.conv,R,use_wy_wmma,!NumericsExact(),pf_cut_.cut});
   else P.input.Run(true,true,lin,false,half_x ? pf_x_ : nullptr);
-  if (loop_active_passes_ > 0 && li < kLayers) {
-    auto add_in = [&](float* dst, int dst_ld, LoopTarget t) {
-      if (half_x) LoopLoraAddF16(pf_x_, kHidden, dst, dst_ld, loop_pass_, li, t, R);
-      else LoopLoraAddF32(x_, kHidden, dst, dst_ld, loop_pass_, li, t, R);
-    };
-    if (L.attn) {
-      add_in(q_, kQsaQWidth, LoopTarget::kQsaQ);
-      add_in(k_, kQsaKvWidth, LoopTarget::kQsaK);
-      add_in(v_, kQsaKvWidth, LoopTarget::kQsaV);
-    } else {
-      add_in(qkv_, kGdnQkvWidth, LoopTarget::kGdnQkv);
-      add_in(z_, kGdnValueWidth, LoopTarget::kGdnZ);
-    }
-  }
+  ApplyPrefillLoopAttnIn(li, L.attn, half_x, R);
   PeftApplyPrefillAttnIn(li, L.attn, half_x, cache_only, R);
   Mark(L.attn ? "qsa_proj" : "gdn_proj");
   // a Pre cut inside a core part runs that part as two pieces (crucible::PrefillPieces).
@@ -461,6 +448,8 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
   // abl_attn_in reads the row-major projection input (xh), so its passes take the repack path.
   const bool direct=P.output.repack && !pf_gdn_micro_ && !loop_out_lora && !(abl_attn && AblAttnIn(li));
   __half* out=direct ? P.output.repack : P.output.jobs[0].xh;
+  const crucible::PeftLoraDev* const peft_out_fused =
+      PeftPrefillAttnOutFusedDev(li, L.attn, bf16_attn, abl_attn != nullptr, loop_out_lora, first, P.output);
   if (L.attn) {
     // Amortize the page gather over multiple parts. Allocate nothing: each GDN
     // input buffer already holds at least one kGdnPrepPartFloats span per part.
@@ -503,6 +492,7 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
       if (pf_qsa_union_.list && mode != prefill::QsaUnionMode::PerRow)
         prefill::LaunchQsaPrefillUnion(qp, pf_qsa_union_, mark, nullptr, skip, window.k ? &window : nullptr);
       else prefill::LaunchQsaPrefill(qp,mark,nullptr,skip);
+      if (peft_out_fused && direct) PeftLaunchPrefillAttnOutProjA(*peft_out_fused, out, kQsaOutWidth, true, R, o, n);
       if (!warming_) CaptureQsa(a,li,false);
       PrefillCutAfter(o+n,{sequence_->qc.at(sli).ik_raw,PrefillCutPool(sli,pos0)});
     }
@@ -574,27 +564,33 @@ void Engine::PrefillBlock(int li, const Layer& L, const PrefillLayer& P, int R, 
         if (pf_gdn_prog_) prefill::LaunchGdnScanGate(a,pf_gdn_prog_,++pf_gdn_gen_ ? pf_gdn_gen_ : ++pf_gdn_gen_,nullptr,halo);
         else prefill::LaunchGdnLanes(a,nullptr,true,halo);
       }
+      if (peft_out_fused && direct) PeftLaunchPrefillAttnOutProjA(*peft_out_fused, out, kGdnValueWidth, true, R, o, n);
       PrefillCutAfter(o+n,{sequence_->gstate.at(sli),sequence_->ghist.at(sli),sequence_->gpend.at(sli)});
     }
     Mark("gdn_core");
   }
+  if (peft_out_fused) {
+    PeftRunPrefillAttnOutFused(*peft_out_fused, P.output, out, L.attn ? kQsaOutWidth : kGdnValueWidth, direct, R,
+                               direct, lin);
+  } else {
 #ifdef QWEN4_MODEL_TARGET
-  if (bf16_attn) {
-    const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
-    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
-    if (abl_attn)
-      qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,abl_y_,kHidden,nullptr,R,true,false,nullptr,false,false,wtmp,pf_wcopy_cap_,true);
-    else
-      qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,PrefillH(R),PrefillHStride(R),post_,R,true,true,nullptr,false,false,wtmp,pf_wcopy_cap_,true);
-  } else
+    if (bf16_attn) {
+      const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
+      uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
+      if (abl_attn)
+        qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,abl_y_,kHidden,nullptr,R,true,false,nullptr,false,false,wtmp,pf_wcopy_cap_,true);
+      else
+        qwen4::LaunchBf16LinearView(olin.bf16,olin.huff,kHidden,olin.I,out,olin.I,PrefillH(R),PrefillHStride(R),post_,R,true,true,nullptr,false,false,wtmp,pf_wcopy_cap_,true);
+    } else
 #endif
-  (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false,true,lin,direct);
-  if (loop_out_lora) {
-    const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
-    if (abl_attn) LoopLoraAddF16(P.output.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
-    else LoopLoraAddF16Residual(P.output.jobs[0].xh, out_in, PrefillH(R), PrefillHStride(R), loop_pass_, li, out_t, R);
+    (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false,true,lin,direct);
+    if (loop_out_lora) {
+      const int out_in = L.attn ? kQsaOutWidth : kGdnValueWidth;
+      if (abl_attn) LoopLoraAddF16(P.output.jobs[0].xh, out_in, abl_y_, kHidden, loop_pass_, li, out_t, R);
+      else LoopLoraAddF16Residual(P.output.jobs[0].xh, out_in, PrefillH(R), PrefillHStride(R), loop_pass_, li, out_t, R);
+    }
+    PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, first);
   }
-  PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, first);
   if (abl_attn) AblateWriteAttn(li,abl_attn,P.output.jobs[0].xh,PrefillH(R),PrefillHStride(R),R,h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, first, half_x);
@@ -822,9 +818,13 @@ void Engine::PrefillMoeHalf(int li, const Layer& L, const PrefillLayer& P, int R
     }
     AblateWriteMoe(li,ab,abl_ys_,kHidden,H,ldh,R,h_fp16);
   } else {
-    LaunchPrefillMoeCombineStep(half_pd, false, h_fp16, R, a, H, ldh);
-    if (sh_lora) RunSharedExpertFallbackPrefill(li, P, R, H, ldh, true, first == 0);
-    else if (peft_sh_fast) PeftApplySharedDownFastPrefill(li, a, H, ldh, h_fp16, false, false, R);
+    if (const auto* sh_fused = PeftPrefillShDownFusedDev(li, sh_lora, peft_sh_fast, R)) {
+      LaunchPrefillMoeCombineLoraStep(half_pd, false, h_fp16, R, a, H, ldh, *sh_fused);
+    } else {
+      LaunchPrefillMoeCombineStep(half_pd, false, h_fp16, R, a, H, ldh);
+      if (sh_lora) RunSharedExpertFallbackPrefill(li, P, R, H, ldh, true, first == 0);
+      else if (peft_sh_fast) PeftApplySharedDownFastPrefill(li, a, H, ldh, h_fp16, false, false, R);
+    }
   }
   Mark("moe_combine");
 }
@@ -1118,6 +1118,8 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
   Mark(L.attn ? "qsa_proj" : "gdn_proj");
   const bool direct = P.output.repack && !pf_gdn_micro_ && !(abl_attn && AblAttnIn(li));
   __half* const out = direct ? P.output.repack : P.output.jobs[0].xh;
+  const crucible::PeftLoraDev* const peft_out_fused =
+      PeftPrefillAttnOutFusedDev(li, L.attn, bf16_attn, abl_attn != nullptr, false, 0, P.output);
   if (L.attn) {
     const auto mark = [&](const char* n) { Mark(n); };
     for (size_t i = 0; i < spans.size(); ++i) {
@@ -1165,18 +1167,23 @@ void Engine::PrefillBlockBatch(int li, const Layer& L, const PrefillLayer& P, co
     }
     Mark("gdn_core");
   }
+  if (peft_out_fused) {
+    PeftRunPrefillAttnOutFused(*peft_out_fused, P.output, out, L.attn ? kQsaOutWidth : kGdnValueWidth, direct, R,
+                               false, lin);
+  } else {
 #ifdef QWEN4_MODEL_TARGET
-  if (bf16_attn) {
-    const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
-    uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
-    if (abl_attn)
-      qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, abl_y_, kHidden, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
-    else
-      qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
-  } else
+    if (bf16_attn) {
+      const Lin& olin = L.attn ? L.qsa.o : L.gdn.out;
+      uint16_t* const wtmp = reinterpret_cast<uint16_t*>(pf_wcopy_);
+      if (abl_attn)
+        qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, abl_y_, kHidden, nullptr, R, true, false, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
+      else
+        qwen4::LaunchBf16LinearView(olin.bf16, olin.huff, kHidden, olin.I, out, olin.I, PrefillH(R), PrefillHStride(R), post_, R, true, true, nullptr, false, false, wtmp, pf_wcopy_cap_, true);
+    } else
 #endif
-  (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false, true, lin, direct);
-  PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, 0);
+    (abl_attn && abl_request_ ? P.output_abl : P.output).Run(false, true, lin, direct);
+    PeftApplyPrefillAttnOut(li, L.attn, out, direct, abl_attn != nullptr, h_fp16, R, 0);
+  }
   if (abl_attn) AblateWriteAttn(li, abl_attn, P.output.jobs[0].xh, PrefillH(R), PrefillHStride(R), R, h_fp16);
   Mark(L.attn ? "qsa_oproj" : "gdn_oproj");
   PrefillMoeHalf(li, L, P, R, 0, half_x);
