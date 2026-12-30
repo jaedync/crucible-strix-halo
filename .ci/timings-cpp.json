@@ -191,6 +191,7 @@
     "build/tests/runtime_memory_policy_test": 2.1,
     "build/tests/sampling_filter_reference_test": 5.25,
     "build/tests/sampling_generation_test": 68.22,
+    "build/tests/sampling_host_exact_test": 5.98,
     "build/tests/sampling_penalty_shortlist_test": 56.62,
     "build/tests/sampling_penalty_test": 8.8,
     "build/tests/sampling_shortlist_test": 3.5,
