@@ -113,7 +113,7 @@ inline void Populate(xgrammar::CompiledGrammar::Impl& compiled) {
   const auto& grammar = *compiled.grammar.ImplPtr();
   if (grammar.has_token_edges) return;
   std::vector<Use> uses;
-  size_t budget = 8u << 20;  // Bound the extra cache per grammar, independent of the repetition bounds.
+  size_t budget = 8u << 20;  // Cap bitset buffers per grammar, independent of the repetition bounds.
   for (auto& [state, mask] : compiled.adaptive_token_mask_cache) {
     if (mask.uncertain_indices.empty() || mask.store_type == Mask::StoreType::kRejected ||
         !mask.repeat_interior_bitsets.empty() || !mask.repeat_exit_tokens.empty()) continue;

@@ -328,6 +328,7 @@ void RepeatMasks() {
     std::vector<uint32_t> words;
     for (int i = 0; i < 165; ++i) {
       loaded->FillMask(words);
+      original.Rollback(0);
       assert(words == MatcherMask(original, rows));
       const int token = Id(i == 0 ? '"' : pattern[1] == '(' && i % 2 == 0 ? 'b' : 'a');
       if (!MaskAllows(words, token)) break;
@@ -339,6 +340,32 @@ void RepeatMasks() {
       }
       assert(original.AcceptToken(token) && loaded->Accept(token));
     }
+  }
+}
+
+// The tokenizer's rejection range can include a substring that is not a prefix.
+// A rejected a! can skip a token that consumes the closing quote and part of the next key.
+void SubstringRange() {
+  const ConstraintSpec spec{"json_schema",
+      R"({"type":"object","properties":{"k":{"type":"string","pattern":"^[ab]{129}$"},)"
+      R"("a!":{"type":"integer"}},"required":["k","a!"]})"};
+  for (const std::string neighbor : {"a!", "a$"}) {
+    auto tokens = CharTokens();
+    tokens.insert(tokens.end(), {"aa", neighbor, "a\",\"a!"});
+    const int rows = int(tokens.size());
+    auto vocab = MakeConstraintVocab(tokens, kStop);
+    auto c = MakeConstraint(*vocab, spec);
+    xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+    const auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                           kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar));
+    for (char ch : std::string(R"({"k":")") + std::string(128, 'a')) {
+      assert(original.AcceptToken(Id(ch)) && c->Accept(Id(ch)));
+    }
+    std::vector<uint32_t> words;
+    c->FillMask(words);
+    assert(words == MatcherMask(original, rows));
+    assert(MaskAllows(words, rows - 1) == (neighbor == "a$"));
   }
 }
 
@@ -501,6 +528,7 @@ int main(int argc, char** argv) {
   Nested40000(*vocab);
   RoundTrip(*vocab);
   RepeatMasks();
+  SubstringRange();
   ReplayMasks();
   RefusalCache();
   UnrelatedLoaderError();

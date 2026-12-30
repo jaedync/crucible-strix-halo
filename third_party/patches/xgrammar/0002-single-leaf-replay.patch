@@ -53,9 +53,16 @@ and one unchanged continuation. Test: tests/constraint_guard_test.cpp.
 +  }
 +  replay_key_.reset();
    tmp_accepted_bitset_.Reset();
-@@ -2219,1 +2263,2 @@
+@@ -1989,1 +2033,5 @@
+-    latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
++    // An explicit mask with no uncertain tokens needs no parser row or replay.
++    if (!adaptive_token_mask.uncertain_indices.empty() ||
++        adaptive_token_mask.store_type == StoreType::kRejected || debug_print) {
++      latest_states_with_masks.emplace_back(state, adaptive_token_mask_pointer);
++    }
+@@ -2219,1 +2267,2 @@
 +  replay_key_ = key;
    // Finally update the rejected_ids bitset
-@@ -2379,1 +2424,2 @@
+@@ -2379,1 +2428,2 @@
 +  replay_key_.reset();
    XGRAMMAR_CHECK(num_tokens <= static_cast<int>(token_length_history.size()))

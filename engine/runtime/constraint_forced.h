@@ -2,6 +2,7 @@
 #pragma once
 #include "constraint.h"
 #include "draft_stop.h"
+#include <cstring>
 
 namespace crucible {
 inline constexpr int kSparseLegalLimit = 4096;
@@ -18,19 +19,20 @@ struct ConstraintRow {
 inline ConstraintRow LegalRow(Constraint& c) {
   ConstraintRow row;
   c.FillMask(row.mask);
-  // Sparse rows often have thousands of empty words between legal IDs. Skip them in
-  // blocks, but keep the early count cutoff so dense rows allocate no ID vector.
+  // Test 256 IDs at once. Bit counts do not depend on byte order. Enumerate the
+  // original 32-bit words below to preserve global ID order on every host.
   constexpr size_t block = 8;
-  size_t first = row.mask.size(), last = 0;
+  const size_t n = row.mask.size();
+  size_t first = n, last = 0;
   int count = 0;
-  for (size_t i = 0; i < row.mask.size(); i += block) {
-    const size_t end = std::min(i + block, row.mask.size());
-    uint32_t any = 0;
-    for (size_t j = i; j < end; ++j) any |= row.mask[j];
-    if (!any) continue;
+  for (size_t i = 0; i < n; i += block) {
+    uint64_t bits[4]{};
+    if (i + block <= n) std::memcpy(bits, row.mask.data() + i, sizeof(bits));
+    else std::memcpy(bits, row.mask.data() + i, (n - i) * sizeof(uint32_t));
+    if (!(bits[0] | bits[1] | bits[2] | bits[3])) continue;
     first = std::min(first, i);
-    last = end;
-    for (size_t j = i; j < end; ++j) count += __builtin_popcount(row.mask[j]);
+    last = std::min(n, i + block);
+    for (uint64_t word : bits) count += __builtin_popcountll(word);
     if (count > kSparseLegalLimit) return row;
   }
   row.ids.reserve(size_t(count));
