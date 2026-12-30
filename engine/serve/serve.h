@@ -196,7 +196,7 @@ inline void ServeRunRequest(Engine& eng, const ServeSettings& settings, int ctx,
   double vision_s = 0;
   if (!request.images.empty()) {
     bound = &eng.ActiveSequence();
-    const auto images = BindVisionInputs(request.images, request.tenant, request.cache_control, cached_tokens);
+    const auto images = BindVisionInputs(request.images, request.wire_tenant, request.cache_control, cached_tokens);
     vision_s = eng.BindImages(*bound, images, cached_tokens);
   }
   const auto result = RunGen(eng, options, draft_selection);

@@ -408,7 +408,7 @@ template <class E>
 void BatchSession<E>::BindRequestImages(Request& owned) {
   if constexpr (requires { engine_.BindImages(engine_.ActiveSequence(), owned.options.images, size_t{0}, true); }) {
     const auto& request = owned.options;
-    const auto images = BindVisionInputs(request.images, request.tenant, request.cache_control, owned.cached);
+    const auto images = BindVisionInputs(request.images, request.wire_tenant, request.cache_control, owned.cached);
     owned.vision = engine_.BindImages(engine_.ActiveSequence(), images, owned.cached, true);
     owned.vision_slices = engine_.VisionSlicesLeft(engine_.ActiveSequence());
   }
