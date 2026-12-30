@@ -31,8 +31,8 @@
 
 namespace crucible::deepseekv41 {
 
-// The batch parser rejects grammar and top_logprobs before creating a slot.
-// An unrestricted distribution or a penalty can promote any token.
+// The sampler needs native logits to bound omitted mass or apply penalties.
+// The session also forces native logits for grammar and scoring requests.
 constexpr HeadScreenHint Dsv41ScreenHint(bool exact, double temperature, int top_k, double top_p, bool penalties) {
   if (exact || penalties) return HeadScreenHint::kExact;
   if (temperature == 0) return HeadScreenHint::kGreedy;

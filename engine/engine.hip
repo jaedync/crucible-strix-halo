@@ -21,6 +21,7 @@
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
+#include "runtime/head_support.h"
 #include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
@@ -1520,6 +1521,11 @@ class Engine {
     auto result = shortlist_.Select(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, k, draft_blocks_, individual);
     CheckLogitRead();
     return result;
+  }
+  sampling::HostHeadRows TargetHeadSupport(int rows, int first, double temperature) const {
+    const size_t count = size_t(rows) * kVocab;
+    const float* host = HostLogits(TargetLogits(rows, first), count);
+    return {{host, count}, kVocab, temperature};
   }
   std::vector<float> CopyLogits(int rows, int first = 0) const {
     const float* host = HostLogits(TargetLogits(rows, first), size_t(rows) * kVocab);

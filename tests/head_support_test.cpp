@@ -112,7 +112,9 @@ static void Fuzz() {
     if (trial % 4 == 3) o.frequency_penalty = .05;
     for (float& x : row) x = -18.f - float(gen() % 8192) / 256.f;
     for (int i = 0; i < 32; ++i) row[i] = float(gen() % 40) / 4 - 3;
-    auto packet = Packet(row, o.temperature);
+    auto packet = ScreenHostHead(row, o.temperature);
+    const auto reference = Packet(row, o.temperature);
+    assert(packet.peak == reference.peak && packet.count == reference.count);
     std::shuffle(packet.items, packet.items + packet.count, gen);
     auto exact = row;
     if (o.Penalized()) hist.Apply(exact, o);
@@ -194,6 +196,15 @@ static void VerifySpan() {
   const auto plain = MatchHeadRows(support, mismatch, greedy, n, base, phases, Phase::Output, 1, history, nullptr,
                                    [&](int i) { assert(i == 0); return row; });
   assert(plain == std::vector<int>{Draw(row, base, history, 1)});
+  std::vector<float> packed;
+  for (int i = 0; i < 4; ++i) packed.insert(packed.end(), row.begin(), row.end());
+  const HostHeadRows host{packed, n, 1};
+  Constraint host_grammar(std::make_unique<ToolGrammar>(), n, 3, false);
+  // The second row changes temperature. Its fallback must use the original staging buffer.
+  const auto from_host = MatchHeadRows(host, input, greedy, n, base, phases, Phase::Output, 1, history,
+                                       &host_grammar, [&](int) { assert(false); return row; });
+  assert(from_host == out && host_grammar.Terminated());
+  assert(packed[1] == 0 && !history.Count(1));
 }
 
 static void ToolPhase() {
@@ -214,6 +225,11 @@ int main() {
   for (int i = 0; i <= 100000; ++i) {
     const double gap = kSupportGap + (kSupportEnd - kSupportGap) * i / 100000.;
     assert(std::abs(SupportTailWeight(gap) / std::exp(-gap) - 1) < 1e-9);
+  }
+  for (float invalid : {NAN, INFINITY}) {
+    std::vector<float> row(2048, -15.f);
+    row.back() = invalid;
+    assert(ScreenHostHead(row, 1).invalid);
   }
   Edges();
   Fuzz();

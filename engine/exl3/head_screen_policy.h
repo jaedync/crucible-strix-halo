@@ -39,7 +39,7 @@ constexpr bool HeadScreenCanSelect(const Specs& specs, int rows) {
 enum class HeadScreenHint : uint8_t {
   kTopK = 0,    // Default: rescore top-64 128-token blocks (8,192 exact tokens)
   kGreedy = 1,  // Greedy decode: rescore top-32 128-token blocks (4,096 exact tokens)
-  kExact = 2,   // Bypass screening completely (grammar, logprobs, top_k=0, LoRA, dump)
+  kExact = 2,   // Native projection. Only the full logits permit a certified support screen.
 };
 
 // Runtime CRUCIBLE_HEAD_SCREEN policy:

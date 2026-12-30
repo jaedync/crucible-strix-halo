@@ -34,10 +34,13 @@ struct Dsv41Sampler {
       *out_logprobs = crucible::TopLogprobs(logits, req.top_logprobs);
     }
     const auto& opt = req.phases.Active(base, state.phase);
+    if (!req.top_logprobs && sampling::CanScreenSupport(opt) && (!opt.top_k || opt.Penalized() || grammar) &&
+        crucible::HeadScreenFromEnv()) {
+      const auto packet = sampling::ScreenHostHead(logits, opt.temperature);
+      if (auto token = DrawSupport(req, packet, int(logits.size()), emitted, grammar)) return *token;
+    }
     if (!grammar) {
       if (opt.Penalized()) history.Apply(logits, opt);
-      if (opt.temperature > 0 && !opt.top_k && opt.top_p < 1 && crucible::HeadScreenFromEnv())
-        return sampling::KeyedDraw(logits, opt, req.ids.size() + emitted, {});
       return sampling::FromLogits(logits, opt).KeyedSample(opt.seed, req.ids.size() + emitted);
     }
     if (opt.Penalized()) {
