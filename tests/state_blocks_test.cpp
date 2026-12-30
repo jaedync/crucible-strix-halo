@@ -40,6 +40,15 @@ int hipStreamSynchronize(int) { return 0; }
 #include <future>
 #include <thread>
 
+#include <sys/syscall.h>
+
+// A slow disk: each fsync of this process takes this much longer.
+std::atomic<int> sync_delay_ms{0};
+extern "C" int fsync(int fd) {
+  if (const int delay = sync_delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+  return int(::syscall(SYS_fsync, fd));
+}
+
 using namespace crucible;
 namespace fs = std::filesystem;
 
@@ -1844,6 +1853,24 @@ void LedgerPerBlock() {
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
 }
 
+// Eight block writers on a disk with slow syncs: the lock of the shared ledger has a bounded wait, and a writer that did
+// not get it in time left its bytes out of the ledger.
+void LedgerWithSlowSyncs() {
+  auto options = Options('u', "ledger-slow");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk disk(options);
+  const auto s = Make(Tokens(12 * kRows), 0, 56, nullptr, {{3, 0}});
+  sync_delay_ms = 60;
+  const bool written = Spill(disk, s).empty() && disk.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(written && disk.Blocks() == 12);
+  std::string day;
+  uint64_t total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(day == "2026-12-30" && total == disk.DayWritten() && total == disk.Stats().written_bytes);
+}
+
 // The queue-time daily check subtracts the full blocks of the longest state on disk that the new state extends
 // with a budget below B's whole size, B still queues and writes.
 void QueueEstimate() {
@@ -2020,6 +2047,7 @@ int main(int argc, char** argv) {
   StopFinishesState();
   FaultLeavesNoBlock();
   LedgerPerBlock();
+  LedgerWithSlowSyncs();
   QueueEstimate();
   ChargeOrder();
   OnlyTrain22NamesStay();
