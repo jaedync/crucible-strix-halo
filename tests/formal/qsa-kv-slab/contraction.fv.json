@@ -28,7 +28,7 @@
     "idleShrinkKeepsUsablePages",
     "pressureShrinkTakesTheDeficit"
   ],
-  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "covers": [
     {
       "path": "engine/runtime/kv_page_pool_eviction.h",
