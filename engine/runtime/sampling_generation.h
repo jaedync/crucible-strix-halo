@@ -3,6 +3,8 @@
 #include "generation.h"
 #include "sampling.h"
 #include "sampling_penalty.h"
+#include "head_support.h"
+#include "../layers/numerics.h"
 #include "../exl3/head_screen_policy.h"
 #include "draft_policy.h"
 #include <optional>
@@ -233,15 +235,29 @@ class SampledGeneration {
     emit_(token);
   }
 
+  std::vector<sampling::HeadSupport> TargetSupport(int rows) {
+    const auto& opt = o_.sampling;
+    if constexpr (requires { eng_.TargetHeadSupport(rows, 0, opt.temperature); }) {
+      if (!opt.top_k && !o_.target_trace && !o_.conversation && o_.dump.empty() &&
+          sampling::CanScreenSupport(opt) && HeadScreenFromEnv())
+        return eng_.TargetHeadSupport(rows, 0, opt.temperature);
+    }
+    return {};
+  }
+
   void Serial() {
     metrics_.Begin();
     const bool save = o_.conversation && o_.conversation->save;
-    const auto hs_hint = (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling))
+    const auto hs_hint = (!o_.target_trace && !save && !o_.sampling.Penalized() &&
+                          sampling::CanPenaltyShortlist(o_.sampling))
                              ? crucible::HeadScreenHint::kTopK
                              : crucible::HeadScreenHint::kExact;
     crucible::ScopedHeadScreenHint hs_scope(eng_, hs_hint);
     eng_.Forward(&result_.ids.back(), 1, replay_, 1, o_.dump);
     std::optional<int> compact_token;
+    const auto support = TargetSupport(1);
+    if (!support.empty())
+      compact_token = sampling::TryHeadDraw(support.front(), eng_.Vocabulary(), o_.sampling, penalties_, Next(), nullptr);
     if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
       if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
         sampling::ShortlistRowSpecs specs{};
@@ -354,8 +370,8 @@ class SampledGeneration {
     std::vector<int> input{result_.ids.back()};
     input.insert(input.end(), proposals.ids.begin(), proposals.ids.end());
     metrics_.Begin();
-    const auto hs_hint = (!o_.target_trace && !o_.conversation && sampling::CanPenaltyShortlist(o_.sampling) &&
-                          depth + 1 <= sampling::kShortlistMaxRows)
+    const auto hs_hint = (!o_.target_trace && !o_.conversation && !o_.sampling.Penalized() &&
+                          sampling::CanPenaltyShortlist(o_.sampling) && depth + 1 <= sampling::kShortlistMaxRows)
                              ? crucible::HeadScreenHint::kTopK
                              : crucible::HeadScreenHint::kExact;
     crucible::ScopedHeadScreenHint hs_scope(eng_, hs_hint);
@@ -377,10 +393,17 @@ class SampledGeneration {
         compact = sampling::TargetCandidates(eng_, o_.sampling, depth + 1);
       }
     }
-    const auto logits = (packets.empty() && compact.empty()) ? eng_.CopyLogits(depth + 1) : std::vector<float>{};
+    const auto support = TargetSupport(depth + 1);
+    const bool read_all = packets.empty() && compact.empty() && support.empty();
+    const auto logits = read_all ? eng_.CopyLogits(depth + 1) : std::vector<float>{};
     metrics_.End(Metrics::kVerify, depth + 1);
     // Match acceptance: every emitted token is the target's own keyed draw at its position.
     const std::vector<int> verified = sampling::MatchAccept(proposals.ids, &penalties_, [&](size_t row) {
+      if (!support.empty()) {
+        if (auto token = sampling::TryHeadDraw(support.at(row), eng_.Vocabulary(), o_.sampling, penalties_,
+                                               next + row, nullptr)) return *token;
+        return sampling::Draw(eng_.CopyLogits(1, int(row)), o_.sampling, penalties_, next + row);
+      }
       if (!packets.empty()) {
         if (auto dist = sampling::VerifyShortlistPacket(packets[row], o_.sampling, penalties_))
           return dist->KeyedSample(o_.sampling.seed, next + row);

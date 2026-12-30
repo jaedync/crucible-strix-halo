@@ -609,7 +609,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
  public:
 
   static HeadScreenHint ScreenHint(const Slot& sl, bool exact, std::span<const int> drafts = {}) {
-    if (sl.req.top_logprobs > 0 || sl.grammar != nullptr) return HeadScreenHint::kExact;
+    if (sl.req.top_logprobs > 0 || sl.grammar || sl.req.phases.tool_sampling) return HeadScreenHint::kExact;
     auto hint = HeadScreenHint::kGreedy;
     sl.req.phases.Reachable(sl.sampler.base, sl.sampler.Phase(), [&](const sampling::Options& opt) {
       const bool penalized = opt.Penalized() && !sl.sampler.history.GreedySpan(opt, drafts);
@@ -1320,7 +1320,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         if (!token) {
           auto row = readout.Row(i, V, stream_->handle);
           TapLogits(sl.request_id, row);
-          token = sl.sampler.Draw(sl.req, row, sl.emitted, sl.grammar.get());
+          token = sl.sampler.DrawFull(sl.req, row, sl.emitted, sl.grammar.get());
         }
         const int tok = *token;
         if (sl.grammar && sl.grammar->DeadEnd()) {

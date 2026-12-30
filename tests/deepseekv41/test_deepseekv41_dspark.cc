@@ -943,6 +943,22 @@ static void RunSupportCase() {
   packet.count = 2;
   packet.items[0] = {1, 2};
   packet.items[1] = {8, 1.8f};
+  struct MaskCounter : GrammarState {
+    int masks = 0;
+    bool Accept(int id) override { return id == 19; }
+    void Rollback(int) override {}
+    void FillMask(std::span<uint32_t> words) override { ++masks; words[0] = 1u << 19; }
+    bool Terminated() const override { return false; }
+  };
+  auto counter = std::make_unique<MaskCounter>();
+  auto* observed = counter.get();
+  Constraint grammar(std::move(counter), vocab, 19, false);
+  std::vector<float> scores(vocab, -20);
+  scores[1] = 2;
+  scores[8] = 1.8f;
+  CHECK(!sampler.DrawSupport(req, packet, vocab, 0, &grammar));
+  CHECK(sampler.DrawFull(req, scores, 0, &grammar) == 19);
+  CHECK(observed->masks == 2 && grammar.counts.tokens == 1);
   const int ids[] = {2, 3, 4, 5, 0};
   for (int i = 0; i < 5; ++i) {
     std::vector<float> logits(vocab, -INFINITY);

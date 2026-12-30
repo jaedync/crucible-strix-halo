@@ -39,6 +39,12 @@ struct Dsv41Sampler {
       const auto packet = sampling::ScreenHostHead(logits, opt.temperature);
       if (auto token = DrawSupport(req, packet, int(logits.size()), emitted, grammar)) return *token;
     }
+    return DrawFull(req, logits, emitted, grammar);
+  }
+
+  // A rejected device packet already tested this row. A second screen would also rebuild the grammar mask.
+  int DrawFull(const OpenRequest& req, std::span<float> logits, uint64_t emitted, crucible::Constraint* grammar) const {
+    const auto& opt = req.phases.Active(base, state.phase);
     if (!grammar) {
       if (opt.Penalized()) history.Apply(logits, opt);
       return sampling::FromLogits(logits, opt).KeyedSample(opt.seed, req.ids.size() + emitted);

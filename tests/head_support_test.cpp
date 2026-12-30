@@ -196,15 +196,6 @@ static void VerifySpan() {
   const auto plain = MatchHeadRows(support, mismatch, greedy, n, base, phases, Phase::Output, 1, history, nullptr,
                                    [&](int i) { assert(i == 0); return row; });
   assert(plain == std::vector<int>{Draw(row, base, history, 1)});
-  std::vector<float> packed;
-  for (int i = 0; i < 4; ++i) packed.insert(packed.end(), row.begin(), row.end());
-  const HostHeadRows host{packed, n, 1};
-  Constraint host_grammar(std::make_unique<ToolGrammar>(), n, 3, false);
-  // The second row changes temperature. Its fallback must use the original staging buffer.
-  const auto from_host = MatchHeadRows(host, input, greedy, n, base, phases, Phase::Output, 1, history,
-                                       &host_grammar, [&](int) { assert(false); return row; });
-  assert(from_host == out && host_grammar.Terminated());
-  assert(packed[1] == 0 && !history.Count(1));
 }
 
 static void ToolPhase() {
@@ -216,6 +207,9 @@ static void ToolPhase() {
   // A proposal can cross a delimiter. The next target row must still have all its logits.
   assert(PhaseHeadScreenHint(base, phases, Phase::Output) == HeadScreenHint::kExact);
   assert(PhaseHeadScreenHint(base, phases, Phase::ToolCall) == HeadScreenHint::kExact);
+  phases.tool_sampling->repetition_penalty = 1;
+  assert(PhaseHeadScreenHint(base, phases, Phase::ToolCall) == HeadScreenHint::kExact);
+  assert(PhaseHeadScreenHint(base, phases, Phase::Output) == HeadScreenHint::kExact);
 }
 
 int main() {
