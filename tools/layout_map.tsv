@@ -108,10 +108,12 @@ engine/runtime/kv_segment_controller.h	engine/runtime/kv_segment_controller.h	ru
 engine/runtime/host_checkpoint_store.h	engine/runtime/host_checkpoint_store.h	runtime	Host budget, prefix links and eviction order of the recurrent checkpoints of NemoChonk, GLM-5.3, DeepSeek-V4.1 and Hy4.1.	New file: moved out of kv_segment_controller.h; tests/paged_kv_coordinator_test.cpp.
 engine/runtime/paged_kv_coordinator.h	engine/runtime/paged_kv_coordinator.h	runtime	Slot-mapped paged KV admission, decode growth, LIFO pause and release for GLM-5.3 and DeepSeek-V4.1.	Tests: tests/paged_kv_coordinator_test.cpp.
 engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtime	Shared pure-host prefill checkpoint alignment, periodic/breakpoint planning, parser, and budget warnings.	New file (feat/prefill-checkpoints-347); tests/prefill_checkpoints_test.cpp.
+engine/runtime/kv_read_ahead.h	engine/runtime/kv_read_ahead.h	runtime	Ordered read-ahead threads for the page restores of the paged KV store.	New file; tests/kv_read_ahead_test.cpp.
 engine/runtime/kv_reload_buffer.h	engine/runtime/kv_reload_buffer.h	runtime	Bounded registered buffer for verified KV restores.	Tests: tests/kv_spill_store_test.cpp.
-engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
+engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and host memory pressure reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
+engine/runtime/kv_thermal_reader.h	engine/runtime/kv_thermal_reader.h	runtime	NVMe Sensor 2 thermal reader with a background sampler for the KV spill write gate.	New file: moved out of kv_spill_io.h; tests/kv_spill_thermal_test.cpp.
 engine/runtime/kv_write_ledger.h	engine/runtime/kv_write_ledger.h	runtime	Daily SSD write ledger of all paged KV engines on one state folder: add and rename under write-ledger.lock.	New file: moved out of kv_spill_io.h; tests/kv_spill_store_test.cpp.
 engine/runtime/nvme_controller.h	engine/runtime/nvme_controller.h	runtime	NVMe controller sysfs identity parsing shared by spill storage resolution and hwmon thermal reader.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/prefill_rows.h	engine/runtime/prefill_rows.h	runtime	Prefill row limits (moved down from engine.hip).	
@@ -277,6 +279,7 @@ engine/runtime/README.md	engine/runtime/README.md	runtime	Module charter; the mo
 engine/serve/README.md	engine/serve/README.md	serve	Module charter; the move puts it in place.	
 engine/cli/README.md	engine/cli/README.md	cli	Module charter; the move puts it in place.	
 engine/serve/draft_tally.h	engine/serve/draft_tally.h	serve	Per-position and per-token draft acceptance counters of batched serve.	
+engine/runtime/prefix_links.h	engine/runtime/prefix_links.h	runtime	Links from each cached state to its longest cached prefix, for the RAM cache and the NVMe index.	New file; tests/prefix_links_test.cpp.
 engine/runtime/state_blocks.h	engine/runtime/state_blocks.h	runtime	Block plan, range copies and block digests of the NVMe tier.	New file (ssd-blocks); tests/state_blocks_test.cpp.
 engine/runtime/lazy_snapshot.h	engine/runtime/lazy_snapshot.h	runtime	Lazy save plan: the full blocks of a slot tail stay on the device for the disk writer.	New file (cache-direct); tests/lazy_snapshot_test.cpp.
 engine/runtime/ablate_request.h	engine/runtime/ablate_request.h	runtime	Per-request ablation: the start switch read and the ablated state tenant (CRUCIBLE_ABLATE_MODE=request).	New file; tests/ablate_request_test.cpp.

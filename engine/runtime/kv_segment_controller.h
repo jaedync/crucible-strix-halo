@@ -417,17 +417,18 @@ class KvSegmentController {
                            std::span<const int> tokens, std::span<const TenantSpan> chain = {}) {
     if (keys.empty()) return;
     uint32_t parent = plan.matched_nodes.empty() ? kInvalidTreeNode : plan.matched_nodes.back();
-    std::vector<uint8_t> payload(config_.page_payload_bytes);
+    nemochonk::KvPageSpillStore::PageReload reload(*spill_store_, keys, config_.page_payload_bytes);
     const PoolClock clk = CheapClock();
     for (size_t i = 0; i < keys.size(); ++i) {
       const size_t block = plan.matched_nodes.size() + i;
       // The restore evicts cold pages of other conversations at once, so grow a segment first while memory permits. The
       // cold pages of this prefix are no room for its next page.
       ExpandIfLow(1, uint32_t(plan.cold_matched_pages + i));
-      if (!spill_store_->TryReloadPage(keys[i], payload.data(), payload.size())) return;
+      const uint8_t* payload = reload.Next();
+      if (!payload) return;
       const auto restore = [&](int32_t pid) {
         checkpoints_.ReclaimEvicted(pool_);  // The allocation already evicted a leaf, even if the copy fails.
-        storage_.RestoreKvPage(pid, payload.data());
+        storage_.RestoreKvPage(pid, payload);
       };
       const StateTenant* parent_tenant = block ? &BlockTenant(tenant, chain, block - 1) : nullptr;
       if (!pool_.RestoreColdPageAfter(parent, keys[i], tokens.subspan(block * kKvPageTokens, kKvPageTokens), clk,

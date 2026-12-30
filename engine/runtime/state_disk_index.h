@@ -105,7 +105,7 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
       const auto [bytes, size] = ReadFront(fd.Get(), true);
       const auto header = ParseStateHeader(bytes.get(), size, false);
       if (header.identity != options_.identity || header.meta.file_bytes != FileSize(fd.Get()) ||
-          Name(header.meta.policy, header.meta.compact, header.meta.key) != name)
+          HashName(header.meta.policy, header.meta.compact, header.meta.key) != name)
         throw std::runtime_error("foreign state file");
       StateMeta meta = header.meta;
       meta.name = name;
@@ -151,13 +151,15 @@ bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
     return StateBytesOver(options_.budget, bytes_, siblings_->Bytes(), need) ||
            index_.size() + (incoming ? 1 : 0) > options_.max_states;
   };
+  // The states that `incoming` extends: this one and its chain.
+  const StateMeta* below = incoming && over() ? BelowLocked(*incoming) : nullptr;
   while (over()) {
     // Class 0: superseded, not a rung; class 1: a superseded rung; class 2: all others (live and shared states).
     const StateMeta* victim = nullptr;
     int victim_class = 3;
     for (const auto& [name, meta] : index_) {
       if (incoming && name == incoming->name) continue;
-      const bool superseded = !meta.shared && (meta.superseded || (incoming && Extends(*incoming, meta)));
+      const bool superseded = !meta.shared && (meta.superseded || Links::OnChain(below, meta));
       const int victim_of = !superseded ? 2 : meta.rung ? 1 : 0;
       if (!victim || victim_of < victim_class || (victim_of == victim_class && meta.used < victim->used))
         victim = &meta, victim_class = victim_of;
@@ -166,6 +168,7 @@ bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
     Log("state_disk evict tokens=" + std::to_string(victim->key.size()) + " bytes=" + std::to_string(victim->file_bytes) +
         " superseded=" + (victim_class < 2 ? "1" : "0") +
         (options_.ladder ? std::string(" rung=") + (victim_class == 1 ? "1" : "0") : std::string()));
+    if (victim == below) below = below->prefix.Get();
     Remove(victim->name);
     ++stats_.evicted;
   }
@@ -177,6 +180,8 @@ bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
 template<class Snapshot>
 void StateDisk<Snapshot>::Forget(typename std::map<std::string, StateMeta>::iterator found) {
   bytes_ -= found->second.file_bytes;
+  const StateMeta* const below = found->second.prefix.Get();
+  Links::UnlinkNode(EachLocked(), found->second);
   const StateMeta gone = std::move(found->second);
   lazy_names_.erase(found->first);  // the read counter only knows files that are in the index
   index_.erase(found);
@@ -185,9 +190,8 @@ void StateDisk<Snapshot>::Forget(typename std::map<std::string, StateMeta>::iter
       if (block->second.refs) --block->second.refs;
       DropIfUnused(name);
     }
-  for (auto& [other_name, meta] : index_)
-    if (meta.superseded && Extends(gone, meta))
-      meta.superseded = std::any_of(index_.begin(), index_.end(), [&](const auto& o) { return Extends(o.second, meta); });
+  // Only the longest prefix can have no longer state now: it still extends the shorter ones.
+  if (below && below->superseded) index_.find(below->name)->second.superseded = Links::Extended(EachLocked(), *below);
 }
 
 // Holds mutex_. A read found block `name` damaged: every state that lists it leaves (each read would fail), and the
@@ -204,18 +208,12 @@ void StateDisk<Snapshot>::MarkBad(const std::string& name) {
   DropIfUnused(name);
 }
 
-// Holds mutex_. Adds `meta` to the index and updates the superseded marks: one pass over the index.
+// Holds mutex_. Adds `meta`, whose name is not in the index, and updates the links and the superseded marks.
 template<class Snapshot>
 void StateDisk<Snapshot>::Insert(StateMeta meta) {
   meta.revision = ++revision_;
-  meta.superseded = false;
-  for (auto& [other_name, other] : index_) {
-    if (other_name == meta.name) continue;
-    if (Extends(meta, other)) other.superseded = true;
-    else if (Extends(other, meta)) meta.superseded = true;
-  }
   const std::string name = meta.name;
-  index_[name] = std::move(meta);
+  LinkLocked(index_.insert_or_assign(name, std::move(meta)).first->second);
 }
 
 // Holds mutex_. The older states of `meta`'s branch: the newest `keep_superseded` stay (a rewind
@@ -239,12 +237,12 @@ size_t StateDisk<Snapshot>::Prune(const StateMeta& meta) {
 }
 
 // Holds mutex_. The older states of `tip`'s branch that a prune may remove: not shared and (with `skip_staged`) not
-// staged.
+// staged. `tip` is in the index.
 template<class Snapshot>
 std::vector<StateMeta*> StateDisk<Snapshot>::OlderOf(const StateMeta& tip, bool skip_staged) {
   std::vector<StateMeta*> older;
   for (auto& [name, other] : index_)
-    if (name != tip.name && !other.shared && !(skip_staged && staged_.contains(name)) && Extends(tip, other))
+    if (Links::Extends(tip, other) && !other.shared && !(skip_staged && staged_.contains(name)))
       older.push_back(&other);
   return older;
 }

@@ -1,4 +1,4 @@
-//! The block size of the coefficients must not change a pixel.
+//! The block size of the coefficients and the vector code must not change a pixel.
 use super::*;
 use crate::vision::{image_digest, pil::convert::rgb_bytes};
 use proptest::prelude::*;
@@ -52,10 +52,12 @@ fn blocks_match_pillow_on_strips_and_on_both_axes() {
     ] {
         let im = noise(xsize, ysize);
         for (filter, digest) in [(BICUBIC, bicubic), (LANCZOS, lanczos)] {
-            for budget in [1, 97, COEFFICIENT_BUDGET, usize::MAX] {
-                let out = resize(&im, width, height, filter, budget).expect("resize");
+            for (budget, simd) in
+                [1, 97, COEFFICIENT_BUDGET, usize::MAX].into_iter().flat_map(|b| [(b, false), (b, true)])
+            {
+                let out = resize(&im, width, height, filter, Plan { budget, simd }).expect("resize");
                 let actual = image_digest(height as i64, width as i64, &rgb_bytes(&out).expect("rgb"));
-                assert_eq!(actual, digest, "{xsize}x{ysize} to {width}x{height}, budget {budget}");
+                assert_eq!(actual, digest, "{xsize}x{ysize} to {width}x{height}, budget {budget}, simd {simd}");
             }
         }
     }
@@ -71,8 +73,71 @@ proptest! {
     ) {
         let im = noise(xsize, ysize);
         for filter in [BICUBIC, LANCZOS] {
-            let whole = resize(&im, width, height, filter, usize::MAX).expect("resize");
-            prop_assert!(resize(&im, width, height, filter, budget).expect("resize") == whole);
+            let whole = resize(&im, width, height, filter, Plan { budget: usize::MAX, simd: false }).expect("resize");
+            for simd in [false, true] {
+                let blocks = resize(&im, width, height, filter, Plan { budget, simd }).expect("resize");
+                prop_assert!(blocks == whole);
+            }
         }
+    }
+
+    /// The extremes: only black and white pixels give the largest sums, and the lobes push them past both clamps.
+    #[test]
+    fn vector_code_gives_the_pixels_of_the_scalar_loops(
+        xsize in 1usize..=300,
+        ysize in 1usize..=60,
+        width in 1usize..=300,
+        height in 1usize..=60,
+        seed in any::<u64>(),
+        hard in any::<bool>(),
+    ) {
+        let mut im = noise(xsize, ysize);
+        let mut state = seed | 1;
+        for byte in &mut im.data {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            // The fourth byte is noise too: no pass may read it into a band.
+            *byte = if hard { if state >> 63 == 0 { 0 } else { 255 } } else { (state >> 56) as u8 };
+        }
+        for filter in [BICUBIC, LANCZOS] {
+            let scalar = resize(&im, width, height, filter, Plan { budget: usize::MAX, simd: false }).expect("resize");
+            let vector = resize(&im, width, height, filter, Plan { budget: usize::MAX, simd: true }).expect("resize");
+            prop_assert!(scalar == vector);
+        }
+    }
+}
+
+#[test]
+fn both_tables_fit_in_the_budget() {
+    for in_size in [1, 2, 7, 100, 4000] {
+        for out_size in [1, 3, 90, 5000] {
+            let axis = Axis::new(in_size, 0.0, in_size as f32, out_size, LANCZOS);
+            for (budget, simd) in
+                [1, 13, 97, 1000, 20_000, usize::MAX].into_iter().flat_map(|b| [(b, false), (b, true)])
+            {
+                let mut next = 0;
+                axis.for_each_block(Plan { budget, simd }, |block, split| {
+                    let pixels = block.fixed.len() / block.taps;
+                    let table = split.map_or(0, |_| pixels * split_len(block.taps));
+                    assert!(block.fixed.len() + table <= budget || (pixels == 1 && split.is_none()));
+                    assert!(simd || split.is_none());
+                    assert_eq!(block.first, next);
+                    next += block.bounds.len();
+                })
+                .expect("blocks");
+                assert_eq!(next, out_size);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_coefficient_that_does_not_fit_uses_the_scalar_loops() {
+    let block = |value| Block { first: 0, taps: 2, bounds: vec![(0, 2)], fixed: vec![value, 1] };
+    for fits in [0, -1, i32::from(i16::MAX) << 12, i32::from(i16::MIN) << 12] {
+        assert!(avx2::Split::new(&block(fits)).is_some(), "{fits}");
+    }
+    for wide in [(i32::from(i16::MAX) + 1) << 12, i32::MAX, i32::MIN] {
+        assert!(avx2::Split::new(&block(wide)).is_none(), "{wide}");
     }
 }

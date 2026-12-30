@@ -216,10 +216,7 @@ class StateDisk {
   std::optional<StateMeta> Best(std::span<const int> key, const ConversationPolicy& policy, bool compact,
                                 Accept accept) const {
     std::lock_guard lock(mutex_);
-    const StateMeta* best = nullptr;
-    for (const auto& [name, meta] : index_)
-      if (Matches(meta, key, policy, compact) && (!best || meta.key.size() > best->key.size()) && accept(meta))
-        best = &meta;
+    const StateMeta* best = LongestAcceptedLocked(key, policy, compact, accept);
     if (!best) return std::nullopt;
     return *best;
   }
@@ -250,10 +247,7 @@ class StateDisk {
       std::span<const int> key, const ConversationPolicy& policy, bool compact, Accept accept,
       double max_age) const {
     std::lock_guard lock(mutex_);
-    const StateMeta* best = nullptr;
-    for (const auto& [name, meta] : index_)
-      if (Matches(meta, key, policy, compact) && (!best || meta.key.size() > best->key.size()) && accept(meta))
-        best = &meta;
+    const StateMeta* best = LongestAcceptedLocked(key, policy, compact, accept);
     const double now = Now();
     const StateMeta* pending = nullptr;
     const auto consider = [&](const StateMeta& meta, double queued_at) {
@@ -620,9 +614,8 @@ class StateDisk {
   // cases). An estimate only: the writer charges what it writes.
   // A derived spill lists its first `derived` trunk blocks from its base: they cost nothing.
   uint64_t QueueEstimate(const StateMeta& meta, const Snapshot& snapshot, const BlockPlan& plan, uint64_t derived) const {
-    size_t covered = 0;
-    for (const auto& [name, other] : index_)
-      if (other.key.size() > covered && Extends(meta, other)) covered = other.key.size();
+    const StateMeta* const below = BelowLocked(meta);
+    const size_t covered = below ? below->key.size() : 0;
     uint64_t bytes = HeaderEstimate(meta, snapshot, plan) + StateRoundUp(RangeBytes(plan.rest));
     for (const auto& block : plan.blocks)
       if ((block.index + 1) * options_.block_rows > covered && !(block.lane == 0 && block.index < derived))
@@ -748,11 +741,27 @@ class StateDisk {
   }
   // The policy holds the tenant: a state matches only inside its tenant.
   static bool Matches(const StateMeta& meta, std::span<const int> key, const ConversationPolicy& policy, bool compact) {
-    return meta.compact == compact && meta.policy == policy && meta.key.size() <= key.size() &&
-           std::equal(meta.key.begin(), meta.key.end(), key.begin());
+    return meta.compact == compact && meta.policy == policy && IsTokenPrefix(meta.key, key);
+  }
+  // The name of a state. One turn asks for the name of the same long key several times (the plan, the spill and the
+  // ledger), so the last names stay with their keys. A hit compares the whole key.
+  std::string Name(const ConversationPolicy& policy, bool compact, std::span<const int> key) const {
+    std::lock_guard lock(names_mutex_);
+    for (const NamedKey& named : names_)
+      if (named.compact == compact && named.key.size() == key.size() && !named.name.empty() &&
+          named.policy == policy && IsTokenPrefix(named.key, key))
+        return named.name;
+    NamedKey& oldest = names_[names_next_];
+    oldest.name.clear();  // no name while the key changes: an exception below leaves an empty place
+    oldest.key.assign(key.begin(), key.end());
+    oldest.policy = policy;
+    oldest.compact = compact;
+    oldest.name = HashName(policy, compact, key);
+    names_next_ = (names_next_ + 1) % names_.size();
+    return oldest.name;
   }
   // WritePolicy writes the tenant first, where train 23 wrote it: the names of the local tenant's states stay.
-  std::string Name(const ConversationPolicy& policy, bool compact, std::span<const int> key) const {
+  std::string HashName(const ConversationPolicy& policy, bool compact, std::span<const int> key) const {
     StateBytesOut out;
     out.Str(options_.identity);
     WritePolicy(out, policy);
@@ -832,12 +841,53 @@ class StateDisk {
     if (::fstatvfs(dir_fd_.Get(), &info) != 0) return 0;
     return uint64_t(info.f_bavail) * info.f_frsize;
   }
-  // Holds mutex_ (it counts the check).
+  // Holds mutex_ (it counts the check). For states outside of the index; the links answer for two states inside.
   bool Extends(const StateMeta& longer, const StateMeta& meta) const {
     ++branch_checks_;
     return longer.key.size() > meta.key.size() && longer.policy == meta.policy &&
-           longer.compact == meta.compact && std::equal(meta.key.rbegin(), meta.key.rend(),
-                                                        longer.key.rbegin() + (longer.key.size() - meta.key.size()));
+           longer.compact == meta.compact && IsTokenPrefix(meta.key, longer.key);
+  }
+  // The states of the index that one key extends are the chain of their links (prefix_links.h).
+  struct Branch { const ConversationPolicy& policy; bool compact; };
+  struct LinkTraits {
+    static std::span<const int> Key(const StateMeta& meta) { return meta.key; }
+    static Branch Group(const StateMeta& meta) { return {meta.policy, meta.compact}; }
+    static bool SameGroup(const StateMeta& meta, const Branch& branch) {
+      return meta.compact == branch.compact && meta.policy == branch.policy;
+    }
+  };
+  using Links = PrefixLinks<StateMeta, LinkTraits>;
+  // Holds mutex_ (it counts one check for each state that a pass visits).
+  auto EachLocked() const {
+    return [this](auto visit) {
+      for (const auto& [name, meta] : index_) ++branch_checks_, visit(meta);
+    };
+  }
+  auto EachLocked() {
+    return [this](auto visit) {
+      for (auto& [name, meta] : index_) ++branch_checks_, visit(meta);
+    };
+  }
+  // Holds mutex_. The longest state of the index that `meta` extends, or null. `meta` can be outside of the index.
+  const StateMeta* BelowLocked(const StateMeta& meta) const {
+    if (meta.key.empty()) return nullptr;
+    return Links::Longest(EachLocked(), meta.key, Branch{meta.policy, meta.compact}, meta.key.size() - 1);
+  }
+  // Holds mutex_. The longest state of the index that starts `key` and that `accept` takes, or null.
+  template<class Accept>
+  const StateMeta* LongestAcceptedLocked(std::span<const int> key, const ConversationPolicy& policy, bool compact,
+                                         Accept& accept) const {
+    const StateMeta* meta = Links::Longest(EachLocked(), key, Branch{policy, compact}, key.size());
+    while (meta && !accept(*meta)) meta = meta->prefix.Get();
+    return meta;
+  }
+  // Holds mutex_. Links a state that is new in the index, and sets the superseded marks that it gives and gets.
+  void LinkLocked(StateMeta& meta) noexcept {
+    Links::LinkNode(EachLocked(), meta);
+    EachLocked()([&](StateMeta& other) {
+      if (Links::OnChain(meta.prefix.Get(), other)) other.superseded = true;
+    });
+    meta.superseded = Links::Extended(EachLocked(), meta);
   }
   // Holds mutex_. The bytes that eviction can free for `incoming`: the other state files, and the
   // blocks that no read or write pins and that have no bad mark (the incoming state's own blocks are pinned).
@@ -1047,7 +1097,16 @@ class StateDisk {
   double thermal_checked_at_ = -1e9;
   std::optional<int> thermal_cached_c_;
   double thermal_logged_at_ = -1e9;
-  mutable uint64_t branch_checks_ = 0;  // Extends calls (const readers make them too); guarded by mutex_
+  mutable uint64_t branch_checks_ = 0;  // Extends calls and visits of EachLocked (const readers too); guarded by mutex_
+  struct NamedKey {
+    std::vector<int> key;
+    ConversationPolicy policy;
+    bool compact = false;
+    std::string name;
+  };
+  mutable std::mutex names_mutex_;  // guards names_ and names_next_; no other lock is taken under it
+  mutable std::array<NamedKey, 4> names_;
+  mutable size_t names_next_ = 0;
   std::thread writer_, reader_;
 };
 }  // namespace crucible

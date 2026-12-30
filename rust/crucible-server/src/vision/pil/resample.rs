@@ -2,9 +2,12 @@
 //! tall-image rule of Image.resize in Image.py.
 use super::{Im, Mode, Res};
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 const PRECISION_BITS: u32 = 32 - 8 - 2;
-/// The most coefficients in memory at one time (4 MiB), unless one output pixel needs more. A downscale needs up to
-/// six per source pixel for each axis, so the table of a long strip would be larger than the image.
+/// The most coefficients in memory at one time (4 MiB, with the vector table), unless one output pixel needs more. A
+/// downscale needs up to six per source pixel for each axis, so the table of a long strip would be larger than the image.
 const COEFFICIENT_BUDGET: usize = 1 << 20;
 
 fn bicubic_filter(x: f64) -> f64 {
@@ -120,11 +123,14 @@ impl Axis {
         }
     }
 
-    /// Calls apply for blocks of output pixels, in order. A block has at least one output pixel, and as many as fit
-    /// in `budget` coefficients.
-    fn for_each_block(&self, budget: usize, mut apply: impl FnMut(&Block)) -> Res<()> {
+    /// Calls apply for blocks of output pixels, in order, with the vector tables of the block or None for the scalar
+    /// loops. A block has at least one output pixel, and as many as fit in the budget with their vector tables. There
+    /// are no vector tables when those of one output pixel do not fit.
+    fn for_each_block(&self, plan: Plan, mut apply: impl FnMut(&Block, Option<&Split>)) -> Res<()> {
         let taps = (self.support.ceil() as usize).saturating_mul(2).saturating_add(1).min(self.in_size.max(1));
-        let len = (budget / taps).clamp(1, self.out_size);
+        let with_split = if plan.simd && has_simd() { plan.budget / taps.saturating_add(split_len(taps)) } else { 0 };
+        let simd = with_split > 0;
+        let len = if simd { with_split } else { plan.budget / taps }.clamp(1, self.out_size);
         let fixed_len = len.checked_mul(taps).ok_or_else(|| super::PilError::Fail("image too large".into()))?;
         let mut weights = Vec::new();
         weights.try_reserve_exact(taps).map_err(|_| super::PilError::Fail("out of memory".into()))?;
@@ -144,14 +150,125 @@ impl Axis {
                 self.coefficients(xx, bounds, &mut weights, fixed);
                 block.bounds.push(bounds);
             }
-            apply(&block);
+            let split = if simd { split(&block) } else { None };
+            apply(&block, split.as_ref());
         }
         Ok(())
     }
 }
 
+/// The vector tables of a block. A type without values on a CPU family that has no vector code here.
+#[cfg(target_arch = "x86_64")]
+type Split = avx2::Split;
+#[cfg(not(target_arch = "x86_64"))]
+type Split = std::convert::Infallible;
+
+/// Whether the CPU has the vector code.
+fn has_simd() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// The memory of the vector table of one output pixel, in coefficients of `Block::fixed`: whole groups of four.
+fn split_len(taps: usize) -> usize {
+    taps.div_ceil(4).saturating_mul(4)
+}
+
+/// The vector tables of the block, or None for the scalar loops. Call it only when has_simd().
+fn split(block: &Block) -> Option<Split> {
+    #[cfg(target_arch = "x86_64")]
+    return avx2::Split::new(block);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = block;
+        None
+    }
+}
+
+/// The rows of one step of the horizontal pass.
+const LINES: usize = 4;
+
+/// The horizontal pass of the block for up to LINES rows of `width` pixels. `line(i)` is the source row of row i.
+fn horizontal_rows<'a>(
+    line: impl Fn(usize) -> &'a [[u8; 4]],
+    rows_out: &mut [u8],
+    width: usize,
+    block: &Block,
+    split: Option<&Split>,
+) {
+    let pixels = rows_out.as_chunks_mut::<4>().0;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(split) = split {
+        let mut rows = pixels.chunks_exact_mut(width);
+        if let (LINES, [Some(a), Some(b), Some(c), Some(d)]) = (rows.len(), std::array::from_fn(|_| rows.next())) {
+            // SAFETY: for_each_block gives a table only when the CPU has AVX2.
+            unsafe { avx2::horizontal([line(0), line(1), line(2), line(3)], [a, b, c, d], block, split) };
+            return;
+        }
+        for (i, row) in pixels.chunks_exact_mut(width).enumerate() {
+            // SAFETY: as above.
+            unsafe { avx2::horizontal([line(i)], [row], block, split) };
+        }
+        return;
+    }
+    let _ = split;
+    for (i, row) in pixels.chunks_exact_mut(width).enumerate() {
+        let line_in = line(i);
+        for (xx, xmin, k) in block.pixels() {
+            let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
+            for (p, weight) in line_in[xmin..xmin + k.len()].iter().zip(k) {
+                for c in 0..3 {
+                    ss[c] = ss[c].wrapping_add(i32::from(p[c]).wrapping_mul(*weight));
+                }
+            }
+            row[xx] = [clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0];
+        }
+    }
+}
+
+/// Output row `index` of the block, with the coefficients `k`. `row(i)` is the source row of coefficient i.
+fn vertical_row<'a>(
+    row: impl Fn(usize) -> &'a [u8],
+    k: &[i32],
+    line_out: &mut [u8],
+    index: usize,
+    split: Option<&Split>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(split) = split {
+        // SAFETY: for_each_block gives a table only when the CPU has AVX2.
+        if unsafe { avx2::vertical(&row, k.len(), line_out, index, split) } {
+            return;
+        }
+    }
+    let _ = (index, split);
+    for (xx, out) in line_out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
+        for (y, weight) in k.iter().enumerate() {
+            let p = &row(y)[xx * 4..xx * 4 + 3];
+            for c in 0..3 {
+                ss[c] = ss[c].wrapping_add(i32::from(p[c]).wrapping_mul(*weight));
+            }
+        }
+        *out = [clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0];
+    }
+}
+
+/// How a resize runs. No choice changes a pixel.
+#[derive(Clone, Copy)]
+struct Plan {
+    /// The most coefficients in memory at one time, with those of the vector tables.
+    budget: usize,
+    /// Use the vector code when the CPU has it.
+    simd: bool,
+}
+
+const DEFAULT_PLAN: Plan = Plan { budget: COEFFICIENT_BUDGET, simd: true };
+
 /// ImagingResample(imIn, xsize, ysize, filter, box) for a four-byte image (RGB: three bands).
-fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, budget: usize) -> Res<Im> {
+fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, plan: Plan) -> Res<Im> {
     let need_horizontal = xsize != im.xsize || bx[0] != 0.0 || bx[2] != xsize as f32;
     let need_vertical = ysize != im.ysize || bx[1] != 0.0 || bx[3] != ysize as f32;
     let vertical = Axis::new(im.ysize, bx[1], bx[3], ysize, filter);
@@ -164,19 +281,11 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, b
         // Only source rows that the vertical pass reads: at most im.ysize.
         let rows = (last_min + last_count).saturating_sub(ybox_first);
         let mut temp = Im::new(im.mode, xsize, rows)?;
-        Axis::new(im.xsize, bx[0], bx[2], xsize, filter).for_each_block(budget, |block| {
-            for yy in 0..rows {
-                let line_in = im.row(yy + ybox_first).as_chunks::<4>().0;
-                let line_out = temp.row_mut(yy);
-                for (xx, xmin, k) in block.pixels() {
-                    let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-                    for (p, weight) in line_in[xmin..xmin + k.len()].iter().zip(k) {
-                        for c in 0..3 {
-                            ss[c] = ss[c].wrapping_add(i32::from(p[c]).wrapping_mul(*weight));
-                        }
-                    }
-                    line_out[xx * 4..xx * 4 + 4].copy_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0]);
-                }
+        Axis::new(im.xsize, bx[0], bx[2], xsize, filter).for_each_block(plan, |block, split| {
+            let step = temp.linesize() * LINES;
+            for (index, rows_out) in temp.data.chunks_mut(step).enumerate() {
+                let line = |i: usize| im.row(index * LINES + i + ybox_first).as_chunks::<4>().0;
+                horizontal_rows(line, rows_out, xsize, block, split);
             }
         })?;
         current = Some(temp);
@@ -184,20 +293,10 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, b
     if need_vertical {
         let source = current.as_ref().unwrap_or(im);
         let mut out = Im::new(source.mode, source.xsize, ysize)?;
-        vertical.for_each_block(budget, |block| {
-            for (yy, ymin, k) in block.pixels() {
-                let width = source.xsize;
-                let line_out = out.row_mut(yy);
-                for xx in 0..width {
-                    let mut ss = [1i32 << (PRECISION_BITS - 1); 3];
-                    for (y, weight) in k.iter().enumerate() {
-                        let p = &source.row(y + ymin - ybox_first)[xx * 4..xx * 4 + 3];
-                        for c in 0..3 {
-                            ss[c] = ss[c].wrapping_add(i32::from(p[c]).wrapping_mul(*weight));
-                        }
-                    }
-                    line_out[xx * 4..xx * 4 + 4].copy_from_slice(&[clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0]);
-                }
+        vertical.for_each_block(plan, |block, split| {
+            for (index, (yy, ymin, k)) in block.pixels().enumerate() {
+                let row = |y: usize| source.row(y + ymin - ybox_first);
+                vertical_row(row, k, out.row_mut(yy), index, split);
             }
         })?;
         return Ok(out);
@@ -210,24 +309,24 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, b
 
 /// image.resize((width, height), Image.BICUBIC) of an RGB image.
 pub fn resize_bicubic(im: &Im, width: usize, height: usize) -> Res<Im> {
-    resize(im, width, height, BICUBIC, COEFFICIENT_BUDGET)
+    resize(im, width, height, BICUBIC, DEFAULT_PLAN)
 }
 
 pub fn resize_lanczos(im: &Im, width: usize, height: usize) -> Res<Im> {
-    resize(im, width, height, LANCZOS, COEFFICIENT_BUDGET)
+    resize(im, width, height, LANCZOS, DEFAULT_PLAN)
 }
 
-fn resize(im: &Im, width: usize, height: usize, filter: Filter, budget: usize) -> Res<Im> {
+fn resize(im: &Im, width: usize, height: usize, filter: Filter, plan: Plan) -> Res<Im> {
     debug_assert_eq!(im.mode, Mode::Rgb);
     if (im.xsize, im.ysize) == (width, height) {
         return im.try_clone();
     }
     let (w0, h0) = (im.xsize, im.ysize);
     if h0 > w0 * 100 && height < h0 {
-        let first = resample(im, w0, height, [0.0, 0.0, w0 as f32, h0 as f32], filter, budget)?;
-        return resample(&first, width, height, [0.0, 0.0, w0 as f32, height as f32], filter, budget);
+        let first = resample(im, w0, height, [0.0, 0.0, w0 as f32, h0 as f32], filter, plan)?;
+        return resample(&first, width, height, [0.0, 0.0, w0 as f32, height as f32], filter, plan);
     }
-    resample(im, width, height, [0.0, 0.0, w0 as f32, h0 as f32], filter, budget)
+    resample(im, width, height, [0.0, 0.0, w0 as f32, h0 as f32], filter, plan)
 }
 
 #[cfg(test)]

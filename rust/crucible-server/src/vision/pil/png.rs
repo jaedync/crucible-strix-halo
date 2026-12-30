@@ -1,4 +1,5 @@
 //! PNG: PngImagePlugin.py (open, load_prepare, load_read, load_end, the chunk handlers) and ZipDecode.c.
+use super::unfilter::unfilter;
 use super::zlib::{self, Bounded, Inflater};
 use super::{bomb_check, fail, i16be, i32be, unpack, Decoder, Im, Loaded, Mode, PilError, Reader, Res, Transparency};
 use std::collections::HashMap;
@@ -772,54 +773,9 @@ impl Decoder for ZipDecoder {
                 break;
             }
             let bpp = self.bits.div_ceil(8);
-            let (buffer, previous) = (&mut self.buffer, &self.previous);
-            match buffer[0] {
-                0 => {}
-                1 => {
-                    for i in bpp + 1..=row_len {
-                        buffer[i] = buffer[i].wrapping_add(buffer[i - bpp]);
-                    }
-                }
-                2 => {
-                    for i in 1..=row_len {
-                        buffer[i] = buffer[i].wrapping_add(previous[i]);
-                    }
-                }
-                3 => {
-                    let mut i = 1;
-                    while i <= bpp && i <= row_len {
-                        buffer[i] = buffer[i].wrapping_add(previous[i] / 2);
-                        i += 1;
-                    }
-                    for i in bpp + 1..=row_len {
-                        let average = (u16::from(buffer[i - bpp]) + u16::from(previous[i])) / 2;
-                        buffer[i] = buffer[i].wrapping_add(average as u8);
-                    }
-                }
-                4 => {
-                    let mut i = 1;
-                    while i <= bpp && i <= row_len {
-                        buffer[i] = buffer[i].wrapping_add(previous[i]);
-                        i += 1;
-                    }
-                    for i in bpp + 1..=row_len {
-                        let a = i32::from(buffer[i - bpp]);
-                        let b = i32::from(previous[i]);
-                        let c = i32::from(previous[i - bpp]);
-                        let pa = (b - c).abs();
-                        let pb = (a - c).abs();
-                        let pc = (a + b - 2 * c).abs();
-                        let predictor = if pa <= pb && pa <= pc {
-                            a
-                        } else if pb <= pc {
-                            b
-                        } else {
-                            c
-                        };
-                        buffer[i] = buffer[i].wrapping_add(predictor as u8);
-                    }
-                }
-                _ => return self.finish(CODEC_UNKNOWN),
+            let Some((filter, row)) = self.buffer[..end].split_first_mut() else { return self.finish(CODEC_CONFIG) };
+            if !unfilter(*filter, row, &self.previous[1..end], bpp) {
+                return self.finish(CODEC_UNKNOWN);
             }
             if self.interlaced {
                 let mut col = STARTING_COL[self.pass];

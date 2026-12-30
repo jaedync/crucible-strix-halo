@@ -136,8 +136,8 @@ MUTANTS = {
     ),
     'hold-drop-tenant': (
         BCC,
-        ('return !held_.empty() && item.policy.tenant == held_tenant_ && item.ids.size() <= held_.size() &&',
-         'return !held_.empty() && item.ids.size() <= held_.size() &&'),
+        ('return !held_.empty() && item.policy.tenant == held_tenant_ && IsTokenPrefix(item.ids, held_);',
+         'return !held_.empty() && IsTokenPrefix(item.ids, held_);'),
     ),
     'admit-spec-takes-waiting': (
         BCC,
@@ -239,8 +239,8 @@ MUTANTS = {
     # engine/runtime/conversation_cache.h
     'prefix-find-skip-tenant': (
         CC,
-        ('if (it->policy != policy || it->ids.size() > ids.size() || it->ids.size() > max_length ||',
-         'if (((void)policy, false) || it->ids.size() > ids.size() || it->ids.size() > max_length ||'),
+        ('static bool SameGroup(const Entry& entry, const Policy& policy) { return entry.policy == policy; }',
+         'static bool SameGroup(const Entry&, const Policy&) { return true; }'),
     ),
     'reserve-host-drop-budget': (
         CC,

@@ -1,5 +1,6 @@
 // Immutable entries own their KV bytes, so edits cannot mutate an older branch.
 #pragma once
+#include "prefix_links.h"
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
@@ -31,6 +32,7 @@ class PrefixCache {
     bool proven = false;     // a later request used this state or its branch (probation, BatchConversationCache)
     uint64_t active = 0;     // the session clock at the last save or hit that is not on probation
     double active_at = 0;    // the wall clock (seconds) at that save or hit
+    PrefixLink<Entry> prefix{};  // the longest other entry of the policy that starts `ids` (prefix_links.h)
   };
   struct DeferredEviction {
     const Entry* entry = nullptr;
@@ -45,13 +47,9 @@ class PrefixCache {
   // As Find, but returns the hit entry (now the most recent) for the caller's retention fields.
   template<class Accept = AcceptAny>
   Entry* FindEntry(std::span<const int> ids, const Policy& policy, size_t max_length = SIZE_MAX, Accept accept = {}) {
-    auto best = entries_.end();
-    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-      if (it->policy != policy || it->ids.size() > ids.size() || it->ids.size() > max_length ||
-          (best != entries_.end() && it->ids.size() <= best->ids.size())) continue;
-      if (std::equal(it->ids.begin(), it->ids.end(), ids.begin()) && accept(*it->snapshot)) best = it;
-    }
-    if (best == entries_.end()) return nullptr;
+    const Entry* const found = LongestAccepted(ids, policy, max_length, accept);
+    if (!found) return nullptr;
+    const auto best = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) { return &entry == found; });
     best->superseded = false;  // A hit shows the entry is still useful, for example on a fork that continues.
     entries_.splice(entries_.begin(), entries_, best);
     return &entries_.front();
@@ -59,14 +57,18 @@ class PrefixCache {
   // The length that FindEntry would return, without a change to the LRU order or the marks (0: none).
   template<class Accept = AcceptAny>
   size_t Longest(std::span<const int> ids, const Policy& policy, size_t max_length = SIZE_MAX, Accept accept = {}) const {
-    size_t best = 0;
-    for (const auto& entry : entries_)
-      if (entry.policy == policy && entry.ids.size() <= ids.size() && entry.ids.size() <= max_length &&
-          entry.ids.size() > best && std::equal(entry.ids.begin(), entry.ids.end(), ids.begin()) &&
-          accept(*entry.snapshot))
-        best = entry.ids.size();
-    return best;
+    const Entry* const best = LongestAccepted(ids, policy, max_length, accept);
+    return best ? best->ids.size() : 0;
   }
+  // The longest entry of at most `max_length` tokens that starts `ids`, or null. Its chain (Entry::prefix) holds the
+  // other entries that start `ids`. The pointers are valid until the next Insert or eviction.
+  const Entry* LongestPrefix(std::span<const int> ids, const Policy& policy, size_t max_length = SIZE_MAX) const {
+    return Links::Longest(Each(entries_), ids, policy, max_length);
+  }
+  // Whether `entry` is `tip` or one of the entries that start it.
+  static bool OnChain(const Entry* tip, const Entry& entry) { return Links::OnChain(tip, entry); }
+  // Whether `prefix` is a shorter prefix of `longer` under one policy. Both are entries of this cache.
+  static bool Extends(const Entry& longer, const Entry& prefix) { return Links::Extends(longer, prefix); }
   // The entry that the last successful Insert added.
   Entry& Newest() { return entries_.front(); }
   template<class Visit>
@@ -99,6 +101,7 @@ class PrefixCache {
       if (it->policy == policy && it->ids.size() == ids.size() &&
           std::equal(it->ids.begin(), it->ids.end(), ids.begin())) {
         bytes_ -= it->bytes;
+        Links::UnlinkNode(Each(entries_), *it);
         entries_.erase(it);
         break;
       }
@@ -112,6 +115,7 @@ class PrefixCache {
       }
     }
     entries_.splice(entries_.begin(), incoming);
+    Links::LinkNode(Each(entries_), entries_.front());
     bytes_ += bytes;
     return true;
   }
@@ -120,9 +124,9 @@ class PrefixCache {
   template<class Accept>
   size_t Supersede(std::span<const int> ids, const Policy& policy, Accept accept) {
     size_t marked = 0;
+    const Entry* const tip = ids.empty() ? nullptr : LongestPrefix(ids, policy, ids.size() - 1);
     for (auto& entry : entries_) {
-      if (entry.superseded || entry.policy != policy || entry.ids.size() >= ids.size() ||
-          !std::equal(entry.ids.begin(), entry.ids.end(), ids.begin()) || !accept(*entry.snapshot)) continue;
+      if (entry.superseded || !OnChain(tip, entry) || !accept(*entry.snapshot)) continue;
       entry.superseded = true;
       ++marked;
     }
@@ -185,6 +189,7 @@ class PrefixCache {
   void Reinsert(Entry entry) {
     bytes_ += entry.bytes;
     entries_.push_front(std::move(entry));
+    Links::LinkNode(Each(entries_), entries_.front());
   }
   // Call before allocating GPU snapshots to limit transient memory too.
   bool Reserve(size_t bytes) {
@@ -203,11 +208,29 @@ class PrefixCache {
   // Runs for each entry that eviction removes, with its tier, before it leaves (the disk tier, state_disk.h).
   void SetEvicted(std::function<void(const Entry&, int tier)> evicted) { evicted_ = std::move(evicted); }
  private:
+  struct LinkTraits {
+    static std::span<const int> Key(const Entry& entry) { return entry.ids; }
+    static const Policy& Group(const Entry& entry) { return entry.policy; }
+    static bool SameGroup(const Entry& entry, const Policy& policy) { return entry.policy == policy; }
+  };
+  using Links = PrefixLinks<Entry, LinkTraits>;
+  template<class List>
+  static auto Each(List& entries) {
+    return [&entries](auto visit) { for (auto& entry : entries) visit(entry); };
+  }
+  // The entries that start `ids` are one chain, so the first accepted one from its tip is the longest.
+  template<class Accept>
+  const Entry* LongestAccepted(std::span<const int> ids, const Policy& policy, size_t max_length, Accept& accept) const {
+    const Entry* entry = LongestPrefix(ids, policy, max_length);
+    while (entry && !accept(*entry->snapshot)) entry = entry->prefix.Get();
+    return entry;
+  }
   static int SupersededFirst(const Entry& entry) { return entry.superseded ? 0 : 1; }
   void Evict(typename std::list<Entry>::iterator victim, int tier) {
     if (evicted_) evicted_(*victim, tier);
     superseded_evictions_ += victim->superseded;
     bytes_ -= victim->bytes;
+    Links::UnlinkNode(Each(entries_), *victim);
     entries_.erase(victim);
     ++evictions_;
   }
