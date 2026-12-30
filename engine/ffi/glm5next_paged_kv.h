@@ -261,7 +261,8 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
   Glm5NextPagedReopenResult ReopenSequence(int slot_idx, uint64_t req_id, uint64_t old_seq_id, uint64_t new_seq_id,
                                            const StateTenant& base_tenant, std::span<const int> prompt_ids,
                                            const std::vector<Image>& imgs, uint32_t max_new_tokens,
-                                           std::string_view cache_control, bool allow_hit, ResetFn&& before_open) {
+                                           std::string_view cache_control, bool allow_hit, ResetFn&& before_open,
+                                           PrefixUse use = PrefixUse::Prompt) {
     Glm5NextPagedReopenResult res;
     if (slot_idx < 0 || size_t(slot_idx) >= MaxSlots() || new_seq_id == 0 || prompt_ids.empty() ||
         prompt_ids.size() > size_t(std::numeric_limits<int32_t>::max())) {
@@ -356,7 +357,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
     before_open();
     auto opened = OpenSequence(slot_idx, req_id, new_seq_id, base_tenant, prompt_ids, imgs, max_new_tokens,
-                               cache_control, allow_hit);
+                               cache_control, allow_hit, use);
     cleanup.active = false;
     if (old_active && !(opened.admitted && new_seq_id == old_seq_id)) {
       ReleaseSequence(-1, old_seq_id, /*keep_in_cache=*/false);

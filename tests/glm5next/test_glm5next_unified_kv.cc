@@ -2800,8 +2800,9 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
     // and seq 3 on slot 1 holding the 3rd page (0 free, 0 cold pages left).
     std::vector<int> p128 = p64;
     p128.resize(128, 23);
-    auto r2 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p128, {}, 16, "auto", true);
+    auto r2 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p128, {}, 16, "auto", true, crucible::PrefixUse::Replay);
     CHECK(r2.admitted && r2.matched_tokens == 64u);
+    CHECK(mgr.Pool().Stats().probation_promotions == 0);
     std::vector<int> p60(60, 41);
     CHECK(mgr.OpenSequence(1, 3, 3, kLocalTenant, p60, {}, 16, "auto", false).admitted);
     CHECK(mgr.AllocatableAndEvictablePages() == 0u);
@@ -2832,11 +2833,12 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
     std::vector<int> p128_b = p64;
     p128_b.resize(128, 31);
     auto ok = mgr.ReopenSequence(0, 2, 2, 5, kLocalTenant, p128_b, {}, 16, "auto", true,
-                                 [&]() { reset_called = true; });
+                                 [&]() { reset_called = true; }, crucible::PrefixUse::Replay);
     CHECK(ok.admitted);
     CHECK(ok.old_released);
     CHECK(reset_called);
     CHECK(ok.matched_tokens == 64u);
+    CHECK(mgr.Pool().Stats().probation_promotions == 0);
     CHECK(mgr.IsSequenceActive(5));
     mgr.ReleaseSequence(0, 5, false);
     mgr.ReleaseSequence(1, 3, false);

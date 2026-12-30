@@ -768,7 +768,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           [&]() {
             old_released = true;
             r.State().Reset(nullptr);
-          });
+          }, ClassifyPrefix(r.req.penalty_prompt, r.req.ids.size()));
       if (!reopen_res.admitted) {
         if (reopen_res.old_released) {
           requests_.erase(id);
