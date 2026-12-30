@@ -4,13 +4,13 @@ One narrow exception: run_root runs one of six fixed commands as root, for the k
 typed "yes" first). Each command has a fixed form and its paths are limited to /etc, /boot and /efi. See root_problem."""
 import os
 import re
-import signal
-import subprocess
 from collections import deque
 from pathlib import Path
 
-from .files import FORBIDDEN_COMMANDS
-from .host import Result
+# subprocess, signal and host load in the methods that use them, because launcher.py needs only exec.
+
+# Commands that the runner refuses: root tools and shells.
+FORBIDDEN_COMMANDS = frozenset({"sudo", "su", "doas", "pkexec", "sh", "bash", "dash", "zsh", "fish", "csh", "ksh"})
 
 
 class Forbidden(Exception):
@@ -62,6 +62,8 @@ class Runner:
     def run_root(self, argv, sources=()):
         """Run ARGV as root through sudo, when root_problem accepts it. The input is the terminal, so that sudo can ask
         for the password. Returns a Result."""
+        import subprocess
+        from .host import Result
         problem = root_problem(argv, sources)
         if problem:
             raise Forbidden(problem)
@@ -73,6 +75,8 @@ class Runner:
         return Result(proc.returncode, (proc.stdout or "").strip())
 
     def run(self, argv, cwd=None, env=None, log=None, echo=False):
+        import subprocess
+        from .host import Result
         argv = _check(argv)
         try:
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -99,6 +103,7 @@ class Runner:
         return Result(proc.wait(), "\n".join(tail))
 
     def spawn(self, argv, cwd=None, env=None, log=None):
+        import subprocess
         argv = _check(argv)
         return subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log or subprocess.DEVNULL,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -120,11 +125,12 @@ class Runner:
     def terminate(self, pid, wait_s=180):
         """SIGTERM to the server PID, then wait until the server and its children (the engine) have exited (REPORT C an earlier change:
         the engine saves its states after the server and holds its memory until it exits). False after WAIT_S."""
+        import signal
+        import time
         if not self.alive(pid):
             return False
         children = _children(int(pid))
         os.kill(int(pid), signal.SIGTERM)
-        import time
         end = time.time() + wait_s
         while time.time() < end:
             if not self.alive(pid) and not any(_same_process(c) for c in children):

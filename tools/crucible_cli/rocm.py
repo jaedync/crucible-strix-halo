@@ -5,8 +5,8 @@ Users on older system ROCm (such as 7.x) are guided to `./crucible setup --priva
 The code only reads files.
 """
 import re
+from collections import namedtuple
 from pathlib import Path
-from typing import NamedTuple, Optional
 
 RECOMMENDED = "10.2"                  # tested, and what the guide says to install
 TESTED = ("10.2",)                    # the versions that the release engine is qualified on
@@ -21,12 +21,13 @@ HIP_TO_ROCM = {"7.17.26434": "10.2", "7.16.26385": "10.1", "7.2.53211": "7.2.4"}
 _HIP = re.compile(r"^libamdhip64\.so\.(\d+)((?:\.\d+)*)$")
 
 
-class Runtime(NamedTuple):
-    root: Optional[Path]     # the ROCm folder (system), or the private runtime folder; None for an env folder
-    lib: Optional[Path]      # the folder that holds libamdhip64
-    version: Optional[str]   # the ROCm version, when known
-    state: str               # current | other | unknown | none
-    source: str              # system | env | private | none
+# namedtuple, because the import of typing costs more than the rest of this module (launcher.py loads it for each run).
+#   root: the ROCm folder (system), or the private runtime folder; None for an env folder
+#   lib: the folder that holds libamdhip64, or None
+#   version: the ROCm version, when known, or None
+#   state: current | other | unknown | none
+#   source: system | env | private | none
+Runtime = namedtuple("Runtime", "root lib version state source")
 
 
 def _parse(text):

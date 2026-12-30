@@ -1,15 +1,15 @@
 """Render commands at the output boundary, including hints in structured results."""
-import json
 from pathlib import Path
-import shlex
 
 
 def command_text(repo, args=""):
+    import shlex
     command = shlex.quote(str(Path(repo).resolve() / "crucible"))
     return command + (" " + args if args else "")
 
 
 def output_text(repo, text):
+    import json  # here, because a forwarded command imports this module and rarely prints
     command = command_text(repo)
 
     def replace(value):
