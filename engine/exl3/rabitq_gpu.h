@@ -5,9 +5,11 @@
 namespace crucible::rabitq {
 // One wave per vocabulary ID. The binary dot is exact for the rounded
 // query, including its negative two's-complement sign plane.
+template<int Words = 0>
 __device__ __forceinline__ int BinaryDot(const Query* x, const unsigned* words, int count) {
   int dot = 0;
-  for (int j = threadIdx.x % 32; j < count; j += 32) {
+#pragma unroll 3
+  for (int j = threadIdx.x % 32; j < (Words ? Words : count); j += 32) {
     const unsigned w = words[j];
 #pragma unroll
     for (int b = 0; b < 8; ++b)
@@ -22,11 +24,15 @@ __device__ __forceinline__ Estimate Bound(const Query* x, Factors w, float sub, 
   const float sigma = (refine ? w.error2 : w.error0) * x->residual;
   const float mean = fmaf(alpha, dot, sub);
   // Keep the deterministic compression errors separate from the random
-  // rotation error. Enclose FP16 coefficient loss and query rounding by CS.
+  // rotation error. Enclose coefficient loss and query rounding by CS.
   const float slack = w.projection_error * x->sub_norm + .00005f * w.norm * x->norm;
   const float radius = w.residual * x->residual + slack;
   const float cs = sub + radius;
-  const float hi = mean + kZ * sigma + slack + x->error * (w.residual + 56 * (refine ? w.error2 : w.error0));
+  const float err = refine ? w.error2 : w.error0;
+  // The code error is perpendicular to w. Its squared length is
+  // (D-1)*err², so Pythagoras gives a tighter query-rounding term.
+  const float code_norm = sqrtf(w.residual * w.residual + (kMaxDim - 1) * err * err);
+  const float hi = mean + kZ * sigma + slack + x->error * code_norm;
   return {mean, sigma, fminf(hi, cs), sub - radius, cs};
 }
 
@@ -45,16 +51,20 @@ __device__ __forceinline__ void Save(View v, int id, Estimate e, int stage) {
   }
 }
 
+template<int Words, int Rank>
 static __global__ void __launch_bounds__(128) Stage0(View v) {
   const int lane = threadIdx.x % 32, id = blockIdx.x * 4 + threadIdx.x / 32;
-  const int words = v.dim / 32;
-  const int dot = BinaryDot(v.x, v.high + id * words, words);
+  using ProjectionPack = int8_t __attribute__((ext_vector_type(Rank / 32)));
+  const auto codes = reinterpret_cast<const ProjectionPack*>(v.projections)[id * 32 + lane];
+  const int dot = BinaryDot<Words>(v.x, v.high + id * Words, Words);
   float projection = 0;
-  for (int j = lane; j < v.rank; j += 32)
-    projection = fmaf(float(v.projections[id * v.rank + j]), v.x->sub[j], projection);
+#pragma unroll
+  for (int j = 0; j < Rank / 32; ++j)
+    projection = fmaf(float(codes[j]), v.x->sub[lane * (Rank / 32) + j], projection);
   projection = Sum(projection);
   if (lane) return;
-  const auto e = Bound(v.x, v.factors[id], projection, dot * v.x->quantum, false);
+  const auto w = v.factors[id];
+  const auto e = Bound(v.x, w, projection * w.projection_step, dot * v.x->quantum, false);
   Save(v, id, e, 0);
   v.dots[id] = dot;
   v.rough[id] = e.mean;
@@ -62,11 +72,24 @@ static __global__ void __launch_bounds__(128) Stage0(View v) {
   v.chosen[id] = 0;
 }
 
+inline void LaunchStage0(View v) {
+  auto launch = [&]<int Words>() {
+    if (v.rank == 128) Stage0<Words, 128><<<v.rows / 4, 128>>>(v);
+    else Stage0<Words, 64><<<v.rows / 4, 128>>>(v);
+  };
+  switch (v.dim) {
+    case kHeadScreenDimQwen4: launch.template operator()<kHeadScreenDimQwen4 / 32>(); break;
+    case kHeadScreenDimFlashNext: launch.template operator()<kHeadScreenDimFlashNext / 32>(); break;
+    case kMaxDim: launch.template operator()<kMaxDim / 32>(); break;
+    default: throw std::invalid_argument("unsupported RaBitQ projection width");
+  }
+}
+
 // Each shard contributes a distinct real token. The kth exact seed is
 // a lower bound on the kth score of the vocabulary, even for a bad proxy.
 static __global__ void Seeds(View v) {
   __shared__ int winners[8];
-  const int t = threadIdx.x, span = v.rows / kSeeds;
+  const int t = threadIdx.x, span = v.rows / gridDim.x;
   int id = blockIdx.x * span + t;
   float best = t < span ? v.rough[id] : -INFINITY;
   for (int i = t + 256; i < span; i += 256) {
@@ -89,26 +112,30 @@ static __global__ void Seeds(View v) {
 }
 
 static __global__ void Cutoff(View v, Plan plan) {
-  __shared__ float scores[kSeeds];
+  __shared__ float scores[kSeeds], best, kth;
   const int t = threadIdx.x;
-  const float value = v.exact[v.x->seeds[t]];
+  const float raw = v.exact[v.x->seeds[t]];
+  if (!isfinite(raw)) atomicExch(&v.packet->bad, 1);
+  const float value = isfinite(raw) ? raw : -INFINITY;
   scores[t] = value;
+  if (!t) kth = -INFINITY;
   __syncthreads();
-  if (!isfinite(value)) { atomicExch(&v.packet->bad, 1); return; }
   int rank = 1;
-  for (int j = 0; j < kSeeds; ++j) rank += scores[j] > value || (scores[j] == value && j < t);
-  if (rank == 1) v.packet->peak = value;
-  if (rank == plan.k) v.x->cutoff = double(value) + plan.margin;
+  for (int j = 0; j < int(blockDim.x); ++j) rank += scores[j] > value || (scores[j] == value && j < t);
+  if (rank == 1) best = value;
+  if (rank == plan.k) kth = value;
+  __syncthreads();
+  if (!t) {
+    v.packet->peak = best;
+    v.x->cutoff = plan.Cutoff(best, kth);
+  }
 }
 
-static __global__ void __launch_bounds__(128) Stage2(View v) {
-  const int lane = threadIdx.x % 32, id = blockIdx.x * 4 + threadIdx.x / 32;
-  const bool live = double(v.upper[id]) >= v.x->cutoff;
-  if (!live && !v.audit) return;
+__device__ __forceinline__ void Refine(View v, int id, bool live) {
   // Equation 14 of 2409.09913, recentered: {−3,−1,1,3} = 2*sign + suffix.
   const int words = v.dim / 32;
   const int extra = BinaryDot(v.x, v.low + id * words, words);
-  if (lane) return;
+  if (threadIdx.x % 32) return;
   const auto w = v.factors[id];
   const int high = v.dots[id];
   const float sub = fmaf(-w.alpha0, high * v.x->quantum, v.rough[id]);
@@ -120,6 +147,24 @@ static __global__ void __launch_bounds__(128) Stage2(View v) {
   if (double(e.upper) >= v.x->cutoff) {
     v.chosen[id] = 1;
     atomicExch(&v.flags[id / 128], 1);
+  }
+}
+
+static __global__ void __launch_bounds__(128) Stage2(View v) {
+  const int id = blockIdx.x * 4 + threadIdx.x / 32;
+  const bool live = double(v.upper[id]) >= v.x->cutoff;
+  if (live || v.audit) Refine(v, id, live);
+}
+
+// When a peak determines the cutoff, most 32-ID spans are empty. Spend
+// a lane per ID to find live rows, then the whole wave per suffix dot.
+static __global__ void __launch_bounds__(128) SparseStage2(View v) {
+  const int id = blockIdx.x * 128 + threadIdx.x;
+  unsigned mask = __ballot(double(v.upper[id]) >= v.x->cutoff);
+  while (mask) {
+    const int next = (id & ~31) + __ffs(mask) - 1;
+    Refine(v, next, true);
+    mask &= mask - 1;
   }
 }
 
@@ -171,13 +216,19 @@ inline void Evaluate(Index& index, const T* input, Plan plan, bool audit, Rescor
   auto v = index.view;
   if (!audit) v.audit = nullptr;
   Start(v, input);
-  Stage0<<<v.rows / 4, 128>>>(v);
-  Seeds<<<kSeeds, 256>>>(v);
-  exact(v, true);
-  Cutoff<<<1, kSeeds>>>(v, plan);
-  Stage2<<<v.rows / 4, 128>>>(v);
-  CheckSeeds<<<1, kSeeds>>>(v);
-  exact(v, false);
+  LaunchStage0(v);
+  // A single exact witness suffices for peak cutoffs. Use several
+  // independent shards to keep the bound tight on flat distributions.
+  constexpr int peak_shards = 16;
+  const bool peak = plan.margin < 0 || plan.k == 1;
+  const int seeds = peak ? peak_shards : kSeeds;
+  Seeds<<<seeds, 256>>>(v);
+  exact(v, seeds);
+  Cutoff<<<1, seeds>>>(v, plan);
+  if (peak && !audit) SparseStage2<<<v.rows / 128, 128>>>(v);
+  else Stage2<<<v.rows / 4, 128>>>(v);
+  CheckSeeds<<<1, seeds>>>(v);
+  exact(v, 0);
   if (plan.mass) Gather<true><<<v.rows / 256, 256>>>(v, plan.temperature);
   else Gather<false><<<v.rows / 256, 256>>>(v, 0);
   Finish<<<1, 1>>>(v);

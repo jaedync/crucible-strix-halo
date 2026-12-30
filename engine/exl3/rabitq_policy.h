@@ -13,6 +13,19 @@ struct Plan {
   bool enabled = false, mass = false;
   int k = 0;
   double margin = 0, temperature = 0;
+  double repetition = 1, allowance = 0;
+
+  // This allowance controls work only. The host certifies the final
+  // effective scores with the actual history, including counts above two.
+#if defined(__HIPCC__)
+  __host__ __device__
+#endif
+  double Cutoff(double best, double kth = -INFINITY) const {
+    const double adjusted = (best > 0 ? best / repetition : best * repetition) - allowance;
+    if (k == 1) return adjusted + margin;
+    const double floor = (kth > 0 ? kth / repetition : kth * repetition) - allowance;
+    return margin < 0 && adjusted + margin > floor ? adjusted + margin : floor;
+  }
 };
 
 // Eligibility is independent of the proposal distribution. All omitted
@@ -25,14 +38,26 @@ Plan MakePlan(const Options& o, bool need_full = false) {
       o.DryActive() || o.top_k < 0 || o.top_k > kSeeds || !(o.top_p >= 0 && o.top_p <= 1) ||
       !(o.min_p >= 0 && o.min_p <= 1)) return {};
   if (!o.temperature) return {!o.BasePenalized(), false, 1};
-  if (o.top_k) return {true, false, o.top_k};
+  const double allowance = o.presence_penalty + 2 * o.frequency_penalty;
+  if (o.top_k) {
+    // At most k omitted weights can enter the normalization. Limit their
+    // combined mass to a fraction of the discarded tail, then certify the
+    // actual crossing on the host. This cutoff alone is not a proof.
+    if (o.top_p < 1 && o.top_k > 1) {
+      constexpr double reserve = 64;
+      const double margin = o.temperature * std::log((1 - o.top_p) / (reserve * o.top_k));
+      if (!std::isfinite(margin)) return {};
+      return {true, false, o.top_k, margin, o.temperature, o.repetition_penalty, allowance};
+    }
+    return {true, false, o.top_k, 0, o.temperature, o.repetition_penalty, allowance};
+  }
   // Top-p precedes min-p. A min-p floor alone cannot certify the
   // normalization mass if the request also applies a nucleus filter.
   const bool mass = o.top_p < 1;
   if (!mass && o.min_p == 0) return {};
   const double margin = o.temperature * (mass ? -12.0 : std::log(o.min_p) - 1e-7);
   if (!std::isfinite(margin)) return {};
-  return {true, mass, 1, margin, o.temperature};
+  return {true, mass, 1, margin, o.temperature, o.repetition_penalty, allowance};
 }
 
 struct Item { int id; float score; };

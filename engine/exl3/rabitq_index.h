@@ -27,7 +27,7 @@ inline CacheKey WeightKey(std::initializer_list<DeviceBytes> parts) {
 
 struct Factors {
   float alpha0, error0, alpha2, error2;
-  float residual, projection_error, norm;
+  float residual, projection_error, norm, projection_step;
 };
 struct Query {
   float sub[kMaxRank], sub_norm, norm, residual, error, quantum;
@@ -40,7 +40,7 @@ struct Query {
 struct View {
   int dim, rows, rank;
   const float* basis;
-  __half* projections;
+  int8_t* projections;
   unsigned *high, *low;
   Factors* factors;
   Query* x;
@@ -84,13 +84,13 @@ struct Index {
     size_t avail = 0, total = 0;
     Check(hipMemGetInfo(&avail, &total));
     // Include the bounded build tile and the dense FP32 projection scratch.
-    const size_t need = 8 * codes + size_t(n) * (2 * rank + 64) + (64u << 20);
+    const size_t need = 8 * codes + size_t(n) * (rank + 64) + (64u << 20);
     if (!HeadScreenFitsMemory(avail, avail, need)) throw std::runtime_error("insufficient headroom for RaBitQ");
     std::vector<float> values(basis.begin(), basis.end());
     auto* b = Array<float>(values.size());
     Check(hipMemcpy(b, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice));
     key = weights;
-    view = {d, n, rank, b, Array<__half>(size_t(n) * rank), Array<unsigned>(codes), Array<unsigned>(codes),
+    view = {d, n, rank, b, Array<int8_t>(size_t(n) * rank), Array<unsigned>(codes), Array<unsigned>(codes),
             Array<Factors>(n), Array<Query>(1), Array<Packet>(1), Array<float>(n), Array<float>(n), Array<float>(n),
             Array<int>(n), Array<int>(n), Array<int>(n / 128), nullptr};
   }

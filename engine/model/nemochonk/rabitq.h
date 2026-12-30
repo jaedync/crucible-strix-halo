@@ -58,8 +58,8 @@ inline bool TryRabitq(rabitq::Index& index, rabitq::Request& req, g64::Matrix hi
   if (rabitq::bench::mode == rabitq::bench::Mode::Calibrate) rabitq::bench::Record(index, kScreenWidth, input);
 #endif
   if (!index.ready || !rabitq::UseIndex() || !req.plan.enabled) return false;
-  rabitq::Evaluate(index, input, req.plan, rabitq::Auditing(), [&](rabitq::View v, bool seed) {
-    ExactRows<<<(seed ? rabitq::kSeeds : vocab) / 4, 128>>>(hi, lo, input, v, seed);
+  rabitq::Evaluate(index, input, req.plan, rabitq::Auditing(), [&](rabitq::View v, int seeds) {
+    ExactRows<<<(seeds ? seeds : vocab) / 4, 128>>>(hi, lo, input, v, seeds != 0);
   });
 #ifdef RABITQ_BENCH
   rabitq::bench::Observe(index.result);

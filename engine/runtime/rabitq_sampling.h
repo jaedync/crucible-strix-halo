@@ -8,18 +8,27 @@ namespace crucible::rabitq {
 // both endpoints. Its last token must also outrank every omitted ID.
 inline bool NucleusComplete(const std::vector<sampling::Candidate>& ranked, const Packet& pkt,
                             const sampling::Options& o) {
-  if (!(pkt.mass > 0) || !std::isfinite(pkt.mass)) return false;
   const double best = ranked.front().value;
-  const double mass = pkt.mass * std::exp((pkt.peak - best) / o.temperature);
-  if (!std::isfinite(mass)) return false;
-  double total = 0;
-  for (auto c : ranked) total += std::exp((c.value - best) / o.temperature);
+  const double omitted = std::exp((double(pkt.omitted) - best) / o.temperature);
+  double total = 0, upper = 0;
+  // Adding unknown tokens can only increase each order statistic. The
+  // jth weight cannot exceed max(retained[j], omitted), with zero padding.
+  for (auto c : ranked) {
+    const double weight = std::exp((c.value - best) / o.temperature);
+    total += weight;
+    upper += std::max(weight, omitted);
+  }
+  if (o.top_k) upper += (o.top_k - int(ranked.size())) * omitted;
+  else {
+    if (!(pkt.mass > 0)) return false;
+    upper = total + pkt.mass * std::exp((pkt.peak - best) / o.temperature);
+  }
+  if (!std::isfinite(upper)) return false;
   // The dense sampler sums in ID order. Enclose either order for up to 262144 terms.
   const double lo = o.top_p * total * (1 - 1e-9);
-  const double hi = o.top_p * (total + mass) * (1 + 1e-9);
+  const double hi = o.top_p * upper * (1 + 1e-9);
   // Nucleus sorts the rounded weights, not the logits. An omitted
   // lower ID can win a tie even across a strictly positive logit gap.
-  const double omitted = std::exp((double(pkt.omitted) - best) / o.temperature);
   double sum = 0;
   for (auto c : ranked) {
     const double weight = std::exp((c.value - best) / o.temperature);
@@ -33,7 +42,7 @@ inline bool NucleusComplete(const std::vector<sampling::Candidate>& ranked, cons
 inline std::optional<sampling::Distribution> Verify(const Packet& pkt, int vocab, const sampling::Options& o,
                                                      const sampling::PenaltyHistory& history) {
   const Plan plan = MakePlan(o);
-  if (!plan.enabled || pkt.bad || pkt.count < plan.k || pkt.count >= kCap || !std::isfinite(pkt.peak) ||
+  if (!plan.enabled || pkt.bad || pkt.count < 1 || pkt.count >= kCap || !std::isfinite(pkt.peak) ||
       !std::isfinite(pkt.omitted) || !std::isfinite(pkt.mass) || (o.Penalized() && !history.Active())) return std::nullopt;
   std::vector<sampling::Candidate> ranked;
   ranked.reserve(pkt.count);
@@ -48,14 +57,18 @@ inline std::optional<sampling::Distribution> Verify(const Packet& pkt, int vocab
   }
   if (raw_peak < pkt.peak) return std::nullopt;
   if (o.top_k > 0 && o.temperature > 0) {
-    std::partial_sort(ranked.begin(), ranked.begin() + plan.k, ranked.end(), sampling::Higher);
-    ranked.resize(plan.k);
+    const int count = std::min(plan.k, pkt.count);
+    std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end(), sampling::Higher);
+    ranked.resize(count);
   } else {
     std::sort(ranked.begin(), ranked.end(), sampling::Higher);
   }
-  if (plan.mass) {
+  if (o.top_k && o.temperature > 0) {
+    const bool exact_k = pkt.count >= plan.k && pkt.omitted < ranked.back().value;
+    if (!exact_k && (o.top_p == 1 || !NucleusComplete(ranked, pkt, o))) return std::nullopt;
+  } else if (plan.mass) {
     if (!NucleusComplete(ranked, pkt, o)) return std::nullopt;
-  } else if (!(pkt.omitted < ranked[plan.k - 1].value + plan.margin)) {
+  } else if (!(pkt.omitted < ranked.front().value + plan.margin)) {
     return std::nullopt;
   }
   if (!o.top_k && o.temperature > 0 && !plan.mass &&

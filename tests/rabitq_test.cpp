@@ -19,6 +19,19 @@ static void Policy() {
   o.frequency_penalty = .1;
   o.repetition_penalty = 1.2;
   assert(MakePlan(o).enabled);
+  // With two output occurrences, both positive and negative anchors
+  // must leave room for all three reductions before min-p filtering.
+  auto penalized = MakePlan(o);
+  assert(penalized.Cutoff(24) <= 19.5 + p.margin);
+  assert(penalized.Cutoff(-20) <= -24.5 + p.margin);
+  assert(p.Cutoff(24) == 24 + p.margin);
+  sampling::Options combined;
+  combined.temperature = .6;
+  combined.top_p = .95;
+  combined.top_k = 8;
+  assert(MakePlan(combined).Cutoff(10, 9) == 9);
+  combined.top_p = 1;
+  assert(MakePlan(combined).Cutoff(10, 6) == 6);
   o.repetition_penalty = .99;
   assert(!MakePlan(o).enabled);
   o.repetition_penalty = 1;
@@ -123,6 +136,52 @@ static void Draws() {
   }
 }
 
+static void BoundedNucleus() {
+  sampling::Options o;
+  o.top_k = 20;
+  o.top_p = .95;
+  o.temperature = .6;
+  Packet p{};
+  p.count = 1;
+  p.items[0] = {7, 10};
+  p.peak = 10;
+  p.omitted = 4;
+  assert(Verify(p, 96, o, {}));
+  assert(MakePlan(o).margin < 0);
+  // A 0.05 tail must tolerate less than 0.001 uncertainty in the sum.
+  assert(o.top_k * std::exp(MakePlan(o).margin / o.temperature) < .001);
+  p.omitted = 7;
+  assert(!Verify(p, 96, o, {}));
+  // Both endpoints must cross on the same token, even when every
+  // omitted ID is strictly below the last retained logit.
+  p.count = 2;
+  p.items[1] = {3, 8.2f};
+  p.omitted = 5;
+  assert(!Verify(p, 96, o, {}));
+  p.omitted = 3;
+  assert(Verify(p, 96, o, {}));
+  std::mt19937 rng(511);
+  for (int i = 0; i < 1000; ++i) {
+    std::vector<float> dense(96);
+    o.top_k = 1 + rng() % 64;
+    o.top_p = (rng() % 100) * .01;
+    o.min_p = (rng() % 3) * .02;
+    p.peak = -INFINITY;
+    p.count = 0;
+    p.omitted = 4;
+    for (int id = 0; id < 96; ++id) {
+      const float z = id < 8 ? float(rng() % 120) / 10 : float(rng() % 41) / 10;
+      dense[id] = z;
+      if (z > p.omitted) p.items[p.count++] = {id, z};
+      p.peak = std::max(p.peak, z);
+    }
+    if (auto d = Verify(p, 96, o, {})) {
+      const auto ref = sampling::FromLogits(dense, o);
+      for (int j = 0; j < 96; ++j) assert(d->Probability(j) == ref.Probability(j));
+    }
+  }
+}
+
 static void RoundedTie() {
   sampling::Options o;
   o.top_p = .4;
@@ -139,6 +198,25 @@ static void RoundedTie() {
   const float dense[] = {p.omitted, 14};
   assert(sampling::Draw(dense, o, history, 0) == 0);
   assert(!Verify(p, 2, o, history));
+}
+
+static void ReplacedCandidate() {
+  sampling::Options o;
+  o.top_k = 2;
+  o.top_p = .95;
+  o.temperature = 1;
+  o.frequency_penalty = 2;
+  sampling::PenaltyHistory h({}, 0, 4);
+  h.Add(1); h.Add(1);
+  Packet p{};
+  p.count = 2;
+  p.items[0] = {0, 10};
+  p.items[1] = {1, 9};
+  p.peak = 10;
+  p.omitted = 8;
+  assert(!Verify(p, 4, o, h));
+  p.omitted = 6;
+  assert(Verify(p, 4, o, h)->Probability(0) == 1);
 }
 
 static void LostSeed() {
@@ -191,4 +269,4 @@ static void RequestLifetime() {
   }
 }
 
-int main() { Policy(); Certificates(); Draws(); Cache(); RequestLifetime(); RoundedTie(); LostSeed(); }
+int main() { Policy(); Certificates(); Draws(); Cache(); RequestLifetime(); RoundedTie(); LostSeed(); BoundedNucleus(); ReplacedCandidate(); }

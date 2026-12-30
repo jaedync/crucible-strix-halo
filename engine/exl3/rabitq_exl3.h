@@ -65,8 +65,8 @@ inline
 #endif
 void ScoreExl3(Index& index, Exl3Head h, const __half* x, Plan plan, bool audit) {
   Dispatch(h.bits, [&]<int Bits>() {
-    Evaluate(index, x, plan, audit, [&](View v, bool seeds) {
-      RescoreExl3<Bits><<<seeds ? kSeeds : v.rows / 128, 256>>>(v, h, x, seeds);
+    Evaluate(index, x, plan, audit, [&](View v, int seeds) {
+      RescoreExl3<Bits><<<seeds ? seeds : v.rows / 128, 256>>>(v, h, x, seeds != 0);
     });
   });
 }

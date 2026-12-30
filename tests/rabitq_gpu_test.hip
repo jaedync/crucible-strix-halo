@@ -26,13 +26,14 @@ static std::vector<double> Reference(const std::vector<float>& in, int rank) {
   return x;
 }
 
-static void Test(int d) {
-  constexpr int rank = 64, n = 256;
+static void Test(int d, int rank) {
+  constexpr int n = 256;
   std::mt19937 rng(d);
   std::normal_distribution<float> normal;
   std::vector<float> w(n * d), x(d), b(rank * d);
   for (int i = 0; i < rank; ++i) b[i * d + i] = 1;
   for (auto& v : w) v = normal(rng);
+  std::fill_n(w.begin(), rank, 0);
   for (auto& v : x) v = normal(rng);
   Index index;
   auto put = [&](const std::vector<float>& h) {
@@ -40,7 +41,7 @@ static void Test(int d) {
     Check(hipMemcpy(device, h.data(), h.size() * sizeof(float), hipMemcpyHostToDevice));
     return device;
   };
-  View v{d,n,rank,put(b),index.Array<__half>(n*rank),index.Array<unsigned>(n*d/32),
+  View v{d,n,rank,put(b),index.Array<int8_t>(n*rank),index.Array<unsigned>(n*d/32),
          index.Array<unsigned>(n*d/32),index.Array<Factors>(n),index.Array<Query>(1),index.Array<Packet>(1),
          index.Array<float>(n),index.Array<float>(n),index.Array<float>(n),index.Array<int>(n),
          index.Array<int>(n),index.Array<int>(n/128),index.Array<AuditRow>(n)};
@@ -64,13 +65,18 @@ static void Test(int d) {
   Check(hipMemcpy(suffix.data(), v.low, suffix.size()*4, hipMemcpyDeviceToHost));
   std::vector<Factors> factors(n);
   Check(hipMemcpy(factors.data(), v.factors, n*sizeof(Factors), hipMemcpyDeviceToHost));
-  Stage0<<<n / 4, 128>>>(v);
+  LaunchStage0(v);
   Stage2<<<n / 4, 128>>>(v);
   std::vector<AuditRow> scores(n);
   Check(hipMemcpy(scores.data(), v.audit, n * sizeof(AuditRow), hipMemcpyDeviceToHost));
   for (int row = 0; row < n; ++row) {
     auto wr = Reference({w.begin()+row*d, w.begin()+(row+1)*d}, rank);
     double ww = 0, wc = 0, wc2 = 0, sub = 0, dot0 = 0, dot2 = 0, real = 0;
+    float peak = 0;
+    for (int j = 0; j < rank; ++j) peak = std::max(peak, std::abs(w[row*d+j]));
+    const float scale = peak / 127;
+    assert(std::abs(factors[row].projection_step - scale) < 1e-7);
+    double err2 = 0;
     for (int j = 0; j < d; ++j) {
       auto bit = [&](const auto& plane) { return 2*int(plane[(row*d+j)/32] >> (j%32) & 1u)-1; };
       if (std::abs(wr[j]) > 1e-5) assert(bit(signs)*wr[j] > 0);
@@ -78,17 +84,48 @@ static void Test(int d) {
       wc += wr[j]*bit(signs);
       wc2 += wr[j]*(2*bit(signs)+bit(suffix));
       real += double(w[row*d+j]) * x[j];
-      if (j < rank) sub += double(_Float16(w[row*d+j])) * x[j];
+      if (j < rank) {
+        float rounded = scale ? std::nearbyint(w[row*d+j] / scale) * scale : 0;
+        sub += double(rounded) * x[j];
+        err2 += std::pow(w[row*d+j] - rounded, 2);
+      }
       int code = 0;
       for (int b = 0; b < 8; ++b) code |= ((q.plane[b][j/32] >> (j%32)) & 1) << b;
       dot0 += int8_t(code) * bit(signs);
       dot2 += int8_t(code) * (2 * bit(signs) + bit(suffix));
     }
+    assert(std::abs(std::sqrt(err2) - factors[row].projection_error) < 1e-5);
     assert(std::abs(ww/wc - factors[row].alpha0) < 1e-5);
     assert(std::abs(ww/wc2 - factors[row].alpha2) < 1e-5);
     assert(std::abs(sub + factors[row].alpha0 * dot0 * q.quantum - scores[row].estimate[0]) < .001);
     assert(std::abs(sub + factors[row].alpha2 * dot2 * q.quantum - scores[row].estimate[1]) < .001);
     for (int s : {0, 1}) assert(scores[row].cs_lo[s] <= real && real <= scores[row].cs_hi[s]);
+  }
+  // Verify the sparse wave path across partially active bit masks.
+  std::vector<float> first(n);
+  const double threshold = 0;
+  int expected = 0;
+  for (int j = 0; j < n; ++j) {
+    first[j] = j < 128 && j % 5 == 0 ? scores[j].upper[0] : -1;
+    expected += first[j] >= threshold && scores[j].upper[1] >= threshold;
+  }
+  Check(hipMemcpy(v.upper, first.data(), n * sizeof(float), hipMemcpyHostToDevice));
+  Check(hipMemsetAsync(v.chosen, 0, n * sizeof(int)));
+  Check(hipMemsetAsync(v.packet, 0, sizeof(Packet)));
+  Check(hipMemsetAsync(v.flags, 0, n / 128 * sizeof(int)));
+  v.audit = nullptr;
+  SparseStage2<<<n / 128, 128>>>(v);
+  std::vector<int> kept(n);
+  Check(hipMemcpy(kept.data(), v.chosen, n * sizeof(int), hipMemcpyDeviceToHost));
+  assert(std::count(kept.begin(), kept.end(), 1) == expected);
+  int flags[n / 128]{};
+  std::vector<float> upper(n);
+  Check(hipMemcpy(flags, v.flags, sizeof(flags), hipMemcpyDeviceToHost));
+  Check(hipMemcpy(upper.data(), v.upper, n * sizeof(float), hipMemcpyDeviceToHost));
+  assert(expected && flags[0] == 1 && flags[1] == 0);
+  for (int j = 0; j < n; ++j) {
+    assert(bool(kept[j]) == (first[j] >= threshold && scores[j].upper[1] >= threshold));
+    assert(upper[j] == (first[j] >= threshold ? std::min(first[j], scores[j].upper[1]) : first[j]));
   }
   // A negative omitted maximum must not be raised to zero by padding
   // the last reduction. Otherwise a valid nucleus proof can fail.
@@ -123,6 +160,6 @@ static void Test(int d) {
   }
 }
 int main() {
-  for (int d : {2048, 2560, 3072}) Test(d);
+  for (int d : {2048, 2560, 3072}) for (int rank : {64, 128}) Test(d, rank);
   std::puts("RaBitQ GPU transforms, codes and invalid-row fallback passed");
 }

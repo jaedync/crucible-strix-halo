@@ -153,18 +153,27 @@ template<bool Weight, class T>
 static __global__ void __launch_bounds__(256) Deflate(View v, const T* input, const float* projected, int first) {
   __shared__ float row[kMaxDim], sub[kMaxRank];
   const int t = threadIdx.x, r = blockIdx.x, id = first + r;
-  float err = 0, sub2 = 0;
+  float err = 0, sub2 = 0, sub_peak = 0;
+  Factors stats{};
   if (t < v.rank) {
     const float z = projected[r * v.rank + t];
     sub[t] = z;
     sub2 = z * z;
-    if constexpr (Weight) {
-      const __half h = __float2half(z);
-      v.projections[id * v.rank + t] = h;
-      err = (z - float(h)) * (z - float(h));
-    }
+    sub_peak = fabsf(z);
   }
   __syncthreads();
+  if constexpr (Weight) {
+    // Quantize only the stored projection. Deflate with the original
+    // coefficients and account for the entire rounding vector in Bound.
+    const float scale = Reduce<true>(sub_peak) / 127;
+    stats.projection_step = scale;
+    if (t < v.rank) {
+      const int code = scale > 0 ? int(fminf(127.f, fmaxf(-127.f, rintf(sub[t] / scale)))) : 0;
+      v.projections[id * v.rank + t] = int8_t(code);
+      const float diff = sub[t] - scale * code;
+      err = diff * diff;
+    }
+  }
   float ww = 0, raw = 0;
   for (int j = t; j < v.dim; j += 256) {
     const float value = float(input[r * v.dim + j]);
@@ -180,7 +189,6 @@ static __global__ void __launch_bounds__(256) Deflate(View v, const T* input, co
   }
   __syncthreads();
   Rotate(row, v.dim);
-  Factors stats{};
   ww = Reduce(ww);
   stats.norm = sqrtf(Reduce(raw));
   stats.residual = sqrtf(ww);
