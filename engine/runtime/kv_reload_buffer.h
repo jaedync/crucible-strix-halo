@@ -1,10 +1,6 @@
 #pragma once
 
 #include "../gfx1151/fixed_read.h"
-#if defined(__HIPCC__)
-#include "../gfx1151/registered_arena.h"
-#endif
-#include "state_private_dir.h"
 
 #include <atomic>
 #include <mutex>
@@ -30,27 +26,33 @@ class KvReloadBuffer {
     ~Lease() {
       // Release pinned pages after the consumer finishes even when a
       // filesystem rejects direct reads on the first restore.
-      if (lock_ && owner_.disabled_) {
+      if (lock_ && (owner_.disabled_ || retire_)) {
         owner_.ring_.Reset();
         owner_.arena_.Reset();
       }
     }
     std::span<uint8_t> Bytes() const noexcept { return data_; }
+    // Reload owns this open file description. Changing its flags cannot
+    // affect a shard reader or a concurrent reload of a newer generation.
     bool ReadFixed(int fd) {
       if (lock_) {
-        const StateFd direct(uma::OpenDirect(fd));
-        if (direct.Valid()) {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_DIRECT) == 0) {
           const uma::ReadRange range{0, 0, data_.size()};
-          const int error = owner_.ring_.Read(direct.Get(), {&range, 1});
+          const int error = owner_.ring_.Read(fd, {&range, 1});
           if (!error) {
             owner_.fixed.fetch_add(1, std::memory_order_relaxed);
             return true;
           }
-          std::fprintf(stderr, "KV: fixed read failed (errno=%d). Retrying the checked file.\n", error);
-          if (error == EINVAL || error == EFAULT || error == EOPNOTSUPP || !owner_.ring_.Ready())
+          if (owner_.ring_.LostCompletions() || ::fcntl(fd, F_SETFL, flags & ~O_DIRECT) != 0) {
+            // Do not retry in memory that might still have an active writer.
             owner_.disabled_ = true;
+            data_ = {};
+            return false;
+          }
+          Fallback(error);
         } else {
-          owner_.disabled_ = true;
+          Fallback(errno);
         }
       }
       owner_.buffered.fetch_add(1, std::memory_order_relaxed);
@@ -58,6 +60,15 @@ class KvReloadBuffer {
     }
 
    private:
+    void Fallback(int error) {
+      std::fprintf(stderr, "KV: O_DIRECT failed (errno=%d). Retrying the checked file.\n", error);
+      if (error == EINVAL || error == EFAULT || error == EOPNOTSUPP || error == EACCES)
+        owner_.disabled_ = true;
+      // A partial submission can close the ring. Re-register on the next
+      // restore instead of disabling the store after transient pressure.
+      if (!owner_.ring_.Ready()) retire_ = true;
+    }
+    bool retire_ = false;
     KvReloadBuffer& owner_;
     std::unique_lock<std::mutex> lock_;
     std::vector<uint8_t> fallback_;
@@ -74,18 +85,20 @@ class KvReloadBuffer {
     if (bytes <= arena_.Size()) return true;
     ring_.Reset();
     arena_.Reset();
-    if (arena_.Allocate(bytes) && ring_.Register(arena_.Data(), arena_.Size())) return true;
+    if (!arena_.Allocate(bytes)) {
+      disabled_ = errno != ENOMEM && errno != EAGAIN;
+      return false;
+    }
+    if (ring_.Register(arena_.Data(), arena_.Size())) return true;
+    // A full file table or temporary memory pressure can clear between leases.
+    disabled_ = errno != EMFILE && errno != ENFILE && errno != ENOMEM && errno != EAGAIN;
     arena_.Reset();
-    disabled_ = true;
     return false;
   }
   std::mutex mu_;
   bool disabled_ = false;
-#if defined(__HIPCC__)
-  uma::RegisteredArena arena_;
-#else
+  // The verifier and payload copy run on the CPU in both C++ and HIP builds.
   uma::LockedArena arena_;
-#endif
   uma::FixedReadRing ring_;
 };
 }  // namespace crucible::nemochonk

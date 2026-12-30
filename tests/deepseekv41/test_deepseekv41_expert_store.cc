@@ -46,6 +46,7 @@ int g_fail_async_call = 0;
 bool g_arm_oom_on_async_fail = false;
 bool g_fail_host_malloc = false;
 bool g_fail_host_get_device_pointer = false;
+bool g_missing_alias = false;
 bool g_fail_arena_register = false;
 int g_arena_registrations = 0;
 void* g_registered_arena = nullptr;
@@ -144,7 +145,7 @@ hipError_t hipHostGetDevicePointer(void** ptr, void* host_ptr, unsigned int) {
     g_last_error = 1;
     return 1;
   }
-  *ptr = host_ptr;
+  *ptr = g_missing_alias ? nullptr : host_ptr;
   return hipSuccess;
 }
 
@@ -1217,7 +1218,30 @@ void TestLeastStale() {
   }
 }
 
+void TestNullAliasDiagnostic() {
+  std::FILE* log = std::tmpfile();
+  CHECK(log != nullptr);
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  CHECK(::dup2(::fileno(log), STDERR_FILENO) == STDERR_FILENO);
+  const int before = g_arena_registrations;
+  g_missing_alias = true;
+  crucible::uma::RegisteredArena arena;
+  CHECK(!arena.Allocate(4096));
+  g_missing_alias = false;
+  CHECK(!g_registered_arena && !arena.Data() && !arena.Device());
+  std::fflush(stderr);
+  CHECK(::dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+  ::close(saved);
+  std::rewind(log);
+  std::string line(1024, 0);
+  line.resize(std::fread(line.data(), 1, line.size(), log));
+  std::fclose(log);
+  if (g_arena_registrations != before) CHECK(line.find("null device pointer") != std::string::npos);
+}
+
 int main() {
+  TestNullAliasDiagnostic();
   TestLeastStale();
   CHECK(g_registered_arena == nullptr);
   TestFingerprintReadErrors();

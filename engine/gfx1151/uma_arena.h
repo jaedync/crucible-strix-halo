@@ -52,6 +52,7 @@ class LockedArena {
   void Reset() noexcept {
     if (data_ && ::munmap(mapping_, size_ + kHugePage) != 0)
       std::fprintf(stderr, "UMA: munmap failed (errno=%d).\n", errno);
+    mapping_ = nullptr;
     data_ = nullptr;
     size_ = 0;
   }

@@ -845,7 +845,7 @@ class EngramSsdTable {
     if (io_->cache && CacheableRow(ls) && io_->cache->Find(layer_slot, row, nullptr)) return true;
     const auto advise = [&](int fd, uint64_t base, int width) {
       // WILLNEED would fetch a second copy into a cache that O_DIRECT bypasses.
-      if (io_->Direct(fd) >= 0) return true;
+      if (io_->ready.load(std::memory_order_relaxed) && io_->Direct(fd) >= 0) return true;
       const auto offset = static_cast<off_t>(base + static_cast<uint64_t>(row) * width);
       io_->advice_calls.fetch_add(1, std::memory_order_relaxed);
       return ::posix_fadvise(fd, offset, width, POSIX_FADV_WILLNEED) == 0;
@@ -914,7 +914,7 @@ class EngramSsdTable {
     std::atomic<uint64_t> fixed_calls{0}, fixed_bytes{0};
     std::unique_ptr<engram_detail::RawRowCache> cache;
     std::unordered_map<int, detail::ScopedFd> direct;
-    std::atomic<bool> disabled{false};
+    std::atomic<bool> disabled{false}, ready{false};
     static constexpr size_t kWindowBytes = 64u << 10, kSlots = 8;
     static constexpr size_t kWindowBudget = kSlots * kWindowBytes;
     struct Slot {
@@ -953,6 +953,7 @@ class EngramSsdTable {
           io_->disabled.store(true, std::memory_order_relaxed);
           break;
         }
+        io_->ready.store(true, std::memory_order_relaxed);
         if (row) {
           io_->fixed_calls.fetch_add(1, std::memory_order_relaxed);
           io_->fixed_bytes.fetch_add(n, std::memory_order_relaxed);

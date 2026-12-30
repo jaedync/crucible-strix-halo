@@ -414,6 +414,7 @@ class Dsv41ExpertStore {
   void PrepareLayer(int layer, const std::vector<int>& ids, hipStream_t compute_stream) {
     std::lock_guard<std::mutex> lock(mu_);
     if (layer < 0 || layer >= n_layers_) throw std::runtime_error("deepseek_v41 expert_store: bad layer");
+    if (fixed_.LostCompletions()) throw std::runtime_error("deepseek_v41: reload the expert store after an I/O wait failure");
     const auto t0 = std::chrono::steady_clock::now();
     // The caller synchronized compute_stream after the router gate; no kernel is using the old table.
 
@@ -1349,6 +1350,10 @@ class Dsv41ExpertStore {
         ranges[i] = {group[i].file_off, group[i].off, static_cast<size_t>(group[i].len)};
       const int error = fixed_.Read(fd_, std::span(ranges).first(group.size()));
       finish();
+      if (fixed_.LostCompletions()) {
+        // Never reuse a slot that the kernel may still be filling.
+        throw std::runtime_error("deepseek_v41: lost an I/O completion; reload the expert store");
+      }
       if (error) {
         std::fprintf(stderr, "deepseek_v41: fixed read failed (errno=%d). Retrying with pread.\n", error);
         fixed_.Reset();

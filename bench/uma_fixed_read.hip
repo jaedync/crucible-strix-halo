@@ -4,13 +4,17 @@
 #include "../engine/gfx1151/registered_arena.h"
 #include "../engine/gfx1151/runtime_memory_policy.h"
 #include "../engine/runtime/sha256.h"
+#include "../engine/runtime/state_private_dir.h"
+#include "uma_probe_io.h"
 
 #include <latch>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 #if __has_include(<libdrm/amdgpu_drm.h>)
@@ -83,7 +87,8 @@ struct Verify {
   std::vector<uint8_t> reference, result;
   uint32_t* device = nullptr;
   explicit Verify(int fd) : reference(kBytes), result(kBytes) {
-    Check(::pread(fd, reference.data(), kBytes, 0) == kBytes, "reference pread");
+    if (int error = uma_probe::Read(fd, reference.data(), kBytes, 0))
+      throw std::system_error(error, std::generic_category(), "reference pread");
     Hip(hipMalloc(&device, kBytes));
     std::printf("reference bytes=%zu sha256=%s\n", kBytes, Digest(reference.data(), kBytes).c_str());
   }
@@ -156,16 +161,23 @@ void Pressure(RegisteredArena& arena, Verify& verify) {
 }
 
 void BufferedRead(int fd, uint8_t* data, const Records& ranges, int pair, size_t cached) {
-  std::array<std::jthread, 8> readers;
+  constexpr size_t workers = 8;
   std::atomic<int> error{};
-  std::latch ready(readers.size()), go(1), done(readers.size());
+  std::latch ready(workers), go(1), done(workers);
+  std::array<std::jthread, workers> readers;
+  // Release any started threads before jthread joins them if creation fails.
+  struct StartGuard {
+    std::latch& go;
+    bool armed = true;
+    ~StartGuard() { if (armed) go.count_down(); }
+  } guard{go};
   // Exclude thread creation and join time, as in the persistent pool.
   for (size_t w = 0; w < readers.size(); ++w) readers[w] = std::jthread([&, w] {
     ready.count_down();
     go.wait();
     for (size_t i = w; i < kRecords; i += readers.size()) {
       const auto& r = ranges[i];
-      if (::pread(fd, data + r.dest, r.bytes, r.offset) != ssize_t(r.bytes)) error = errno ? errno : EIO;
+      if (int err = uma_probe::Read(fd, data + r.dest, r.bytes, r.offset)) error = err;
       (void)::posix_fadvise(fd, r.offset, r.bytes, POSIX_FADV_DONTNEED);
     }
     done.count_down();
@@ -173,16 +185,22 @@ void BufferedRead(int fd, uint8_t* data, const Records& ranges, int pair, size_t
   ready.wait();
   const auto start = Clock::now();
   go.count_down();
+  guard.armed = false;
   done.wait();
   Result("pread", pair, Ms(start), cached);
   if (error) throw std::runtime_error(std::strerror(error));
 }
 
 void Streams(int fd, Verify& verify) {
-  const int direct = OpenDirect(fd);
-  Check(direct >= 0, "O_DIRECT");
-  uint8_t* buffered = nullptr;
-  Hip(hipHostMalloc(&buffered, kBytes));
+  const crucible::StateFd direct(OpenDirect(fd));
+  Check(direct.Valid(), "O_DIRECT");
+  uint8_t* raw = nullptr;
+  Hip(hipHostMalloc(&raw, kBytes));
+  const auto release = [](uint8_t* ptr) {
+    const auto status = hipHostFree(ptr);
+    if (status != hipSuccess) std::fprintf(stderr, "hipHostFree: %s\n", hipGetErrorString(status));
+  };
+  const std::unique_ptr<uint8_t, decltype(release)> buffered(raw, release);
   RegisteredArena arena;
   FixedReadRing ring;
   auto start = Clock::now();
@@ -197,14 +215,14 @@ void Streams(int fd, Verify& verify) {
   for (int pair = 1; pair <= kPairs; ++pair) {
     std::shuffle(ranges.begin(), ranges.end(), gen);
     auto cached = Cold(fd);
-    std::memset(buffered, 0, kBytes);
-    BufferedRead(fd, buffered, ranges, pair, cached);
-    verify.RecordsMatch(buffered);
+    std::memset(buffered.get(), 0, kBytes);
+    BufferedRead(fd, buffered.get(), ranges, pair, cached);
+    verify.RecordsMatch(buffered.get());
     cached = Cold(fd);
     std::memset(arena.Data(), 0, kBytes);
     start = Clock::now();
     for (size_t off = 0; off < kRecords; off += depth) {
-      const int err = ring.Read(direct, std::span(ranges).subspan(off, depth));
+      const int err = ring.Read(direct.Get(), std::span(ranges).subspan(off, depth));
       if (err) throw std::runtime_error(std::string("READ_FIXED: ") + std::strerror(err));
     }
     Result("fixed", pair, Ms(start), cached);
@@ -213,25 +231,22 @@ void Streams(int fd, Verify& verify) {
   }
   std::printf("fixed_records=%zu errors=0 sha256=%s\n", kRecords * kPairs, Digest(arena.Data(), kBytes).c_str());
   Pressure(arena, verify);
-  Hip(hipHostFree(buffered));
-  Check(::close(direct) == 0, "direct close");
 }
 
 void FixedCold(int fd, int pair, Verify& verify) {
   const auto cached = Cold(fd);
   const auto start = Clock::now();
-  const int direct = OpenDirect(fd);
-  Check(direct >= 0, "cold O_DIRECT");
+  const crucible::StateFd direct(OpenDirect(fd));
+  Check(direct.Valid(), "cold O_DIRECT");
   RegisteredArena arena;
   FixedReadRing ring;
   Check(arena.Allocate(kBytes) && ring.Register(arena.Data(), kBytes), "cold registration");
   Records ranges{};
   for (size_t i = 0; i < kRecords; ++i) ranges[i] = {i * kRecord, i * kRecord, kRecord};
-  const int error = ring.Read(direct, ranges);
+  const int error = ring.Read(direct.Get(), ranges);
   if (error) throw std::runtime_error(std::strerror(error));
   Result("fixed_load", pair, Ms(start), cached);
   verify.GPU(arena.Device());
-  Check(::close(direct) == 0, "cold close");
 }
 
 void Weights(int fd, Verify& verify) {
@@ -300,20 +315,22 @@ int main() try {
     Check(::munlock(control.Data(), kBytes) == 0, "unlock control");
     std::printf("unlocked_pageout=%d\n", ::madvise(control.Data(), kBytes, MADV_PAGEOUT));
   }
-  const int fd = ::open(".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+  const crucible::StateFd file(::open(".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600));
+  const int fd = file.Get();
   Check(fd >= 0, "temporary SSD file");
   std::mt19937 gen(19);
   std::vector<uint32_t> record(kRecord / 4);
   for (size_t i = 0; i < kRecords; ++i) {
     for (auto& word : record) word = gen();
-    Check(::write(fd, record.data(), kRecord) == kRecord, "write record");
+    const auto* data = reinterpret_cast<const uint8_t*>(record.data());
+    if (int error = uma_probe::Transfer(kRecord, [&](size_t pos, size_t n) { return ::write(fd, data + pos, n); }))
+      throw std::system_error(error, std::generic_category(), "write record");
   }
   Check(::fsync(fd) == 0, "fsync");
   Verify verify(fd);
   Streams(fd, verify);
   Memory("released", nullptr);
   Weights(fd, verify);
-  Check(::close(fd) == 0, "file close");
   std::puts("PASS");
   return 0;
 } catch (const std::exception& e) {

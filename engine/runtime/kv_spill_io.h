@@ -1347,8 +1347,10 @@ class KvPageSpillStore {
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) != buf.size()) {
       return FileState::GoneOrWrong;
     }
-    if (!lease.ReadFixed(fd) && !ReadAll(fd, buf.data(), buf.size()))
-      return errno ? FileState::Unread : FileState::GoneOrWrong;
+    if (!lease.ReadFixed(fd)) {
+      if (lease.Bytes().empty()) return FileState::Unread;
+      if (!ReadAll(fd, buf.data(), buf.size())) return errno ? FileState::Unread : FileState::GoneOrWrong;
+    }
     if (std::memcmp(buf.data(), magic, 8) != 0) return FileState::GoneOrWrong;
     if (GetU32(buf.data() + 8) != expected_payload_bytes) return FileState::GoneOrWrong;
     if (std::memcmp(buf.data() + 16, cfg_.runtime_identity.data(), 32) != 0 ||

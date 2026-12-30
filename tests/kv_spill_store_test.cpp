@@ -118,6 +118,7 @@ void operator delete(void* p, const std::nothrow_t&) noexcept { ::operator delet
 
 #include "../engine/runtime/kv_spill_policy.h"
 #include "support/disk_test_dir.h"
+#include "support/memlock.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -210,9 +211,46 @@ size_t FilesIn(const fs::path& folder) {
   return files;
 }
 
-// F3: the cap evicts the file between the lookup and the open of a reload, and the worker writes it again before the reload
-// ends. The reload misses. The new file and its entry stay.
+// The caller already owns the only descriptor needed for a verified read.
+void ReloadAtDescriptorLimit() {
+  auto file = std::tmpfile();
+  assert(file);
+  int fd = ::fileno(file);
+  std::vector<uint8_t> payload(16384, 42);
+  assert(::write(fd, payload.data(), payload.size()) == ssize_t(payload.size()));
+  auto owner = std::make_unique<nemochonk::KvReloadBuffer>();
+  {
+    nemochonk::KvReloadBuffer::Lease lease(*owner, payload.size());
+    if (!lease.ReadFixed(fd)) {
+      std::fclose(file);
+      return;  // The host denied fixed reads even before lowering the limit.
+    }
+  }
+  rlimit saved{};
+  assert(::getrlimit(RLIMIT_NOFILE, &saved) == 0);
+  const rlimit none{0, saved.rlim_max};
+  assert(::setrlimit(RLIMIT_NOFILE, &none) == 0);
+  // A second store cannot create its ring while the process has no spare
+  // descriptors. The next lease must retry setup after pressure subsides.
+  nemochonk::KvReloadBuffer later;
+  {
+    nemochonk::KvReloadBuffer::Lease lease(later, payload.size());
+    assert(!lease.ReadFixed(fd));
+  }
+  {
+    nemochonk::KvReloadBuffer::Lease lease(*owner, payload.size());
+    assert(lease.ReadFixed(fd));
+    assert(std::equal(payload.begin(), payload.end(), lease.Bytes().begin()));
+  }
+  assert(::setrlimit(RLIMIT_NOFILE, &saved) == 0);
+  owner.reset();  // Both leases must also work on hosts with only one arena of lock budget.
+  nemochonk::KvReloadBuffer::Lease recovered(later, payload.size());
+  assert(recovered.ReadFixed(fd));
+  assert(::fclose(file) == 0);
+}
+
 void LowMemlockReload() {
+  if (CanBypassMemlock()) return;
   auto cfg = Config(NewRoot("low-memlock"), "engine", 1024);
   cfg.page_payload_bytes = 16384;
   KvPageSpillStore store(cfg);
@@ -249,6 +287,8 @@ void LargeReloadRejectsCorruption() {
   assert(!store.HasPage(Key(1)));
 }
 
+// F3: the cap evicts the file between the lookup and the open of a reload, and the worker writes it again before the reload
+// ends. The reload misses. The new file and its entry stay.
 void FailedReloadKeepsNewFile() {
   for (const FileType type : {kPage, kCheckpoint}) {
     KvPageSpillStore store(Config(NewRoot("new-file"), "engine", 1));
@@ -1045,7 +1085,7 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
 int main(int argc, char** argv) {
 #define TEST(name) {#name, name}
   const std::pair<const char*, std::function<void()>> tests[] = {
-      TEST(LargeReloadRejectsCorruption), TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
+      TEST(ReloadAtDescriptorLimit), TEST(LargeReloadRejectsCorruption), TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),

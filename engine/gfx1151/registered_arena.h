@@ -23,7 +23,9 @@ class RegisteredArena {
         return true;
       }
     }
-    std::fprintf(stderr, "UMA: HIP host mapping failed (%s). Using fallback memory.\n", hipGetErrorString(status));
+    const char* reason = status == hipSuccess ? "hipHostGetDevicePointer returned a null device pointer"
+                                              : hipGetErrorString(status);
+    std::fprintf(stderr, "UMA: HIP host mapping failed (%s). Using fallback memory.\n", reason);
     // An optional probe must not leave a sticky error for the next kernel.
     (void)hipGetLastError();
     Reset();
