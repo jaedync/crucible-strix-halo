@@ -1,24 +1,14 @@
 #pragma once
 #include "flash_forward.h"
-#include "flash_linear_gpu.h"
+#include "flash_groups.h"
+#include "flash_bundle.h"
+#include "flash_half.h"
+#include "flash_packed.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
 
 namespace flash {
-// The unquantized gates, indexer and decay projections in both packs are
-// FP16, not BF16. Keep FP32 accumulators and the wave32 reduction order.
-static __global__ void HalfProjection(float* y, const float* x, const __half* w, int in, int out) {
-  const int row = blockIdx.x*4+threadIdx.x/32, lane = threadIdx.x%32;
-  if (row >= out) return;
-  x += size_t(blockIdx.y)*in;
-  y += size_t(blockIdx.y)*out;
-  float sum = 0;
-  for (int i=lane; i<in; i+=32) sum = fmaf(RoundBf(x[i]),__half2float(w[size_t(row)*in+i]),sum);
-  for (int d=16;d;d/=2) sum += __shfl_xor(sum,d,32);
-  if (!lane) y[row] = sum;
-}
-
 static __global__ void RankLogits(vector_ops::Router op, int top, int denom, int count) {
   __shared__ int ranked[kMaxRouteK];
   op = op.Row(blockIdx.x,top);
@@ -36,7 +26,8 @@ struct GpuExecution {
   static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v2" : "hip-panel-v2"; }
   static constexpr int kStride = State::kMaxSegments+1;
   explicit GpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)),
-      pages((size_t(capacity)/64+2)*sizeof(int32_t)) {}
+      pages((size_t(capacity)/64+2)*kMaxSlots*sizeof(int32_t)) {}
+  static int PassRows() { return NumericsExact() ? kExactChunk : groups::kRows; }
   Scratch* Work() { return reinterpret_cast<Scratch*>(workspace.Data()); }
   float* Hidden() { return reinterpret_cast<float*>(hidden.Data()); }
   static void Upload(float* dst, const float* src, int n) { Buffer::Upload(dst,src,n*sizeof(float)); }
@@ -52,6 +43,26 @@ struct GpuExecution {
     for (int l=0; l<=last; ++l) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
     Buffer::Upload(segments.Data(),table.data(),size_t(last+1)*kStride*sizeof(void*));
   }
+  void Bind(Batch& batch, State& state) {
+    std::vector<int32_t> ids;
+    for (size_t i=0;i<batch.inputs.size();i++) {
+      auto& w=batch.windows[i];
+      const auto& r=batch.inputs[i];
+      state.Select(r.slot);
+      const size_t n=(r.pos+w.depth+1+63)/64;
+      Require(n<=state.BoundPageCount(),"Flash batch exceeds the bound page table");
+      w.bank=state.Gdp(0);
+      w.anchor=state.Anchor();
+      if (w.depth) w.spare=state.ReservePrefix();
+      w.pages=int(ids.size());
+      ids.insert(ids.end(),state.PageIds(),state.PageIds()+n);
+    }
+    Buffer::Upload(pages.Data(),ids.data(),ids.size()*sizeof(int32_t));
+    const int layers=State::kDsaLayers+int(state.HasDraft());
+    for (int l=0;l<layers;l++) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
+    Buffer::Upload(segments.Data(),table.data(),size_t(layers)*kStride*sizeof(void*));
+  }
+  float* Scores() { return reinterpret_cast<float*>(scores_.Data()); }
   void CaptureRows(int n) {
     if (n && !saved_.Data()) saved_.Allocate(3*State::kGdpBankBytes);
     captured_ = n;
@@ -76,13 +87,14 @@ struct GpuExecution {
   }
   template<bool Draft>
   void Dsa(float* y, const float* q, const float* k, const float* v, const float* iq,
-           const float* ik, const float* iw, const State&, int layer, int pos) {
+           const float* ik, const float* iw, const State&, int layer, int pos, int page=0) {
     auto** ptr = reinterpret_cast<void**>(segments.Data()) + layer*kStride;
-    gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data()),dsa.Data(),pos,Draft);
+    gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data())+page,dsa.Data(),pos,Draft);
   }
   std::array<void*,(State::kDsaLayers+1)*kStride> table{};
   Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
-  Buffer hidden{size_t(kDim)*kExactChunk*sizeof(float)}, saved_;
+  Buffer hidden{size_t(kDim)*groups::kRows*sizeof(float)}, saved_;
+  Buffer scores_{size_t(kPackedRows)*kVocab*sizeof(float)};
   int captured_ = 0;
 };
 
@@ -128,22 +140,69 @@ class Gpu : public Host {
       GpuExpertRows(y,mid,t+kExperts,ids,count,kExpert,kRank,false);
     }
   }
+  void Grouped(const std::string& key, groups::Plan* plan, const int* ids, int rows,
+               const float* x, float* middle, float* output, bool decode) const {
+    groups::Run(plan,targets_.at(key),ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),output,decode);
+  }
+  // Proposal IDs only. Whole 128-channel output transforms are independent;
+  // the verifier still scores the full vocabulary before any acceptance.
+  static constexpr int kProposalRows=kVocab/4;
+  static_assert(kProposalRows%linear_gpu::kBlock==0);
+  void ProposeHead(float* y,const float* x,int rows) const {
+    const auto& w=MatrixAt("output");
+    const auto& p=projections_.at(&w);
+    packed::Linear(y,x,reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,rows,kDim,kProposalRows,w.k,
+                   reinterpret_cast<uint32_t*>(xh_.Data()));
+  }
+  void RecurrentInputs(const std::string& p,const float* x,float* q,float* k,float* v,float* gate,int rows) const {
+    if (packed::Use(rows,kDim,kGateWidth)) {
+      Apply(p+"wq",x,q,kDim,kQWidth,rows,true);
+      Apply(p+"wk",x,k,kDim,kKWidth,rows,true);
+      Apply(p+"wv",x,v,kDim,kVWidth,rows,true);
+      Apply(p+"wo_gate",x,gate,kDim,kGateWidth,rows,true);
+      return;
+    }
+    linear_gpu::Bundle bundle{{},{q,k,v,gate}};
+    int i=0;
+    for (const char* suffix : {"wq","wk","wv","wo_gate"}) {
+      const auto& w=MatrixAt(p+suffix);
+      const auto& a=projections_.at(&w);
+      bundle.views[i++]={reinterpret_cast<const uint32_t*>(a.data),a.su,a.sv,w.in,w.out,w.k};
+    }
+    linear_gpu::RunBundle(bundle,x,rows);
+  }
+  void PrepareRollback(Batch&);
+  void DraftRows(GpuExecution&, State&, const Batch&);
+  void TeachCommitted(GpuExecution&, const Batch&);
+  void DraftExperts(float* y,float* mid,const int* ids,int slots) const {
+    const auto* t=draft_table_;
+    gpu_experts(mid,y,t,t+kExperts,ids,slots,kExpert,kRank,false);
+    GpuOps::Activate(mid,slots*kExpert,true);
+    gpu_experts(y,mid,t+2*kExperts,t+3*kExperts,ids,slots,kRank,kExpert,false);
+  }
   void AllocatePanel();
   void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
-  void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&);
-  void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1) const {
+  void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&, const Batch* = nullptr);
+  void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1, bool decode = false) const {
     const auto& w = MatrixAt(key);
     Require(w.in == in && w.out == out, "invalid Flash GPU dimensions");
     const auto& p = projections_.at(&w);
     if (w.k>0) {
       const auto* tiles = reinterpret_cast<const uint32_t*>(p.data);
-      if (rows >= 16) GpuPanel(y,x,tiles,p.su,p.sv,rows,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()));
-      else GpuLinear(y,x,tiles,p.su,p.sv,rows,in,out,w.k,nullptr);
+      if (decode && packed::Use(rows,in,out)) {
+        // The existing route workspace holds even the full dense FFN panel.
+        static_assert(kPackedRows%8==0 && kPackedRows*linear_gpu::kMaxInputs<=groups::kRoutes*kExpert);
+        Require(rows<=kPackedRows,"invalid packed Flash row count");
+        return packed::Linear(y,x,tiles,p.su,p.sv,rows,in,out,w.k,reinterpret_cast<uint32_t*>(xh_.Data()));
+      }
+      const int tail=rows%kExactChunk;
+      const int panel=decode ? 0 : rows-(tail<16 ? tail : 0);
+      if (panel) GpuPanel(y,x,tiles,p.su,p.sv,panel,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()),groups::kRows);
+      if (rows>panel) GpuLinear(y+panel*out,x+panel*in,tiles,p.su,p.sv,rows-panel,in,out,w.k,nullptr);
     } else if (p.scales) {
       throw std::logic_error("use routed execution for MXFP4");
     } else if (w.k<0) {
-      HalfProjection<<<dim3((out+3)/4,rows),128>>>(y,x,reinterpret_cast<const __half*>(p.data),in,out);
-      HIP_OK(hipGetLastError());
+      ProjectHalf(y,x,reinterpret_cast<const __half*>(p.data),in,out,rows);
     } else {
       gpu_linear(y,x,reinterpret_cast<const uint16_t*>(p.data),nullptr,rows,out,in);
     }
@@ -214,7 +273,7 @@ class Gpu : public Host {
   std::unordered_map<std::string,const uint16_t*> vectors_;
   std::unordered_map<std::string,const float*> biases_;
   gpu::VisionGpuWorkspace vision_workspace_;
-  Buffer panel_, xh_{size_t(kExactChunk)*kDense*2};
+  Buffer panel_, xh_{size_t(groups::kRoutes)*kExpert*2};
 };
 }  // namespace flash
 }  // namespace crucible::nemochonk

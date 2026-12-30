@@ -1,4 +1,5 @@
 #include "../../engine/model/nemochonk/flash_forward.h"
+#include "../../engine/model/nemochonk/flash_vision.h"
 #include <cassert>
 #include <cmath>
 
@@ -46,7 +47,38 @@ struct Synthetic {
   std::string Identity() const { return "synthetic"; }
 };
 
+static void TestPixtralCache() {
+  struct Encoder {
+    int calls = 0;
+    std::string SpillIdentityKey(bool) const { return "fixture"; }
+    std::vector<float> EncodeVisionImage(const uint8_t* p, int h, int w) {
+      ++calls;
+      return std::vector<float>(size_t(h/28)*(w/28)*f::kDim, p[0]+0.1234567f);
+    }
+  } net;
+  f::VisionCache cache;
+  std::vector<uint8_t> rgb(28*56*3);
+  auto encode = [&](int h, int w, int tenant, std::string_view control) {
+    return cache.Encode(net,rgb,h,w,{uint8_t(tenant)},control);
+  };
+  const auto first=encode(28,56,0,"auto");
+  assert(first.size()==2*f::kDim && first[0]==0.1234567f);
+  assert(encode(28,56,0,"auto")==first && net.calls==1);
+  assert(encode(28,56,1,"auto")==first && net.calls==2);
+  assert(encode(56,28,0,"auto")==first && net.calls==3);
+  assert(encode(28,56,0,"bypass")==first && net.calls==4);
+  assert(encode(28,56,0,"refresh")==first && net.calls==5);
+  rgb[0]=127;
+  assert(encode(28,56,0,"auto")[0]==127.1234567f && net.calls==6);
+  for (int h : {-28, 0, 27, 56}) {
+    bool rejected=false;
+    try { encode(h,56,0,"auto"); } catch (const std::invalid_argument&) { rejected=true; }
+    assert(rejected && net.calls==6);
+  }
+}
+
 int main(int argc, char** argv) {
+  TestPixtralCache();
   assert(argc == 1 || argc == 3);
   std::vector<float> expected;
   for (bool hf : {false,true}) {

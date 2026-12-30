@@ -73,6 +73,14 @@ class State : public Model {
     return reinterpret_cast<float*>(Current().live.get()) + size_t(layer) * kGdpFloats;
   }
   float* Anchor() { return AnchorOf(Current()); }
+  // A packed window saves the first verified prefix, not the pre-pass
+  // state. Select closes the scalar rollback window before this reuse.
+  float* ReservePrefix() {
+    auto& slot=Current();
+    Require(!slot.saved_valid,"active Flash rollback window");
+    if (!slot.saved) slot.saved=NewBytes(kGdpBankBytes);
+    return reinterpret_cast<float*>(slot.saved.get());
+  }
   // The row of one DSA position. Draft position p uses storage row p+1; callers pass p.
   // Rows of one page are contiguous. Rows after the bound pages are in the overflow page of the slot.
   uint8_t* Row(int layer, int position) {

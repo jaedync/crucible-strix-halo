@@ -2,6 +2,11 @@
 // hipcc -std=c++20 -O3 --offload-arch=gfx1151 -I. tests/nemochonk/test_flash_linear.hip -o test_flash_linear
 #include "../../engine/model/nemochonk/flash_linear_gpu.h"
 
+#include "../../engine/model/nemochonk/flash_groups.h"
+#include "../../engine/model/nemochonk/flash_bundle.h"
+#include "../../engine/model/nemochonk/flash_packed.h"
+#include <memory>
+#include <numeric>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -183,6 +188,126 @@ void RoutedPair() {
     throw std::runtime_error("Compacted expert rows differ from dense launches");
 }
 
+// Compare each routed pair with the old dense launches, including the
+// original 256-row arithmetic boundary inside a larger prompt panel.
+void GroupedPair() {
+  using crucible::nemochonk::kExperts;
+  constexpr int rank=flash::kRank, width=flash::kExpert;
+  std::mt19937 rng(422);
+  const std::array widths{1664,2304,5248,7168};
+  const std::array codes{1,15,2,25};
+  std::vector<std::unique_ptr<DeviceMatrix>> weights;
+  std::vector<flash::ExpertView> views(2*kExperts);
+  for (int i=0;i<4;i++) for (int j=0;j<2;j++) {
+    const int in=j?widths[i]:rank,out=j?rank:widths[i],bits=codes[(i+j)%4];
+    Matrix matrix(in,out,bits,rng);
+    const auto& w=*weights.emplace_back(std::make_unique<DeviceMatrix>(matrix));
+    views[i+j*kExperts]={w.tiles.p,w.suh.p,w.svh.p,in,out,bits};
+  }
+  Device<flash::ExpertView> table(views);
+  Device<flash::groups::Plan> plan(std::vector<flash::groups::Plan>(1));
+  for (int n : {1,3,4,5,15,16,17,63,64,65,127,128,129,130,143,144,256,257,271,512,1024}) {
+    std::vector<int> ids(n*4);
+    for (int row=0;row<n;row++) {
+      std::iota(ids.begin()+4*row,ids.begin()+4*row+4,0);
+      std::shuffle(ids.begin()+4*row,ids.begin()+4*row+4,rng);
+    }
+    std::vector<float> x(n*rank);
+    for (auto& v : x) v=std::uniform_real_distribution<float>(-1,1)(rng);
+    Device<int> routes(ids);
+    Device<float> input(x),mid(std::vector<float>(ids.size()*width,NAN));
+    Device<uint16_t> xh(std::vector<uint16_t>(ids.size()*width));
+    std::vector<float> got(ids.size()*rank+2*kGuard,-99.f);
+    Device<float> output(got),expected(std::vector<float>(n*rank));
+    for (bool decode : {false,true}) {
+      if (decode && n>32) continue;
+      flash::groups::Run(plan.p,table.p,routes.p,n,4,input.p,mid.p,xh.p,output.p+kGuard,decode);
+      Check(hipMemcpy(got.data(),output.p,got.size()*sizeof(float),hipMemcpyDeviceToHost));
+      for (int i=0;i<kGuard;i++) if (got[i]!=-99.f || got[got.size()-i-1]!=-99.f)
+        throw std::runtime_error("routed output guard");
+      for (int id=0;id<4;id++) {
+        for (int r=0;r<n;r+=kExactChunk) {
+          const int count=std::min(n-r,kExactChunk);
+          auto project=[&](const flash::ExpertView& w,float* y,const float* src) {
+            if (count>=16 && !decode) flash::GpuPanel(y,src,w.tiles,w.su,w.sv,count,w.in,w.out,w.k,xh.p);
+            else flash::GpuLinear(y,src,w.tiles,w.su,w.sv,count,w.in,w.out,w.k,nullptr);
+          };
+          project(views[id],mid.p,input.p+r*rank);
+          GpuOps::Activate(mid.p,count*widths[id],true);
+          project(views[id+kExperts],expected.p+r*rank,mid.p);
+        }
+        std::vector<float> ref(x.size());
+        Check(hipMemcpy(ref.data(),expected.p,x.size()*sizeof(float),hipMemcpyDeviceToHost));
+        for (int s=0;s<int(ids.size());s++) if (ids[s]==id &&
+            std::memcmp(ref.data()+s/4*rank,got.data()+kGuard+s*rank,rank*sizeof(float))) {
+          std::fprintf(stderr,"group mismatch n=%d slot=%d expert=%d decode=%d\n",n,s,id,int(decode));
+          throw std::runtime_error("grouped pair differs from dense");
+        }
+      }
+    }
+  }
+}
+
+// Each projection must retain its own input scale, tiles and output stride.
+void Combined() {
+  std::mt19937 rng(786);
+  constexpr int in=5632;
+  std::vector<float> values(5*in);
+  for (float& x : values) x=std::uniform_real_distribution<float>(-1,1)(rng);
+  Device<float> inputs(values);
+  for (int k : {35,5}) {
+    std::array<int,4> widths={5120,15360,7680,2560};
+    std::vector<std::unique_ptr<DeviceMatrix>> matrices;
+    std::vector<std::unique_ptr<Device<float>>> outputs;
+    flash::linear_gpu::Bundle bundle{};
+    for (int i=0;i<4;i++) {
+      Matrix m(in,widths[i],k,rng);
+      auto& w=*matrices.emplace_back(std::make_unique<DeviceMatrix>(m));
+      auto& out=*outputs.emplace_back(std::make_unique<Device<float>>(std::vector<float>(5*widths[i])));
+      bundle.views[i]={w.tiles.p,w.suh.p,w.svh.p,in,widths[i],k};
+      bundle.outputs[i]=out.p;
+    }
+    for (int n : {1,2,3,4,5}) {
+      flash::linear_gpu::RunBundle(bundle,inputs.p,n);
+      for (int i=0;i<4;i++) {
+        const auto& m=bundle.views[i];
+        std::vector<float> expected(n*m.out),got(n*m.out);
+        Device<float> ref(expected);
+        flash::GpuLinear(ref.p,inputs.p,m.tiles,m.su,m.sv,n,m.in,m.out,m.k,nullptr);
+        Check(hipMemcpy(expected.data(),ref.p,n*m.out*4,hipMemcpyDeviceToHost));
+        Check(hipMemcpy(got.data(),bundle.outputs[i],n*m.out*4,hipMemcpyDeviceToHost));
+        if (std::memcmp(got.data(),expected.data(),got.size()*4)) throw std::runtime_error("combined Flash QKVG mismatch");
+      }
+    }
+  }
+}
+
+// The packed schedule must handle partial final groups without reading or
+// writing beyond the rows. Random scales detect indexing errors after WHT.
+void PackedProjection() {
+  std::mt19937 rng(739);
+  for (int in : {5632,7168,8192,22528}) for (int k : {35,5,6}) {
+    constexpr int out=1536;
+    const Matrix m(in,out,k,rng);
+    const DeviceMatrix w(m);
+    for (int rows : {1,3,4,5,6,7,8,9,11,13,15,16,21,32}) {
+      std::vector<float> values(rows*in);
+      for (float& v:values) v=std::uniform_real_distribution<float>(-1,1)(rng);
+      Device<float> x(values);
+      const auto ref=Run(m,w,x,0,rows);
+      std::vector<float> got(rows*out+2*kGuard,-99.f);
+      Device<float> result(got);
+      Device<uint32_t> buffer(std::vector<uint32_t>(size_t((rows+7)/8)*in*4));
+      flash::packed::Linear(result.p+kGuard,x.p,w.tiles.p,w.suh.p,w.svh.p,rows,in,out,k,buffer.p);
+      Check(hipMemcpy(got.data(),result.p,got.size()*sizeof(float),hipMemcpyDeviceToHost));
+      if (std::memcmp(got.data()+kGuard,ref.data(),ref.size()*sizeof(float)))
+        throw std::runtime_error("packed Flash projection differs from GEMV");
+      for (int i=0;i<kGuard;i++) if (got[i]!=-99.f || got[got.size()-i-1]!=-99.f)
+        throw std::runtime_error("packed Flash projection crossed a row boundary");
+    }
+  }
+}
+
 void TestContract() {
   using flash::GpuLinearScratchBytes;
   Rejects("rows", [] { GpuLinearScratchBytes(-1, 128, 128, 2); });
@@ -202,6 +327,9 @@ int main() try {
   TestContract();
   NormalizationMidpoint();
   RoutedPair();
+  GroupedPair();
+  Combined();
+  PackedProjection();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {
     TestShape(128, 128, k, {1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 65});

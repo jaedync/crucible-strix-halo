@@ -1,10 +1,11 @@
 #pragma once
 #include "flash_ops.h"
+#include "flash_batch.h"
 #include "flash_state.h"
 
 namespace crucible::nemochonk::flash {
-inline void CheckPass(std::span<const int> tokens, int pos, int capacity) {
-  Require(!tokens.empty() && tokens.size() <= kExactChunk && pos >= 0 && pos <= capacity-int(tokens.size()) &&
+inline void CheckPass(std::span<const int> tokens, int pos, int capacity, size_t limit) {
+  Require(!tokens.empty() && tokens.size() <= limit && pos >= 0 && pos <= capacity-int(tokens.size()) &&
           std::all_of(tokens.begin(),tokens.end(),[](int id) { return id>=0 && id<kVocab; }), "invalid Flash input");
 }
 
@@ -38,6 +39,7 @@ struct Scratch {
 
 struct CpuExecution {
   using Ops = CpuOps;
+  static constexpr int PassRows() { return kExactChunk; }
   static const char* Arithmetic() { return "cpu-v1"; }
   explicit CpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)/4) {}
   Scratch* Work() { return a.get(); }
@@ -66,12 +68,36 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   template<class... Args> Decoder(int capacity, bool draft, Args&&... args)
       : State(capacity,draft), w_(std::forward<Args>(args)...),
         exec_(capacity), a_(exec_.Work()) {}
-  int PassRows() const override { return kExactChunk; }
+  int PassRows() const override { return Exec::PassRows(); }
   bool IsFlash() const override { return true; }
   bool HasVision() const override { return w_.HasVision(); }
   std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
     Require(rgb && h <= kVisionMaxImageSize && w <= kVisionMaxImageSize, "invalid Flash image");
     return w_.Image(rgb,h,w);
+  }
+  void DecodeBatch(std::span<const DecodeRow> rows, const AcceptRows& accept) override {
+#ifdef __HIPCC__
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      const bool scalar=rows.empty() || (rows.size()==1 && !rows.front().depth) || NumericsExact() || Routed() ||
+          std::any_of(rows.begin(),rows.end(),[](const DecodeRow& r) {
+            return r.route.NonNative() || !r.lookup.empty();
+          });
+      if (!scalar) {
+        Batch batch(rows);
+        ProposePacked(batch);
+        batch.Pack();
+        w_.PrepareRollback(batch);
+        w_.Panel(exec_,*this,std::span(batch.tokens).first(batch.count),0,{},&batch);
+        PackedHead(batch.count);
+        logit_rows_=batch.count;
+        for (int i=0;i<int(rows.size());i++)
+          batch.Keep(i,accept(i,batch.windows[i].first,batch.Input(i),{}));
+        CommitPacked(batch);
+        return;
+      }
+    }
+#endif
+    Model::DecodeBatch(rows,accept);
   }
   void Readout() override {
     CloseWindow();
@@ -86,7 +112,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     DiscardPass();
-    CheckPass(tokens,pos,Capacity());
+    CheckPass(tokens,pos,Capacity(),PassRows());
     Require(rows >= 0 && rows <= int(tokens.size()), "invalid Flash pass");
     exec_.Begin(*this,pos+int(tokens.size()));
     pending_pos_ = pos;
@@ -118,7 +144,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
     logit_rows_ = rows;
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
-    CheckPass(tokens,pos,Capacity());
+    CheckPass(tokens,pos,Capacity(),PassRows());
     Require(pending_ == tokens.size() && MatchesPass(tokens,pos) && (!mtp || this->HasDraft()), "invalid Flash commit");
     if (mtp) {
       if (pos) exec_.Upload(a_->previous,Anchor(),kDim);
@@ -167,6 +193,58 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
 
  private:
+  void PackedHead(int n) {
+    scores_.resize(size_t(n)*kVocab);
+    w_.Apply("output",exec_.Hidden(),exec_.Scores(),kDim,kVocab,n,true);
+    exec_.Fetch(scores_.data(),exec_.Scores(),n*kVocab);
+  }
+  void ProposePacked(Batch& batch) {
+    const int n=int(batch.inputs.size());
+    for (int i=0;i<n;i++) {
+      const auto& r=batch.inputs[i];
+      const auto& w=batch.windows[i];
+      Require(r.token>=0 && r.token<kVocab && r.pos>=0 && r.pos<Capacity()-w.depth &&
+              (!r.mtp || this->HasDraft()) && (!w.depth || (r.pos>0 && this->HasDraft())),"invalid Flash decode window");
+    }
+    exec_.Bind(batch,*this);
+    for (int step=0;step<3;step++) {
+      batch.DraftStep(step);
+      if (!batch.count) break;
+      w_.DraftRows(exec_,*this,batch);
+      constexpr int vocab=Projections::kProposalRows;
+      if (scores_.size()<size_t(batch.count)*vocab) scores_.resize(size_t(batch.count)*vocab);
+      w_.ProposeHead(exec_.Scores(),exec_.Hidden(),batch.count);
+      exec_.Fetch(scores_.data(),exec_.Scores(),batch.count*vocab);
+      for (int i=0;i<batch.count;i++) {
+        const auto* p=scores_.data()+size_t(i)*vocab;
+        int top=0;
+        float second=-INFINITY;
+        for (int t=1;t<vocab;t++) {
+          if (p[t]>p[top]) { second=p[top]; top=t; }
+          else second=std::max(second,p[t]);
+        }
+        batch.Append(batch.rows[i].window,top,p[top]-second);
+      }
+    }
+    logit_rows_=0;
+  }
+  void CommitPacked(const Batch& batch) {
+    w_.TeachCommitted(exec_,batch);
+    for (int i=0;i<int(batch.inputs.size());i++) {
+      const auto& r=batch.inputs[i];
+      const auto& w=batch.windows[i];
+      const int last=w.first+w.kept-1;
+      Select(r.slot);
+      if (w.kept<w.size) exec_.Copy(w.bank,batch.rows[last].snapshot,State::kGdpBankBytes/sizeof(float));
+      exec_.Copy(w.anchor,exec_.Hidden()+last*kDim,kDim);
+    }
+    Synchronize();
+    // Match the scalar API: only the final slot's committed logits remain.
+    const auto& last=batch.windows[batch.inputs.size()-1];
+    if (last.first) std::memmove(scores_.data(),scores_.data()+size_t(last.first)*kVocab,
+                                 size_t(last.kept)*kVocab*sizeof(float));
+    logit_rows_=last.kept;
+  }
   bool MatchesPass(std::span<const int> tokens, int pos) const {
     return pos == pending_pos_ && tokens.size() <= pending_ && std::equal(tokens.begin(),tokens.end(),pending_ids_.begin());
   }
@@ -221,10 +299,12 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void Recurrent(const std::string& p, int layer) {
     auto& a = *a_;
-    w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
-    w_.Apply(p+"wk",a.x,a.k,kDim,kKWidth);
-    w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
-    w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
+    if constexpr (std::is_same_v<Exec,CpuExecution>) {
+      w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
+      w_.Apply(p+"wk",a.x,a.k,kDim,kKWidth);
+      w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
+      w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
+    } else w_.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,1);
     w_.Apply(p+"w_decay",a.x,a.decay,kDim,40);
     w_.Apply(p+"w_beta",a.x,a.beta,kDim,120);
     exec_.Gdp(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),
@@ -310,7 +390,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   Projections w_;
   Exec exec_;
   Scratch* a_;
-  std::array<int,kExactChunk> pending_ids_{};
+  std::array<int,4*kExactChunk> pending_ids_{};
   int pending_pos_ = 0;
   size_t pending_ = 0;
   std::vector<float> scores_;
