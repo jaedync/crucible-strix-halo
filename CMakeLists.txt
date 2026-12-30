@@ -1402,7 +1402,7 @@ foreach(tool IN ITEMS capture encode)
     DEPENDS "${trunk_obj}" VERBATIM)
   add_custom_target(${name} DEPENDS "${bin}")
 endforeach()
-# The scalar HIP operators above are parity controls. Only the fused TU and DFlash2 TU run in the plugin.
+# Flash uses the linear, GDP and DSA objects above. Nano also needs the fused and DFlash2 objects.
 list(APPEND NEMO_OBJECTS "${NEMO_FORWARD}" "${NEMO_DFLASH2}")
 add_hip_tu(nemochonk_dflash2_check tests/nemochonk/test_dflash2_gpu.hip NEMO_DFLASH2_TEST_OBJ)
 set(NEMO_DFLASH2_GPU "${CMAKE_BINARY_DIR}/bin/nemochonk_dflash2_gpu")

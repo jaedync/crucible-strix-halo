@@ -6,6 +6,36 @@
 #include <memory>
 
 namespace crucible::nemochonk::flash {
+// Best fit leaves small tails available for transforms and expert tables.
+// A dedicated slab for a large tensor must not displace a partly filled one.
+class WeightSlabs {
+ public:
+  struct Block { size_t index, offset, capacity; };
+  Block Place(size_t bytes) {
+    constexpr size_t slab = 512ULL << 20;
+    Require(bytes && bytes <= SIZE_MAX-255, "invalid Flash allocation");
+    const size_t n = (bytes+255) & ~size_t(255);
+    auto it = tails_.lower_bound(n);
+    const size_t capacity = it == tails_.end() ? std::max(slab,n) : 0;
+    const size_t index = capacity ? count_++ : it->second;
+    const size_t remaining = (capacity ? capacity : it->first)-n;
+    if (!capacity) tails_.erase(it);
+    if (remaining) tails_.emplace(remaining,index);
+    return {index,remaining,capacity};
+  }
+ private:
+  size_t count_ = 0;
+  std::multimap<size_t,size_t> tails_;
+};
+
+inline void CheckHalfScales(std::span<const uint16_t> values) {
+  for (uint16_t bits : values) Require((bits & 0x7c00) != 0x7c00, "non-finite Flash EXL3 scale");
+}
+
+inline void CheckDraftScales(const uint8_t* scales, size_t bytes) {
+  Require(!std::memchr(scales,255,bytes), "invalid Flash UE8M0 scale");
+}
+
 struct Matrix {
   int in, out, k;
   const uint8_t* data;
@@ -51,8 +81,8 @@ class Source {
       st::FdGuard fd(ckpt.DupShardFd(file));
       struct stat sb{};
       uint64_t header = 0;
-      Require(!fstat(fd.Get(), &sb) && pread(fd.Get(), &header, 8, 0) == 8 && header <= st::kMaxHeaderBytes,
-              "invalid Flash shard");
+      File::ReadAt(fd.Get(),0,&header,sizeof(header));
+      Require(!fstat(fd.Get(), &sb) && header && header <= st::kMaxHeaderBytes,"invalid Flash shard");
       // A replaced shard or changed sidecar must not inherit persisted prefix pages.
       fingerprint += std::to_string(sb.st_dev)+":"+std::to_string(sb.st_ino)+":"+std::to_string(sb.st_size)+
           ":"+std::to_string(sb.st_ctim.tv_sec)+":"+std::to_string(sb.st_ctim.tv_nsec)+";";
@@ -155,6 +185,8 @@ class Weights {
     m.svh.resize(out);
     std::memcpy(m.suh.data(), base_.Take(name+".suh", "F16", {in}), in*2);
     std::memcpy(m.svh.data(), base_.Take(name+".svh", "F16", {out}), out*2);
+    CheckHalfScales(m.suh);
+    CheckHalfScales(m.svh);
     matrices_.emplace(key, std::move(m));
   }
   void Projection(const std::string& key, const std::string& name, int in, int out) {
@@ -251,6 +283,7 @@ class Weights {
   void Packed(const std::string& name, int in, int out) {
     auto w = current_->Take(name+".weight", "U8", {out,in/2});
     auto scale = current_->Take(name+".weight_scale", "U8", {out,in/32});
+    CheckDraftScales(scale,size_t(out)*(in/32));
     matrices_.emplace(name, Matrix{in,out,0,w,scale,{},{}});
   }
   void Draft(const std::string& file) {

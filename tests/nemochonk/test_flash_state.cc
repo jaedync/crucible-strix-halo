@@ -318,6 +318,82 @@ void Checkpoints() {
   CHECK(Throws([&] { m.SpillIdentityKey(true); }));
 }
 
+void WindowOwnership() {
+  Toy m(64, true);
+  m.Configure(2, false);
+  std::array<int, 2> pair{3, 7};
+  std::array<int, 1> one{3};
+  std::vector<uint8_t> checkpoint(State::kCheckpointBytes);
+  // A shared verification panel cannot survive a change of its owner, even on a round trip.
+  for (int event = 0; event < 5; ++event) {
+    m.Select(0);
+    m.Reset();
+    m.Save();
+    m.Target(pair, 0, 2);
+    if (event == 0) { m.Select(1); m.Select(0); }
+    if (event == 1) m.Reset();
+    if (event == 2) m.RestoreGdpCheckpoint(0, checkpoint.data());
+    if (event == 3) m.CopyGdpState(0, 1);
+    if (event == 4) m.Commit(pair, 0, true);
+    m.Target(pair, 0, 2);
+    CHECK(Throws([&] { m.Rollback(one, 0); }));
+  }
+}
+
+void HostFences() {
+  struct Traced : Toy {
+    using Toy::Toy;
+    int waits = 0;
+    void Synchronize() override { ++waits; }
+  } m(64, true);
+  m.Configure(2, false);
+  std::vector<uint8_t> data(State::kCheckpointBytes);
+  auto fenced = [&](auto fn) { m.waits = 0; fn(); CHECK(m.waits > 0); };
+  fenced([&] { m.Reset(); });
+  fenced([&] { m.Save(); });
+  fenced([&] { m.CopyPageRows(0, 0, 1, 0, 1, true); });
+  fenced([&] { m.ExtractKvPage(0, data.data()); });
+  fenced([&] { m.RestoreKvPage(1, data.data()); });
+  fenced([&] { m.ExtractGdpCheckpoint(0, data.data()); });
+  fenced([&] { m.RestoreGdpCheckpoint(1, data.data()); });
+  fenced([&] { m.CopyGdpState(1, 0); });
+  fenced([&] { m.TransferPartialTail(0, 0, 1, data.data(), false, true); });
+}
+
+void TailIndex() {
+  Toy m(64, false);
+  m.Reset();
+  std::vector<uint8_t> data(State::PartialTailBytes(0, 1, false));
+  CHECK(Throws([&] { m.TransferPartialTail(0, 1 << 26, 1, data.data(), false, false); }));
+}
+
+// Exercise the same gate as the HIP snapshot path, including stale windows
+// that still have live logits. Every bit mask defines one event sequence.
+void CapturedPrefixes() {
+  struct Captured : Toy {
+    using Toy::Toy;
+    int restores = 0;
+    bool RestoreCaptured(std::span<const int>, int) override { ++restores; return true; }
+  } m(64, false);
+  m.Configure(2,false);
+  const std::array<int,2> pair{1,2};
+  const std::array<int,1> one{1};
+  for (int mask = 0; mask < 16; ++mask) {
+    m.Select(0);
+    m.Reset();
+    if (mask & 1) m.Save();
+    m.Target(pair,0,2);
+    if (mask & 2) m.Select(1);
+    if (mask & 4) m.Reset();
+    if (mask & 8) m.CopyGdpState(0,1);
+    const int before = m.restores;
+    CHECK(Throws([&] { m.Rollback(std::array<int,3>{1,2,3},0); }));
+    CHECK(Throws([&] { m.Rollback(one,0); }) == (mask != 1));
+    CHECK(Throws([&] { m.Rollback(one,0); }));
+    CHECK(m.restores == before + (mask == 1));
+  }
+}
+
 // Model::DecodeBatch with rejected drafts leaves the bytes of plain decode.
 void SpeculationMatchesPlain() {
   constexpr int kEnd = 150;
@@ -490,7 +566,8 @@ int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"geometry", Geometry},       {"addressing", Addressing},   {"segments", Segments},
       {"copies", Copies},           {"checkpoints", Checkpoints}, {"speculation", SpeculationMatchesPlain},
-      {"page_pool", PagePoolLifecycle},
+      {"page_pool", PagePoolLifecycle}, {"window", WindowOwnership}, {"fences", HostFences}, {"tail", TailIndex},
+      {"captured_prefix", CapturedPrefixes},
   };
   int failed = 0;
   for (const auto& [name, run] : cases) {

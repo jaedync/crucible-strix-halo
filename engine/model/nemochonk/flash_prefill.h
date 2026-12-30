@@ -170,8 +170,9 @@ static __global__ void JoinTeacher(float* dst, const float* embeds, const float*
   dst[(2*row+1)*kDim+c] = previous[row*kDim+c];
 }
 
-inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos,
+inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos, int capacity,
                        const std::vector<const float*>& overrides) {
+  CheckPass(tokens,pos,capacity);
   const int first = pos ? 0 : 1;
   const int m = int(tokens.size())-first;
   if (!m) return;

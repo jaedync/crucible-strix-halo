@@ -73,6 +73,12 @@ int main(int argc, char** argv) {
     const std::vector<float> accepted(model.Logits(0).begin(),model.Logits(0).end());
     const auto one = std::span<const int>(ids).first(1);
     model.Rollback(one,2);
+    auto invalid = [&](int token, int pos) {
+      try { model.Commit(std::array<int,1>{token},pos,false); }
+      catch (const std::runtime_error&) { return true; }
+      return false;
+    };
+    assert(invalid(kVocab,2) && invalid(-1,2) && invalid(1,-1) && invalid(1,32) && invalid(1,3));
     model.Commit(one,2,true);
     model.Readout();
     assert(std::equal(accepted.begin(),accepted.end(),model.Logits(0).begin()));

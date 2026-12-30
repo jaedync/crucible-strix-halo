@@ -1,5 +1,6 @@
 #pragma once
 #include "backend.h"
+#include "../switches.h"
 #include "nemochonk_prompt_fifo.h"
 #include "../model/nemochonk/flash_state.h"
 #include "../model/nemochonk/flash_schema.h"
@@ -21,6 +22,53 @@ struct NemoLayout {
   uint64_t Checkpoint() const { return flash ? flash::State::kCheckpointBytes : kNemoGdpCheckpointBytes; }
   int Width() const { return flash ? flash::kDim : kWidth; }
 };
+
+inline std::string FlashTower(const ffi::LoadConfig& cfg) {
+  if (!cfg.vision_tower.empty()) return cfg.vision_tower;
+  return cfg.vision ? cfg.checkpoint+"/vision-tower.safetensors" : "";
+}
+
+inline void CheckFlashProfile() {
+  if (SwitchText("CRUCIBLE_ABLATE") || SwitchText("CRUCIBLE_ABLATE_MODE") ||
+      SwitchText("CRUCIBLE_ROUTER_BIAS") || SwitchText("CRUCIBLE_NEMO_ROUTER_BIAS"))
+    throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk Flash does not support ablation or router bias sidecars");
+}
+
+// Read only the index and file lengths before the loader maps any payload.
+inline uint64_t FlashPayload(const ffi::LoadConfig& cfg, bool draft) {
+  st::Checkpoint ckpt(cfg.checkpoint);
+  std::unordered_set<std::string> shards;
+  for (const auto& [name,file] : ckpt.IndexMap()) {
+    if (file != "model-mtp.safetensors" && file != "vision-tower.safetensors") shards.insert(file);
+  }
+  uint64_t total = 0;
+  const auto add = [&](const std::string& path) {
+    File file(path);
+    uint64_t header;
+    file.Read(0,&header,sizeof(header));
+    Require(header && header <= st::kMaxHeaderBytes && header <= file.size-8,"invalid Flash shard header");
+    const uint64_t bytes = file.size-8-header;
+    Require(bytes <= (1ULL<<40)-total,"Flash payload exceeds 1 TiB");
+    total += bytes;
+  };
+  for (const auto& file : shards) add(ckpt.PathOf(file));
+  if (draft) add(cfg.mtp_file.empty() ? cfg.checkpoint+"/model-mtp.safetensors" : cfg.mtp_file);
+  if (const auto tower = FlashTower(cfg); !tower.empty()) add(tower);
+  return total;
+}
+
+// Match Pack::price in the Rust preflight. The live bank for slot zero already
+// exists at CreateSession. The verification panel is shared across slots.
+inline uint64_t FlashSessionExtra(int context, int slots, bool resume, int cache_mib) {
+  constexpr uint64_t mib = 1ULL<<20, bank = flash::State::kCheckpointBytes;
+  Require(context>0 && context<=kNemoContext && slots>=1 && slots<=kMaxSlots && cache_mib>=0,
+          "invalid Flash session memory plan");
+  const uint64_t slot = 2*bank + 64ULL*context + mib + (resume && slots>1 ? 32*mib : 0);
+  const uint64_t cache = uint64_t(cache_mib)*mib;
+  // FitsSession charges the cache budget, and PlanNemoPool charges each overflow page.
+  const uint64_t peak = std::max(cache,4*bank)+bank;
+  return 64*mib + 3*flash::State::kGdpBankBytes + slots*slot - bank + peak-cache;
+}
 
 inline void PlanNemoPool(const ffi::SessionConfig& cfg, int cap, const NemoLayout& layout,
                          uint64_t need, uint64_t host_avail, uint64_t available,

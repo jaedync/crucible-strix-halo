@@ -99,17 +99,11 @@ class Gpu : public Host {
       : Host(root,draft,mtp,tower) {
     for (const auto& [key,v] : Vectors()) vectors_[key] = Store(v,VectorLength(key));
     for (const auto& [key,v] : Biases()) biases_[key] = Store(v,kExperts);
-    if (HasVision()) {
-      BindVision([&](const std::string& key) { return Vector(key); });
-      vision_workspace_.Init(kDim);
-    }
-    std::vector<const Matrix*> order;
-    for (const auto& [key,w] : Matrices()) order.push_back(&w);
-    std::sort(order.begin(),order.end(),[](auto a,auto b){ return std::less{}(a->data,b->data); });
-    std::vector<uint32_t> staging;
-    for (const auto* w : order) projections_.emplace(w,Pack(*w,staging));
+    if (HasVision()) BindVision([&](const std::string& key) { return Vector(key); });
+    UploadMatrices();
     ExpertTables(draft);
     ReleaseMappings();
+    if (HasVision()) vision_workspace_.Init(kDim);
     AllocatePanel();
   }
   const uint16_t* Vector(const std::string& key) const { return vectors_.at(key); }
@@ -135,7 +129,7 @@ class Gpu : public Host {
     }
   }
   void AllocatePanel();
-  void Teach(GpuExecution&, std::span<const int>, int, const std::vector<const float*>&);
+  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
   void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&);
   void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1) const {
     const auto& w = MatrixAt(key);
@@ -156,15 +150,25 @@ class Gpu : public Host {
   }
  private:
   template<class T> const T* Store(const T* src, size_t count) {
-    const size_t bytes = count*sizeof(T), n = Aligned(bytes);
-    if (n>free_) {
-      free_ = std::max(n,size_t(512)<<20);
-      slabs_.emplace_back(free_);
-    }
-    free_ -= n;
-    auto* dst = slabs_.back().Data()+free_;
+    const size_t bytes = count*sizeof(T);
+    const auto block = plan_.Place(bytes);
+    if (block.capacity) slabs_.emplace_back(block.capacity);
+    auto* dst = slabs_[block.index].Data()+block.offset;
     Buffer::Upload(dst,src,bytes);
     return reinterpret_cast<const T*>(dst);
+  }
+  void UploadMatrices() {
+    // Pack the 1 GiB output first. Release its staging before the rest of the weights are resident.
+    const Matrix* output = &MatrixAt("output");
+    {
+      std::vector<uint32_t> staging;
+      projections_.emplace(output,Pack(*output,staging));
+    }
+    std::vector<const Matrix*> order;
+    for (const auto& [key,w] : Matrices()) if (&w != output) order.push_back(&w);
+    std::sort(order.begin(),order.end(),[](auto a,auto b){ return std::less{}(a->data,b->data); });
+    std::vector<uint32_t> staging;
+    for (const auto* w : order) projections_.emplace(w,Pack(*w,staging));
   }
   void ExpertTables(bool draft) {
     std::vector<ExpertView> table(2*kExperts);
@@ -202,7 +206,7 @@ class Gpu : public Host {
     return {Store(w.data,elements/2),nullptr,nullptr,Store(w.scales,elements/32)};
   }
   std::deque<Buffer> slabs_;
-  size_t free_ = 0;
+  WeightSlabs plan_;
   std::unordered_map<std::string,const ExpertView*> targets_;
   const uint8_t* const* draft_table_ = nullptr;
   Buffer intermediate_{size_t(kMaxRouteK)*kExpert*sizeof(float)};

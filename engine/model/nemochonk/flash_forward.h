@@ -3,6 +3,11 @@
 #include "flash_state.h"
 
 namespace crucible::nemochonk::flash {
+inline void CheckPass(std::span<const int> tokens, int pos, int capacity) {
+  Require(!tokens.empty() && tokens.size() <= kExactChunk && pos >= 0 && pos <= capacity-int(tokens.size()) &&
+          std::all_of(tokens.begin(),tokens.end(),[](int id) { return id>=0 && id<kVocab; }), "invalid Flash input");
+}
+
 class Host : public Weights {
  public:
   using Weights::Weights;
@@ -79,10 +84,12 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
     return {scores_.data()+size_t(row)*kVocab,kVocab};
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
-    Require(!tokens.empty() && tokens.size() <= size_t(PassRows()) && pos >= 0 &&
-            pos <= Capacity()-int(tokens.size()) && rows >= 0 && rows <= int(tokens.size()), "invalid Flash pass");
+    DiscardPass();
+    CheckPass(tokens,pos,Capacity());
+    Require(rows >= 0 && rows <= int(tokens.size()), "invalid Flash pass");
     exec_.Begin(*this,pos+int(tokens.size()));
-    pending_ = tokens.size();
+    pending_pos_ = pos;
+    std::copy(tokens.begin(),tokens.end(),pending_ids_.begin());
     if (rows) scores_.resize(size_t(rows)*kVocab);
     const int first = int(tokens.size())-rows;
 #ifdef __HIPCC__
@@ -92,7 +99,8 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
         w_.Panel(exec_,*this,tokens,pos,overrides_);
         for (int i=first;i<int(tokens.size());++i)
           Head(exec_.Hidden()+size_t(i)*kDim,scores_.data()+size_t(i-first)*kVocab);
-        if (rows) logit_rows_ = rows;
+        pending_ = tokens.size();
+        logit_rows_ = rows;
         return;
       }
     }
@@ -105,20 +113,12 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
       TargetRow(h,pos+i,RouteAt(i));
       if (i >= first) Head(h,scores_.data()+size_t(i-first)*kVocab);
     }
-    if (rows) logit_rows_ = rows;
-  }
-  void Rollback(std::span<const int> kept, int pos) override {
-    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
-      if (exec_.Restore(kept.size(),Gdp(0))) {
-        pending_ = kept.size();
-        logit_rows_ = int(pending_);
-        return;
-      }
-    }
-    State::Rollback(kept,pos);
+    pending_ = tokens.size();
+    logit_rows_ = rows;
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
-    Require(!tokens.empty() && pending_ == tokens.size() && (!mtp || this->HasDraft()), "invalid Flash commit");
+    CheckPass(tokens,pos,Capacity());
+    Require(pending_ == tokens.size() && MatchesPass(tokens,pos) && (!mtp || this->HasDraft()), "invalid Flash commit");
     if (mtp) {
       if (pos) exec_.Upload(a_->previous,Anchor(),kDim);
       if constexpr (std::is_same_v<Exec,CpuExecution>) {
@@ -127,13 +127,12 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
           Draft(tokens[i],h,pos+i-1,i);
         }
       } else {
-        w_.Teach(exec_,tokens,pos,overrides_);
+        w_.Teach(exec_,tokens,pos,Capacity(),overrides_);
       }
     }
     std::array<float,kDim> anchor;
     exec_.Fetch(anchor.data(),exec_.Hidden()+(pending_-1)*kDim,kDim);
     StoreAnchor(anchor.data());
-    pending_ = 0;
   }
   std::vector<int> Propose(int token, int pos, int depth) override {
     Require(this->HasDraft() && depth>0 && depth<=3 && pos>0 && pos<=Capacity()-depth, "invalid Flash draft");
@@ -167,6 +166,23 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
 
  private:
+  bool MatchesPass(std::span<const int> tokens, int pos) const {
+    return pos == pending_pos_ && tokens.size() <= pending_ && std::equal(tokens.begin(),tokens.end(),pending_ids_.begin());
+  }
+  void DiscardPass() override {
+    pending_ = 0;
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) exec_.CaptureRows(0);
+  }
+  bool RestoreCaptured(std::span<const int> kept, int pos) override {
+    Require(MatchesPass(kept,pos), "invalid Flash rollback");
+    if constexpr (!std::is_same_v<Exec,CpuExecution>) {
+      if (exec_.Restore(kept.size(),Gdp(0))) {
+        pending_ = kept.size();
+        return true;
+      }
+    }
+    return false;
+  }
   void Head(const float* h, float* dst) {
     w_.Apply("output",h,a_->scores,kDim,kVocab);
     exec_.Fetch(dst,a_->scores,kVocab);
@@ -293,6 +309,8 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   Projections w_;
   Exec exec_;
   Scratch* a_;
+  std::array<int,kExactChunk> pending_ids_{};
+  int pending_pos_ = 0;
   size_t pending_ = 0;
   std::vector<float> scores_;
   std::vector<const float*> overrides_;

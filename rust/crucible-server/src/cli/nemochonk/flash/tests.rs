@@ -29,10 +29,20 @@ fn write_sparse(path: &Path, header: &str, payload: u64) {
 }
 
 fn write_sidecar(path: &Path, tensors: &Tensors, payload: u64) {
+    let mut offset = 0;
     let entries: Vec<String> = tensors
         .iter()
         .map(|(name, (dtype, shape))| {
-            format!(r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[0,0]}}"#)
+            let start = offset;
+            offset += shape.iter().product::<u64>()
+                * if *dtype == "U8" {
+                    1
+                } else if *dtype == "BF16" {
+                    2
+                } else {
+                    4
+                };
+            format!(r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{start},{offset}]}}"#)
         })
         .collect();
     write_sparse(path, &format!("{{{}}}", entries.join(",")), payload);
@@ -151,6 +161,48 @@ fn sidecar_schemas_have_the_published_sizes() {
     write_sidecar(&path, &tower_tensors(), TOWER - 2);
     assert!(sidecar_bytes(&path, "--vision-tower", &tower_tensors()).unwrap_err().contains("incomplete"));
     assert!(sidecar_bytes(&path, "--mtp", &draft_tensors()).unwrap_err().contains("missing tensor"));
+}
+
+#[test]
+fn flash_rejects_invalid_sidecar_offsets() {
+    let dir = TestDir::new("flash-offsets");
+    let path = dir.0.join("test.safetensors");
+    let expected = BTreeMap::from([("a".into(), ("U8", vec![2])), ("b".into(), ("U8", vec![2]))]);
+    for (left, right, valid) in [
+        ("[2,4]", "[0,2]", true),
+        ("[0,2]", "[1,3]", false),
+        ("[0,2]", "[3,5]", false),
+        ("[0,1]", "[1,4]", false),
+        ("[-1,1]", "[1,3]", false),
+        ("[0,2]", "[2,4,5]", false),
+    ] {
+        let header = format!(
+            r#"{{"a":{{"dtype":"U8","shape":[2],"data_offsets":{left}}},"b":{{"dtype":"U8","shape":[2],"data_offsets":{right}}}}}"#
+        );
+        write_sparse(&path, &header, 4);
+        assert_eq!(sidecar_bytes(&path, "--mtp", &expected).is_ok(), valid, "{left} {right}");
+    }
+}
+
+#[test]
+fn flash_rejects_nano_ablation_options() {
+    for flags in [["--ablate", "sidecar"], ["--ablate-mode", "request"]] {
+        let args = parse(Path::new("flash"), &flags);
+        assert!(check_flash_options(&args).unwrap_err().contains(flags[0]));
+    }
+}
+
+#[test]
+fn flash_prices_live_saved_and_three_shared_verification_banks() {
+    let fixed = Fixed { reserve_mib: 0, min_segments: 0, resume: &|_| true };
+    for streams in [1, 4, 16] {
+        let plan = Plan { ctx: 65_536, streams, cache_mib: 512, vision: true };
+        let pack = Pack { draft: DRAFT, tower: Some(("tower".into(), TOWER)), ..Pack::default() };
+        let need = pack.price(plan, &fixed);
+        let per_slot = 2 * 65_968_128 + 581_120 + (5 + if streams > 1 { 32 } else { 0 }) * MIB;
+        assert_eq!(need.state_and_scratch, (2048 + 576 + 64) * MIB + 3 * 65_945_600 + streams as u64 * per_slot);
+        assert_eq!(need.cache, 512 * MIB + 65_968_128);
+    }
 }
 
 #[test]

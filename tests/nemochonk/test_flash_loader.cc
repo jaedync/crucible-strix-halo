@@ -1,4 +1,5 @@
 #include "../../engine/model/nemochonk/flash_weights.h"
+#include "../../engine/ffi/nemochonk_memory.h"
 #include <cassert>
 #include <iostream>
 
@@ -36,7 +37,68 @@ void VisionProjection() {
   Refuses([&] { CollectChunkOverrides(spans,4,2,rows,values); });
 }
 
+void SlabTails() {
+  constexpr size_t mib = 1ULL << 20;
+  WeightSlabs slabs;
+  auto first = slabs.Place(8*mib);
+  auto embedding = slabs.Place(2816*mib);
+  auto scales = slabs.Place(16*mib);
+  auto output = slabs.Place(1056*mib);
+  auto last = slabs.Place(488*mib);
+  assert(first.capacity == 512*mib && embedding.capacity == 2816*mib && output.capacity == 1056*mib);
+  assert(first.index == scales.index && last.index == first.index && last.offset == 0);
+  assert(scales.capacity == 0 && last.capacity == 0);
+  assert(slabs.Place(256).capacity == 512*mib);
+}
+
+void MemoryPlan() {
+  using namespace crucible::nemochonk;
+  constexpr uint64_t mib = 1ULL << 20;
+  for (int n : {1,4,16}) {
+    const uint64_t slot = 2*65968128ULL + (n > 1 ? 37 : 5)*mib;
+    const uint64_t shared = 64*mib + 3*65945600ULL;
+    // Slot zero is live already. The pool and FitsSession price overflow and cache separately.
+    assert(FlashSessionExtra(65536,n,true,512) == slot*n + shared);
+    assert(FlashSessionExtra(65536,n,true,0) == slot*n + shared + 4*65968128ULL);
+  }
+  crucible::ffi::LoadConfig cfg;
+  cfg.vision_tower = "external";
+  assert(FlashTower(cfg) == "external");
+  for (const auto name : {"CRUCIBLE_ABLATE", "CRUCIBLE_ABLATE_MODE", "CRUCIBLE_NEMO_ROUTER_BIAS", "CRUCIBLE_ROUTER_BIAS"}) {
+    assert(setenv(name,"test",1) == 0);
+    Refuses([] { CheckFlashProfile(); });
+    assert(unsetenv(name) == 0);
+  }
+}
+
+void PayloadChecks() {
+  for (uint16_t value : {0x7c00, 0xfc00, 0x7e00, 0xffff}) {
+    uint16_t scales[] = {0, value};
+    Refuses([&] { CheckHalfScales(scales); });
+  }
+  const uint16_t valid[] = {0x7bff, 0xfbff, 0};
+  CheckHalfScales(valid);
+  const uint8_t bad[] = {0, 254, 255};
+  CheckDraftScales(bad,2);
+  Refuses([&] { CheckDraftScales(bad,3); });
+  int calls = 0;
+  auto read = [&](int, void* out, size_t n, off_t off) -> ssize_t {
+    if (!calls++) { errno = EINTR; return -1; }
+    assert(off == calls-2 && n == size_t(10-calls));
+    *static_cast<uint8_t*>(out) = off ? 0 : 42;
+    return 1;
+  };
+  uint64_t header = 0;
+  crucible::nemochonk::File::ReadAt(0,0,&header,sizeof(header),read);
+  assert(header == 42 && calls == 9);
+  Refuses([&] { crucible::nemochonk::File::ReadAt(0,0,&header,sizeof(header),
+      [](int, void*, size_t, off_t) { return 0; }); });
+}
+
 int main(int argc, char** argv) {
+  SlabTails();
+  MemoryPlan();
+  PayloadChecks();
   VisionProjection();
   static_assert(kLayers.size() == 92);
   static_assert(Count('M') == 40 && Count('*') == 12 && Count('E') == 36 && Count('-') == 4);
@@ -55,6 +117,11 @@ int main(int argc, char** argv) {
   const std::string mtp = std::string(argv[1]) + "/model-mtp.safetensors";
   for (bool compact : {false,true}) {
     Weights w(argv[1+compact], true, compact ? mtp : "", argv[3]);
+    crucible::ffi::LoadConfig cfg;
+    cfg.checkpoint = argv[1+compact];
+    cfg.vision_tower = argv[3];
+    if (compact) cfg.mtp_file = mtp;
+    assert(crucible::nemochonk::FlashPayload(cfg,true) == w.payload);
     assert(w.compacted == (compact ? 7496 : 0));
     assert(w.payload == (compact ? 94647013530ULL : 102097848010ULL) + 6521661952ULL + 3394281472ULL);
     assert(w.MatrixAt("layers.5.experts.0.w1").out == (compact ? 2560 : 7168));

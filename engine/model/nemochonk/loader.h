@@ -39,9 +39,13 @@ class File {
   ~File() { close(fd_); }
   void Read(uint64_t off, void* buf, size_t n) const {
     Require(off <= size && n <= size - off, "truncated file");
+    ReadAt(fd_,off,buf,n);
+  }
+  template<class Read = decltype(&pread)>
+  static void ReadAt(int fd, uint64_t off, void* buf, size_t n, Read read_at = pread) {
     auto dst = static_cast<uint8_t*>(buf);
     while (n) {
-      auto got = pread(fd_, dst, n, off);
+      auto got = read_at(fd, dst, n, off);
       if (got < 0 && errno == EINTR) continue;
       Require(got > 0, "failed to read checkpoint");
       off += got;

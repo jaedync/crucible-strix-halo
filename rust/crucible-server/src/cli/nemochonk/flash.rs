@@ -32,6 +32,8 @@ const SMALL_CACHE_MIB: i64 = 512;
 const GDP_BANK: u64 = 40 * (40 * 128 * 64 + 3 * 28_160) * 4 + WIDTH * 4;
 /// The live state, and the saved state of a speculative window.
 const BANKS_PER_SLOT: u64 = 2;
+/// One verification panel holds three intermediate GDP states without the anchor.
+const VERIFICATION: u64 = MTP_DEPTH as u64 * (GDP_BANK - WIDTH * 4);
 /// FP8 K, V and index of the 12 sparse attention layers.
 const TARGET_KV_ROW: u64 = 12 * (528 + 132);
 /// BF16 K and V, and the FP8 index, of the draft layer.
@@ -142,7 +144,7 @@ fn sidecar_bytes(path: &Path, flag: &str, expected: &Tensors) -> Result<u64, Str
     let payload = shard_payload(path).map_err(|why| fault(&why))?;
     let (_, header) = read_safetensors_header(path).ok_or_else(|| fault("invalid safetensors header"))?;
     let header = header.as_dict().ok_or_else(|| fault("invalid safetensors header"))?;
-    let mut bytes = 0;
+    let mut ranges = Vec::with_capacity(expected.len());
     for (name, (dtype, shape)) in expected {
         let tensor = header.get(name).ok_or_else(|| fault(&format!("missing tensor {name}")))?;
         let dims = tensor.get("shape").and_then(Value::as_list);
@@ -158,7 +160,23 @@ fn sidecar_bytes(path: &Path, flag: &str, expected: &Tensors) -> Result<u64, Str
             "BF16" => 2,
             _ => 4,
         };
-        bytes += shape.iter().product::<u64>() * width;
+        let size = shape.iter().product::<u64>() * width;
+        match tensor.get("data_offsets").and_then(Value::as_list) {
+            Some([Value::Int(start), Value::Int(end)])
+                if *start >= 0 && end.checked_sub(*start) == Some(size as i64) =>
+            {
+                ranges.push((*start as u64, *end as u64));
+            }
+            _ => return Err(fault(&format!("invalid data_offsets for {name}"))),
+        }
+    }
+    ranges.sort_unstable();
+    let mut bytes = 0;
+    for (start, end) in ranges {
+        if start != bytes {
+            return Err(fault("overlap or gap in data_offsets"));
+        }
+        bytes = end;
     }
     if header.keys().filter(|name| *name != "__metadata__").count() != expected.len() {
         return Err(fault("the file has unexpected tensors"));
@@ -283,7 +301,7 @@ impl Pack {
             self.tower.as_ref().filter(|_| vision).map_or((0, 0), |(_, bytes)| (*bytes, VISION_WORKSPACE));
         UmaBudget {
             weights: self.trunk + self.draft + tower,
-            state_and_scratch: WORKSPACE + tower_workspace + SHARED + n * (slot + resume),
+            state_and_scratch: WORKSPACE + tower_workspace + SHARED + VERIFICATION + n * (slot + resume),
             kv: segments * PAGES_PER_SEGMENT * self.page_bytes(),
             kv_label: "shared KV pool",
             cache: checkpoint_peak(cache_mib as u64 * MIB, GDP_BANK),
@@ -351,7 +369,7 @@ impl Search {
 }
 
 fn check_flash_options(args: &Args) -> Result<(), String> {
-    for key in ["dflash", "draft_overlay", "draft_overlay_sha256", "trunk"] {
+    for key in ["ablate", "ablate_mode", "dflash", "draft_overlay", "draft_overlay_sha256", "trunk"] {
         if args.str(key).is_some() {
             return Err(format!("--{} is for NemoChonk Nano, not Flash", key.replace('_', "-")));
         }

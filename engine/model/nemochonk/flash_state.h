@@ -108,14 +108,16 @@ class State : public Model {
   }
   void Select(int slot) override {
     SlotAt(slot);
+    CloseWindow();
+    if (slot != selected_) logit_rows_ = 0;
     selected_ = slot;
   }
   void Reset() override {
     if (!Allocated()) Configure(1, false);
     auto& s = Current();
+    Synchronize();
     std::memset(s.live.get(), 0, kCheckpointBytes);
-    s.saved_valid = s.prompt_valid = false;
-    logit_rows_ = 0;
+    StateReplaced(s);
     // Position zero overwrites each KV prefix before it can be read.
   }
   void Synchronize() override {
@@ -127,25 +129,34 @@ class State : public Model {
   void Save() override {
     auto& s = Current();
     if (!s.saved) s.saved = NewBytes(kGdpBankBytes);
+    Synchronize();
+    CloseWindow();
+    logit_rows_ = 0;
     std::memcpy(s.saved.get(), s.live.get(), kGdpBankBytes);
+    saved_slot_ = selected_;
     s.saved_valid = true;
   }
   // Restores the GDP bank of the last Save and replays the kept inputs. KV rows need no copy: the replay writes
   // the kept rows again, and the next pass overwrites the rejected rows before it reads them.
   void Rollback(std::span<const int> kept, int pos) override {
     auto& s = Current();
-    Require(s.saved_valid, "rollback without a saved state");
-    Require(!kept.empty() && int(kept.size()) <= logit_rows_, "invalid verification prefix");
-    std::memcpy(s.live.get(), s.saved.get(), kGdpBankBytes);
-    Target(kept, pos, 0);
+    Require(s.saved_valid && saved_slot_ == selected_, "rollback without a saved state");
+    Require(!kept.empty() && logit_rows_ > 0 && kept.size() <= size_t(logit_rows_), "invalid verification prefix");
+    if (!RestoreCaptured(kept,pos)) {
+      Synchronize();
+      std::memcpy(s.live.get(), s.saved.get(), kGdpBankBytes);
+      Target(kept, pos, 0);
+    }
     logit_rows_ = int(kept.size());
     s.saved_valid = false;
+    saved_slot_ = -1;
   }
   // Only a model with other decode arithmetic (NeedsRebase) keeps the prompt-end state.
   void SavePrompt() override {
     if (!NeedsRebase()) return;
     auto& s = Current();
     if (!s.prompt) s.prompt = NewBytes(kCheckpointBytes);
+    Synchronize();
     std::memcpy(s.prompt.get(), s.live.get(), kCheckpointBytes);
     s.prompt_valid = true;
   }
@@ -162,6 +173,7 @@ class State : public Model {
     Require(host != nullptr, "null snapshot buffer");
     if (!Allocated()) Configure(1, false);
     auto& s = Current();
+    Synchronize();
     Exchange(s.live.get(), host, kCheckpointBytes, restore);
     for (int l = 0; l < kDsaLayers + int(mtp); ++l) {
       for (int first = 0; first < rows; first += kPageRows)
@@ -220,6 +232,7 @@ class State : public Model {
   }
   void FreeKvSegment(uint32_t id) override {
     Require(id < max_segments_ && segments_[id], "KV segment is not allocated");
+    Synchronize();
     for (auto& table : tables_) table[id] = nullptr;
     segments_[id].reset();
     --allocated_segments_;
@@ -250,7 +263,9 @@ class State : public Model {
   }
   void TransferPartialTail(int slot, int page_idx, int rows, uint8_t* host, bool restore, bool mtp) override {
     auto& s = SlotAt(slot);
-    Require(page_idx >= 0 && rows > 0 && rows < kPageRows && host && (!mtp || draft_), "invalid partial tail");
+    Require(page_idx >= 0 && size_t(page_idx) < s.pages.size() && rows > 0 && rows < kPageRows && host &&
+            (!mtp || draft_), "invalid partial tail");
+    Synchronize();
     for (int l = 0; l < kDsaLayers + int(mtp); ++l) ExchangeRows(s, l, page_idx, rows, host, restore);
   }
 
@@ -258,35 +273,41 @@ class State : public Model {
 
   void ExtractGdpCheckpoint(int slot, uint8_t* dst) override {
     Require(dst != nullptr, "null GDP checkpoint");
+    Synchronize();
     std::memcpy(dst, SlotAt(slot).live.get(), kCheckpointBytes);
   }
   bool ExtractPromptGdpCheckpoint(int slot, uint8_t* dst) override {
     const auto& s = SlotAt(slot);
     if (!s.prompt_valid) return false;
     Require(dst != nullptr, "null GDP checkpoint");
+    Synchronize();
     std::memcpy(dst, s.prompt.get(), kCheckpointBytes);
     return true;
   }
   void RestoreGdpCheckpoint(int slot, const uint8_t* src) override {
     Require(src != nullptr, "null GDP checkpoint");
     auto& s = SlotAt(slot);
+    Synchronize();
     std::memcpy(s.live.get(), src, kCheckpointBytes);
     StateReplaced(s);
   }
   bool CopyGdpState(int dst_slot, int src_slot) override {
     Require(dst_slot != src_slot, "GDP copy needs two slots");
     auto& dst = SlotAt(dst_slot);
+    Synchronize();
     std::memcpy(dst.live.get(), SlotAt(src_slot).live.get(), kCheckpointBytes);
     StateReplaced(dst);
     return true;
   }
 
  protected:
-  // Network::Commit calls this last. It stores the final target hidden row and ends the Save window.
+  // The execution workspace is shared even though each slot owns its GDP bank.
+  virtual void DiscardPass() {}
+  virtual bool RestoreCaptured(std::span<const int>, int) { return false; }
   void StoreAnchor(const float* hidden) {
-    auto& s = Current();
-    std::memcpy(AnchorOf(s), hidden, kAnchorBytes);
-    s.saved_valid = false;
+    Synchronize();
+    std::memcpy(AnchorOf(Current()), hidden, kAnchorBytes);
+    CloseWindow();
   }
   // A digest of everything that changes KV or GDP values: weights, draft weights and numerics mode.
   virtual std::string CheckpointIdentity() const {
@@ -351,8 +372,13 @@ class State : public Model {
       slots_[i] = std::move(s);
     }
   }
-  // The live state of a slot no longer continues its last pass.
+  void CloseWindow() {
+    if (saved_slot_ >= 0) slots_[saved_slot_]->saved_valid = false;
+    saved_slot_ = -1;
+    DiscardPass();
+  }
   void StateReplaced(Slot& s) {
+    CloseWindow();
     s.saved_valid = s.prompt_valid = false;
     logit_rows_ = 0;
   }
@@ -388,6 +414,7 @@ class State : public Model {
   void CopyRows(int32_t dst, int dst_row, int32_t src, int src_row, int count, bool include_draft) {
     Require(count >= 0 && dst_row >= 0 && src_row >= 0 && dst_row <= kPageRows - count &&
                 src_row <= kPageRows - count && (!include_draft || draft_), "invalid KV row copy");
+    Synchronize();
     for (int l = 0; l < kDsaLayers + int(include_draft); ++l)
       std::memmove(PageRow(l, dst, dst_row), PageRow(l, src, src_row), size_t(count) * RowBytes(l));
   }
@@ -401,16 +428,17 @@ class State : public Model {
     if (rows <= first) return;
     Exchange(StorageRow(s, layer, page_idx * kPageRows + first), host, size_t(rows - first) * RowBytes(layer), restore);
   }
-  void ExchangePage(int32_t page_id, uint8_t* host, bool restore) const {
+  void ExchangePage(int32_t page_id, uint8_t* host, bool restore) {
     Require(host != nullptr, "null KV page buffer");
     const int32_t page = EncodePage(page_id);
+    Synchronize();
     for (int l = 0; l < kDsaLayers + int(draft_); ++l)
       Exchange(PageRow(l, page, 0), host, kPageRows * RowBytes(l), restore);
   }
 
   const int capacity_;
   const bool draft_;
-  int selected_ = 0;
+  int selected_ = 0, saved_slot_ = -1;
   std::array<std::unique_ptr<Slot>, kMaxSlots> slots_;
   uint32_t pages_per_segment_ = 0, max_segments_ = 0, allocated_segments_ = 0;
   int pool_slots_ = 0;  // 0: no pool

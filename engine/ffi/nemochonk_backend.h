@@ -2390,7 +2390,7 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
     paged_opts.state_disk_write_delay_ms = cfg.state_disk_write_delay_ms;
     paged_opts.prefill_checkpoint_interval = cfg.prefill_checkpoint_interval;
 #ifdef __HIPCC__
-    const auto need =
+    const auto need = Flash ? FlashSessionExtra(cap,cfg.slots,cfg.slot_resume,cfg.cache_mib) :
         AdditionalReservation(context_, cfg.slots, cfg.slot_resume && network_.NeedsRebase(), 0) +
         (network_.HasDFlash() ? NemoDFlashExtraSlotBytes(network_.DFlashKvBytesPerSlot(), cfg.slots) : 0ULL);
     size_t available=0, total=0;
@@ -2424,24 +2424,26 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
   }
   static Network Create(const ffi::LoadConfig& cfg, bool draft) {
     if constexpr (Flash) {
-      std::string tower = cfg.vision_tower;
-      if (cfg.vision && tower.empty()) tower = cfg.checkpoint+"/vision-tower.safetensors";
-      return Network(cfg.context,draft,cfg.checkpoint,draft,cfg.mtp_file,tower);
+      return Network(cfg.context,draft,cfg.checkpoint,draft,cfg.mtp_file,FlashTower(cfg));
     } else {
       return Network(cfg.checkpoint,cfg.context,cfg.vision,cfg.draft_overlay,cfg.draft_overlay_sha256);
     }
   }
   static int Admit(const ffi::LoadConfig& cfg) {
     if constexpr (!Flash) return AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir);
+    CheckFlashProfile();
     if (!cfg.dflash_dir.empty() || !cfg.draft_overlay.empty() || (!cfg.mtp_file.empty() && !cfg.mtp_window))
       throw ffi::Failure(CRUCIBLE_E_CONFIG,"Flash requires a native MTP sidecar without draft overlays");
 #ifdef __HIPCC__
-    const bool hf = flash::ParseConfig(ReadText(cfg.checkpoint+"/config.json"));
+    flash::ParseConfig(ReadText(cfg.checkpoint+"/config.json"));
     const bool draft = Draft(cfg);
-    const uint64_t weights = (hf ? 94647013530ULL : 102097848010ULL) + (draft ? 6521661952ULL : 0) +
-        (cfg.vision ? 3394281472ULL + (576ULL<<20) : 0);
-    const uint64_t need = weights + (2ULL<<30) + NemoLayout{true,draft}.PageBudget()*
-        KvPagePool::PagesForTokens(size_t(cfg.context));
+    const uint64_t weights = FlashPayload(cfg,draft);
+    const uint64_t workspace = (2048ULL + (FlashTower(cfg).empty() ? 0 : 576)) << 20;
+    const uint64_t pages = KvPagePool::PagesForTokens(size_t(cfg.context));
+    const uint64_t segment = kKvDefaultPagesPerSegment;
+    const uint64_t pool = ((pages+segment-1)/segment*segment+1)*NemoLayout{true,draft}.PageBudget();
+    const uint64_t need = weights + workspace + pool + flash::State::kCheckpointBytes +
+        FlashSessionExtra(cfg.context,1,false,0);
     if (!FitsNano(need,AvailableHostMemoryForStart().value_or(0),cfg.host_reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"Flash needs more free host memory for this context");
 #endif
