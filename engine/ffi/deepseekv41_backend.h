@@ -295,6 +295,8 @@ struct Dsv41Sampler {
     const auto& opt = req.phases.Active(base, state.phase);
     if (!grammar) {
       if (opt.Penalized()) history.Apply(logits, opt);
+      if (opt.temperature > 0 && !opt.top_k && opt.top_p < 1 && crucible::HeadScreenFromEnv())
+        return sampling::KeyedDraw(logits, opt, req.ids.size() + emitted, {});
       return sampling::FromLogits(logits, opt).KeyedSample(opt.seed, req.ids.size() + emitted);
     }
     if (opt.Penalized()) {

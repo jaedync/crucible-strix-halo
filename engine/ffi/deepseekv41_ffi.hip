@@ -967,8 +967,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             bool finished_stop = false;
             bool dead_end = false;
             for (int r = 0; r <= k_draft; ++r) {
-              std::vector<float> row_logits(sub_logits[i].begin() + static_cast<ptrdiff_t>(r) * V,
-                                            sub_logits[i].begin() + static_cast<ptrdiff_t>(r + 1) * V);
+              auto row_logits = std::span(sub_logits[i]).subspan(size_t(r) * V, V);
               TapLogits(sl.request_id, row_logits);
               const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
               if (sl.grammar && sl.grammar->DeadEnd()) {
@@ -1304,7 +1303,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       mutated = true;
       const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
       CheckPagedWriteRoom(sl, verify_ids.size());
-      const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
+      auto all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
           *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
           /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode, drafts), 0, route);
 
@@ -1317,8 +1316,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       bool finished_stop = false;
       bool dead_end = false;
       for (int i = 0; i <= k_draft; ++i) {
-        std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
-                                      all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
+        auto row_logits = std::span(all_logits).subspan(size_t(i) * V, V);
         TapLogits(sl.request_id, row_logits);
         const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
         if (sl.grammar && sl.grammar->DeadEnd()) {
@@ -1348,12 +1346,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           keep_steps = i + 1;
           break;
         }
-        if (matched_draft) {
-          keep_steps = accepted + 1;
-        } else {
-          keep_steps = accepted + 1;
-          break;
-        }
+        keep_steps = accepted + 1;
+        if (!matched_draft) break;
       }
 
       crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
