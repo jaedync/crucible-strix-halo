@@ -812,7 +812,7 @@ class BatchConversationCache {
         try {
           if (grid_.size() == next) grid_.push_back(hash);
         } catch (const std::bad_alloc&) {
-          // The next call starts from the last hash of the list.
+          return Extend(hash, (next + 1) * kLostGrid, (point + 1) * kLostGrid);
         }
       }
       return hash;

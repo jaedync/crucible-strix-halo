@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../runtime/fatal.h"
+#include "../runtime/run_on_threads.h"
 
 namespace st {
 
@@ -49,7 +50,7 @@ inline std::string BaseName(const std::string& path) { return path.substr(path.f
 
 // A thread that reads headers ahead (Checkpoint::Prefetch) prints nothing and ends nothing: a refused shard is read again
 // in its turn, and that read reports the error.
-struct HeaderRefused {};
+struct HeaderRefused : std::exception {};
 inline thread_local bool reads_ahead = false;
 
 [[noreturn]] inline void Fail(const std::string& file, const std::string& tensor,
@@ -624,26 +625,17 @@ class Checkpoint {
       std::vector<std::optional<ParsedShard>> parsed(files.size());
       std::atomic<size_t> next{0};
       const auto work = [&] {
+        reads_ahead = true;
         for (size_t i; (i = next++) < files.size();) {
           try {
             parsed[i].emplace(ParseShard(*files[i], ck_.dir_ + "/" + *files[i], /*nofollow=*/false));
-          } catch (const HeaderRefused&) {  // LoadHeader reads this shard again and reports the error
-          } catch (const std::exception&) {  // the same for a failed allocation
+          } catch (const std::exception&) {
+            parsed[i].reset();  // LoadHeader reads this shard again and reports the error
           }
         }
+        reads_ahead = false;
       };
-      std::vector<std::thread> pool;
-      // Without a thread the headers load one by one, as they do outside Prefetch.
-      try {
-        pool.reserve(workers);
-        for (size_t i = 0; i < workers; ++i)
-          pool.emplace_back([&] {
-            reads_ahead = true;
-            work();
-          });
-      } catch (const std::exception&) {
-      }
-      for (auto& thread : pool) thread.join();
+      crucible::RunOnThreads(workers, work);
       for (size_t i = 0; i < files.size(); ++i)
         if (parsed[i]) ck_.ahead_.emplace(*files[i], std::move(*parsed[i]));
     }

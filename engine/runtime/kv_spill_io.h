@@ -10,6 +10,7 @@
 #include "kv_reload_buffer.h"
 #include "kv_thermal_reader.h"
 #include "kv_write_ledger.h"
+#include "run_on_threads.h"
 #include "sha256.h"
 #include "state_private_dir.h"
 #include "state_siblings.h"
@@ -816,17 +817,7 @@ class KvPageSpillStore {
         if (!error) error = std::current_exception();
       }
     };
-    {
-      std::vector<std::jthread> pool;
-      const size_t wanted = std::min(kThreads, (names.size() + kRun - 1) / kRun);
-      try {
-        pool.reserve(wanted);
-        while (pool.size() + 1 < wanted) pool.emplace_back(run);
-      } catch (const std::exception&) {
-        // Without more threads, this thread scans the rest.
-      }
-      run();
-    }
+    RunOnThreads(std::min(kThreads, (names.size() + kRun - 1) / kRun), run);
     if (error) std::rethrow_exception(error);
   }
 

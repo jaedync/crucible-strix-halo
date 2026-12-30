@@ -106,7 +106,7 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
       const auto header = OpenBlock(other.name, fd.Get());
       other.meta = BlockMeta{header.payload, header.FileBytes()};
     } catch (const std::exception&) {
-      // No result: the file is broken.
+      other.meta.reset();  // the file is broken
     }
   });
   for (const auto& other : others) {
@@ -140,7 +140,7 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
       }
       parsed[index] = std::move(result);
     } catch (const std::exception&) {
-      // No result: the file is broken.
+      parsed[index].reset();  // the file is broken
     }
   });
   for (size_t index = 0; index < states.size(); ++index) {

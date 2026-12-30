@@ -299,16 +299,18 @@ class StateSiblings {
   // The bytes that stay in a failed folder count, so the own files make that room.
   // `force`, or a count older than scan_seconds, scans again.
   TrimCounts Trim(uint64_t own, uint64_t need, uint64_t budget, bool force) {
-    if (!force && !StateBytesOver(budget, own, Bytes(), need) && Now() - scanned_ < scan_seconds_) return {};
+    // With room for all known bytes, this call only looks for changes: a folder that did not change keeps its count.
+    const bool reuse = !force && !StateBytesOver(budget, own, Bytes(), need);
+    if (reuse && Now() - scanned_ < scan_seconds_) return {};
     const auto sum = [](const std::vector<Folder>& folders) {
       uint64_t bytes = 0;
       for (const auto& folder : folders) bytes += folder.bytes;
       return bytes;
     };
-    auto folders = Scan(/*kv_pages=*/true, /*reuse=*/!force);
+    auto folders = Scan(/*kv_pages=*/true, reuse);
     uint64_t total = sum(folders);
     // Folders leave only on the counts of a full walk.
-    if (!force && StateBytesOver(budget, own, total, need) &&
+    if (reuse && StateBytesOver(budget, own, total, need) &&
         std::any_of(folders.begin(), folders.end(),
                     [&](const Folder& folder) { return !folder.Empty() && !Waiting(remove_after_, folder.name); })) {
       folders = Scan();
