@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/graph.h"
 
 namespace crucible::deepseekv41::gpu_detail {
 
@@ -90,7 +91,7 @@ class Dsv41Graph {
     OwnedGraph graph;
     HIP_OK(hipStreamEndCapture(std::exchange(capturing_, nullptr), &graph.handle));
     Segment s;
-    HIP_OK(hipGraphInstantiate(&s.exec, graph.handle, nullptr, nullptr, 0));
+    HIP_OK(crucible::InstantiateGraph(&s.exec, graph.handle));
     s.next_slot = next_slot;
     segments_.push_back(std::move(s));
   }
