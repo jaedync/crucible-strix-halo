@@ -1287,8 +1287,7 @@ class NemoSession final : public ffi::SessionBackend {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
     const bool have_greedy = !greedy.empty() && greedy[row]!=-2;
-    // A RaBitQ argmax is provisional until Draw verifies the packet.
-    const bool sparse = model_.rabitq_request && model_.rabitq_request->packet;
+    const bool sparse = model_.rabitq_request && model_.rabitq_request->packet;  // Draw must verify this ID.
     const bool greedy_certified = !sparse &&
         screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
     if (s.grammar) {
@@ -1326,8 +1325,7 @@ class NemoSession final : public ffi::SessionBackend {
         out.push_back(std::move(event));
         return;
       }
-    } else if (greedy_certified) {
-      // Rejected rows never reach this point. Only a committed row can fail the request.
+    } else if (greedy_certified) {  // Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       s.last = greedy[row];
     } else {
