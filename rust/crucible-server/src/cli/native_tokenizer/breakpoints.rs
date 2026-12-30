@@ -422,6 +422,413 @@ pub(super) fn splice_breakpoint_in_place(
     }
 }
 
+
+enum ProbeTask {
+    ToolBase { bp_slot: usize, tool_idx: usize },
+    ToolProbe { bp_slot: usize, tool_idx: usize },
+    LastMessage { bp_slot: usize },
+    ToolCallMessage { bp_slot: usize, msg_idx: usize, later_slot: Option<usize> },
+    InPlace { bp_slot: usize },
+    Later { later_slot: usize, at: usize },
+}
+
+struct BreakpointPlan {
+    unique_bps: Vec<CacheBreakpoint>,
+    tasks: Vec<ProbeTask>,
+    later_targets: Vec<usize>,
+    bp_later_slot: Vec<Option<usize>>,
+}
+
+struct BreakpointOutputs {
+    tool_base: Vec<OnceLock<Option<Vec<i64>>>>,
+    tool_probe: Vec<OnceLock<Option<Vec<i64>>>>,
+    direct_pos: Vec<OnceLock<Option<usize>>>,
+    in_place: Vec<OnceLock<Option<usize>>>,
+    later: Vec<OnceLock<Option<usize>>>,
+}
+
+fn plan_breakpoint_tasks(request: &crate::request::Request, tools: &[Value]) -> BreakpointPlan {
+    // Deduplicate identical breakpoints within the 16-entry cap while preserving original order.
+    let mut unique_bps: Vec<CacheBreakpoint> = Vec::new();
+    for bp in request.cache_breakpoints.iter().take(super::MAX_CACHE_BREAKPOINTS) {
+        if !unique_bps.contains(bp) {
+            unique_bps.push(bp.clone());
+        }
+    }
+
+    let tools_enabled = request.tool_choice.as_str() != Some("none");
+    let mut tasks: Vec<ProbeTask> = Vec::new();
+    let mut later_targets: Vec<usize> = Vec::new();
+    let mut bp_later_slot: Vec<Option<usize>> = vec![None; unique_bps.len()];
+
+    let register_later = |at: usize, later_targets: &mut Vec<usize>, tasks: &mut Vec<ProbeTask>| -> usize {
+        if let Some(slot) = later_targets.iter().position(|&x| x == at) {
+            return slot;
+        }
+        let slot = later_targets.len();
+        later_targets.push(at);
+        tasks.push(ProbeTask::Later { later_slot: slot, at });
+        slot
+    };
+
+    for (bp_slot, bp) in unique_bps.iter().enumerate() {
+        match *bp {
+            CacheBreakpoint::Tool(tool_idx) => {
+                if tools_enabled && tool_idx < tools.len() {
+                    tasks.push(ProbeTask::ToolBase { bp_slot, tool_idx });
+                    tasks.push(ProbeTask::ToolProbe { bp_slot, tool_idx });
+                }
+            }
+            CacheBreakpoint::MessagePart { msg_idx, .. } => {
+                tasks.push(ProbeTask::InPlace { bp_slot });
+                if let Some(at) = first_later_result(&request.messages, msg_idx) {
+                    bp_later_slot[bp_slot] = Some(register_later(at, &mut later_targets, &mut tasks));
+                }
+            }
+            CacheBreakpoint::Message(msg_idx) => {
+                if msg_idx >= request.messages.len() {
+                    continue;
+                }
+                if msg_idx + 1 == request.messages.len() {
+                    tasks.push(ProbeTask::LastMessage { bp_slot });
+                    continue;
+                }
+                let has_tool_calls = request.messages[msg_idx]
+                    .get("tool_calls")
+                    .and_then(Value::as_list)
+                    .is_some_and(|l| !l.is_empty());
+                if has_tool_calls {
+                    let later_slot = first_later_result(&request.messages, msg_idx)
+                        .map(|at| register_later(at, &mut later_targets, &mut tasks));
+                    tasks.push(ProbeTask::ToolCallMessage { bp_slot, msg_idx, later_slot });
+                } else {
+                    tasks.push(ProbeTask::InPlace { bp_slot });
+                    if let Some(at) = first_later_result(&request.messages, msg_idx) {
+                        bp_later_slot[bp_slot] = Some(register_later(at, &mut later_targets, &mut tasks));
+                    }
+                }
+            }
+        }
+    }
+
+    BreakpointPlan { unique_bps, tasks, later_targets, bp_later_slot }
+}
+
+fn collect_breakpoint_offsets(
+    ids: &[i64],
+    image_spans: &[(usize, usize)],
+    plan: &BreakpointPlan,
+    outputs: &BreakpointOutputs,
+) -> Vec<i64> {
+    let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let mut out: Vec<i64> = Vec::with_capacity(plan.unique_bps.len());
+    for (bp_slot, bp) in plan.unique_bps.iter().enumerate() {
+        let resolved_pos = match *bp {
+            CacheBreakpoint::Tool(_) => {
+                let base = outputs.tool_base[bp_slot].get().and_then(Option::as_deref);
+                let probe = outputs.tool_probe[bp_slot].get().and_then(Option::as_deref);
+                match (base, probe) {
+                    (Some(base_ids), Some(probe_ids)) if base_ids != probe_ids => {
+                        let tool_end = lcp(base_ids, probe_ids);
+                        (tool_end > 0 && ids.starts_with(&base_ids[..tool_end])).then_some(tool_end)
+                    }
+                    _ => None,
+                }
+            }
+            CacheBreakpoint::Message(_) if outputs.direct_pos[bp_slot].get().is_some() => {
+                outputs.direct_pos[bp_slot].get().copied().flatten()
+            }
+            CacheBreakpoint::MessagePart { .. } | CacheBreakpoint::Message(_) => {
+                let in_place = outputs.in_place[bp_slot].get().copied().flatten();
+                let later = plan.bp_later_slot[bp_slot].and_then(|slot| outputs.later[slot].get().copied().flatten());
+                [in_place, later].into_iter().flatten().min()
+            }
+        };
+        if let Some(tok_pos) = resolved_pos.and_then(|pos| super::clamp_breakpoint_pos(pos, ids.len(), image_spans)) {
+            out.push(tok_pos);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.truncate(super::MAX_CACHE_BREAKPOINTS);
+    out
+}
+
+impl super::NativeTokenizer {
+    pub(super) fn encode_nemochonk_probe(
+        &self,
+        req: &crate::request::Request,
+        tokenizer: &crucible_chat::nemochonk::Tekken,
+        segs: &[crucible_chat::nemochonk::Segment],
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let Some(memo) = memo else {
+            return super::PieceCache::encode_nemochonk(self.chat_cache(req), tokenizer, segs, super::has_surrogate);
+        };
+        let mut text_items: Vec<(&str, bool)> = Vec::new();
+        let mut controls: Vec<(usize, i64)> = Vec::new();
+        for seg in segs {
+            match seg {
+                crucible_chat::nemochonk::Segment::Control(id) if crucible_chat::nemochonk::is_control(*id) => {
+                    controls.push((text_items.len(), i64::from(*id)));
+                }
+                crucible_chat::nemochonk::Segment::Control(_) => {
+                    return Err(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
+                }
+                crucible_chat::nemochonk::Segment::Text(text) => {
+                    if super::has_surrogate(text) {
+                        return Err(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
+                    }
+                    for piece in super::pieces::nano_pieces(text) {
+                        text_items.push((piece, false));
+                    }
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        let mut ctrl_cursor = 0usize;
+        memo.encode_segments_with(
+            &text_items,
+            |t, _| tokenizer.encode(t),
+            crucible_chat::Error::Tokenizer,
+            |piece_idx, part| {
+                while let Some(&(pos, ctrl_id)) = controls.get(ctrl_cursor) {
+                    if pos > piece_idx {
+                        break;
+                    }
+                    ids.push(ctrl_id);
+                    ctrl_cursor += 1;
+                }
+                ids.extend(part.iter().copied().map(i64::from));
+            },
+        )?;
+        for &(_, ctrl_id) in &controls[ctrl_cursor..] {
+            ids.push(ctrl_id);
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn encode_qwen4_probe(
+        &self,
+        req: &crate::request::Request,
+        segs: &[crucible_chat::qwen4::Segment],
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let super::Kind::Qwen4 { segment, .. } = &self.kind else { unreachable!() };
+        let Some(memo) = memo else {
+            return self.qwen4_ids(req, segs);
+        };
+        let items: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        memo.encode_segments(&items, |t, sp| segment.tokenize_segment(t, sp), crucible_chat::Error::Tokenizer)
+    }
+
+    pub(super) fn encode_deepseekv41_probe(
+        &self,
+        req: &crate::request::Request,
+        segs: &[crucible_chat::deepseekv41::Segment],
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let super::Kind::DeepseekV41 { tokenizer } = &self.kind else { unreachable!() };
+        let Some(memo) = memo else {
+            return self.deepseekv41_ids(req, segs);
+        };
+        let items: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        memo.encode_segments(&items, |t, sp| tokenizer.tokenize_segment(t, sp), crucible_chat::Error::Tokenizer)
+    }
+
+    fn verify_sentinel_probe(
+        &self,
+        request: &crate::request::Request,
+        ids: &[i64],
+        probe: &[Value],
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> Option<usize> {
+        let prefix = self.encode_prefix_before_sentinel(request, probe, None, BREAKPOINT_SENTINEL, memo)?;
+        let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
+        (common >= prefix.len().saturating_sub(1)).then_some(common)
+    }
+
+    fn verify_in_place_breakpoint(
+        &self,
+        request: &crate::request::Request,
+        ids: &[i64],
+        bp: &CacheBreakpoint,
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> Option<usize> {
+        let messages = &request.messages;
+        splice_breakpoint_in_place(messages, bp, false)
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+            .or_else(|| {
+                splice_breakpoint_in_place(messages, bp, true)
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+            })
+    }
+
+    /// Verified prefix length for a message or message-part breakpoint, falling back to trailing-whitespace
+    /// trimming at message boundaries for templates that trim content (ANTHROPIC-02).
+    #[cfg(test)]
+    pub(super) fn verified_breakpoint_common(
+        &self,
+        request: &crate::request::Request,
+        ids: &[i64],
+        bp: &CacheBreakpoint,
+    ) -> Option<usize> {
+        let messages = &request.messages;
+        let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
+            return None;
+        };
+        let in_place = self.verify_in_place_breakpoint(request, ids, bp, None);
+        let later = first_later_result(messages, msg_idx)
+            .and_then(|at| splice_sentinel_at_start(messages, at))
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, None));
+        [in_place, later].into_iter().flatten().min()
+    }
+
+    fn tool_probe_messages(&self, request: &crate::request::Request) -> Vec<Value> {
+        let mut probe_msgs = Vec::with_capacity(2);
+        if let Some(first) = request.messages.first() {
+            let role = first.get("role").and_then(Value::as_str);
+            if role == Some("system") || (self.deepseekv41 && role == Some("developer")) {
+                probe_msgs.push(first.clone());
+            }
+        }
+        probe_msgs.push(Value::Dict(crate::dict! {"role" => "user", "content" => super::SHARED_SENTINEL}));
+        probe_msgs
+    }
+
+    fn match_full_prefix_len(&self, ids: &[i64], prefix: &[i64]) -> Option<usize> {
+        if ids.starts_with(prefix) {
+            return Some(prefix.len());
+        }
+        if let Some((last, history)) = prefix.split_last() {
+            if self.stop_ids.contains(last) && ids.starts_with(history) {
+                return Some(history.len());
+            }
+        }
+        None
+    }
+
+    fn execute_breakpoint_plan(
+        &self,
+        request: &crate::request::Request,
+        ids: &[i64],
+        tools: &[Value],
+        plan: &BreakpointPlan,
+        memo: Option<&ProbePieceMemo<'_>>,
+    ) -> BreakpointOutputs {
+        let tool_msgs = plan
+            .tasks
+            .iter()
+            .any(|t| matches!(t, ProbeTask::ToolBase { .. } | ProbeTask::ToolProbe { .. }))
+            .then(|| self.tool_probe_messages(request));
+
+        let outputs = BreakpointOutputs {
+            tool_base: (0..plan.unique_bps.len()).map(|_| OnceLock::new()).collect(),
+            tool_probe: (0..plan.unique_bps.len()).map(|_| OnceLock::new()).collect(),
+            direct_pos: (0..plan.unique_bps.len()).map(|_| OnceLock::new()).collect(),
+            in_place: (0..plan.unique_bps.len()).map(|_| OnceLock::new()).collect(),
+            later: (0..plan.later_targets.len()).map(|_| OnceLock::new()).collect(),
+        };
+
+        let eval_later = |later_slot: usize, at: usize| -> Option<usize> {
+            *outputs.later[later_slot].get_or_init(|| {
+                splice_sentinel_at_start(&request.messages, at)
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+            })
+        };
+
+        let exec_task = |task_idx: usize| match plan.tasks[task_idx] {
+            ProbeTask::ToolBase { bp_slot, tool_idx } => {
+                let probe_msgs = tool_msgs.as_deref().expect("tool probe messages");
+                let res = self.encode_probe_full(request, probe_msgs, Some(&tools[..=tool_idx]), memo);
+                let _ = outputs.tool_base[bp_slot].set(res);
+            }
+            ProbeTask::ToolProbe { bp_slot, tool_idx } => {
+                let probe_msgs = tool_msgs.as_deref().expect("tool probe messages");
+                let mut probe_tools = tools[..=tool_idx].to_vec();
+                probe_tools.push(Value::Dict(crate::dict! {
+                    "type" => "function",
+                    "function" => crate::dict! {
+                        "name" => super::BREAKPOINT_TOOL_NAME,
+                        "description" => "",
+                        "parameters" => crate::dict! {"type" => "object", "properties" => crucible_chat::Dict::new()},
+                    }
+                }));
+                let res = self.encode_probe_full(request, probe_msgs, Some(&probe_tools), memo);
+                let _ = outputs.tool_probe[bp_slot].set(res);
+            }
+            ProbeTask::LastMessage { bp_slot } => {
+                let res = self
+                    .encode_probe_full(request, &request.messages, None, memo)
+                    .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
+                let _ = outputs.direct_pos[bp_slot].set(res);
+            }
+            ProbeTask::ToolCallMessage { bp_slot, msg_idx, later_slot } => {
+                let direct = self
+                    .encode_probe_full(request, &request.messages[..=msg_idx], None, memo)
+                    .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
+                if direct.is_some() {
+                    let _ = outputs.direct_pos[bp_slot].set(direct);
+                } else {
+                    let in_place = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], memo);
+                    let later = later_slot.and_then(|slot| eval_later(slot, plan.later_targets[slot]));
+                    let _ = outputs.direct_pos[bp_slot].set([in_place, later].into_iter().flatten().min());
+                }
+            }
+            ProbeTask::InPlace { bp_slot } => {
+                let res = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], memo);
+                let _ = outputs.in_place[bp_slot].set(res);
+            }
+            ProbeTask::Later { later_slot, at } => {
+                let _ = eval_later(later_slot, at);
+            }
+        };
+
+        // ContentEncoder (Kind::Hf) uses rayon encode_batch internally without cross-thread piece
+        // claiming. When the global cache is inactive (cold or multimodal), prime ProbePieceMemo
+        // with the longest probe once so remaining probes reuse its tokenized pieces in parallel.
+        let prime_hf_idx = if matches!(self.kind, super::Kind::Hf { content: Some(_), .. })
+            && memo.is_some()
+            && self.chat_cache(request).is_none()
+            && plan.tasks.len() > 1
+        {
+            plan.tasks
+                .iter()
+                .position(|t| matches!(t, ProbeTask::LastMessage { .. }))
+                .or_else(|| plan.tasks.iter().rposition(|t| matches!(t, ProbeTask::InPlace { .. })))
+                .or(Some(0))
+        } else {
+            None
+        };
+        if let Some(prime) = prime_hf_idx {
+            exec_task(prime);
+            let rest: Vec<usize> = (0..plan.tasks.len()).filter(|&i| i != prime).collect();
+            run_parallel_tasks(rest.len(), &|pos| exec_task(rest[pos]));
+        } else {
+            run_parallel_tasks(plan.tasks.len(), &exec_task);
+        }
+        outputs
+    }
+
+    pub(super) fn resolve_cache_breakpoints_parallel(
+        &self,
+        request: &crate::request::Request,
+        ids: &[i64],
+        image_spans: &[(usize, usize)],
+    ) -> Vec<i64> {
+        let tools = Self::tools_of(request);
+        let plan = plan_breakpoint_tasks(request, tools);
+        if plan.tasks.is_empty() {
+            return Vec::new();
+        }
+        let outer_workers = probe_worker_count(plan.tasks.len());
+        let memo_storage =
+            self.is_deterministic_tokenizer().then(|| ProbePieceMemo::new(self.chat_cache(request), outer_workers));
+        let outputs = self.execute_breakpoint_plan(request, ids, tools, &plan, memo_storage.as_ref());
+        collect_breakpoint_offsets(ids, image_spans, &plan, &outputs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
