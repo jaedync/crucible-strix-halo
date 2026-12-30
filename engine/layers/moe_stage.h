@@ -308,8 +308,8 @@ __device__ __forceinline__ void MoeStageCombine(const MoeStageArgs& a, int g, co
         if (k == kTopK && a.abl_ys) {
           float4 sv4{v[0], v[1], v[2], v[3]};
           *reinterpret_cast<float4*>(a.abl_ys + (size_t)r * kHidden + c0) = sv4;
-          if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
         }
+        if (k == kTopK && blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
       }
     }
     if (!a.post) {

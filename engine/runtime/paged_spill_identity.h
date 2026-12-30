@@ -42,7 +42,7 @@ struct PagedSpillIdentityInput {
   int moe_top_k = 0;
   bool moe_alpha_norm = false;
   bool abl_request = false;
-  std::string_view lm_head_lora_sha256;
+  std::string_view lora_sha256;
   bool vision = false;
   bool qsa_union_long = false;
 };
@@ -156,7 +156,7 @@ inline std::string BuildPagedSpillIdentityKey(const PagedSpillIdentityInput& in)
       << "|moe_k=" << in.moe_top_k
       << "|moe_anorm=" << (in.moe_alpha_norm ? 1 : 0)
       << "|abl_req=" << (in.abl_request ? 1 : 0)
-      << "|lora_sha=" << in.lm_head_lora_sha256
+      << "|lora_sha=" << in.lora_sha256
       << "|vision=" << (in.vision ? 1 : 0);
   // A long union uses 32-key steps, not the old per-row reduction. Never
   // restore its recurrent state or K/V across that arithmetic change.

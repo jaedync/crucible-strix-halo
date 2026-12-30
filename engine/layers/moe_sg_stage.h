@@ -369,8 +369,8 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
           if (k == kTopK && a.abl_ys) {
             float4 sv{v[0], v[1], v[2], v[3]};
             *reinterpret_cast<float4*>(a.abl_ys + (size_t)r * kHidden + c0) = sv;
-            if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
           }
+          if (k == kTopK && blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[(size_t)r * kSlots + kTopK] = wk[q];
         }
       }
       if (!a.post) {
@@ -417,8 +417,8 @@ __device__ __forceinline__ void MoeSgStageCombineBlock(const MoeSgStageArgs& a, 
       if (k == top_k && a.abl_ys) {
         float4 sv{v[0], v[1], v[2], v[3]};
         *reinterpret_cast<float4*>(a.abl_ys + c0) = sv;
-        if (blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[top_k] = wk;
       }
+      if (k == top_k && blk == 0 && lane == 0 && a.abl_wts) a.abl_wts[top_k] = wk;
     }
     if (!a.post) {
       float4 out{y[0], y[1], y[2], y[3]};

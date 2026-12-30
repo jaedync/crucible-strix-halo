@@ -127,6 +127,10 @@ struct BatchReadyFields {
   std::string constraint;     // BatchReadyConstraintField()
   std::string output_sampling;  // BatchReadyOutputSamplingField()
   std::string fit;            // BatchFitJson, or empty when the layout fits as requested
+  std::string lora_sha256;    // canonical 64-hex SHA-256 of loaded --lora adapter (empty when off)
+  int lora_rank = 0;
+  int lora_registered_modules = 0;
+  int lora_active_modules = 0;
 };
 
 inline std::string BatchReadyLine(const BatchReadyFields& f) {
@@ -135,8 +139,12 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
              ? (",\"prefill_batch\":true,\"prefill_batch_rows\":" + std::to_string(f.prefill_batch_rows))
              : std::string(",\"prefill_batch\":true"))
       : std::string();
+  const std::string lora_fields = f.lora_sha256.empty()
+      ? std::string()
+      : ServeText(",\"lora_sha256\":%s,\"lora_rank\":%d,\"lora_registered_modules\":%d,\"lora_active_modules\":%d",
+                  JsonQuote(f.lora_sha256).c_str(), f.lora_rank, f.lora_registered_modules, f.lora_active_modules);
   return ServeText("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
-                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
+                   "\"protocol\":\"batch-v1\",\"prefill_interleave\":true,\"cache_tail\":true,\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s%s%s%s%s%s%s}", f.context, f.streams,
                    f.prefill_rows, f.slot_contexts.c_str(), f.line_bytes, f.append ? "\"append\":true," : "",
                    f.fork ? "\"fork\":true," : "", f.model.c_str(),
                    f.state_disk ? ",\"state_disk\":true,\"stage_job\":true" : "", f.ablate_request ? ",\"ablate_request\":1" : "",
@@ -145,6 +153,7 @@ inline std::string BatchReadyLine(const BatchReadyFields& f) {
                    f.loop.c_str(), f.constraint.c_str(),
                    (f.output_sampling + (f.fork && f.fork_route_jitter ? R"(,"fork_route_jitter":true)" : "") +
                     (f.confidence ? R"(,"confidence":1)" : "")).c_str(),
+                   lora_fields.c_str(),
                    f.fit.empty() ? "" : (",\"fit\":" + f.fit).c_str());
 }
 

@@ -281,6 +281,30 @@ void TestReadyLineNamesTheFork() {
   CHECK(paged.find(R"("kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)") != std::string::npos);
 }
 
+void TestReadyLineIncludesPeftLoraMetadata() {
+  crucible::BatchReadyFields stock;
+  const std::string stock_line = crucible::BatchReadyLine(stock);
+  CHECK(stock_line.find("lora_sha256") == std::string::npos);
+  CHECK(stock_line.find("lora_rank") == std::string::npos);
+  CHECK(stock_line.find("lora_registered_modules") == std::string::npos);
+  CHECK(stock_line.find("lora_active_modules") == std::string::npos);
+
+  crucible::BatchReadyFields with_lora;
+  with_lora.lora_sha256 = std::string(64, 'a');
+  with_lora.lora_rank = 32;
+  with_lora.lora_registered_modules = 190;
+  with_lora.lora_active_modules = 80;
+  const std::string lora_line = crucible::BatchReadyLine(with_lora);
+  const std::string expected_fields =
+      R"(,"lora_sha256":")" + with_lora.lora_sha256 +
+      R"(","lora_rank":32,"lora_registered_modules":190,"lora_active_modules":80)";
+  CHECK(lora_line.find(expected_fields) != std::string::npos);
+  // Zero-delta adapter still exposes identity digest with active_modules == 0.
+  with_lora.lora_active_modules = 0;
+  const std::string zero_line = crucible::BatchReadyLine(with_lora);
+  CHECK(zero_line.find(R"("lora_active_modules":0)") != std::string::npos);
+}
+
 void TestReadyLineMatchesTheOldCode() {
   int cases = 0;
   for (const bool disk : {false, true})
@@ -427,6 +451,7 @@ int main() {
   TestPoisonedSessionStopsTheLoopAsBefore();
   TestReadyLineMatchesTheOldCode();
   TestReadyLineNamesTheFork();
+  TestReadyLineIncludesPeftLoraMetadata();
   TestStartErrorsMatchTheOldCode();
   TestFatalErrorLeavesTheLoop();
   std::puts("batch_serve_loop_test: all tests pass");

@@ -95,7 +95,7 @@ crucible::PagedSpillIdentityInput BaseInput(const fs::path& ckpt, char** env) {
   in.moe_top_k = 8;
   in.moe_alpha_norm = false;
   in.abl_request = false;
-  in.lm_head_lora_sha256 = "";
+  in.lora_sha256 = "";
   in.vision = false;
   in.qsa_union_long = false;
   return in;
@@ -321,8 +321,15 @@ int main() {
     assert(BuildPagedSpillIdentityKey(changed) != restored_base);
 
     changed = base;
-    changed.lm_head_lora_sha256 = "deadbeef";
-    assert(BuildPagedSpillIdentityKey(changed) != restored_base);
+    changed.lora_sha256 = "deadbeef";
+    const std::string key_lora_a = BuildPagedSpillIdentityKey(changed);
+    assert(key_lora_a != restored_base);
+    assert(key_lora_a.find("|lora_sha=deadbeef|") != std::string::npos);
+    assert(restored_base.find("|lora_sha=|") != std::string::npos);
+
+    auto changed_b = base;
+    changed_b.lora_sha256 = "cafebabe";
+    assert(BuildPagedSpillIdentityKey(changed_b) != key_lora_a);
 
     changed = base;
     changed.vision = !base.vision;

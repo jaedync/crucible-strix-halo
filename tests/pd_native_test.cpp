@@ -181,6 +181,23 @@ static void TestLayoutAndIdentityMismatch(pd::Receiver& listener, pd::Config con
     auto bf16_cfg = config;
     bf16_cfg.gdn_state_bf16 = !config.gdn_state_bf16;
     reject([&] { pd::Publish(bf16_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+    // PEFT LoRA: stock receiver must reject LoRA sender, and mismatched lora_sha256 must fail closed.
+    auto lora_cfg = config;
+    lora_cfg.lora_sha256 = std::string(64, 'c');
+    reject([&] { pd::Publish(lora_cfg, request, snapshot, head, 4096, 48, logits); }, mismatch);
+  }
+  // Verify matching lora_sha256 preserves PD_META4 tail unpacking (tenant + ids) and isolates distinct digests.
+  {
+    const std::string stock_prefix =
+        pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact, config.gdn_state_bf16);
+    const std::string lora_a_prefix = pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact,
+                                                 config.gdn_state_bf16, std::string(64, 'a'));
+    const std::string lora_b_prefix = pd::Prefix(request, snapshot, 4096, config.identity, config.numerics_exact,
+                                                 config.gdn_state_bf16, std::string(64, 'b'));
+    assert(lora_a_prefix.starts_with("PD_META4"));
+    assert(lora_a_prefix != stock_prefix && lora_a_prefix != lora_b_prefix);
+    const size_t ids_bytes = request.ids.size() * sizeof(int);
+    assert(std::memcmp(lora_a_prefix.data() + lora_a_prefix.size() - ids_bytes, request.ids.data(), ids_bytes) == 0);
   }
   view.header.resize(7);
   reject(send, "pd_receive refused: truncated PD metadata\n");

@@ -27,9 +27,14 @@ inline bool PdDefaultGdnStateBf16() {
   return GdnStateBf16On(NumericsOn("CRUCIBLE_PERSISTENT_GDN"));
 }
 inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity,
-                          bool numerics_exact = NumericsExact(), bool gdn_state_bf16 = PdDefaultGdnStateBf16()) {
+                          bool numerics_exact = NumericsExact(), bool gdn_state_bf16 = PdDefaultGdnStateBf16(),
+                          std::string_view lora_sha256 = {}) {
   // Version the binary metadata layout independently of the release number.
   std::string out = "PD_META4" + identity;
+  if (!lora_sha256.empty()) {
+    out.append("|lora_sha=");
+    out.append(lora_sha256);
+  }
   const auto word = [&](uint64_t value) { out.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
   word(kLayers);
   word(kVocab);
