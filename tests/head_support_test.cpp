@@ -54,6 +54,20 @@ static void Edges() {
   packet = Packet(row, 1);
   packet.items[0].token = int(row.size());
   assert(!check());
+  // Malformed packets can otherwise move the crossing token without changing the peak value.
+  row.assign(row.size(), -INFINITY);
+  row[0] = 0;
+  row[1] = -.5f;
+  row[2] = -1;
+  row[3] = -9;
+  o.top_p = .5;
+  packet = Packet(row, 1);
+  packet.items[3] = packet.items[2];
+  assert(!check());
+  packet = Packet(row, 1);
+  packet.peak = 1;
+  assert(!check());
+  o.top_p = .95;
   // A small mass in every omitted token can move the crossing beyond all retained tokens.
   row.assign(row.size(), -12.f);
   row[0] = 0;

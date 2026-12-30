@@ -17,22 +17,30 @@ inline std::optional<Distribution> VerifyHeadSupport(const HeadSupport& p, int v
   if (vocab < 1 || vocab > 262144 || p.temperature != o.temperature || !CanScreenSupport(o) ||
       !o.Error(vocab).empty() || (o.Penalized() && !history.Active()) || p.invalid || !p.count ||
       p.count > kSupportCapacity || !std::isfinite(p.peak)) return std::nullopt;
+  bool has_peak = false;
+  std::array<int, kSupportCapacity> ids;
   std::vector<Candidate> high;
   high.reserve(p.count);
   for (unsigned i = 0; i < p.count; ++i) {
     const auto [id, raw] = p.items[i];
     if (id < 0 || id >= vocab || !std::isfinite(raw) || raw > p.peak) return std::nullopt;
+    ids[i] = id;
+    has_peak |= raw == p.peak;
     if (!mask.empty() && !MaskAllows(mask, id)) continue;
     const float value = o.Penalized() && history.Listed(id) ? history.Penalize(raw, id, o) : raw;
     high.push_back({id, value});
   }
-  if (high.empty()) return std::nullopt;
-  std::sort(high.begin(), high.end(), Higher);
-  const double shift = (p.peak - high.front().value) / o.temperature;
+  if (!has_peak || high.empty()) return std::nullopt;
+  const auto end = ids.begin() + p.count;
+  std::sort(ids.begin(), end);
+  if (std::adjacent_find(ids.begin(), end) != end) return std::nullopt;
+  const double peak = std::min_element(high.begin(), high.end(), Higher)->value;
+  const double shift = (p.peak - peak) / o.temperature;
   constexpr double slack = 1e-8;  // Includes two differently ordered sums over <= 262144 terms.
   if (!(shift >= 0 && shift < kSupportGap - slack)) return std::nullopt;
   if (o.top_k > 0) {
     if (high.size() < size_t(o.top_k)) return std::nullopt;
+    std::sort(high.begin(), high.end(), Higher);
     high.resize(size_t(o.top_k));
     if ((p.peak - high.back().value) / o.temperature >= kSupportGap - slack) return std::nullopt;
     return FromCandidates(std::move(high), o, true);
@@ -42,7 +50,6 @@ inline std::optional<Distribution> VerifyHeadSupport(const HeadSupport& p, int v
     if (o.min_p <= omitted) return std::nullopt;
     return FromCandidates(std::move(high), o);
   }
-  const double peak = high.front().value;
   double sum = 0, tail = 0;
   for (auto& item : high) {
     item.value = std::exp((item.value - peak) / o.temperature);
