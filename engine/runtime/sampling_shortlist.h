@@ -1,6 +1,7 @@
 // Lossless verification of unconstrained draws. Keep the original logits for fallback.
 #pragma once
 #include "../gfx1151/common.h"
+#include "../exl3/head_support.h"
 #include "../model/flashnext/geometry.h"
 #include "sampling_penalty.h"
 
@@ -13,6 +14,7 @@ constexpr int kTailBins = 96;
 struct Shortlist {
   unsigned count;
   unsigned tail[kTailBins];
+  unsigned long long masked_mass;
   int ids[kShortlistLimit];
   float values[kShortlistLimit];
 };
@@ -45,6 +47,7 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
   const float* row = logits + size_t(r) * vocab;
   const double peak = required ? adjusted_peak : row[peaks.ids[r]];
   const uint64_t key = Mix64(Mix64(seed) ^ (pos + r));
+  unsigned long long mass = 0;
   if constexpr (!Race) {
     if (threadIdx.x < kTailBins) counts[threadIdx.x] = 0;
     __syncthreads();
@@ -72,8 +75,15 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
     } else if constexpr (Race) {
       if (!RaceContender(gap, temperature, key, i)) continue;
     } else if (gap >= kTailStart * temperature) {
-      const double bin = gap * kBinsPerUnit / temperature - kTailStart * kBinsPerUnit;
-      if (bin < kTailBins) atomicAdd(counts + max(0, int(bin)), 1u);
+      if (masks) {
+        // A coarse bin can straddle a nucleus boundary. Fixed-point addition is order independent:
+        // V * exp(-8) * 2^52 fits in 59 bits and truncation costs less than V * 2^-52.
+        const double z = gap / temperature;
+        if (z < kSupportEnd) mass += static_cast<unsigned long long>(SupportTailWeight(z) * 0x1p52);
+      } else {
+        const double bin = gap * kBinsPerUnit / temperature - kTailStart * kBinsPerUnit;
+        if (bin < kTailBins) atomicAdd(counts + max(0, int(bin)), 1u);
+      }
       continue;
     }
     const unsigned slot = atomicAdd(&list.count, 1u);
@@ -83,8 +93,13 @@ __global__ void __launch_bounds__(256) SamplingShortlistKernel(const float* logi
     }
   }
   if constexpr (!Race) {
-    __syncthreads();
-    if (threadIdx.x < kTailBins && counts[threadIdx.x]) atomicAdd(list.tail + threadIdx.x, counts[threadIdx.x]);
+    if (masks) {
+      for (int delta = 16; delta; delta /= 2) mass += __shfl_xor(mass, delta);
+      if (!(threadIdx.x & 31) && mass) atomicAdd(&list.masked_mass, mass);
+    } else {
+      __syncthreads();
+      if (threadIdx.x < kTailBins && counts[threadIdx.x]) atomicAdd(list.tail + threadIdx.x, counts[threadIdx.x]);
+    }
   }
 }
 
@@ -136,6 +151,8 @@ inline std::optional<int> ShortlistDraw(const Shortlist& list, const Options& o,
     high.push_back({list.ids[i], w});
     sum += w;
   }
+  // The 1e-8 interval also covers SupportTailWeight error and fixed-point truncation.
+  sum += double(list.masked_mass) * 0x1p-52;
   double lo = sum, hi = sum + kVocab * std::exp(-kTailStart - double(kTailBins) / kBinsPerUnit);
   for (int i = 0; i < kTailBins; ++i) {
     lo += list.tail[i] * std::exp(-kTailStart - double(i + 1) / kBinsPerUnit);

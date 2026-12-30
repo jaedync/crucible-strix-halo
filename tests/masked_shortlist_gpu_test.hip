@@ -141,6 +141,21 @@ int main() {
   assert(!DrawMaskedPacket(covered.front(), o, history, masks, 71));
   assert(gpu.SelectMaskedPackets(device, rows, stride, n, specs, std::span(masks).first(1)).empty());
   std::fprintf(stderr, "masked verified=%d fallback=%d\n", hits, misses);
+  // A quarter-unit histogram straddles the first nucleus boundary. The actual omitted
+  // mass puts the crossing at token zero, so this row must certify without a full copy.
+  std::fill(logits.begin(), logits.end(), -8.11f);
+  logits[0] = 0;
+  logits[1] = -1;
+  HIP_OK(hipMemcpy(device, logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice));
+  const int peak = 0;
+  Options boundary;
+  boundary.temperature = 1;
+  boundary.top_p = .25;
+  const auto bits = std::span(masks).first(words);
+  assert(MaskedKeyedDraw(std::span(logits).first(n), boundary, bits, 0, 0) == 0);
+  assert(!gpu.SelectMaskedPackets(device, 1, stride, n, specs, bits).empty());
+  const auto tail = CollectShortlists(device, n, {&peak, 1}, boundary, 0, scratch, gpu.MaskRow(0, n));
+  assert(ShortlistDraw(tail.front(), boundary, 0) == 0);
   HIP_OK(hipFree(scratch));
   HIP_OK(hipFree(device));
 }
