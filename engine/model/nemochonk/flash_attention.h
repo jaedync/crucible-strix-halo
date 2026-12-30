@@ -283,7 +283,7 @@ static __global__ void __launch_bounds__(kThreads) ScoreWmma(Cache cache, Query*
       const int idx = i * 256 + t;
       const int qh = idx >> 6, d_loc = idx & 63;
       const int r_load = r_base + (qh >> 3);
-      const float val = r_load < count ? scratch[r_load].iq[qh & 7][half_d * 64 + d_loc] : 0.f;
+      const float val = (r_load < count && pos + r_load >= topk) ? scratch[r_load].iq[qh & 7][half_d * 64 + d_loc] : 0.f;
       sq[qh][d_loc] = __half_as_ushort(__float2half_rn(val));
     }
     {
@@ -328,7 +328,7 @@ static __global__ void __launch_bounds__(kThreads) ScoreWmma(Cache cache, Query*
     for (int qp = 0; qp < 2; ++qp) {
       const int r = r_base + rw * 4 + tq * 2 + qp;
       float sum_half = 0.f;
-      if (r < count) {
+      if (r < count && pos + r >= topk) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           sum_half += fmaxf(0.f, acc[tq][qp * 4 + j]) * scratch[r].weights[j * 2 + half_w];
@@ -538,17 +538,9 @@ struct DecodeBatchArgs {
   int page_off[kPackedRows];
 };
 
-template <class A>
-__device__ __forceinline__ const DecodeBatchArgs& DerefArgs(const A& a) {
-  if constexpr (std::is_pointer_v<A>) return *a;
-  else return a;
-}
-
-template <class A>
 static __global__ void __launch_bounds__(5 * 32) PrepareDecodeBatch(
-    void* const* segments, const int32_t* pages, A args_in,
+    void* const* segments, const int32_t* pages, DecodeBatchArgs args,
     const float* k, const float* v, const float* ik) {
-  const auto& args = DerefArgs(args_in);
   const int r = int(blockIdx.x), lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
   const Cache cache{segments, pages + args.page_off[r]};
   const float* x = wave < 4 ? (wave < 2 ? k : v) + size_t(r) * 256 + (wave & 1) * 128 : ik + size_t(r) * 128;
@@ -573,11 +565,9 @@ static __global__ void __launch_bounds__(5 * 32) PrepareDecodeBatch(
   }
 }
 
-template <class A>
 static __global__ void __launch_bounds__(kThreads) LogitsDecodeBatch(
-    void* const* segments, const int32_t* pages, A args_in,
+    void* const* segments, const int32_t* pages, DecodeBatchArgs args,
     Query* scratch, const float* q) {
-  const auto& args = DerefArgs(args_in);
   const int t = int(threadIdx.x), lane = t & 31, r = int(blockIdx.z), h = int(blockIdx.y) * 4;
   const int first = int(blockIdx.x) * 32 + (t >> 5) * 4, last = args.pos[r];
   if (first > last) return;
@@ -608,9 +598,7 @@ static __global__ void __launch_bounds__(kThreads) LogitsDecodeBatch(
   }
 }
 
-template <class A>
-static __global__ void __launch_bounds__(kThreads) NormalizeDecodeBatch(Query* scratch, A args_in) {
-  const auto& args = DerefArgs(args_in);
+static __global__ void __launch_bounds__(kThreads) NormalizeDecodeBatch(Query* scratch, DecodeBatchArgs args) {
   const int r = int(blockIdx.y), h = int(blockIdx.x), t = int(threadIdx.x), n = args.pos[r] + 1;
   auto& query = scratch[r];
   float a[8], peak = -INFINITY;
@@ -646,10 +634,8 @@ static __global__ void __launch_bounds__(kThreads) NormalizeDecodeBatch(Query* s
   }
 }
 
-template <class A>
 static __global__ void __launch_bounds__(kThreads) ValuesDecodeBatch(
-    float* y, void* const* segments, const int32_t* pages, A args_in, const Query* scratch) {
-  const auto& args = DerefArgs(args_in);
+    float* y, void* const* segments, const int32_t* pages, DecodeBatchArgs args, const Query* scratch) {
   const int t = int(threadIdx.x), lane = t & 31, wave = t >> 5, r = int(blockIdx.z);
   const int d = int(blockIdx.x) * 128 + lane * 4, h = int(blockIdx.y) * 4, n = args.pos[r] + 1;
   const Cache cache{segments, pages + args.page_off[r]};
@@ -694,24 +680,17 @@ static __global__ void __launch_bounds__(kThreads) ValuesDecodeBatch(
   }
 }
 
-template <class A>
-inline void LaunchDecodeBatch(float* y, const float* q, const float* k, const float* v, const float* ik,
-                              void* const* segments, const int32_t* pages, Query* scratch,
-                              A args, int rows, int grid_x) {
-  PrepareDecodeBatch<<<rows, 5 * 32, 0, g_flash_stream>>>(segments, pages, args, k, v, ik);
-  HIP_OK(hipGetLastError());
-  LogitsDecodeBatch<<<dim3(grid_x, 8, rows), kThreads, 0, g_flash_stream>>>(segments, pages, args, scratch, q);
-  HIP_OK(hipGetLastError());
-  NormalizeDecodeBatch<<<dim3(kHeads, rows), kThreads, 0, g_flash_stream>>>(scratch, args);
-  HIP_OK(hipGetLastError());
-  ValuesDecodeBatch<<<dim3(2, 8, rows), kThreads, 0, g_flash_stream>>>(y, segments, pages, args, scratch);
-  HIP_OK(hipGetLastError());
-}
-
 inline void DecodeBatch(float* y, const float* q, const float* k, const float* v, const float* ik,
                         void* const* segments, const int32_t* pages, Query* scratch,
                         const DecodeBatchArgs& args, int rows, int max_pos) {
-  LaunchDecodeBatch(y, q, k, v, ik, segments, pages, scratch, args, rows, (max_pos + 32) / 32);
+  PrepareDecodeBatch<<<rows, 5 * 32>>>(segments, pages, args, k, v, ik);
+  HIP_OK(hipGetLastError());
+  LogitsDecodeBatch<<<dim3((max_pos + 32) / 32, 8, rows), kThreads>>>(segments, pages, args, scratch, q);
+  HIP_OK(hipGetLastError());
+  NormalizeDecodeBatch<<<dim3(kHeads, rows), kThreads>>>(scratch, args);
+  HIP_OK(hipGetLastError());
+  ValuesDecodeBatch<<<dim3(2, 8, rows), kThreads>>>(y, segments, pages, args, scratch);
+  HIP_OK(hipGetLastError());
 }
 
 

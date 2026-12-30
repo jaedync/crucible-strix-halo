@@ -211,10 +211,10 @@ template <int R, int Stride>
 inline void LaunchPackedChunk(float* y, const float* x, const uint32_t* tiles, const uint16_t* su,
                               const uint16_t* sv, int rows, int in, int out, int k, uint32_t* scratch) {
   const int blocks = (rows + Stride - 1) / Stride;
-  Pack<Stride><<<dim3(in / 128, blocks), Stride * 32, 0, g_flash_stream>>>(scratch, x, su, in, rows);
+  Pack<Stride><<<dim3(in / 128, blocks), Stride * 32>>>(scratch, x, su, in, rows);
   HIP_OK(hipGetLastError());
   auto run = [&]<int K>() {
-    Product<K, R, Stride><<<dim3(out / 128, blocks), 256, 0, g_flash_stream>>>(y, scratch, tiles, sv, in, out, rows);
+    Product<K, R, Stride><<<dim3(out / 128, blocks), 256>>>(y, scratch, tiles, sv, in, out, rows);
     HIP_OK(hipGetLastError());
   };
   if (k == 35) run.template operator()<35>();
@@ -226,10 +226,10 @@ inline void LaunchPackedChunk(float* y, const float* x, const uint32_t* tiles, c
 inline void LaunchPacked16(float* y, const float* x, const uint32_t* tiles, const uint16_t* su,
                            const uint16_t* sv, int rows, int in, int out, int k, uint32_t* scratch) {
   const int blocks16 = (rows + 15) / 16;
-  Pack<8><<<dim3(in / 128, blocks16 * 2), 8 * 32, 0, g_flash_stream>>>(scratch, x, su, in, rows);
+  Pack<8><<<dim3(in / 128, blocks16 * 2), 8 * 32>>>(scratch, x, su, in, rows);
   HIP_OK(hipGetLastError());
   auto run = [&]<int K>() {
-    Product16<K><<<dim3(out / 128, blocks16), 256, 0, g_flash_stream>>>(y, scratch, tiles, sv, in, out, rows);
+    Product16<K><<<dim3(out / 128, blocks16), 256>>>(y, scratch, tiles, sv, in, out, rows);
     HIP_OK(hipGetLastError());
   };
   if (k == 35) run.template operator()<35>();

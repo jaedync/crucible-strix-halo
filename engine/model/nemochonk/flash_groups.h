@@ -477,16 +477,18 @@ static __global__ void __launch_bounds__(128) ProductWmmaKernel(
   }
 }
 
+// Precondition: router top-k selection assigns distinct expert IDs within each row
+// (ids[r * top + i] != ids[r * top + j] for i != j), so each row's slots map to disjoint expert groups.
 inline void Run(Plan* plan, const ExpertView* table, const int* ids, int rows, int top, const float* x,
                 float* middle, uint16_t* xh, float* output, bool decode, bool full_panel = false) {
   if (rows <= 0 || rows > kRows || top <= 0 || top > kTop)
     throw std::invalid_argument("invalid Flash route shape");
   const int slots = rows * top;
-  Schedule<<<1, kExperts, 0, g_flash_stream>>>(plan, ids, slots, kExactChunk * top, decode, full_panel && !decode);
+  Schedule<<<1, kExperts>>>(plan, ids, slots, kExactChunk * top, decode, full_panel && !decode);
   HIP_OK(hipGetLastError());
   constexpr int waves = 4;
   static_assert(kRank % (128 * waves) == 0 && kExpert % (128 * waves) == 0);
-  MapIn<<<dim3(kRank / (128 * waves), rows), 32 * waves, 0, g_flash_stream>>>(plan, table, ids, top, x, xh);
+  MapIn<<<dim3(kRank / (128 * waves), rows), 32 * waves>>>(plan, table, ids, top, x, xh);
   HIP_OK(hipGetLastError());
   // Reuse middle (float[kRoutes*kExpert]) as packed/contiguous uint16_t xh_w2 (<= half its bytes).
   auto* xh_w2 = reinterpret_cast<uint16_t*>(middle);
@@ -494,13 +496,13 @@ inline void Run(Plan* plan, const ExpertView* table, const int* ids, int rows, i
   const bool split_r1 = (rows >= 6);
   if (split_r1) {
     const int yN = std::min(slots / 2, 128);
-    ProductShortW1R1<<<dim3(kExpert / 128, y_short), 256, kRank * 2 + 128 * 4, g_flash_stream>>>(plan, table, xh, xh_w2);
+    ProductShortW1R1<<<dim3(kExpert / 128, y_short), 256, kRank * 2 + 128 * 4>>>(plan, table, xh, xh_w2);
     HIP_OK(hipGetLastError());
-    ProductShortW1RN<<<dim3(kExpert / 128, yN), 256, kShort * (kRank * 2 + 128 * 4), g_flash_stream>>>(plan, table, xh, xh_w2);
+    ProductShortW1RN<<<dim3(kExpert / 128, yN), 256, kShort * (kRank * 2 + 128 * 4)>>>(plan, table, xh, xh_w2);
     HIP_OK(hipGetLastError());
   } else {
     const int w1_rows = std::min(rows, kShort);
-    ProductShortW1<<<dim3(kExpert / 128, y_short), 256, size_t(w1_rows) * (kRank * 2 + 128 * 4), g_flash_stream>>>(
+    ProductShortW1<<<dim3(kExpert / 128, y_short), 256, size_t(w1_rows) * (kRank * 2 + 128 * 4)>>>(
         plan, table, xh, xh_w2);
     HIP_OK(hipGetLastError());
   }
@@ -521,18 +523,18 @@ inline void Run(Plan* plan, const ExpertView* table, const int* ids, int rows, i
   }
   if (split_r1) {
     const int yN = std::min(slots / 2, 128);
-    ProductShortW2R1<<<dim3(kRank / 128, y_short), 256, kExpert * 2 + 128 * 4, g_flash_stream>>>(plan, table, xh_w2, output);
+    ProductShortW2R1<<<dim3(kRank / 128, y_short), 256, kExpert * 2 + 128 * 4>>>(plan, table, xh_w2, output);
     HIP_OK(hipGetLastError());
-    ProductShortW2RN<<<dim3(kRank / 128, yN), 256, 2 * (kExpert * 2 + 128 * 4), g_flash_stream>>>(plan, table, xh_w2, output);
+    ProductShortW2RN<<<dim3(kRank / 128, yN), 256, 2 * (kExpert * 2 + 128 * 4)>>>(plan, table, xh_w2, output);
     HIP_OK(hipGetLastError());
   } else {
     const int w2_r12 = std::min(rows, 2);
-    ProductShortW2R12<<<dim3(kRank / 128, y_short), 256, size_t(w2_r12) * (kExpert * 2 + 128 * 4), g_flash_stream>>>(
+    ProductShortW2R12<<<dim3(kRank / 128, y_short), 256, size_t(w2_r12) * (kExpert * 2 + 128 * 4)>>>(
         plan, table, xh_w2, output);
     HIP_OK(hipGetLastError());
     if (rows >= 3) {
       const int y34 = std::min(std::max(1, slots / 3), 128);
-      ProductShortW2R34<<<dim3(kRank / 128, y34), 256, size_t(kShort) * 128 * 4, g_flash_stream>>>(plan, table, xh_w2, output);
+      ProductShortW2R34<<<dim3(kRank / 128, y34), 256, size_t(kShort) * 128 * 4>>>(plan, table, xh_w2, output);
       HIP_OK(hipGetLastError());
     }
   }

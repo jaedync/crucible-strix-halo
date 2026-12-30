@@ -6,7 +6,6 @@
 #include "flash_packed.h"
 #include "flash_fused_ops.h"
 #include "flash_propose_head.h"
-#include "../../gfx1151/graph.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
@@ -139,7 +138,7 @@ struct GpuExecution {
   const int* Select(float* mix, const float* logits, const float* bias, MoeRoute route) {
     const MoeRoutingConfig cfg{route.top_k,kTop,route.alpha_norm};
     auto* ids = reinterpret_cast<int*>(indices.Data());
-    RankLogits<<<1,kExperts,0,g_flash_stream>>>({ids,mix,logits,bias},route.top_k,cfg.DenomTopK(),cfg.SelectTopK());
+    RankLogits<<<1,kExperts>>>({ids,mix,logits,bias},route.top_k,cfg.DenomTopK(),cfg.SelectTopK());
     HIP_OK(hipGetLastError());
     return ids;
   }
@@ -220,6 +219,7 @@ class Gpu : public Host {
       GpuLinear(y,x,tiles,p.su,p.sv,rows,kDim,kProposalRows,w.k,xh_.Data());
   }
   void ProposeTop2(int* tops, float* leads, const float* x, float* scores_buf, int rows) const {
+    Require(rows > 0 && rows <= kMaxSlots, "Flash proposal batch out of range");
     std::array<propose_head::Top2Result, kMaxSlots> out{};
     ProposeHead(scores_buf, x, rows);
     propose_head::ExactTop2Kernel<<<rows, 256>>>(scores_buf, kProposalRows, propose_state_.top2_dev);

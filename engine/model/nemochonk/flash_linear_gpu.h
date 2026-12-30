@@ -116,7 +116,7 @@ struct FlashProjectionArgs {
 template <int K, bool In, int R = kMaxRows>
 void Launch(const FlashProjectionArgs& a, int rows, int groups) {
   if (rows == R) {
-    Project<K, R, In><<<dim3(a.out / kBlock, groups), kThreads, GroupBytes(R, a.in), g_flash_stream>>>(
+    Project<K, R, In><<<dim3(a.out / kBlock, groups), kThreads, GroupBytes(R, a.in)>>>(
         a.y, a.x, a.xh, a.tiles, a.suh, a.svh, a.in, a.out);
   } else if constexpr (R > 1) {
     Launch<K, In, R - 1>(a, rows, groups);
@@ -142,9 +142,10 @@ inline size_t GpuLinearScratchBytes(int rows, int in, int out, int k) {
 // tiles: exl3_host::RepackTrellisToCrucible order. suh[in] and svh[out]: FP16 bits.
 // in and out are multiples of 128, and in is at most kMaxInputs. y must not overlap x.
 // Launches on the default stream and does not wait. No rows is a no-op.
-// scratch: at least GpuLinearScratchBytes, or null when that is 0.
+// scratch: optional; when non-null, must hold at least rows * in * sizeof(__half) bytes
+// (used to pre-transform inputs once when out >= 16384 and k is 35, 5, or 6).
 inline void GpuLinear(float* y, const float* x, const uint32_t* tiles, const uint16_t* suh, const uint16_t* svh,
-                      int rows, int in, int out, int k, [[maybe_unused]] void* scratch) {
+                      int rows, int in, int out, int k, void* scratch) {
   using namespace linear_gpu;
   CheckShape(rows, in, out, k);
   if (rows == 0) return;
@@ -154,7 +155,7 @@ inline void GpuLinear(float* y, const float* x, const uint32_t* tiles, const uin
   const int step = RowsPerGroup(in), groups = rows / step, tail = rows % step;
   if (scratch && out >= 16384 && (k == 35 || k == 5 || k == 6)) {
     auto* xh = reinterpret_cast<__half*>(scratch);
-    TransformLinearInKernel<<<(rows * (in / 128) + 7) / 8, 256, 0, g_flash_stream>>>(xh, x, suh, rows, in);
+    TransformLinearInKernel<<<(rows * (in / 128) + 7) / 8, 256>>>(xh, x, suh, rows, in);
     HIP_OK(hipGetLastError());
     FlashProjectionArgs args{y, nullptr, xh, tiles, reinterpret_cast<const __half*>(suh), reinterpret_cast<const __half*>(svh), in, out};
     if (groups) Dispatch<false>(args, k, step, groups, widths);
@@ -329,12 +330,12 @@ inline void GpuExpertPair(float* y, const float* x, const ExpertView* w1_table,
   auto* plan = reinterpret_cast<ExpertR1Plan*>(xh_scratch);
   auto* xh_w1 = reinterpret_cast<uint16_t*>(xh_scratch + ((sizeof(ExpertR1Plan) + 255u) & ~255u));
   const int prep_blocks = (count * (kRank / 128) + 7) / 8;
-  PrepareExpertR1Kernel<<<prep_blocks, 256, 0, g_flash_stream>>>(plan, xh_w1, x, w1_table, ids, count);
+  PrepareExpertR1Kernel<<<prep_blocks, 256>>>(plan, xh_w1, x, w1_table, ids, count);
   HIP_OK(hipGetLastError());
-  ExpertW1FusedKernel<<<std::min(count * 44, 480), linear_gpu::kThreads, linear_gpu::GroupBytes(1, kRank), g_flash_stream>>>(
+  ExpertW1FusedKernel<<<std::min(count * 44, 480), linear_gpu::kThreads, linear_gpu::GroupBytes(1, kRank)>>>(
       plan, xh_w1, xh_w2, w1_table, w2_table, ids);
   HIP_OK(hipGetLastError());
-  ExpertW2FastKernel<<<dim3(kRank / 128, count), linear_gpu::kThreads, linear_gpu::GroupBytes(1, kExpert), g_flash_stream>>>(
+  ExpertW2FastKernel<<<dim3(kRank / 128, count), linear_gpu::kThreads, linear_gpu::GroupBytes(1, kExpert)>>>(
       plan, y, xh_w2, w2_table, ids);
   HIP_OK(hipGetLastError());
 }

@@ -590,7 +590,7 @@ engine/model/nemochonk/flash_bundle.h	engine/model/nemochonk/flash_bundle.h	mode
 engine/model/nemochonk/flash_half.h	engine/model/nemochonk/flash_half.h	model/nemochonk	FP16 Flash router and index projections.	Tests: tests/nemochonk/test_flash_mixers.hip.
 engine/model/nemochonk/flash_packed.h	engine/model/nemochonk/flash_packed.h	model/nemochonk	Interleaved Flash activations for eight-row decode.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_fused_ops.h	engine/model/nemochonk/flash_fused_ops.h	model/nemochonk	Fused residual, normalization and MoE combine kernels for Flash.	Tests: tests/nemochonk/test_flash_mixers.hip.
-engine/model/nemochonk/flash_propose_head.h	engine/model/nemochonk/flash_propose_head.h	model/nemochonk	Q2-coarse plus exact EXL3 rescore and GPU top-2 proposal head for Flash MTP.	Tests: tests/nemochonk/test_flash_linear.hip.
+engine/model/nemochonk/flash_propose_head.h	engine/model/nemochonk/flash_propose_head.h	model/nemochonk	GPU exact top-2 reduction kernel for Flash MTP proposal heads.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_gpu.h	engine/model/nemochonk/flash_gpu.h	model/nemochonk	Flash device weights, vision workspace and kernel dispatch.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/router_bias.h	engine/model/nemochonk/router_bias.h	model/nemochonk	Opt-in thinking-phase MoE router bias sidecar parsing, validation and load-time combination.	Tests: tests/nemochonk/test_router_bias.cc.

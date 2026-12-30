@@ -52,7 +52,7 @@ static __global__ void __launch_bounds__(kThreads) CombinedMulti(MultiBundle b) 
 template <int K, int R, bool In>
 inline void LaunchMultiChunk(MultiBundle b, int n, int max_in) {
   const int total_blocks = b.offsets[b.count] / kBlock;
-  CombinedMulti<K, R, In><<<dim3(total_blocks, n / R), kThreads, GroupBytes(R, max_in), g_flash_stream>>>(b);
+  CombinedMulti<K, R, In><<<dim3(total_blocks, n / R), kThreads, GroupBytes(R, max_in)>>>(b);
   HIP_OK(hipGetLastError());
 }
 
@@ -129,20 +129,20 @@ static __global__ void __launch_bounds__(256) PackedBundleProduct16(PackedBundle
 template <int K, int R, int Stride>
 inline void LaunchPackedBundleChunk(PackedBundle b, int in, int rows) {
   const int yblocks = (rows + Stride - 1) / Stride;
-  PackBundleKernel<Stride><<<dim3(in / 128, yblocks, b.count), Stride * 32, 0, g_flash_stream>>>(b, in, rows);
+  PackBundleKernel<Stride><<<dim3(in / 128, yblocks, b.count), Stride * 32>>>(b, in, rows);
   HIP_OK(hipGetLastError());
   const int total_blocks = b.offsets[b.count] / kBlock;
-  PackedBundleProduct<K, R, Stride><<<dim3(total_blocks, yblocks), 256, 0, g_flash_stream>>>(b, rows);
+  PackedBundleProduct<K, R, Stride><<<dim3(total_blocks, yblocks), 256>>>(b, rows);
   HIP_OK(hipGetLastError());
 }
 
 template <int K>
 inline void LaunchPackedBundle16(PackedBundle b, int in, int rows) {
   const int blocks16 = (rows + 15) / 16;
-  PackBundleKernel<8><<<dim3(in / 128, blocks16 * 2, b.count), 8 * 32, 0, g_flash_stream>>>(b, in, rows);
+  PackBundleKernel<8><<<dim3(in / 128, blocks16 * 2, b.count), 8 * 32>>>(b, in, rows);
   HIP_OK(hipGetLastError());
   const int total_blocks = b.offsets[b.count] / kBlock;
-  PackedBundleProduct16<K><<<dim3(total_blocks, blocks16), 256, 0, g_flash_stream>>>(b, rows);
+  PackedBundleProduct16<K><<<dim3(total_blocks, blocks16), 256>>>(b, rows);
   HIP_OK(hipGetLastError());
 }
 
@@ -216,7 +216,7 @@ inline void RunMultiBundle(MultiBundle b, int n, uint32_t* scratch = nullptr) {
       xh_cur += size_t(n) * b.views[i].in;
     }
     const int max_blks = (n * (max_in / 128) + 7) / 8;
-    TransformMultiInKernel<<<dim3(max_blks, 1, b.count), 256, 0, g_flash_stream>>>(b, n);
+    TransformMultiInKernel<<<dim3(max_blks, 1, b.count), 256>>>(b, n);
     HIP_OK(hipGetLastError());
     if (k == 35) LaunchMulti<35, false>(b, n, max_in);
     else LaunchMulti<5, false>(b, n, max_in);

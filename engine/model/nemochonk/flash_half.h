@@ -268,9 +268,9 @@ template <int R>
 inline void LaunchHalfStream(float* y, const float* x, const __half* w, int out, int rows) {
   const int blocks_y = (rows + R - 1) / R;
   if (out >= 256) {
-    HalfStreamKernel<R, 8><<<dim3((out + 7) / 8, blocks_y), 256, 0, g_flash_stream>>>(y, x, w, out, rows);
+    HalfStreamKernel<R, 8><<<dim3((out + 7) / 8, blocks_y), 256>>>(y, x, w, out, rows);
   } else {
-    HalfStreamKernel<R, 4><<<dim3((out + 3) / 4, blocks_y), 128, 0, g_flash_stream>>>(y, x, w, out, rows);
+    HalfStreamKernel<R, 4><<<dim3((out + 3) / 4, blocks_y), 128>>>(y, x, w, out, rows);
   }
   HIP_OK(hipGetLastError());
 }
@@ -319,7 +319,7 @@ inline void ProjectHalfPair(float* y0, const __half* w0, int out0, float* y1, co
   }
   auto launch = [&]<int R>() {
     const int blocks_y = (rows + R - 1) / R;
-    HalfPairKernel<R, 4><<<dim3((total + 3) / 4, blocks_y), 128, 0, g_flash_stream>>>(y0, w0, out0, y1, w1, out1, x, rows);
+    HalfPairKernel<R, 4><<<dim3((total + 3) / 4, blocks_y), 128>>>(y0, w0, out0, y1, w1, out1, x, rows);
     HIP_OK(hipGetLastError());
   };
   if (rows == 1) launch.template operator()<1>();

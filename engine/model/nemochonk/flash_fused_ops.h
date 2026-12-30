@@ -167,13 +167,13 @@ static __global__ void __launch_bounds__(256) RoundQkvKernel(
 }
 
 inline void ReadNorm(float* dst, const float* wide, const uint16_t* r, const uint16_t* n, int rows) {
-  ReadNormKernel<false><<<rows, 256, 0, g_flash_stream>>>(dst, r, n, nullptr, nullptr, nullptr, wide);
+  ReadNormKernel<false><<<rows, 256>>>(dst, r, n, nullptr, nullptr, nullptr, wide);
   HIP_OK(hipGetLastError());
 }
 inline void ReadNormPair(float* dst0, const uint16_t* r0, const uint16_t* n0,
                          float* dst1, const uint16_t* r1, const uint16_t* n1,
                          const float* wide, int rows) {
-  ReadNormKernel<true><<<rows, 256, 0, g_flash_stream>>>(dst0, r0, n0, dst1, r1, n1, wide);
+  ReadNormKernel<true><<<rows, 256>>>(dst0, r0, n0, dst1, r1, n1, wide);
   HIP_OK(hipGetLastError());
 }
 template <bool HasRouted, bool Pair>
@@ -181,12 +181,12 @@ inline void StepResidualNorm(float* wide, const float* upd, const float* routed,
                              const uint16_t* wl, const uint16_t* rl,
                              float* dst0, const uint16_t* r0, const uint16_t* n0,
                              float* dst1, const uint16_t* r1, const uint16_t* n1, int rows) {
-  StepResidualNormKernel<HasRouted, Pair><<<rows, 256, 0, g_flash_stream>>>(
+  StepResidualNormKernel<HasRouted, Pair><<<rows, 256>>>(
       wide, upd, routed, wl, rl, dst0, r0, n0, dst1, r1, n1);
   HIP_OK(hipGetLastError());
 }
 inline void MixNorm(float* dst, const float* experts, const float* mix, const uint16_t* norm_w, int rows) {
-  MixNormKernel<<<rows, 256, 0, g_flash_stream>>>(dst, experts, mix, norm_w);
+  MixNormKernel<<<rows, 256>>>(dst, experts, mix, norm_w);
   HIP_OK(hipGetLastError());
 }
 static __global__ void __launch_bounds__(256) EmbedWide1Kernel(
@@ -218,20 +218,19 @@ static __global__ void __launch_bounds__(256) ActivateKernel(float* __restrict__
 }
 
 inline void RoundQkv(float* q, float* k, float* v, int rows) {
-  RoundQkvKernel<<<dim3(8192 / 256, rows), 256, 0, g_flash_stream>>>(q, k, v);
+  RoundQkvKernel<<<dim3(8192 / 256, rows), 256>>>(q, k, v);
   HIP_OK(hipGetLastError());
 }
 inline void EmbedWide1(float* dst, const uint16_t* table, int token) {
-  EmbedWide1Kernel<<<kDim / 256, 256, 0, g_flash_stream>>>(dst, table, token);
+  EmbedWide1Kernel<<<kDim / 256, 256>>>(dst, table, token);
   HIP_OK(hipGetLastError());
 }
-
 inline void RoundLayerNorm128(float* ik, const uint16_t* weight, const uint16_t* bias, int rows) {
-  RoundLayerNorm128Kernel<<<rows, 256, 0, g_flash_stream>>>(ik, weight, bias);
+  RoundLayerNorm128Kernel<<<rows, 256>>>(ik, weight, bias);
   HIP_OK(hipGetLastError());
 }
 inline void Activate(float* x, int n, bool native = false) {
-  ActivateKernel<<<(n + 255) / 256, 256, 0, g_flash_stream>>>(x, n, native);
+  ActivateKernel<<<(n + 255) / 256, 256>>>(x, n, native);
   HIP_OK(hipGetLastError());
 }
 }  // namespace crucible::nemochonk::flash::fused

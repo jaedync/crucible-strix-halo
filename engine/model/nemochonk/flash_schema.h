@@ -5,14 +5,7 @@
 #include <filesystem>
 #include <map>
 
-#ifdef __HIPCC__
-#include <hip/hip_runtime.h>
-#endif
-
 namespace crucible::nemochonk::flash {
-#ifdef __HIPCC__
-inline constexpr hipStream_t g_flash_stream = nullptr;
-#endif
 inline constexpr std::string_view kLayers =
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
 inline constexpr int kDim = 5632, kDense = 22528, kExpert = 7168, kRank = 1536;

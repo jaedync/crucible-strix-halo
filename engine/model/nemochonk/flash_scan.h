@@ -36,12 +36,10 @@ __device__ inline float Dot(const float* x,const float* y) {
   for (int i=0;i<4;i++) s=fmaf(x[i],y[i],s);
   return Sum(s);
 }
-__device__ __forceinline__ void StoreNT(float* p, float v) { *p = v; }
 struct History {
   float a,b,c;
   __device__ void Load(const float* p) { a=p[0]; b=p[kConvChannels]; c=p[2*kConvChannels]; }
   __device__ void Store(float* p) const { p[0]=a; p[kConvChannels]=b; p[2*kConvChannels]=c; }
-  __device__ void StoreNonTemporal(float* p) const { StoreNT(p,a); StoreNT(p+kConvChannels,b); StoreNT(p+2*kConvChannels,c); }
   __device__ float Step(float x,const uint16_t* taps) {
     x=RoundBf(x);
     float s=fmaf(b,UnpackBf(taps[1]),a*UnpackBf(taps[0]));
@@ -149,7 +147,7 @@ struct BatchArgs {
 constexpr size_t kLayerFloats=size_t(kGdpHeads)*64*128+3*size_t(kConvChannels);
 
 // Run all active decode slots in one launch. Each slot keeps its state matrix
-// in registers across speculative rows and streams prefix snapshots non-temporally.
+// in registers across speculative rows and writes coherent prefix snapshots for O(1) rollback.
 static __global__ void __launch_bounds__(kThreads) ScanBatch(float* y,const float* q,const float* k,const float* v,
     const float* gate,const float* decay,const float* beta,const uint16_t* qc,const uint16_t* kc,const uint16_t* vc,
     const uint16_t* a_log,const uint16_t* dt_bias,const uint16_t* norm,BatchArgs args,int layer) {
@@ -230,11 +228,11 @@ static __global__ void __launch_bounds__(kThreads) ScanBatch(float* y,const floa
       auto* snap_raw=snap+kGdpHeads*64*128;
 #pragma unroll
       for (int i=0;i<4;i++) {
-        if (t<kValueBegin) prior[i].StoreNonTemporal(snap_raw+(wave==0?0:kQWidth)+vector+i*32);
+        if (t<kValueBegin) prior[i].Store(snap_raw+(wave==0?0:kQWidth)+vector+i*32);
 #pragma unroll
-        for (int r=0;r<kRows;r++) StoreNT(snap+(base+r*kWaves+wave)*128+i*32+lane,s[r][i]);
+        for (int r=0;r<kRows;r++) snap[(base+r*kWaves+wave)*128+i*32+lane]=s[r][i];
       }
-      if (t>=kValueBegin && t<kGateBegin) prior[0].StoreNonTemporal(snap_raw+kQWidth+kKWidth+value);
+      if (t>=kValueBegin && t<kGateBegin) prior[0].Store(snap_raw+kQWidth+kKWidth+value);
     }
     if (j+1<slot.count) __syncthreads();
   }
@@ -424,7 +422,7 @@ inline void Run(float* y,const float* q,const float* k,const float* v,const floa
     HIP_OK(hipGetLastError());
     return;
   }
-  Scan<<<kGdpHeads,kThreads,0,g_flash_stream>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank,count);
+  Scan<<<kGdpHeads,kThreads>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank,count);
   HIP_OK(hipGetLastError());
 }
 // 1024-thread (32-wave) single-row GDP kernel for C=1 AR HIP graph capture (0-ULP bit-identical to gdp_kernel<40>).
@@ -522,14 +520,14 @@ static __global__ void __launch_bounds__(1024) GdpScalar1024(
 inline void RunScalar1024(float* y,const float* q,const float* k,const float* v,const float* gate,const float* decay,
                           const float* beta,const uint16_t* qc,const uint16_t* kc,const uint16_t* vc,const uint16_t* a_log,
                           const uint16_t* dt_bias,const uint16_t* norm,float* bank) {
-  GdpScalar1024<<<kGdpHeads,1024,0,g_flash_stream>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank);
+  GdpScalar1024<<<kGdpHeads,1024>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank);
   HIP_OK(hipGetLastError());
 }
 
 inline void RunBatch(float* y,const float* q,const float* k,const float* v,const float* gate,const float* decay,
                      const float* beta,const uint16_t* qc,const uint16_t* kc,const uint16_t* vc,const uint16_t* a_log,
                      const uint16_t* dt_bias,const uint16_t* norm,const BatchArgs& args,int layer,int slots) {
-  ScanBatch<<<dim3(kGdpHeads,slots),kThreads,0,g_flash_stream>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,args,layer);
+  ScanBatch<<<dim3(kGdpHeads,slots),kThreads>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,args,layer);
   HIP_OK(hipGetLastError());
 }
 }  // namespace crucible::nemochonk::flash::scan

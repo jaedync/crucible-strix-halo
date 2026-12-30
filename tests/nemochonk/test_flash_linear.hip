@@ -5,6 +5,7 @@
 #include "../../engine/model/nemochonk/flash_groups.h"
 #include "../../engine/model/nemochonk/flash_bundle.h"
 #include "../../engine/model/nemochonk/flash_packed.h"
+#include "../../engine/model/nemochonk/flash_propose_head.h"
 #include <memory>
 #include <numeric>
 #include <algorithm>
@@ -187,21 +188,25 @@ void RoutedPair() {
       !std::equal(second.begin(),second.end(),output.begin()+256) || output[128]!=-99.f)
     throw std::runtime_error("Compacted expert rows differ from dense launches");
 
-  // Verify pre-transformed GpuLinear(xh_scratch) matches direct GpuLinear bit-for-bit.
-  {
-    Matrix lm(5632, 1024, 35, rng);
+  // Verify pre-transformed GpuLinear(xh_scratch) matches direct GpuLinear bit-for-bit
+  // across out >= 16384, k in {35, 5, 6}, and both single-row and multi-group+tail rows.
+  for (int k : {35, 5, 6}) {
+    constexpr int in = 5632, out = 16384;
+    Matrix lm(in, out, k, rng);
     DeviceMatrix dl(lm);
-    std::vector<float> lx(5632);
-    for (float& v : lx) v = std::uniform_real_distribution<float>(-1, 1)(rng);
-    Device<float> dx(lx), y0(std::vector<float>(1024)), y1(std::vector<float>(1024));
-    Device<uint8_t> scratch(std::vector<uint8_t>(5632 * 4));
-    flash::GpuLinear(y0.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, 1, 5632, 1024, 35, nullptr);
-    flash::GpuLinear(y1.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, 1, 5632, 1024, 35, scratch.p);
-    std::vector<float> h0(1024), h1(1024);
-    Check(hipMemcpy(h0.data(), y0.p, 1024 * 4, hipMemcpyDeviceToHost));
-    Check(hipMemcpy(h1.data(), y1.p, 1024 * 4, hipMemcpyDeviceToHost));
-    if (std::memcmp(h0.data(), h1.data(), 1024 * 4))
-      throw std::runtime_error("GpuLinear pre-transformed scratch differs from direct");
+    for (int rows : {1, 3}) {
+      std::vector<float> lx(size_t(rows) * in);
+      for (float& v : lx) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+      Device<float> dx(lx), y0(std::vector<float>(size_t(rows) * out)), y1(std::vector<float>(size_t(rows) * out));
+      Device<uint8_t> scratch(std::vector<uint8_t>(size_t(rows) * in * sizeof(__half)));
+      flash::GpuLinear(y0.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, rows, in, out, k, nullptr);
+      flash::GpuLinear(y1.p, dx.p, dl.tiles.p, dl.suh.p, dl.svh.p, rows, in, out, k, scratch.p);
+      std::vector<float> h0(size_t(rows) * out), h1(size_t(rows) * out);
+      Check(hipMemcpy(h0.data(), y0.p, h0.size() * 4, hipMemcpyDeviceToHost));
+      Check(hipMemcpy(h1.data(), y1.p, h1.size() * 4, hipMemcpyDeviceToHost));
+      if (std::memcmp(h0.data(), h1.data(), h0.size() * 4))
+        throw std::runtime_error("GpuLinear pre-transformed scratch differs from direct");
+    }
   }
   // Verify persistent C=1 GpuExpertPair matches reference dense W1+Activate+W2 bit-for-bit.
   {
@@ -363,6 +368,91 @@ void PackedProjection() {
   }
 }
 
+void ProposeTop2Exact() {
+  std::mt19937 rng(911);
+  for (int vocab : {1037, 65536}) {
+    constexpr int rows = 5;
+    std::vector<float> scores(size_t(rows) * vocab);
+    for (float& v : scores) v = std::uniform_real_distribution<float>(-5.f, 5.f)(rng);
+    // Row 0: distinct random logits; Row 1: exact equal top-2 tie (lowest index wins, lead == 0);
+    // Row 2: cross-wave tie (lane 17 vs lane 300); Row 3: all-negative logits; Row 4: boundary tie (0 vs vocab-1).
+    scores[size_t(1) * vocab + 42] = 9.5f;
+    scores[size_t(1) * vocab + 700] = 9.5f;
+    scores[size_t(2) * vocab + 17] = 12.25f;
+    scores[size_t(2) * vocab + 300] = 12.25f;
+    for (int i = 0; i < vocab; ++i) scores[size_t(3) * vocab + i] = -10.f - float(i % 97) * 0.1f;
+    scores[size_t(3) * vocab + 511] = -2.25f;
+    scores[size_t(3) * vocab + 123] = -3.75f;
+    scores[size_t(4) * vocab + 0] = 8.0f;
+    scores[size_t(4) * vocab + vocab - 1] = 8.0f;
+    Device<float> ds(scores);
+    Device<flash::propose_head::Top2Result> dout{std::vector<flash::propose_head::Top2Result>(rows)};
+    flash::propose_head::ExactTop2Kernel<<<rows, 256>>>(ds.p, vocab, dout.p);
+    Check(hipGetLastError());
+    std::vector<flash::propose_head::Top2Result> got(rows);
+    Check(hipMemcpy(got.data(), dout.p, rows * sizeof(flash::propose_head::Top2Result), hipMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      float v1 = -INFINITY, v2 = -INFINITY;
+      int i1 = 0;
+      const float* row = scores.data() + size_t(r) * vocab;
+      for (int i = 0; i < vocab; ++i) {
+        if (row[i] > v1 || (row[i] == v1 && i < i1)) { v2 = v1; v1 = row[i]; i1 = i; }
+        else if (row[i] > v2) { v2 = row[i]; }
+      }
+      if (got[r].top != i1 || got[r].lead != (v1 - v2))
+        throw std::runtime_error("ExactTop2Kernel mismatch");
+    }
+  }
+}
+
+void GroupedFullPanel() {
+  using crucible::nemochonk::kExperts;
+  constexpr int rank = flash::kRank, width = flash::kExpert;
+  std::mt19937 rng(423);
+  const std::array widths{1664, 2304, 5248, 7168};
+  const std::array codes{1, 15, 2, 25};
+  std::vector<std::unique_ptr<DeviceMatrix>> weights;
+  std::vector<flash::ExpertView> views(2 * kExperts);
+  for (int i = 0; i < 4; ++i) for (int j = 0; j < 2; ++j) {
+    const int in = j ? widths[i] : rank, out = j ? rank : widths[i], bits = codes[(i + j) % 4];
+    Matrix matrix(in, out, bits, rng);
+    const auto& w = *weights.emplace_back(std::make_unique<DeviceMatrix>(matrix));
+    views[i + j * kExperts] = {w.tiles.p, w.suh.p, w.svh.p, in, out, bits};
+  }
+  Device<flash::ExpertView> table(views);
+  Device<flash::groups::Plan> plan(std::vector<flash::groups::Plan>(1));
+  for (int n : {32, 72, 260}) {
+    std::vector<int> ids(size_t(n) * 4);
+    for (int row = 0; row < n; ++row) {
+      std::iota(ids.begin() + 4 * row, ids.begin() + 4 * row + 4, 0);
+      std::shuffle(ids.begin() + 4 * row, ids.begin() + 4 * row + 4, rng);
+    }
+    std::vector<float> x(size_t(n) * rank);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    Device<int> routes(ids);
+    Device<float> input(x), mid(std::vector<float>(ids.size() * width, NAN));
+    Device<uint16_t> xh(std::vector<uint16_t>(ids.size() * width));
+    std::vector<float> got(ids.size() * rank + 2 * kGuard, -99.f);
+    std::vector<float> ref_out(ids.size() * rank);
+    Device<float> output(got), ref_dev(ref_out);
+    flash::groups::Run(plan.p, table.p, routes.p, n, 4, input.p, mid.p, xh.p, ref_dev.p, false, false);
+    flash::groups::Run(plan.p, table.p, routes.p, n, 4, input.p, mid.p, xh.p, output.p + kGuard, false, true);
+    Check(hipMemcpy(got.data(), output.p, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+    Check(hipMemcpy(ref_out.data(), ref_dev.p, ref_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+    for (int i = 0; i < kGuard; ++i)
+      if (got[i] != -99.f || got[got.size() - i - 1] != -99.f)
+        throw std::runtime_error("full_panel routed output guard");
+    double err2 = 0, ref2 = 0;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+      const double d = double(got[kGuard + i]) - double(ref_out[i]);
+      err2 += d * d;
+      ref2 += double(ref_out[i]) * double(ref_out[i]);
+    }
+    if (std::sqrt(err2 / (ref2 + 1e-12)) >= 2e-3)
+      throw std::runtime_error("full_panel grouped MoE relative error too high");
+  }
+}
+
 void TestContract() {
   using flash::GpuLinearScratchBytes;
   Rejects("rows", [] { GpuLinearScratchBytes(-1, 128, 128, 2); });
@@ -383,6 +473,8 @@ int main() try {
   NormalizationMidpoint();
   RoutedPair();
   GroupedPair();
+  GroupedFullPanel();
+  ProposeTop2Exact();
   Combined();
   PackedProjection();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.

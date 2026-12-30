@@ -71,7 +71,7 @@ inline void EmbedPanel(Gpu& w, GpuExecution& exec, float* dst, float* staging,
     Require(tokens[first + i] >= 0 && tokens[first + i] < kVocab, "invalid Flash input");
   auto* tok_dev = reinterpret_cast<int*>(exec.token_ids.Data());
   Buffer::Upload(tok_dev, tokens.data() + first, size_t(m) * sizeof(int));
-  EmbedWideKernel<<<dim3(kDim / 256, m), 256, 0, g_flash_stream>>>(dst, w.Vector("tok_embeddings.weight"), tok_dev, streams);
+  EmbedWideKernel<<<dim3(kDim / 256, m), 256>>>(dst, w.Vector("tok_embeddings.weight"), tok_dev, streams);
   HIP_OK(hipGetLastError());
   if (overrides.empty()) return;
   std::vector<int> ov_rows;
@@ -202,10 +202,6 @@ template<class Storage> class PromptPanel {
     }
   }
  private:
-  void Wide(float* dst, const std::string& read, const std::string& norm) {
-    GpuOps::Read(dst,a.wide,w.Vector(read),m,kDim);
-    GpuOps::Norm(dst,dst,w.Vector(norm),nullptr,m,kDim);
-  }
   void Recurrent(const std::string& p, int layer) {
     if (batch || m<16) w.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,m);
     else if (m%kExactChunk==0 || m%kExactChunk>=16) w.RecurrentInputsPanel(p,a.x,a.q,a.k,a.v,a.gate,m);
@@ -296,7 +292,7 @@ template<class Storage> class PromptPanel {
       // Reuse a.q (unused during FFN; size m*8192 >= m*kExpert) for shared.w1.
       w.MoePreInputs(p,a.x,src,a.q,a.down,m);
       fused::Activate(a.q,m*kExpert,false);
-      RankLogits<<<m,kExperts,0,g_flash_stream>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
+      RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
       HIP_OK(hipGetLastError());
       w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
       fused::MixNorm(a.mixture,a.experts,a.mix,w.Vector(p+"routed_expert_norm.weight"),m);

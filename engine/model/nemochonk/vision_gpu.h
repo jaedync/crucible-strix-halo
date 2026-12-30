@@ -165,93 +165,6 @@ __global__ void __launch_bounds__(256) PackPixtral(const float* __restrict__ src
 using H16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
 
-// Non-causal Pixtral attention for head_dim == 128 via BF16 WMMA on gfx1151 Wave32.
-// 64 queries per block (4 waves x 16 queries), 32 keys per loop step.
-// Scores and online softmax stay in FP32; unnormalized probabilities P in [0, 1] round to BF16 in LDS.
-// Grid: (ceil(N / 64), heads), Block: 128 (4 waves). SCRATCH=0.
-__global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restrict__ Q,
-                                                         const uint16_t* __restrict__ K,
-                                                         const uint16_t* __restrict__ Vt, int n, int npad,
-                                                         float* __restrict__ out) {
-  __shared__ uint16_t pl[4][16][32];
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, h = blockIdx.y;
-  const int q0 = blockIdx.x * 64 + wave * 16;
-  const uint16_t* qh = Q + (size_t)h * npad * 128;
-  const uint16_t* kh = K + (size_t)h * npad * 128;
-  const uint16_t* vh = Vt + (size_t)h * 128 * npad;
-  auto load16 = [](const uint16_t* p) {
-    H16 f;
-    reinterpret_cast<uint4*>(&f)[0] = reinterpret_cast<const uint4*>(p)[0];
-    reinterpret_cast<uint4*>(&f)[1] = reinterpret_cast<const uint4*>(p)[1];
-    return f;
-  };
-  H16 qf[8];
-  const int qrow = min(q0 + (lane & 15), npad - 1);
-#pragma unroll
-  for (int d = 0; d < 8; ++d) qf[d] = load16(qh + (size_t)qrow * 128 + d * 16);
-  constexpr float kScale = 0.08838834764831844f * 1.4426950408889634f;  // 128^-0.5 * log2(e)
-  F8 o[8] = {};
-  float m[8], l[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
-  for (int k0 = 0; k0 < n; k0 += 32) {
-    F8 s[2] = {};
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      const int key = k0 + 16 * t + (lane & 15);
-#pragma unroll
-      for (int d = 0; d < 8; ++d)
-        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(kh + (size_t)key * 128 + d * 16), s[t]);
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      float a = k0 + (lane & 15) < n ? s[0][i] * kScale : -INFINITY;
-      float b = k0 + 16 + (lane & 15) < n ? s[1][i] * kScale : -INFINITY;
-      float mx = fmaxf(a, b);
-      for (int x = 8; x; x >>= 1) mx = fmaxf(mx, __shfl_xor(mx, x));
-      const float next = fmaxf(m[i], mx), alpha = exp2f(m[i] - next);
-      m[i] = next;
-      a = exp2f(a - next);
-      b = exp2f(b - next);
-      l[i] = l[i] * alpha + a + b;
-#pragma unroll
-      for (int d = 0; d < 8; ++d) o[d][i] *= alpha;
-      const int prow = 2 * i + (lane >> 4);
-      pl[wave][prow][lane & 15] = kernels::format::Bfloat(a);
-      pl[wave][prow][16 + (lane & 15)] = kernels::format::Bfloat(b);
-    }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      H16 pf;
-#pragma unroll
-      for (int e = 0; e < 16; ++e) pf[e] = pl[wave][lane & 15][16 * t + e];
-      const int key = k0 + 16 * t;
-#pragma unroll
-      for (int d = 0; d < 8; ++d)
-        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            pf, load16(vh + (size_t)(d * 16 + (lane & 15)) * npad + key), o[d]);
-    }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-  }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float total = l[i];
-    for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x);
-    const int row = q0 + 2 * i + (lane >> 4);
-    if (row >= n) continue;
-#pragma unroll
-    for (int d = 0; d < 8; ++d) {
-      const int dim = d * 16 + (lane & 15);
-      out[(size_t)row * gridDim.y * 128 + h * 128 + dim] = RoundBf(o[d][i] / total);
-    }
-  }
-}
-
 // Full bidirectional multi-head self-attention for vision patches [N, heads, head_dim] (head_dim <= 128).
 // Online softmax with LDS-tiled K/V (8 waves/block = 8 queries/block, 16 K/V rows/tile = 16 KiB LDS).
 // Grid: (ceil(N / 8), heads), Block: 256. SCRATCH=0.
@@ -629,6 +542,8 @@ __global__ void __launch_bounds__(Threads) VisionDenseBfKernel(
       __builtin_memcpy(&ar[i], x + size_t(a_off[i] + j), sizeof(crucible::U32x4));
   };
 
+  // Double-buffer strip loads up to 5 vectors (64x64: 104 VGPRs, 128x128: 136, 256x64: 147; 0 spills).
+  // Single-buffer 128x64 (6 loads: 134 VGPRs, 12 KiB LDS, 0 spills) to keep register pressure bounded.
   constexpr bool kDoubleReg = (kALoads + kBLoads) <= 5;
   crucible::U32x4 a_cur[kALoads], b_cur[kBLoads];
   load_strip(start_strip, a_cur, b_cur);
@@ -672,7 +587,7 @@ __global__ void __launch_bounds__(Threads) VisionDenseBfKernel(
         for (int i = 0; i < kBLoads; ++i) b_cur[i] = b_next[i];
       }
     } else {
-      // Keep VGPRs <= 128 for 2 WG/CU occupancy on 128x128 / 256x64 tiles.
+      // Single-buffered strip path for <128, 64, 128> (134 VGPRs, 0 spills).
 #pragma unroll
       for (int p = 0; p < 4; p += 2) {
         const crucible::U32x4 pb0[2] = {sb[p][c0], sb[p + 1][c0]};
