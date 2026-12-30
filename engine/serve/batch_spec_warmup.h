@@ -32,6 +32,8 @@ void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequ
   state.value = r.draft_value != 0; state.tally.detail = r.draft_detail != 0;
   state.grammar = r.grammar; state.tenant = r.tenant;
   if (r.lookup) {
+    // A mode can derive a nonzero tenant from an omitted wire key. Require both partitions.
+    if (r.cache_control == "auto" && r.cache_tail == "auto") state.suffix_owner = {r.wire_tenant, r.tenant};
     state.history = crucible::LookupIndex(r.lookup_min);
     if constexpr (requires { engine_.TokenClasses(); }) {
       state.history.AppendPrompt(r.ids, &engine_.TokenClasses());

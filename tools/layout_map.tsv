@@ -78,6 +78,7 @@ engine/draft_head_policy.h	engine/runtime/draft_head_policy.h	runtime	Proposal h
 engine/draft_ops.h	engine/runtime/draft_ops.h	runtime	Draft-only sampling kernels.	
 engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine.hip: draft overlap.	
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
+engine/runtime/suffix_tree.h	engine/runtime/suffix_tree.h	runtime	Bounded suffix proposals for one tenant.	Tests: tests/suffix_tree_test.cpp.
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
 engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
