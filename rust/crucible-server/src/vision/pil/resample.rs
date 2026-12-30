@@ -6,8 +6,8 @@ use super::{Im, Mode, Res};
 mod avx2;
 
 const PRECISION_BITS: u32 = 32 - 8 - 2;
-/// The most coefficients in memory at one time (4 MiB), unless one output pixel needs more. A downscale needs up to
-/// six per source pixel for each axis, so the table of a long strip would be larger than the image.
+/// The most coefficients in memory at one time (4 MiB, with the vector table), unless one output pixel needs more. A
+/// downscale needs up to six per source pixel for each axis, so the table of a long strip would be larger than the image.
 const COEFFICIENT_BUDGET: usize = 1 << 20;
 
 fn bicubic_filter(x: f64) -> f64 {
@@ -123,11 +123,14 @@ impl Axis {
         }
     }
 
-    /// Calls apply for blocks of output pixels, in order. A block has at least one output pixel, and as many as fit
-    /// in `budget` coefficients.
-    fn for_each_block(&self, budget: usize, mut apply: impl FnMut(&Block)) -> Res<()> {
+    /// Calls apply for blocks of output pixels, in order, with the vector tables of the block or None for the scalar
+    /// loops. A block has at least one output pixel, and as many as fit in the budget with their vector tables. There
+    /// are no vector tables when those of one output pixel do not fit.
+    fn for_each_block(&self, plan: Plan, mut apply: impl FnMut(&Block, Option<&Split>)) -> Res<()> {
         let taps = (self.support.ceil() as usize).saturating_mul(2).saturating_add(1).min(self.in_size.max(1));
-        let len = (budget / taps).clamp(1, self.out_size);
+        let with_split = if plan.simd && has_simd() { plan.budget / taps.saturating_add(split_len(taps)) } else { 0 };
+        let simd = with_split > 0;
+        let len = if simd { with_split } else { plan.budget / taps }.clamp(1, self.out_size);
         let fixed_len = len.checked_mul(taps).ok_or_else(|| super::PilError::Fail("image too large".into()))?;
         let mut weights = Vec::new();
         weights.try_reserve_exact(taps).map_err(|_| super::PilError::Fail("out of memory".into()))?;
@@ -147,7 +150,8 @@ impl Axis {
                 self.coefficients(xx, bounds, &mut weights, fixed);
                 block.bounds.push(bounds);
             }
-            apply(&block);
+            let split = if simd { split(&block) } else { None };
+            apply(&block, split.as_ref());
         }
         Ok(())
     }
@@ -159,14 +163,28 @@ type Split = avx2::Split;
 #[cfg(not(target_arch = "x86_64"))]
 type Split = std::convert::Infallible;
 
-/// The vector tables of the block, or None for the scalar loops.
-fn split(block: &Block, simd: bool) -> Option<Split> {
+/// Whether the CPU has the vector code.
+fn has_simd() -> bool {
     #[cfg(target_arch = "x86_64")]
-    if simd && is_x86_feature_detected!("avx2") {
-        return avx2::Split::new(block);
+    return is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// The memory of the vector table of one output pixel, in coefficients of `Block::fixed`: whole groups of four.
+fn split_len(taps: usize) -> usize {
+    taps.div_ceil(4).saturating_mul(4)
+}
+
+/// The vector tables of the block, or None for the scalar loops. Call it only when has_simd().
+fn split(block: &Block) -> Option<Split> {
+    #[cfg(target_arch = "x86_64")]
+    return avx2::Split::new(block);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = block;
+        None
     }
-    let _ = (block, simd);
-    None
 }
 
 /// The rows of one step of the horizontal pass.
@@ -185,7 +203,7 @@ fn horizontal_rows<'a>(
     if let Some(split) = split {
         let mut rows = pixels.chunks_exact_mut(width);
         if let (LINES, [Some(a), Some(b), Some(c), Some(d)]) = (rows.len(), std::array::from_fn(|_| rows.next())) {
-            // SAFETY: split() makes a table only when the CPU has AVX2.
+            // SAFETY: for_each_block gives a table only when the CPU has AVX2.
             unsafe { avx2::horizontal([line(0), line(1), line(2), line(3)], [a, b, c, d], block, split) };
             return;
         }
@@ -220,7 +238,7 @@ fn vertical_row<'a>(
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(split) = split {
-        // SAFETY: split() makes a table only when the CPU has AVX2.
+        // SAFETY: for_each_block gives a table only when the CPU has AVX2.
         if unsafe { avx2::vertical(&row, k.len(), line_out, index, split) } {
             return;
         }
@@ -241,7 +259,7 @@ fn vertical_row<'a>(
 /// How a resize runs. No choice changes a pixel.
 #[derive(Clone, Copy)]
 struct Plan {
-    /// The most coefficients in memory at one time.
+    /// The most coefficients in memory at one time, with those of the vector tables.
     budget: usize,
     /// Use the vector code when the CPU has it.
     simd: bool,
@@ -263,12 +281,11 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, p
         // Only source rows that the vertical pass reads: at most im.ysize.
         let rows = (last_min + last_count).saturating_sub(ybox_first);
         let mut temp = Im::new(im.mode, xsize, rows)?;
-        Axis::new(im.xsize, bx[0], bx[2], xsize, filter).for_each_block(plan.budget, |block| {
-            let split = split(block, plan.simd);
+        Axis::new(im.xsize, bx[0], bx[2], xsize, filter).for_each_block(plan, |block, split| {
             let step = temp.linesize() * LINES;
             for (index, rows_out) in temp.data.chunks_mut(step).enumerate() {
                 let line = |i: usize| im.row(index * LINES + i + ybox_first).as_chunks::<4>().0;
-                horizontal_rows(line, rows_out, xsize, block, split.as_ref());
+                horizontal_rows(line, rows_out, xsize, block, split);
             }
         })?;
         current = Some(temp);
@@ -276,11 +293,10 @@ fn resample(im: &Im, xsize: usize, ysize: usize, bx: [f32; 4], filter: Filter, p
     if need_vertical {
         let source = current.as_ref().unwrap_or(im);
         let mut out = Im::new(source.mode, source.xsize, ysize)?;
-        vertical.for_each_block(plan.budget, |block| {
-            let split = split(block, plan.simd);
+        vertical.for_each_block(plan, |block, split| {
             for (index, (yy, ymin, k)) in block.pixels().enumerate() {
                 let row = |y: usize| source.row(y + ymin - ybox_first);
-                vertical_row(row, k, out.row_mut(yy), index, split.as_ref());
+                vertical_row(row, k, out.row_mut(yy), index, split);
             }
         })?;
         return Ok(out);

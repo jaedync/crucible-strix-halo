@@ -77,6 +77,19 @@ fn a_strip_resize_keeps_a_small_coefficient_table() {
 }
 
 #[test]
+fn one_wide_output_pixel_makes_no_second_table() {
+    // One output pixel with a million taps needs 12 bytes per tap: a weight and a coefficient.
+    const TAPS: usize = 1_000_000;
+    for (width, height) in [(TAPS, 1), (1, TAPS)] {
+        let im = Im::new(Mode::Rgb, width, height).expect("image");
+        for resize in [resize_bicubic, resize_lanczos] {
+            let (_, bytes) = peak(|| resize(&im, 1, 1).expect("resize"));
+            assert!(bytes <= 12 * TAPS as i64 + MIB, "{width}x{height}: {bytes} bytes");
+        }
+    }
+}
+
+#[test]
 fn the_longest_muse_strip_decodes_in_the_memory_of_its_pixels() {
     let settings = VisionSettings {
         family: MUSE_GLIMMER_VISION,

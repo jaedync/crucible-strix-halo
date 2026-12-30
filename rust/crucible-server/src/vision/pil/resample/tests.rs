@@ -107,6 +107,30 @@ proptest! {
 }
 
 #[test]
+fn both_tables_fit_in_the_budget() {
+    for in_size in [1, 2, 7, 100, 4000] {
+        for out_size in [1, 3, 90, 5000] {
+            let axis = Axis::new(in_size, 0.0, in_size as f32, out_size, LANCZOS);
+            for (budget, simd) in
+                [1, 13, 97, 1000, 20_000, usize::MAX].into_iter().flat_map(|b| [(b, false), (b, true)])
+            {
+                let mut next = 0;
+                axis.for_each_block(Plan { budget, simd }, |block, split| {
+                    let pixels = block.fixed.len() / block.taps;
+                    let table = split.map_or(0, |_| pixels * split_len(block.taps));
+                    assert!(block.fixed.len() + table <= budget || (pixels == 1 && split.is_none()));
+                    assert!(simd || split.is_none());
+                    assert_eq!(block.first, next);
+                    next += block.bounds.len();
+                })
+                .expect("blocks");
+                assert_eq!(next, out_size);
+            }
+        }
+    }
+}
+
+#[test]
 #[cfg(target_arch = "x86_64")]
 fn a_coefficient_that_does_not_fit_uses_the_scalar_loops() {
     let block = |value| Block { first: 0, taps: 2, bounds: vec![(0, 2)], fixed: vec![value, 1] };
