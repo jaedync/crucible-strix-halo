@@ -164,14 +164,16 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
     if (rem) {
       const auto parent = blocks ? pool_.SequenceBlockKey(seq, blocks - 1) : std::nullopt;
       if (blocks && !parent) return;
-      auto prior = FindTail(lease.tenant, parent, keys, blocks);
-      if (prior && (*prior)->tokens != n) prior.reset();
-      if (prior && !refresh && (*prior)->draft_rows >= planes.DraftRows()) {
-        checkpoints_.TouchOffGrid(*prior);
+      const auto found = FindTail(lease.tenant, parent, keys, blocks);
+      Tail prior = checkpoints_.OffGrid().end();
+      if (found && (*found)->tokens == n) prior = *found;
+      const bool has_prior = prior != checkpoints_.OffGrid().end();
+      if (has_prior && !refresh && prior->draft_rows >= planes.DraftRows()) {
+        checkpoints_.TouchOffGrid(prior);
         return;
       }
-      const size_t prior_bytes = prior ? (*prior)->charge : 0;
-      const auto* prior_ptr = prior ? &**prior : nullptr;
+      const size_t prior_bytes = has_prior ? prior->charge : 0;
+      const auto* prior_ptr = has_prior ? &*prior : nullptr;
       const auto place = checkpoints_.PlaceAfter(parent, keys);
       const auto suffix = keys.last(rem);
       FullKvTail entry{parent, lease.tenant, n, charge, {suffix.begin(), suffix.end()}, {}};
@@ -188,14 +190,14 @@ class FullKvPool : public PagedKvCoordinator<FullKvStorage> {
         }
       }
       if (!admitted) {
-        if (prior && !refresh) {
-          checkpoints_.TouchOffGrid(*prior);
+        if (has_prior && !refresh) {
+          checkpoints_.TouchOffGrid(prior);
           return;
         }
         if (!EvictForHost(charge, charge, budget, place, host_avail, prior_bytes, prior_bytes, {}, prior_ptr))
           return;
       }
-      if (prior) checkpoints_.EraseOffGrid(*prior);
+      if (has_prior) checkpoints_.EraseOffGrid(prior);
       Capture(seq, n, entry.state, planes);
       if (entry.draft_rows) {
         entry.draft.resize(extra);
