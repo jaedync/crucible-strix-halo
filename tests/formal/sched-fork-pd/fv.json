@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
+  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -33,6 +33,14 @@
     "grammarStaysOff"
   ],
   "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/prefix_admission/images.rs",
+      "what": "Image span alignment and identity checks before admission."
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/locality.rs",
+      "what": "The cohort can change the next candidate. Lease rotation, prefix waiting and pending token accounting follow the same transitions."
+    },
     {
       "path": "rust/crucible-server/src/sched/batch.rs",
       "what": "work_once, its phases and its state, LiveRequest::shown_id"

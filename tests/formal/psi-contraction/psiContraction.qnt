@@ -259,11 +259,30 @@ module psiContraction {
     Set(COLD, EXPIRED).contains(st.pages.nth(i)),
     st' = update(st, i, if (st.pages.nth(i) == COLD) LOST else LAPSED), since' = since, audit' = OK, event' = ""
   }
-  // kv_page_pool.h:901-959; kv_spill_policy.h:121-133. At most two outstanding eviction tickets.
+  // kv_page_pool_eviction.h:AllocationVictim. Up to two single-page chains with equal charges.
+  // An expired head goes first. Otherwise only a missing payload can beat a live checkpoint.
+  pure def spillPage(p: Pool): int = {
+    val oldest = p.leaves.head().pid
+    if (p.leaves.length() == 1 or p.pages.nth(oldest) != COLD) oldest
+    else {
+      val other = p.leaves.nth(1).pid
+      if (Set(LOST, LAPSED, STRANDED).contains(p.pages.nth(other))) other else oldest
+    }
+  }
   action spill = all {
     st.leaves.length() > 0, at(st, SPILL).size() < 2,
-    st' = { ...update(st, st.leaves.head().pid, SPILL), leaves: st.leaves.tail() },
-    since' = since, audit' = OK, event' = ""
+    {
+      val victim = spillPage(st)
+      val q = update(evict(st, victim), victim, SPILL)
+      val stored = Set(COLD, EXPIRED)
+      all {
+        st' = q,
+        audit' = { ...OK, kept: expired(st).contains(st.leaves.head().pid) or
+          not(stored.contains(st.pages.nth(victim))) or
+          q.leaves.indices().forall(i => stored.contains(q.pages.nth(q.leaves.nth(i).pid))) }
+      }
+    },
+    since' = since, event' = ""
   }
   // kv_page_pool.h:1004-1025; kv_segment_controller.h:343-352; qwen4_kv_pool.h:1405-1411.
   // Success and failure both return the page. The controller then tries to finish the retirement.

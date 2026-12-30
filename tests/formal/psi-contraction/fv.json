@@ -1,7 +1,7 @@
 {
   "spec": "psiContraction.qnt",
   "quint": "0.33.1",
-  "syncCommit": "b42f2b2e08f84eaf3a14c1e9fcc10b5e4dc7dafe",
+  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
   "invariants": [
     "floorKept",
     "activeKept",
@@ -18,6 +18,10 @@
     "evictionOrder"
   ],
   "covers": [
+    {
+      "path": "engine/runtime/kv_page_pool_eviction.h",
+      "what": "Cold leaf removal, lost checkpoint pricing, spill accounting and oldest-first contraction."
+    },
     {
       "path": "engine/runtime/kv_segment_controller.h",
       "what": "KvSegmentController: maintenance, clocks, pressure, relocation and finalization"
@@ -441,6 +445,19 @@
         {
           "from": "not(moves(a)) or at(a, FREE).size() > 0",
           "to": "not(moves(a)) or at(a, FREE).size() > 1"
+        }
+      ],
+      "expect": {
+        "violates": "evictionPolicy"
+      }
+    },
+    {
+      "name": "mutant-spill-lost-payload",
+      "mirrors": "kv_page_pool_eviction.h: ignore the loss of a checkpoint during demand eviction.",
+      "replace": [
+        {
+          "from": "val victim = spillPage(st)",
+          "to": "val victim = st.leaves.head().pid"
         }
       ],
       "expect": {

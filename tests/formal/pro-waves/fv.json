@@ -1,7 +1,7 @@
 {
   "spec": "proWaves.qnt",
   "quint": "0.33.1",
-  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
+  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
   "covers": [
     {
       "path": "rust/crucible-server/src/pro/mod.rs",
