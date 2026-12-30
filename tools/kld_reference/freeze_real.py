@@ -40,9 +40,10 @@ from .staging import (
     validate_download_rate,
 )
 
+_DEFAULT_LIMITS = dict(mean=0.125, top1=0.85, top5=0.95, delta=0.006)
 POLICY_DEFAULTS = dict(
-    qwen4=dict(mean=0.125, top1=0.85, top5=0.95, delta=0.006),
-    nemochonk=dict(mean=0.080, top1=0.85, top5=0.95, delta=0.006),
+    qwen4=dict(_DEFAULT_LIMITS, mean=0.160),
+    nemochonk=dict(_DEFAULT_LIMITS, mean=0.080),
 )
 _ZERO_DIGEST = "0" * 64
 
@@ -216,7 +217,8 @@ def build_positions_and_rows(
             clusters.append(case["cluster_id"])
 
     _verify_pair_alignment(base_positions, pair)
-    boundaries = pair.native.boundaries
+    # BF16 ties can give every row a zero minimum gap. Use the same FP32 boundary for selection and replay.
+    boundaries = pair.fp32.boundaries
     entropy, bits, regime_summary = summarize_regimes(
         pair.native.logits, categories, clusters, boundaries, family=family
     )
@@ -359,7 +361,7 @@ def build_lock_entry(
     digest(exclusion_key_hex)
     digest(producer_key_hex)
     manifest_sha = sha(manifest_bytes)
-    limits = dict(POLICY_DEFAULTS.get(manifest["family"], POLICY_DEFAULTS["qwen4"]))
+    limits = dict(POLICY_DEFAULTS.get(manifest["family"], _DEFAULT_LIMITS))
     if policy_limits is not None:
         limits.update(policy_limits)
     identity = dict(

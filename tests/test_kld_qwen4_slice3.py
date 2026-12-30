@@ -520,6 +520,46 @@ def _mini_release_inputs(vocab=260):
     return cases, raw_ids, pair, beh_records, b"".join(beh_bytes)
 
 
+def test_freeze_uses_fp32_router_boundaries_and_native_entropy():
+    cases, raw_ids, pair, *_ = _mini_release_inputs()
+    # BF16 ties at every row would select consecutive cases instead of the FP32 low gaps.
+    tied = stream.Route(tuple(range(8)), 7, 9, 0.0, visit=0)
+    native = replace(pair.native, decisions=((tied,),) * len(pair.native.keys))
+    positions, _, summary, _ = freeze_real.build_positions_and_rows(
+        cases, raw_ids, replace(pair, native=native), "qwen4"
+    )
+
+    assert len(summary) == 6
+    for stats in summary.values():
+        router = stats["router"]
+        assert router["rows"] == (stats["rows"] + 9) // 10
+        assert router["rows"] >= 8 and router["clusters"] >= 3
+    logp = kld_metrics.log_softmax(native.logits)
+    entropy = -np.sum(np.exp(logp) * logp, axis=1)
+    for i, (row, boundary) in enumerate(zip(positions, pair.fp32.boundaries, strict=True)):
+        assert row["route_gap"] == boundary.gap
+        assert row["route_ids"] == [boundary.kth_id, boundary.next_id]
+        assert row["route_visit"] == boundary.visit and row["route_k"] == boundary.k
+        assert row["H_nats"] == pytest.approx(entropy[i], abs=1e-14)
+        assert row["regime_bits"] & 3 == (1 if i % 2 == 0 else 2)
+        if row["regime_bits"] & 4:
+            assert i % 8 == 0
+
+
+@pytest.mark.parametrize("family,mean", [("qwen4", 0.160), ("nemochonk", 0.080), ("glm5next", 0.125)])
+def test_freeze_v1_policy_defaults(family, mean):
+    manifest = dict(family=family, source=dict(upstream_commit="1" * 40), pack_sha256="2" * 64,
+                    trunk=None, kv_profile="pool-bf16.kv-fp16", tower="3" * 64, corpus_id="4" * 64)
+    entry = freeze_real.build_lock_entry(
+        dataset_id="sample-user/crucible-reference", hf_commit="5" * 40,
+        manifest=manifest, manifest_bytes=canonical(manifest), calibration_sha256="6" * 64,
+        exclusion_key_hex="7" * 64, producer_key_hex="8" * 64,
+    )
+    policy = entry["policy"]
+    assert entry["protocol_version"] == policy["identity"]["protocol_version"] == "1"
+    assert policy == dict(identity=policy["identity"], sealed=True, mean=mean, top1=0.85, top5=0.95, delta=0.006)
+
+
 def test_freeze_manifest_roundtrip_unverified_calibration_and_hf_staging(tmp_path, monkeypatch):
     vocab = 260
     monkeypatch.setitem(kld_manifest.VOCAB, "qwen4", vocab)

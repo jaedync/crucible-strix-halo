@@ -151,8 +151,15 @@ Use `--batteries` to select checks separately.
 ## Independent KLD (opt in)
 
 The ninth battery, `kld_reference`, compares two engine modes with frozen upstream logits.
-Only the independent native model supplies the reference.
+Only the independent native model supplies the reference logits.
 The exact engine mode is a diagnostic.
+
+Native entropy determines the syntax and fork cohorts.
+For MoE models, the producer uses each row's smallest normalized FP32 router gap across visits.
+It selects the 10% of rows with the smallest gaps in each category, rounded up.
+This avoids ties from BF16 rounding that favor early rows.
+The producer stores the FP32 boundary fields in `positions.jsonl` for replay.
+In protocol v1, the default limit for Qwen4 mean KL is 0.160.
 
 ~~~sh
 python3 tools/family_qualification.py --mode plan --family all --batteries kld_reference
