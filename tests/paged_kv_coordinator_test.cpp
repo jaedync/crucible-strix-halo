@@ -276,6 +276,30 @@ std::vector<int> Joined(std::span<const int> start, const std::vector<int>& more
   return text;
 }
 
+// A tail depends on its last full page even when that page has no grid checkpoint.
+void TestTailRecoveryPrice() {
+  auto storage = WithSegments(1);
+  Kv<> owner(storage, Config(72, 1, 1, 2), 8 * kGridBytes);
+  auto& pool = owner.Pool();
+  auto& store = owner.Checkpoints();
+  const auto header = Tokens(64, 1), tail = Tokens(4097, 2);
+  assert(pool.OpenSequence(1, kLocalTenant, header, {}, {}, 1));
+  const auto id = store.NextGridId();
+  assert(pool.AttachGdpCheckpoint(1, 0, id, kGridBytes));
+  assert(store.StoreGrid(id, {}, pool.SequenceBlockNode(1, 0), 64));
+  assert(pool.ReleaseSequence(1));
+  assert(pool.OpenSequence(2, kLocalTenant, tail, {}, {}, 2));
+  store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(2, 63), .charge = kGridBytes + 4,
+                       .tokens = tail.size(), .suffix = {tail.back()}});
+  assert(pool.ReleaseSequence(2));
+  assert(pool.EvictOneColdLeaf({}, false).evicted);
+  store.ReclaimEvicted(pool);
+  store.PruneOrphans(pool, nullptr);
+  assert(store.OffGridCount() == 1 && store.GridCount() == 0);
+  assert(pool.PlanPrefix(kLocalTenant, tail, {}).matched_nodes.size() == 64);
+  pool.CheckInvariants();
+}
+
 void TestStoreEvictionOrder() {
   CheckpointRig rig(64, kGridBytes, 400);
   Store& s = rig.store;
@@ -1797,6 +1821,8 @@ void TestAdmitAndBindOomRollsBackSequence() {
     cfg.spill_identity = "coord-partial-oom-v1";
     cfg.state_disk_write_delay_ms = 20;
     Kv<> kv(storage, cfg);
+    // This case checks private reopen after four writes, not the deadline tested above.
+    kv.SetAdmissionWaitBudgetForTest(std::chrono::seconds(5));
 
     const auto b01_toks = Tokens(129, 1);
     const auto p_toks = Tokens(129, 1);
@@ -1841,6 +1867,7 @@ void TestAdmitAndBindOomRollsBackSequence() {
 }  // namespace
 
 int main() {
+  TestTailRecoveryPrice();
   TestStoreEvictionOrder();
   TestGridCheckpointsUseTheWholeBudget();
   TestBusyStreamKeepsIdleAndSharedCheckpoints();

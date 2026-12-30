@@ -558,6 +558,13 @@ class LookupIndex {
     }
   }
 
+  // Copy the live suffix into caller storage. A prompt length in `from` excludes prompt tokens.
+  std::span<const int> Tail(std::span<int> out, size_t from = 0) const {
+    if (from >= total_len_) return {};
+    const size_t count = std::min({out.size(), LiveSize(), total_len_ - from});
+    for (size_t i = 0; i < count; ++i) out[i] = ring_[(total_len_ - count + i) & mask_];
+    return out.first(count);
+  }
   bool Empty() const { return LiveSize() == 0; }
   // Caller must ensure !Empty() (LiveSize() > 0).
   int Back() const { return ring_[(total_len_ - 1) & mask_]; }

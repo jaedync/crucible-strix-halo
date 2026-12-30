@@ -13,8 +13,9 @@ inline constexpr int kDefaultMtpPrefix = 0;
 #else
 inline constexpr int kDefaultMtpPrefix = 4096;
 #endif
-// Prompt lookup (batched serve): copy up to `lookup` history tokens after the longest suffix match of at least
-// `lookup_min` tokens. Verification commits only target tokens, so the output does not depend on it.
+// Batched lookup tries this request first. With an explicit nonzero tenant and automatic cache policy,
+// it can also copy up to `lookup` tokens from earlier outputs after a match of at least `lookup_min` tokens.
+// Verification commits only target tokens.
 inline constexpr int kDefaultLookup = 0;
 inline constexpr int kDefaultLookupMin = 8;
 

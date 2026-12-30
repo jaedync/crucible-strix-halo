@@ -2,6 +2,7 @@
 #pragma once
 #include "../runtime/draft_accept.h"
 #include "../runtime/draft_policy.h"
+#include "../runtime/suffix_tree.h"
 #include "../runtime/draft_stop.h"
 #include "../runtime/draft_value.h"
 #include "../runtime/sampling_shortlist.h"
@@ -85,6 +86,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     };
     hooks.close = [this](uint64_t id) {
       const State& s = states_.at(id);
+      PublishSuffix(s);
       // The tail save (Settle) runs after the close and reads these pending pairs.
       closed_.at(size_t(s.slot)) = Closed{s.mpos, s.ctoks, s.Full()};
       // Opt-in draft statistics (G15 A/B: a tail restore starts the MTP warm-up at the restored length).
@@ -241,6 +243,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     std::vector<int> ids, ctoks;
     std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
     crucible::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
+    crucible::SuffixTree::Owner suffix_owner;  // zero wire key disables cross-request copies
     crucible::CopySpan copy;     // the rule for `lookup`, the copy depth of the next step (spec_span.h)
     bool value = false;          // draft_value: chain length by expected tokens per ms
     crucible::DraftCalibration greedy_cal = crucible::DraftCalibration::ForTarget(),
@@ -355,10 +358,16 @@ class BatchSpecDecoderT : public BatchMtpSlots {
       s.phase = s.phases.Next(s.phase, token);
     }
   }
-  // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
-  std::vector<int> Lookup(const State& s, int depth) const {
-    if (!s.lookup || depth < 2) return {};
-    return s.history.StackedDraft(std::min(s.lookup, depth));
+  // Only target output goes into the shared tree. A verify step can run past a stop.
+  void PublishSuffix(const State& s) {
+    if (s.suffix_owner.wire == crucible::kLocalTenant) return;
+    std::array<int, crucible::SuffixTree::kTokens> scratch;
+    const auto output = s.history.Tail(scratch, s.ids.size());
+    const auto stop = std::find_first_of(output.begin(), output.end(), s.stops.begin(), s.stops.end());
+    suffixes_.Publish(s.suffix_owner, output.first(size_t(stop - output.begin())));
+  }
+  std::vector<int> Lookup(const State& s, int depth, int first = -1) const {
+    return suffixes_.Lookup(s.suffix_owner, s.history, s.lookup_min, std::min(s.lookup, depth), first);
   }
   // Draft head pass counters: the host time of one head call, where the call already returns host values
   // (the choice and the margin), so these reads add no wait. Counters only.
@@ -550,6 +559,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
   std::array<bool, kMaxStreams> restored_carry_{};
+  crucible::SuffixTree suffixes_;
   std::map<uint64_t, State> states_;
   std::vector<uint64_t> settle_;
 #ifdef QWEN4_MODEL_TARGET

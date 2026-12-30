@@ -251,8 +251,8 @@ MUTANTS = {
     'pool-allocation-by-use': (
         'conformance',
         POOL,
-        'EvictOrder order = EvictOrder::UnprovenFirst) {',
-        'EvictOrder order = EvictOrder::LeastRecentlyUsed) {',
+        'EvictOrder order = EvictOrder::UnprovenFirst);',
+        'EvictOrder order = EvictOrder::LeastRecentlyUsed);',
     ),
     'pool-idle-ignores-room': (
         'conformance',

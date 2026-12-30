@@ -6,6 +6,9 @@ mod command;
 mod dispatch;
 mod draft_tally;
 mod events;
+pub(super) mod locality;
+#[cfg(test)]
+mod locality_tests;
 mod rotation;
 #[cfg(test)]
 mod rotation_tests;
@@ -334,6 +337,7 @@ pub struct Batch {
     pub expected_contexts: Vec<i64>,
     /// Size-aware and heat-aware slot eviction tracker synchronized with physical slots.
     pub slot_lru: SlotEvictionTracker,
+    expert_profile: Option<locality::ExpertProfile>,
     /// id(first job) -> (first job, slot class, time)
     pub kept: IndexMap<usize, (Arc<SchedJob>, i64, f64)>,
     pub staging: HashMap<usize, StageRecord>,
@@ -429,6 +433,7 @@ impl Batch {
             free_contexts: vec![],
             expected_contexts: vec![],
             slot_lru: SlotEvictionTracker::default(),
+            expert_profile: None,
             kept: IndexMap::new(),
             staging: HashMap::new(),
             compile_waits: HashMap::new(),

@@ -1,7 +1,7 @@
 {
   "spec": "anthropicMessagesStream.qnt",
   "quint": "0.33.1",
-  "syncCommit": "5f0931398afe34ca8399c4fb1ee948307e338223",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "covers": [
     {
       "path": "rust/crucible-server/src/anthropic.rs",

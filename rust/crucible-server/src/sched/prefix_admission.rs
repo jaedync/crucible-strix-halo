@@ -1,5 +1,7 @@
 //! A GLM or Nano snapshot becomes visible when the producer completes a pass. Defer the
 //! consumer's open, not a slot: its ordinary cache lookup then sees the completed frontier.
+mod images;
+
 use super::batch::Batch;
 use super::family_policy::PrefixAdmissionKind;
 use super::job::SchedJob;
@@ -37,8 +39,11 @@ fn text(job: &SchedJob) -> Option<Ids<'_>> {
     // different wave would change the leader's launch boundaries but not its siblings'.
     if job.after.is_some()
         || p.contains_key("crucible_confidence")
+        || p.contains_key("pd_ticket")
+        // The worker does not advertise the phase-specific row cap or its grid origin.
+        // A page-aligned cut can still split a route into a 1..8 row fragment.
+        || (p.get("images").is_some_and(Value::truthy) && job.thinking_routes().is_some())
         || job.is_cancelled()
-        || p.get("images").is_some_and(Value::truthy)
         || p.get("cache_control").is_some_and(|v| v.as_str() != Some("auto"))
     {
         return None;
@@ -68,20 +73,92 @@ pub(super) fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize)
         return 0;
     }
     let (Some(left), Some(right)) = (text(a), text(b)) else { return 0 };
-    let bound = limit.min(left.len()).min(right.len());
+    let (Some(a), Some(b)) = (images::spans(a, &left), images::spans(b, &right)) else { return 0 };
+    let bound = images::common_bound(&a, &b, limit.min(left.len()).min(right.len()));
     if bound < grid {
         return 0;
     }
-    let n = (0..bound)
-        .take_while(|&i| left.token(i).is_some_and(|id| right.token(i) == Some(id)))
-        .count();
-    n / grid * grid
+    let n = (0..bound).take_while(|&i| left.token(i).is_some_and(|id| right.token(i) == Some(id))).count();
+    images::aligned(&a, n, grid)
+}
+
+// A short consumer must not resume with 1..8 rows on the small-row kernels, even when
+// another consumer justified a deeper shared checkpoint. Match the QSA restore limit.
+fn peer_cut(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize, paged: bool) -> usize {
+    let bound = if paged && b.payload.fields.get("images").is_some_and(Value::truthy) {
+        limit.min(b.ids_len().saturating_sub(super::batch::SMALL_ROW_CHUNK + 1).max(0) as usize)
+    } else {
+        limit
+    };
+    let cut = common_rows(a, b, bound, grid);
+    // The key of a page before the first image is text-only. Publishing a new cut there
+    // could move a short text consumer onto small-row kernels. Only infer image-backed cuts.
+    if paged && (images::before_first(a, cut) || images::before_first(b, cut)) {
+        0
+    } else {
+        cut
+    }
 }
 
 impl Batch {
+    fn image_grid_ready(&self, grid: usize) -> bool {
+        // The engine can rejoin the cold launch grid at a full page only for page-aligned steps.
+        self.prefill_rows.is_none_or(|rows| rows > 0 && (rows as usize).is_multiple_of(grid))
+    }
+
+    // Look for an image whose first complete, portable boundary another queued turn can reuse.
+    // The queue is already bounded. Limit the probe to the image and its next grid point;
+    // plan_prefix chooses the longest safe cut after we remove the pioneer from the queue.
+    pub(super) fn image_pioneer(&self, queue: &[Arc<SchedJob>]) -> Option<usize> {
+        let grid = self.prefix_grid?;
+        let policy = self.shared.config().policy().prefix_admission;
+        let paged = grid >= 64 && policy == PrefixAdmissionKind::PagedQsa;
+        if paged && !self.image_grid_ready(grid) {
+            return None;
+        }
+        for (i, job) in queue.iter().enumerate() {
+            let fields = &job.payload.fields;
+            if !fields.contains_key("images")
+                || paged && fields.get("exact").is_some_and(Value::truthy)
+                || self.prefix_blocked(job)
+            {
+                continue;
+            }
+            let Some(ids) = text(job) else { continue };
+            let Some(spans) = images::spans(job, &ids) else { continue };
+            let Some(image) = spans.first() else { continue };
+            let floor = images::first_cut(&spans, self.prefix_min_cut, grid);
+            let cut = if policy == PrefixAdmissionKind::HostBoundaryOnly {
+                let mark = int_of(fields.get("shared_prefix_tokens")).unwrap_or(0).max(0) as usize;
+                if mark < floor.max(256) || mark > ids.len() {
+                    continue;
+                }
+                mark
+            } else {
+                let limit = int_of(fields.get("cache_prefix_tokens")).filter(|&n| n > 0);
+                let point = floor;
+                if limit.is_some_and(|n| point > n as usize)
+                    || point > ids.len().saturating_sub(if paged { super::batch::SMALL_ROW_CHUNK as usize } else { 0 })
+                {
+                    continue;
+                }
+                point
+            };
+            if queue[i + 1..].iter().any(|peer| {
+                images::same_first(image, peer)
+                    && !self.prefix_blocked(peer)
+                    && peer_cut(job, peer, cut, grid, paged) == cut
+            }) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     pub(super) fn plan_prefix(&self, job: &SchedJob) -> (usize, Option<usize>) {
         let Some(grid) = self.prefix_grid else { return (0, None) };
         let Some(ids) = text(job) else { return (0, None) };
+        let Some(spans) = images::spans(job, &ids) else { return (0, None) };
         let prefix = int_of(job.payload.fields.get("cache_prefix_tokens")).filter(|n| *n > 0);
         let admission = self.shared.config().policy().prefix_admission;
         if admission == PrefixAdmissionKind::HostBoundaryOnly {
@@ -90,33 +167,34 @@ impl Batch {
             let shared = int_of(job.payload.fields.get("shared_prefix_tokens")).filter(|n| *n > 0);
             let floor = 256.max(self.prefix_min_cut as i64);
             let cut = shared.filter(|&n| n >= floor && n as usize <= ids.len()).unwrap_or(0);
-            return (cut as usize, None);
+            let safe = images::aligned(&spans, cut as usize, 1);
+            return (if safe == cut as usize { safe } else { 0 }, None);
         }
         let paged_qwen4 = grid >= 64 && admission == PrefixAdmissionKind::PagedQsa;
+        if paged_qwen4 && !spans.is_empty() && !self.image_grid_ready(grid) {
+            return (0, None);
+        }
         if paged_qwen4 && job.payload.fields.get("exact").is_some_and(Value::truthy) {
             return (0, None);
         }
         // Paged Qwen4/Flash-Next always leave > SMALL_ROW_CHUNK (8) trailing tokens (matching C++
         // PagedPrefillCut) so the final chunk stays on bulk prefill kernels instead of small-row decode.
-        let tail_limit = if paged_qwen4 {
-            ids.len().saturating_sub(super::batch::SMALL_ROW_CHUNK as usize)
-        } else {
-            ids.len()
-        };
+        let tail_limit =
+            if paged_qwen4 { ids.len().saturating_sub(super::batch::SMALL_ROW_CHUNK as usize) } else { ids.len() };
         let bound = prefix.map_or(tail_limit, |n| (n as usize).min(tail_limit));
-        let stable = bound / grid * grid;
+        let stable = images::aligned(&spans, bound, grid);
         if stable == 0 {
             return (0, None);
         }
         // The tokenizer marks system/tools. Concurrent branches can also share the subsequent history.
         let marked = int_of(job.payload.fields.get("shared_prefix_tokens"))
             .filter(|&n| n > 0)
-            .map_or(0, |n| stable.min(n as usize) / grid * grid);
+            .map_or(0, |n| images::aligned(&spans, stable.min(n as usize), grid));
         // Siblings that cannot fork read this prefix after the leader's prompt. A fork copies the slot, and a cut would
         // only change the prefill chunks of the leader.
         let siblings = self.siblings.iter().filter(|s| !s.leader().is_some_and(|leader| self.forks(&leader)));
         let peers = self.waiting.iter().chain(siblings);
-        let cut = peers.map(|other| common_rows(job, other, stable, grid)).max().unwrap_or(0);
+        let cut = peers.map(|other| peer_cut(job, other, stable, grid, paged_qwen4)).max().unwrap_or(0);
         if cut > marked {
             if cut >= self.prefix_min_cut {
                 (cut, Some(cut))
@@ -132,28 +210,46 @@ impl Batch {
         }
     }
 
-    pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
-        let Some(grid) = self.prefix_grid else { return false };
-        if grid >= 64
-            && self.shared.config().policy().prefix_admission == PrefixAdmissionKind::PagedQsa
-            && job.payload.fields.get("exact").is_some_and(Value::truthy)
-        {
-            return false;
+    // Locality probes must not install a wait for a job that admission has not visited.
+    fn prefix_producer(&self, job: &SchedJob) -> Option<u64> {
+        let grid = self.prefix_grid?;
+        let paged = grid >= 64 && self.shared.config().policy().prefix_admission == PrefixAdmissionKind::PagedQsa;
+        if paged && job.payload.fields.get("exact").is_some_and(Value::truthy) {
+            return None;
         }
         // Request IDs never repeat. A cancelled producer disappears before the next admission pass.
-        if let Some(entry) = self.prefix_waits.get(&job.key()).and_then(|id| self.active.get(id)) {
-            return !entry.ready && entry.prefilled < entry.prefix_cut as i64;
+        if let Some(&id) = self.prefix_waits.get(&job.key()) {
+            if let Some(entry) = self.active.get(&id) {
+                let waiting = !entry.ready && entry.prefilled < entry.prefix_cut as i64;
+                return waiting.then_some(id);
+            }
         }
         for (&id, entry) in &self.active {
             let cut = entry.prefix_cut;
-            if cut > 0 && !entry.ready && entry.prefilled < cut as i64 && common_rows(&entry.job, job, cut, grid) == cut {
-                self.prefix_waits.insert(job.key(), id);
-                return true;
+            if cut > 0
+                && !entry.ready
+                && entry.prefilled < cut as i64
+                && peer_cut(&entry.job, job, cut, grid, paged) == cut
+            {
+                return Some(id);
             }
         }
-        false
+        None
+    }
+
+    pub(super) fn prefix_blocked(&self, job: &SchedJob) -> bool {
+        self.prefix_producer(job).is_some()
+    }
+
+    pub(super) fn wait_for_prefix(&mut self, job: &Arc<SchedJob>) -> bool {
+        let Some(id) = self.prefix_producer(job) else { return false };
+        self.prefix_waits.insert(job.key(), id);
+        true
     }
 }
+
+#[cfg(test)]
+mod image_tests;
 
 #[cfg(test)]
 mod tests {

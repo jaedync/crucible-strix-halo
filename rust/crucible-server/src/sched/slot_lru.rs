@@ -327,6 +327,16 @@ impl SlotEvictionTracker {
         Self::is_hot_large_entry(entry) && !Self::matches_session(entry, session_key, prompt_tokens, prefix_tokens)
     }
 
+    // Only a scheduling hint. The engine checks the complete token and image keys before restoring state.
+    pub(super) fn has_idle_ancestor(&self, slot: i64, key: u64, tokens: u64, prefix: &[i64]) -> bool {
+        self.slots.iter().any(|s| {
+            s.slot_context == slot
+                && !s.busy
+                && (1..=tokens).contains(&s.cached_tokens)
+                && Self::matches_session(s, key, tokens, prefix)
+        })
+    }
+
     /// True if `(session_key, prompt_tokens, prefix_tokens)` directly matches an idle hot large slot in `slot_context`.
     pub fn matches_hot_large_slot(
         &self,

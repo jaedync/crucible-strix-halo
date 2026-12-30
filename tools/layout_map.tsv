@@ -79,6 +79,7 @@ engine/draft_head_policy.h	engine/runtime/draft_head_policy.h	runtime	Proposal h
 engine/draft_ops.h	engine/runtime/draft_ops.h	runtime	Draft-only sampling kernels.	
 engine/draft_overlap.h	engine/runtime/draft_overlap.h	runtime	Fragment in engine.hip: draft overlap.	
 engine/draft_policy.h	engine/runtime/draft_policy.h	runtime	CPU proposal helpers.	
+engine/runtime/suffix_tree.h	engine/runtime/suffix_tree.h	runtime	Bounded suffix proposals for one tenant.	Tests: tests/suffix_tree_test.cpp.
 engine/draft_value.h	engine/runtime/draft_value.h	runtime	Value-aware draft length.	
 engine/runtime/draft_accept.h	engine/runtime/draft_accept.h	runtime	Draft acceptance prior from the MTP margin (moved down from cli).	
 engine/runtime/dflash_tree.h	engine/runtime/dflash_tree.h	runtime	Shared DFlash2 and NemoChonk verification topology, ancestor paths and row compaction.	Tests: tests/dflash_tree_test.cpp.
@@ -93,6 +94,7 @@ engine/runtime/draft_stop.h	engine/runtime/draft_stop.h	runtime	No draft row aft
 engine/runtime/gen_options.h	engine/runtime/gen_options.h	runtime	Generation options and draft selection rules (moved down from cli).	
 engine/runtime/kv_page_pool.h	engine/runtime/kv_page_pool.h	runtime	Unified dynamic 64-token paged KV pool, refcounted prefix tree, and strict FIFO admission controller.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/kv_page_pool_types.h	engine/runtime/kv_page_pool_types.h	runtime	Value types, geometry constants, and prefix-hash helpers for KvPagePool.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
+engine/runtime/kv_page_pool_eviction.h	engine/runtime/kv_page_pool_eviction.h	runtime	Cold KV leaves and recurrent state recovery costs.	Tests: tests/kv_page_pool_test.cpp.
 engine/runtime/kv_page_pool_segments.h	engine/runtime/kv_page_pool_segments.h	runtime	KvPagePool members: dynamic segment expansion, idle cold expiration, tail retirement, and relocation.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
 engine/runtime/kv_page_pool_invariants.h	engine/runtime/kv_page_pool_invariants.h	runtime	KvPagePool members: exhaustive invariant verification for unit tests and fuzzing.	New file (ddd-step5); tests/kv_page_pool_test.cpp.
 engine/runtime/kv_page_pool_admission.h	engine/runtime/kv_page_pool_admission.h	runtime	FifoAdmissionController: strict FIFO admission and LIFO preemption over KvPagePool.	New file (ddd-step5); tests/kv_page_pool_test.cpp.

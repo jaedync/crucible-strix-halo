@@ -1229,6 +1229,44 @@ module hy41PagedKv {
       { ...sDrop, evictedSincePrune: false, pruneRecheck: res.recheck }
     }
 
+  // KvPagePool::RecoveryPrice. All leaves fit in the 32-candidate window in this model.
+  // Each off-grid state needs its last full page. Use the page payload and actual tail charges
+  // for the conformance replay, and small weights for TLC, as in the host budget model.
+  pure def recoveryPrice(s: State, nid: int): { work: int, bytes: int } = {
+    def live(n) = s.gridCkpts.keys().contains(s.nodes.get(n).ckptId)
+    val grid = live(nid)
+    val deps = s.tailCkpts.foldl({ count: 0, extra: 0, charge: 0 }, (acc, e) =>
+      if (e.hasParentKey and e.parentKey == s.nodes.get(nid).key)
+        { count: acc.count + 1, extra: acc.extra + e.tokens % PAGE_TOKENS, charge: acc.charge + e.charge }
+      else acc)
+    if (not(grid) and deps.count == 0) { work: 0, bytes: 1 }
+    else {
+      val path = range(0, MAX_NODES).foldl({ at: s.nodes.get(nid).parent, work: 1, pages: 1 }, (p, _) =>
+        if (p.at < 0 or live(p.at)) p
+        else {
+          val node = s.nodes.get(p.at)
+          val own = p.pages == p.work and node.children.size() == 1 and s.pages.get(node.pageId).ref == 0
+          { at: node.parent, work: p.work + 1, pages: if (own) p.pages + 1 else p.pages }
+        }
+      )
+      val pageBytes = if (EXACT_BYTES) 983040 else 1
+      { work: path.work * PAGE_TOKENS * (deps.count + (if (grid) 1 else 0)) + deps.extra,
+        bytes: path.pages * pageBytes + deps.charge + (if (grid) GRID_BYTES else 0) }
+    }
+  }
+
+  pure def cheaperLeaf(s: State, a: int, b: int): bool = {
+    val x = recoveryPrice(s, a)
+    val y = recoveryPrice(s, b)
+    x.work * y.bytes < y.work * x.bytes
+  }
+
+  pure def allocationVictim(s: State, leaves: List[int]): int = {
+    val first = leaves.nth(0)
+    if (leaves.length() == 1 or s.pages.get(s.nodes.get(first).pageId).expiry != "No") first
+    else leaves.foldl(first, (best, n) => if (cheaperLeaf(s, n, best)) n else best)
+  }
+
   // KvPagePool::EvictOneColdLeaf (kv_page_pool.h:901-959)
   // byUse is EvictOrder::LeastRecentlyUsed, the order of a contraction. An allocation takes the unproven leaves first.
   // NextVictimIsUnproven (kv_page_pool.h:1086-1090): of two equal uses the unproven leaf goes first.
@@ -1236,6 +1274,7 @@ module hy41PagedKv {
     def useOf(id) = s.nodes.get(id).lastUse
     val nid =
       if (s.probationLru.length() == 0 and s.protectedLru.length() == 0) -1
+      else if (not(byUse)) allocationVictim(s, if (s.probationLru.length() > 0) s.probationLru else s.protectedLru)
       else if (s.probationLru.length() == 0) s.protectedLru.nth(0)
       else if (s.protectedLru.length() == 0) s.probationLru.nth(0)
       else if (not(byUse) or useOf(s.probationLru.nth(0)) <= useOf(s.protectedLru.nth(0))) s.probationLru.nth(0)
