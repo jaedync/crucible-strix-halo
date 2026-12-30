@@ -22,6 +22,7 @@ using TokenWindow = std::array<int, 3>;  // current, previous, oldest; left pad 
 using Multipliers = std::array<uint64_t, 3>;
 using RowIds = std::array<uint64_t, kEngramHeads>;
 inline constexpr int kPackedWords = 1 + kChannels / 4;
+inline constexpr int PackedWordsForK(int k) noexcept { return 1 + (kChannels * k) / 16; }
 
 struct EngramHash {
   Moduli primes;
@@ -77,6 +78,32 @@ inline EngramRow DecodeK4(const uint16_t* words, const EngramRow& bias) {
   return row;
 }
 
+inline EngramRow DecodeK3(const uint16_t* words, const EngramRow& bias) {
+  const float scale = exl3_host::HalfBitsToF32(words[0]);
+  const uint16_t* stream = words + 1;
+  constexpr int kStreamWords = (kChannels * 3) / 16;
+  uint32_t sym[kChannels];
+  for (int i = 0; i < kChannels; ++i) {
+    const int bit = i * 3;
+    const int w = bit >> 4;
+    const int sh = bit & 15;
+    const int w_next = (w + 1 == kStreamWords) ? 0 : (w + 1);
+    const uint32_t win = uint32_t(stream[w]) | (uint32_t(stream[w_next]) << 16);
+    sym[i] = (win >> sh) & 7u;
+  }
+  EngramRow row;
+  for (int i = 0; i < kChannels; ++i) {
+    unsigned state = 0;
+    for (int j = 0; j < 6; ++j) state |= sym[(i + kChannels - j) % kChannels] << (3 * j);
+    row[i] = exl3_host::DecodeMul1State(state & 0xFFFFu) * scale + bias[i];
+  }
+  return row;
+}
+
+inline EngramRow DecodePacked(const uint16_t* words, int k, const EngramRow& bias) {
+  return k == 3 ? DecodeK3(words, bias) : DecodeK4(words, bias);
+}
+
 inline uint64_t CheckedEngramRowOffset(uint64_t row, int width) {
   Require(width > 0, "Engram row width");
   const uint64_t row_bytes = uint64_t(width) * 2ULL;
@@ -87,13 +114,15 @@ inline uint64_t CheckedEngramRowOffset(uint64_t row, int width) {
 inline EngramRow ReadRow(st::Checkpoint& file, const std::string& name, uint64_t row,
                          bool packed, const EngramRow& bias) {
   const auto& info = file.Info(name);
-  const int width = packed ? kPackedWords : kChannels;
+  int packed_k = 4;
+  if (packed && info.shape.size() == 2 && info.shape[1] == PackedWordsForK(3)) packed_k = 3;
+  const int width = packed ? PackedWordsForK(packed_k) : kChannels;
   const uint64_t byte_offset = CheckedEngramRowOffset(row, width);
   Require(info.dtype == (packed ? "I16" : "BF16") && info.shape.size() == 2 && info.shape[1] == width &&
           info.shape[0] > 0 && row < uint64_t(info.shape[0]), name);
   std::array<uint16_t, kChannels> words;
   file.ReadRange(name, byte_offset, words.data(), size_t(width) * 2);
-  if (packed) return DecodeK4(words.data(), bias);
+  if (packed) return DecodePacked(words.data(), packed_k, bias);
   EngramRow values;
   std::transform(words.begin(), words.end(), values.begin(), exl3_host::Bf16BitsToF32);
   return values;
@@ -213,16 +242,19 @@ class ShardFile {
 
 }  // namespace engram_detail
 
-inline void CheckTableMetadataFields(const config::Fields& header, const Hy4FlashConfig& cfg) {
+inline int CheckTableMetadataFields(const config::Fields& header, const Hy4FlashConfig& cfg) {
   const config::Fields metadata(header.Get("__metadata__"));
   metadata.Text("format", "exl3_ngram_trellis");
   metadata.Text("version", "1");
-  metadata.Text("K", "4");
+  const std::string ks = metadata.Reader("K").Str();
+  Require(ks == "3" || ks == "4", "K");
+  const int k = ks[0] - '0';
   metadata.Text("codebook", "mul1");
   metadata.Text("row_dim", std::to_string(kChannels));
   int64_t total = 0;
   for (size_t slot = 0; slot < kEngramLayers.size(); ++slot) total += cfg.Rows(slot);
   metadata.Text("rows", std::to_string(total));
+  return k;
 }
 
 inline void CheckTableMetadata(const std::filesystem::path& path, const Hy4FlashConfig& cfg) {
@@ -240,7 +272,7 @@ class EngramTable {
       : packed_(bf16_dir.empty()) {
     if (packed_) {
       auto shard = std::make_unique<engram_detail::ShardFile>(root / "ngram_embedding.safetensors", 1u << 20);
-      CheckTableMetadataFields(shard->Fields(), cfg);
+      packed_k_ = CheckTableMetadataFields(shard->Fields(), cfg);
       shards_.push_back(std::move(shard));
     } else {
       for (auto shard : {"00102", "00072", "00040", "00001"}) {
@@ -253,7 +285,7 @@ class EngramTable {
       const auto key = layer + "multi_head_embedding.embedding.";
       auto& data = layers_[i];
       data.name = key + (packed_ ? "trellis" : "weight");
-      const int width = packed_ ? kPackedWords : kChannels;
+      const int width = packed_ ? PackedWordsForK(packed_k_) : kChannels;
       const int64_t row_count = cfg.Rows(i);
       Require(row_count > 0, data.name);
       const uint64_t total_bytes = CheckedEngramRowOffset(uint64_t(row_count), width);
@@ -272,7 +304,7 @@ class EngramTable {
   EngramRows Lookup(size_t slot, const TokenWindow& window) {
     const auto& data = layers_.at(slot);
     const auto ids = data.hash.Rows(window);
-    const int width = packed_ ? kPackedWords : kChannels;
+    const int width = packed_ ? PackedWordsForK(packed_k_) : kChannels;
     EngramRows rows;
     for (int h = 0; h < kEngramHeads; ++h) {
       Require(ids[h] < data.rows, data.name);
@@ -280,7 +312,7 @@ class EngramTable {
       std::array<uint16_t, kChannels> words;
       engram_detail::PreadExact(data.fd, data.offset + row_off, words.data(), size_t(width) * 2, "Engram row");
       if (packed_) {
-        rows[h] = DecodeK4(words.data(), data.bias[h]);
+        rows[h] = DecodePacked(words.data(), packed_k_, data.bias[h]);
       } else {
         std::transform(words.begin(), words.end(), rows[h].begin(), exl3_host::Bf16BitsToF32);
       }
@@ -332,6 +364,7 @@ class EngramTable {
   }
 
   bool packed_;
+  int packed_k_ = 4;
   std::vector<std::unique_ptr<engram_detail::ShardFile>> shards_;
   std::array<Layer, 4> layers_;
 };

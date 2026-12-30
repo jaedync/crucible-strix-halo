@@ -643,7 +643,7 @@ module qsaKvSlab {
   }
 
   // The order in which cold pages leave. Pages that no request can resume from are first. Then an allocation takes the
-  // unproven pages before the proven ones, and the oldest use first in each group. A shrink takes the oldest use of both
+  // unproven pages before the proven ones, with LRU ties after pricing. A shrink takes the oldest use of both
   // groups, and the unproven page on a tie. The rank reads the pages and not the eviction lists.
   pure def evictRank(s: State, nid: int, oldestFirst: bool): int = {
     val n = s.nodes.get(nid)
@@ -856,10 +856,42 @@ module qsaKvSlab {
       segFree: s.segFree.set(segId, s.segFree.get(segId).append(pid)) }
   }
 
+  // KvPagePool::RecoveryPrice. All leaves fit in the 32-candidate window in this model.
+  // Charge only private pages, up to the previous live checkpoint. The host replay uses a 152-byte
+  // checkpoint and a page larger than 128 such states. A 128:1 ratio gives the same order at this depth.
+  pure def recoveryPrice(s: State, nid: int): { work: int, bytes: int } = {
+    def live(n) = storedCkptAt(s, n) > 0
+    if (not(live(nid))) { work: 0, bytes: 1 }
+    else {
+      val path = range(0, MAX_NODES).foldl({ at: s.nodes.get(nid).parent, work: 1, pages: 1 }, (p, _) =>
+        if (p.at < 0 or live(p.at)) p
+        else {
+          val node = s.nodes.get(p.at)
+          val own = p.pages == p.work and node.children.length() == 1 and s.pages.get(node.pageId).ref == 0
+          { at: node.parent, work: p.work + 1, pages: if (own) p.pages + 1 else p.pages }
+        }
+      )
+      { work: path.work, bytes: 128 * path.pages + 1 }
+    }
+  }
+
+  pure def cheaperLeaf(s: State, a: int, b: int): bool = {
+    val x = recoveryPrice(s, a)
+    val y = recoveryPrice(s, b)
+    x.work * y.bytes < y.work * x.bytes
+  }
+
+  pure def allocationVictim(s: State, leaves: List[int]): int = {
+    val first = leaves.nth(0)
+    if (leaves.length() == 1 or s.pages.get(s.nodes.get(first).pageId).exp != 0) first
+    else leaves.foldl(first, (best, n) => if (cheaperLeaf(s, n, best)) n else best)
+  }
+
   // KvPagePool::NextVictimIsUnproven (kv_page_pool.h:1086-1090). A shrink takes the oldest use of both lists, and a tie takes the
   // unproven leaf.
   pure def nextLeaf(s: State, oldestFirst: bool): int =
-    if (s.probationLru.length() == 0) s.protectedLru.nth(0)
+    if (not(oldestFirst)) allocationVictim(s, if (s.probationLru.length() > 0) s.probationLru else s.protectedLru)
+    else if (s.probationLru.length() == 0) s.protectedLru.nth(0)
     else if (oldestFirst and s.protectedLru.length() > 0 and
              s.nodes.get(s.protectedLru.nth(0)).use < s.nodes.get(s.probationLru.nth(0)).use) s.protectedLru.nth(0)
     else s.probationLru.nth(0)
@@ -869,7 +901,17 @@ module qsaKvSlab {
     else {
       val nid = nextLeaf(s, oldestFirst)
       val pid = s.nodes.get(nid).pageId
-      val outOfOrder = coldNodes(s).exists(k => evictRank(s, k, oldestFirst) < evictRank(s, nid, oldestFirst))
+      val q = if (s.probationLru.length() > 0) s.probationLru else s.protectedLru
+      val outOfOrder = if (oldestFirst or s.pages.get(s.nodes.get(q.nth(0)).pageId).exp != 0)
+        coldNodes(s).exists(k => evictRank(s, k, oldestFirst) < evictRank(s, nid, oldestFirst))
+      else coldNodes(s).exists(k => {
+        val other = s.nodes.get(k)
+        val chosen = s.nodes.get(nid)
+        other.children.length() == 0 and (
+          (not(other.proven) and chosen.proven) or
+          (other.proven == chosen.proven and (cheaperLeaf(s, k, nid) or
+            (not(cheaperLeaf(s, nid, k)) and other.use < chosen.use))))
+      })
       val strandedFirst = s.pages.get(pid).exp == 1 and coldNodes(s).exists(k => s.pages.get(s.nodes.get(k).pageId).exp == 0)
       letSt({ ...s, badEvictOrder: s.badEvictOrder or outOfOrder, wit: noteWit(s.wit, "strandedLeavesFirst", strandedFirst) }, s1 =>
       letSt(detachColdLeafNode(removeFromEvictList(s1, nid), nid), s2 => {
@@ -2695,8 +2737,8 @@ module qsaKvSlab {
   // The SSD tier writes a proven prefix early. Only a second request makes a prefix proven.
   val refusedForkChangesNothing = not(st.badForkUndo)
 
-  // The page that leaves the cache is the first one of the order in evictRank. A conversation has one use, so it leaves from
-  // its last page back before the pool takes a page of a later one. The lists agree with that order.
+  // A shrink takes the oldest use. Demand takes the least work per byte within the first tier,
+  // with the oldest use first on ties. Both lists remain in order of use.
   val leastRecentPageLeaves =
     not(st.badEvictOrder) and
     Set(st.probationLru, st.protectedLru).forall(leaves =>

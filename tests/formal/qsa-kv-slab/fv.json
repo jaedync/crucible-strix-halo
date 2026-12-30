@@ -1,7 +1,7 @@
 {
   "spec": "qsaKvSlab.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "invariants": [
     "noOverwrittenRingSlot",
     "checkpointMatchesCommittedTokens",
@@ -31,12 +31,16 @@
   ],
   "covers": [
     {
+      "path": "engine/runtime/kv_page_pool_eviction.h",
+      "what": "Demand eviction by replay rows per byte, LRU ties and oldest-first contraction. The model uses ordinary opens without recent shared-start hints."
+    },
+    {
       "path": "engine/runtime/qwen4_kv_pool.h",
       "what": "QsaUnifiedKvController: open, fork, prefill, grow and pause, release, checkpoint store, sharing policy, spill, shrink"
     },
     {
       "path": "engine/runtime/kv_page_pool.h",
-      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation"
+      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation. Ordinary prompt opens only. Scheduler replay pins pages without promotion. These bounds stay below the 100,000-token allocation preference."
     },
     {
       "path": "engine/runtime/kv_page_pool_admission.h",
@@ -81,6 +85,18 @@
     {
       "path": "engine/serve/prefill_batch_plan.h",
       "what": "PagedPrefillCut"
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "Open a paged lease and restore a checkpoint before prefill"
+    },
+    {
+      "path": "engine/serve/batch_session_prefill.h",
+      "what": "Save the recurrent state at a prefill boundary"
+    },
+    {
+      "path": "engine/runtime/batch_forward.h",
+      "what": "Reset and select the GDN side rows of a lease"
     },
     {
       "path": "engine/serve/batch_session_launch.h",

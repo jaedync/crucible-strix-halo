@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act,
     float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr,
-    int chunk_pitch = 0, Rows rows = {}) {
+    int chunk_pitch = 0, Rows rows = {}, KvPages pages = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -559,8 +559,9 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const int pos = pos0 + t;
     const int idx = write_linear_chunk ? t : (is_full ? pos : (pos % kv_cap));
     const int pitch = write_linear_chunk && chunk_pitch ? chunk_pitch : kv_dim;
-    StoreKv(kv_k_dst + size_t(idx) * pitch + c, kval * k_mult, bf16_act);
-    StoreKv(kv_v_dst + size_t(idx) * pitch + c, vval * v_inv, bf16_act);
+    const auto dst = pages.Row(kv_k_dst, kv_v_dst, idx, pitch);
+    StoreKv(dst.k + c, kval * k_mult, bf16_act);
+    StoreKv(dst.v + c, vval * v_inv, bf16_act);
   }
 }
 
@@ -687,7 +688,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     const float* __restrict__ gate_lin,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int kv_heads, int head_dim, int rel_ext,
     int sliding_window, int kv_cap, bool is_full, bool bf16_act,
-    float* __restrict__ attn_gated_out, Rows rows = {}) {
+    float* __restrict__ attn_gated_out, Rows rows = {}, KvPages pages = {}) {
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
@@ -721,16 +722,16 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
     for (int pk = k_start + wave; pk <= pos;) {
       // Stop the contiguous prefix at the tree boundary, including full KV.
       constexpr bool tree = std::is_same_v<Rows, BranchRows>;
-      auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, tree || k_chunk != nullptr);
+      auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, tree || k_chunk != nullptr, pages.table);
       if constexpr (tree) {
         if (pk >= pos0) {
           const int r = rows.paths->key[t][pk - pos0];
           run = {is_full ? pos0 + r : r, 1, !is_full};
         }
       }
-      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const Kv* k = (run.staged ? k_chunk : kv_k) + offset;
-      const Kv* v = (run.staged ? v_chunk : kv_v) + offset;
+      const auto first = pages.Row(run.staged ? k_chunk : kv_k, run.staged ? v_chunk : kv_v, run.offset, kv_dim);
+      const Kv* k = first.k + kvh * 128;
+      const Kv* v = first.v + kvh * 128;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -760,8 +761,9 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
       if constexpr (std::is_same_v<Rows, BranchRows>) {
         if (pk >= pos0) k_idx = (is_full ? pos0 : 0) + rows.paths->key[t][pk - pos0];
       }
-      const Kv* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const Kv* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const auto key = pages.Row(from_chunk ? k_chunk : kv_k, from_chunk ? v_chunk : kv_v, k_idx, kv_dim);
+      const Kv* kh = key.k + kvh * head_dim;
+      const Kv* vh = key.v + kvh * head_dim;
 
       float dot = 0.0f;
       if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
@@ -830,6 +832,7 @@ using SlotBatchPtrs8 = SlotPointers<float>;
 struct SlotBatchMeta8 {
   int pos[kMaxSlotBatch];
   int kv_cap[kMaxSlotBatch];
+  KvPages pages[kMaxSlotBatch]{};
 };
 
 template <class Kv = float>
@@ -934,8 +937,9 @@ __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
     const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int idx = is_full ? pos : (pos % kv_cap);
-    StoreKv(kv_k_dst + size_t(idx) * size_t(kv_dim) + size_t(c), kval * k_mult, bf16_act);
-    StoreKv(kv_v_dst + size_t(idx) * size_t(kv_dim) + size_t(c), vval * v_inv, bf16_act);
+    const auto dst = meta.pages[b].Row(kv_k_dst, kv_v_dst, idx, kv_dim);
+    StoreKv(dst.k + c, kval * k_mult, bf16_act);
+    StoreKv(dst.v + c, vval * v_inv, bf16_act);
   }
 }
 
@@ -1013,6 +1017,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
   const int kv_dim = kv_heads * head_dim;
   const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
   const int kv_cap = meta.kv_cap[b];
+  const KvPages pages = meta.pages[b];
   const Kv* kv_k = kv_ks.ptr[b];
   const Kv* kv_v = kv_vs.ptr[b];
   const int k_start = is_full ? 0 : (pos - sliding_window + 1 > 0 ? pos - sliding_window + 1 : 0);
@@ -1034,10 +1039,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
     const size_t stride = 8 * size_t(kv_dim);
     AttentionWave a{};
     for (int pk = k_start + wave; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos, pos + 1, kv_cap, is_full, false);
-      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const Kv* k = kv_k + offset;
-      const Kv* v = kv_v + offset;
+      const auto run = AttentionSpan(pk, pos, pos + 1, kv_cap, is_full, false, pages.table);
+      const auto first = pages.Row(kv_k, kv_v, run.offset, kv_dim);
+      const Kv* k = first.k + kvh * 128;
+      const Kv* v = first.v + kvh * 128;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -1062,8 +1067,9 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
     for (int j = wave; j < n_keys; j += 8) {
       const int pk = k_start + j;
       const size_t k_idx = size_t(is_full ? pk : (pk % kv_cap));
-      const Kv* kh = kv_k + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const Kv* vh = kv_v + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const auto key = pages.Row(kv_k, kv_v, k_idx, kv_dim);
+      const Kv* kh = key.k + kvh * head_dim;
+      const Kv* vh = key.v + kvh * head_dim;
       float dot = 0.0f;
       if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
       if (lane + 32 < head_dim) dot += s_q[lane + 32] * LoadKv(kh + lane + 32);
@@ -1224,8 +1230,9 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     const float k_mult = fminf(1.0f, qk_l2_clip / (sqrtf(k_sq) + 1e-6f));
     const float v_inv = rsqrtf(v_sq / float(head_dim) + eps);
     const int idx = is_full ? (pos0 + t) : t;
-    StoreKv(kv_k_dst + size_t(idx) * size_t(kv_dim) + size_t(c), kval * k_mult, bf16_act);
-    StoreKv(kv_v_dst + size_t(idx) * size_t(kv_dim) + size_t(c), vval * v_inv, bf16_act);
+    const auto dst = meta.pages[b].Row(kv_k_dst, kv_v_dst, idx, kv_dim);
+    StoreKv(dst.k + c, kval * k_mult, bf16_act);
+    StoreKv(dst.v + c, vval * v_inv, bf16_act);
   }
 }
 
@@ -1314,6 +1321,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
   const int pos0 = meta.pos[b];
   const int pos = pos0 + t;
   const int kv_cap = meta.kv_cap[b];
+  const KvPages pages = meta.pages[b];
   const Kv* kv_k = kv_ks.ptr[b];
   const Kv* kv_v = kv_vs.ptr[b];
   const Kv* k_chunk = is_full ? nullptr : stage_ks.ptr[b];
@@ -1337,10 +1345,10 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
     const size_t stride = 8 * size_t(kv_dim);
     AttentionWave a{};
     for (int pk = k_start + wave; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr);
-      const size_t offset = size_t(run.offset) * kv_dim + size_t(kvh) * 128;
-      const Kv* k = (run.staged ? k_chunk : kv_k) + offset;
-      const Kv* v = (run.staged ? v_chunk : kv_v) + offset;
+      const auto run = AttentionSpan(pk, pos0, pos + 1, kv_cap, is_full, k_chunk != nullptr, pages.table);
+      const auto first = pages.Row(run.staged ? k_chunk : kv_k, run.staged ? v_chunk : kv_v, run.offset, kv_dim);
+      const Kv* k = first.k + kvh * 128;
+      const Kv* v = first.v + kvh * 128;
       int i = 0;
       for (; i + 4 <= run.keys; i += 4) {
         AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
@@ -1366,8 +1374,9 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
       const int pk = k_start + j;
       const bool from_chunk = (k_chunk != nullptr) && (pk >= pos0);
       const size_t k_idx = from_chunk ? size_t(pk - pos0) : size_t(is_full ? pk : (pk % kv_cap));
-      const Kv* kh = (from_chunk ? k_chunk : kv_k) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
-      const Kv* vh = (from_chunk ? v_chunk : kv_v) + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      const auto key = pages.Row(from_chunk ? k_chunk : kv_k, from_chunk ? v_chunk : kv_v, k_idx, kv_dim);
+      const Kv* kh = key.k + kvh * head_dim;
+      const Kv* vh = key.v + kvh * head_dim;
       float dot = 0.0f;
       if (lane < head_dim) dot += s_q[lane] * LoadKv(kh + lane);
       if (lane + 32 < head_dim) dot += s_q[lane + 32] * LoadKv(kh + lane + 32);

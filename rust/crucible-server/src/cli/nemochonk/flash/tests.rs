@@ -252,7 +252,7 @@ fn layout_shrinks_with_the_free_memory_and_explicit_values_do_not() {
     let shape = |flags: &[&str], free| plan(&dir, flags, free).map(|p| (p.ctx, p.streams, p.cache, p.vision));
     assert_eq!(shape(&[], 124), Ok((MAX_CONTEXT, 4, DEFAULT_CACHE_MIB, true)));
     let (ctx, ..) = shape(&[], 111).unwrap();
-    assert!(ctx < MAX_CONTEXT && ctx >= 65_536, "{ctx}");
+    assert!((65_536..MAX_CONTEXT).contains(&ctx), "{ctx}");
     // Auto vision gives way before the start fails. An explicit tower does not.
     let text_only = plan(&dir, &[], 107).unwrap();
     assert!(!text_only.vision && text_only.vision_degraded);
@@ -260,7 +260,8 @@ fn layout_shrinks_with_the_free_memory_and_explicit_values_do_not() {
     let tower = dir.0.join(TOWER_FILE);
     assert!(shape(&["--vision-tower", tower.to_str().unwrap()], 107).is_err());
     let error = shape(&["--ctx", "1048576", "--streams", "16"], 111).unwrap_err();
-    assert!(error.contains("--streams 16, --ctx 1048576") && error.contains("weights"), "{error}");
+    assert!(error.contains("--ctx 1048576") && error.contains("weights"), "{error}");
+    assert!(error.contains("shared KV pool") && !error.contains("--streams"), "{error}");
     assert!(shape(&[], 90).is_err());
 
     // Mia with its draft and the tower must start on a 128 GB host.
@@ -270,6 +271,34 @@ fn layout_shrinks_with_the_free_memory_and_explicit_values_do_not() {
     assert!(layout.vision && layout.ctx >= 65_536, "{layout:?}");
     assert_eq!(layout.reserve, DEFAULT_RESERVE_MIB);
     assert_eq!(plan(&mia, &["--host-reserve-mib", "4096"], 120).unwrap().reserve, 4096);
+}
+
+#[test]
+fn zero_config_preserves_the_flash_cache_and_reports_one_shared_pool() {
+    let dir = write_pack("shared-pool", PackKind::Cglab);
+    write_draft(&dir.0.join(DRAFT_FILE));
+    write_tower(&dir.0.join(TOWER_FILE));
+    let root = dir.0.to_str().unwrap();
+    let argv = ["crucible", root, "--offline", "--streams=17"].map(String::from);
+    let prepared = crate::cli::zero_config::prepare_serve_with(
+        &argv,
+        None,
+        &host(128, 111),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    let expected = plan(&dir, &[], 111).unwrap();
+    assert_eq!(expected.cache, SMALL_CACHE_MIB);
+    assert!(!prepared.argv.iter().any(|arg| arg == "--streams=17"));
+    for (flag, value) in
+        [("--streams", expected.streams), ("--ctx", expected.ctx), ("--conversation-cache-mib", expected.cache)]
+    {
+        let value = value.to_string();
+        assert!(prepared.argv.windows(2).any(|p| p[0] == flag && p[1] == value), "{:?}", prepared.argv);
+    }
+    let note = format!("NemoChonk Flash, {} context tokens, shared KV pool, vision on", expected.ctx);
+    assert!(prepared.notes.iter().any(|line| line.contains(&note)), "{:?}", prepared.notes);
 }
 
 #[test]
@@ -292,7 +321,10 @@ fn unsupported_options_and_broken_packs_are_refused() {
     refused(&["--vision-max-images", "2"], "--vision-tower");
     refused(&["--mtp", "/absent"], "/absent");
     refused(&["--ctx", "1048577"], "--ctx");
-    refused(&["--streams", "2", "--short-streams", "1", "--short-ctx", "4096"], "equal batch slots");
+    refused(
+        &["--streams", "2", "--short-streams", "1", "--short-ctx", "4096"],
+        "does not support --short-streams or --short-ctx",
+    );
 
     for (key, from, to) in [("codebook", "mul1", "other"), ("out_scales", "auto", "always")] {
         dir.write("config.json", &config(PackKind::Mia).replace(from, to));

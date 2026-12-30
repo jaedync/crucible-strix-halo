@@ -23,6 +23,23 @@ int main() {
     catch (const crucible::ffi::Failure&) { refused = true; }
     assert(refused);
   }
+  // Startup fit cannot cap later pool growth or silently lower a requested floor.
+  for (NemoLayout layout : {NemoLayout{false,true}, NemoLayout{true,false}, NemoLayout{true,true}}) {
+    crucible::ffi::SessionConfig config;
+    config.fit = false;
+    config.slots = 2;
+    const uint64_t available = (3*crucible::kKvDefaultPagesPerSegment+config.slots)*layout.PageBudget();
+    NemoPagedOptions opts;
+    PlanNemoPool(config,64,layout,0,available,available,0,opts);
+    assert(opts.kv_min_segments == 1 && opts.kv_max_segments == 3);
+    config.kv_min_segments = 3;
+    PlanNemoPool(config,64,layout,0,available,available,0,opts);
+    assert(opts.kv_min_segments == 3 && opts.kv_max_segments == 3);
+    bool refused = false;
+    try { PlanNemoPool(config,64,layout,0,available,available-1,0,opts); }
+    catch (const crucible::ffi::Failure& e) { refused = e.Status() == CRUCIBLE_E_REFUSED; }
+    assert(refused);
+  }
   float logits[kExperts]{}, bias[kExperts]{}, mix[kTop]{};
   int ids[kTop]{};
   logits[0] = 2;

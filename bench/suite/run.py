@@ -177,6 +177,7 @@ def build(args):
 def worker():
     binary, checkpoint, requests, ctx, snapshot, *prefill = sys.argv[2:]
     os.environ.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    os.environ.setdefault("HSA_SVM_FOR_PAGED_MEM", "0")
     state = {"utc": datetime.now(timezone.utc).isoformat(), "host": platform.node(),
              "platform": platform.platform(), "meminfo": Path("/proc/meminfo").read_text(),
              "buddyinfo": Path("/proc/buddyinfo").read_text(),

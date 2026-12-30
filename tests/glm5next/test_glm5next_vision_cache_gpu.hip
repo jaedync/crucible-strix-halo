@@ -7,6 +7,7 @@
 // A follow-up turn resumes from the end of the earlier prompt, or from a whole 64-token page when the prompts branch.
 // The prompts end on the prefill grid of 8, so a resumed turn runs the same passes as a cold one (0-ULP in exact mode).
 // Links GLM5NEXT_FFI_OBJ + GLM5NEXT_KERNELS_OBJ + crucible_host (zero duplicate HSACO kernels).
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "gpu_session_fixture.h"
 
 namespace {
@@ -66,6 +67,15 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
     const auto events = sess.PrefillChunk(16, extension.ids.size(), resumed);
     CHECK(resumed == end && events.empty() == (end < extension.ids.size()));
     CHECK(eng.LogitRows() == (end < extension.ids.size() ? 0 : 1));
+  }
+
+  // The text before the image changes. Neither KV nor a prefix checkpoint can supply this result.
+  {
+    auto req = short_turn;
+    req.ids.front() = 27;
+    const auto hit = RunGpuTurn(eng, sess, 31, req, {imgA});
+    CHECK(hit.opened_cached == 0 && hit.images_encoded == 0);
+    AssertGpuParity(hit, run_cold(req, {imgA}), "image_after_prefix_change");
   }
 
   // 1. Follow-up turn reuse past image A (images_encoded == 0, 0-ULP under CRUCIBLE_EXACT=1).
@@ -172,6 +182,19 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
   CHECK(bo.opened_cached == 0 && bo.images_encoded == 1);
   AssertGpuParity(bo, run_cold(rb_other, {imgW}), "tenant_isolation");
 
+  // Each prompt starts with a new text prefix. A fresh session supplies the independent cold logits.
+  for (int i = 0; i < 25; ++i) {
+    const auto image = WriteImage(tmp, "varied.rgb", 2, 16, 16, 5000u + 25u * slot_checkpoints + i);
+    auto req = short_turn;
+    req.tenant[0] = 0xe3;
+    req.ids.front() = 30 + i;
+    const auto first = RunGpuTurn(eng, sess, 100 + 2 * i, req, {image});
+    CHECK(!first.opened_cached && first.images_encoded == 1);
+    req.ids.front() += 40;
+    const auto hit = RunGpuTurn(eng, sess, 101 + 2 * i, req, {image});
+    CHECK(!hit.opened_cached && !hit.images_encoded);
+    AssertGpuParity(hit, run_cold(req, {image}), "varied_image");
+  }
   std::printf("[PASS] GPU Glm5NextGpuSession suite (slot_checkpoints=%d exact=%d)\n",
               slot_checkpoints ? 1 : 0, crucible::NumericsExact() ? 1 : 0);
 }
@@ -244,6 +267,8 @@ void RunServeTelemetrySmoke(const fs::path& ckpt_dir, const fs::path& tmp) {
 
 int main() {
   try {
+    // hipGetDeviceCount can start worker threads. After that, the loader must not change the environment.
+    if (!crucible::SetRuntimeMemoryDefaults()) throw std::runtime_error("cannot set the HIP host allocation policy");
     int dev_count = 0;
     const hipError_t err = hipGetDeviceCount(&dev_count);
     if (err != hipSuccess || dev_count <= 0) {

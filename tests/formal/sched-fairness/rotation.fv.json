@@ -1,0 +1,89 @@
+{
+  "spec": "pagedRotation.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
+  "invariants": [
+    "boundedWait",
+    "tokensConserved",
+    "oneOwner"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/batch/locality.rs",
+      "what": "The cohort can change the next candidate. Lease rotation, prefix waiting and pending token accounting follow the same transitions."
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch.rs",
+      "what": "Batch::work_once with one lane and one token per command"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/rotation.rs",
+      "what": "Voluntary yields after eight tokens on short prompts"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/admit.rs",
+      "what": "Order of ordinary opens and resumes"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/events.rs",
+      "what": "Token delivery and lease release"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/fork.rs",
+      "what": "Arrival tickets"
+    }
+  ],
+  "checks": [
+    {
+      "name": "rotation",
+      "why": "Two simultaneous arrivals, one optional later arrival and one optional cancellation of the front request.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-no-yield",
+      "mirrors": "rotation.rs: omit the close after the turn",
+      "replace": [
+        {
+          "from": "used >= QUANTUM",
+          "to": "used > LIMIT"
+        }
+      ],
+      "expect": {
+        "violates": "boundedWait"
+      }
+    },
+    {
+      "name": "mutant-lost-token",
+      "mirrors": "events.rs: omit the committed token",
+      "replace": [
+        {
+          "from": "s.sent.get(j) + 1",
+          "to": "s.sent.get(j) + 0"
+        }
+      ],
+      "expect": {
+        "violates": "tokensConserved"
+      }
+    },
+    {
+      "name": "mutant-stale-lease",
+      "mirrors": "events.rs: keep the old lease after release",
+      "replace": [
+        {
+          "from": "lane: if (release) -1 else j",
+          "to": "lane: j"
+        }
+      ],
+      "expect": {
+        "violates": "oneOwner"
+      }
+    }
+  ],
+  "traces": {
+    "check": "rotation",
+    "n": 100,
+    "steps": 120,
+    "seed": "0x5eed",
+    "out": "rotation.itf.jsonl.gz"
+  }
+}

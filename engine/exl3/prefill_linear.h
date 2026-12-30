@@ -1276,6 +1276,39 @@ struct PrefillLinear {
     for (size_t i = 0; i < j; ++i) o += (size_t)jobs[i].I * jobs[i].O;
     return wcopy + o;
   }
+  bool CanFuseHalfLora() const { return fused && half && !nruns && jobs.size() == 1; }
+  // Runs a single-job half-path output projection with fused mid @ B_T LoRA add in the epilogue.
+  template <class Mark>
+  void RunWithLora(Mark mark, bool input_packed, const float* lora_mid, const void* lora_b_t, int lora_rank,
+                   bool lora_b_bf16) const {
+    if (!CanFuseHalfLora() || lora_mid == nullptr || lora_b_t == nullptr || lora_rank <= 0) {
+      std::fprintf(stderr, "prefill linear: invalid fused LoRA half-path call\n");
+      std::abort();
+    }
+    if (repack && !input_packed) {
+      const LinJob& j = jobs[0];
+#ifdef MODULAR_BUILD
+      LaunchPrefillPackRowsModular(j.xh, repack, j.R, j.I);
+#else
+      PrefillPackRowsKernel<<<(PackRowsThreads(j.R, j.I) + 255) / 256, 256>>>(j.xh, repack, j.R, j.I);
+#endif
+    }
+    mark("lin_in");
+    const LinJob& J = jobs[0];
+    LaunchHalfCopy(J.K, hfront[0], J.tiles, HalfCopyOf(0), J.I, J.O);
+#ifdef MODULAR_BUILD
+    LaunchHalfGemmOutLoraModular(lora_b_bf16, linear, hjobs, hitems, hcount, lora_mid, lora_b_t, lora_rank);
+#else
+    if (lora_b_bf16) {
+      HalfGemmOutLoraKernel<kHalfKC, true><<<hcount, 128>>>(linear, hjobs, hitems, hcount, lora_mid, lora_b_t,
+                                                            lora_rank);
+    } else {
+      HalfGemmOutLoraKernel<kHalfKC, false><<<hcount, 128>>>(linear, hjobs, hitems, hcount, lora_mid, lora_b_t,
+                                                             lora_rank);
+    }
+#endif
+    mark("lin_gemm");
+  }
   void Run(bool transform_input = true, bool transform_output = true) const {
     Run(transform_input, transform_output, [](const char*) {});
   }

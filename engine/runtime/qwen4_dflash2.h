@@ -38,6 +38,7 @@
 #ifdef __HIPCC__
 #include "../exl3/kernels/exl3_gemv.h"
 #include "../gfx1151/common.h"
+#include "../gfx1151/graph.h"
 #include "../layers/qwen4_kernels.h"
 #endif
 
@@ -568,7 +569,7 @@ class DFlashGraphRuntime {
       }
       HIP_OK(hipStreamEndCapture(stream_, &graph));
       hipGraphExec_t result = nullptr;
-      const auto status = hipGraphInstantiate(&result, graph, nullptr, nullptr, 0);
+      const auto status = crucible::InstantiateGraph(&result, graph);
       HIP_OK_CLEANUP(hipGraphDestroy(graph));
       HIP_OK(status);
       exec.reset(result);

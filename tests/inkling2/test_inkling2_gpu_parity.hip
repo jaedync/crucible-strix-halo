@@ -26,6 +26,7 @@
 #include <random>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace crucible::inkling2;
@@ -850,10 +851,41 @@ static void TestExpertGroups() {
 
 static std::vector<uint8_t> DeviceBytes(const void*, size_t);
 
+// Reverse physical order so a linear read past the end of a page cannot reach the next logical row.
+struct TestKvPages {
+  Inkling2DeviceState& st;
+  size_t bytes;
+  DeviceArena storage;
+  std::vector<uint8_t*> table;
+
+  explicit TestKvPages(Inkling2DeviceState& state) : st(state) {
+    if (!st.page_table) return;
+    const auto& g = st.geom;
+    bytes = size_t(g.TotalFullApps()) * 2 * 64 * g.kv_heads * g.head_dim * KvElemBytes(st.kv_format);
+    const int count = (st.max_ctx + 63) / 64 + 1;
+    storage = DeviceArena(count * bytes);
+    HIP_OK(hipMemset(storage.base, 0, storage.capacity));
+    for (int i = count - 1; i >= 0; --i) table.push_back(storage.base + i * bytes);
+    Upload();
+  }
+
+  void Upload() {
+    HIP_OK(hipMemcpy(st.page_table, table.data(), table.size() * sizeof(uint8_t*), hipMemcpyHostToDevice));
+  }
+
+  void RemapFirst() {
+    HIP_OK(hipMemcpy(table.back(), table.front(), bytes, hipMemcpyDeviceToDevice));
+    HIP_OK(hipMemset(table.front(), 0xff, bytes));
+    std::swap(table.front(), table.back());
+    Upload();
+  }
+};
+
 // The last row is a deep lateral path. Compare every row on the path, the
 // committed taps and subsequent serial logits after a sliding-ring wrap.
-static void TestTreeCommit() {
-  const auto g = kInkling2Tiny;
+static void TestTreeCommit(bool paged) {
+  auto g = kInkling2Tiny;
+  if (paged) g.max_context = 96;
   const auto& dg = kInkling2TinyDFlash;
   const auto weights = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 361));
   crucible::dflash::Tree tree;
@@ -864,14 +896,17 @@ static void TestTreeCommit() {
   const size_t width = dg.FeatureWidth();
   DeviceArena taps(32 * width * sizeof(float)), oracle(32 * width * sizeof(float));
   for (auto fmt : {KvFormat::kF32, KvFormat::kBf16}) {
-    Inkling2DeviceState actual(g, 64, fmt), serial(g, 64, fmt);
+    Inkling2DeviceState actual(g, g.max_context, fmt, paged), serial(g, g.max_context, fmt);
+    TestKvPages pages(actual);
+    // Row 31 starts on the second page but commits at position 63.
+    if (paged) actual.pos = serial.pos = 51;
     Inkling2VerifyStaging stage(g, 32, fmt);
     for (auto* st : {&actual, &serial}) (void)ForwardTokensGpu(weights, {7, 1, 2, 3, 4, 5, 6}, *st, ws, true);
     DFlashTapBuffer capture{&dg, reinterpret_cast<float*>(taps.base), 32};
     EnqueueTreeGpu(weights, tree, paths, actual, ws, stage, capture, nullptr);
     auto logits = FinishForwardTokensGpu(weights, 32, actual.pos, actual, ws, nullptr,
                                          ForwardLogitsMode::kAllRows, &stage);
-    assert(actual.pos == 7);
+    assert(actual.pos == (paged ? 58 : 7));
     const int keep = paths.depth[31] + 1;
     CompactTreeGpu(actual, stage, capture, paths, 31, nullptr);
     CommitVerifyPrefix(actual, stage, keep, nullptr);
@@ -936,6 +971,52 @@ static void AssertSameBits(const std::vector<float>& a, const std::vector<float>
   if (a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0) return;
   std::fprintf(stderr, "graph replay differs from eager: %s step=%d sizes=%zu/%zu\n", what, step, a.size(), b.size());
   throw std::runtime_error("graph replay parity");
+}
+
+static void TestPagedGraphReplay() {
+  auto g = kInkling2Tiny;
+  g.max_context = 96;
+  const auto dw = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 101));
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  for (auto fmt : {KvFormat::kF32, KvFormat::kBf16}) {
+    Inkling2DeviceState a(g, 96, fmt, true), b(g, 96, fmt, true);
+    Inkling2DeviceState ref_a(g, 96, fmt), ref_b(g, 96, fmt);
+    TestKvPages pages_a(a), pages_b(b);
+    Inkling2DeviceWorkspace ws(g, 8);
+    Inkling2ForwardGraphs graphs(dw);
+    a.pos = ref_a.pos = 60;
+    b.pos = ref_b.pos = 63;
+    HIP_OK(hipDeviceSynchronize());
+    for (int step = 0; step < 4; ++step) {
+      if (step == 1) {
+        pages_a.RemapFirst();
+        pages_b.RemapFirst();
+      }
+      const std::vector<int> one{5 + step}, two{2 + step, 14 - step};
+      const auto expected = ForwardTokensGpu(dw, one, ref_a, ws, true, nullptr, stream);
+      AssertSameBits(expected, graphs.Forward(dw, one, a, ws, true, stream), "paged AR", step);
+      const auto batch = ForwardSlotBatchGpu(dw, two, {&ref_a, &ref_b}, ws, true, stream);
+      AssertSameBits(batch, graphs.ForwardSlots(dw, two, {&a, &b}, ws, true, stream, ForwardLogitsMode::kAllRows),
+                     "paged slots", step);
+    }
+    assert(graphs.Stats().captures == 2 && graphs.Stats().replays == 6);
+    assert(DeviceBytes(a.kv_arena.base, a.kv_pool_bytes) == DeviceBytes(ref_a.kv_arena.base, a.kv_pool_bytes));
+    const size_t row = size_t(g.kv_heads) * g.head_dim * KvElemBytes(fmt);
+    int plane = 0;
+    for (const auto& step : g.BuildSchedule()) {
+      if (!step.is_full) continue;
+      const auto& slot = ref_a.kv[step.cache_slot];
+      for (const auto* dense : {slot.k, slot.v}) {
+        for (int pos = 0; pos < a.pos; pos += 64) {
+          const size_t n = std::min(64, a.pos - pos) * row;
+          assert(DeviceBytes(pages_a.table[pos / 64] + plane * 64 * row, n) == DeviceBytes(dense + pos * row, n));
+        }
+        ++plane;
+      }
+    }
+  }
+  HIP_OK(hipStreamDestroy(stream));
 }
 
 // The packed state must hold the high halves of the FP32 state, whose low halves are zero.
@@ -1760,8 +1841,11 @@ static void TestGqa3SlotDispatch(bool exact) {
   const size_t tail = size_t(8 * g.q_heads * parts - 1) * kSplitPartStride;
   assert(tail > size_t(8 * g.top_k * 2 * g.moe_inter));
   std::vector<float> reference;
-  for (auto format : {KvFormat::kF32, KvFormat::kBf16}) {
-    Inkling2DeviceState a(g, 64, format), b(g, g.max_context, format);
+  for (const auto& [format, paged] : {std::pair{KvFormat::kF32, false}, std::pair{KvFormat::kBf16, false},
+                                      std::pair{KvFormat::kF32, true}, std::pair{KvFormat::kBf16, true}}) {
+    const bool baseline = !paged && format == KvFormat::kF32;
+    Inkling2DeviceState a(g, 64, format), b(g, g.max_context, format, paged);
+    TestKvPages pages(b);
     Inkling2VerifyStaging va(g, 4, format), vb(g, 4, format);
     // Seed the recent history with real projections after a zero prefix. Cross a ring wrap and the split boundary.
     a.pos = 29;
@@ -1769,7 +1853,7 @@ static void TestGqa3SlotDispatch(bool exact) {
     const std::vector<Inkling2DeviceState*> slots{&a, &b};
     for (int step = 0; step < 3; ++step) {
       const auto logits = ForwardSlotBatchGpu(dw, {5 + step, 11 - step}, slots, ws, true);
-      if (format == KvFormat::kF32) reference.insert(reference.end(), logits.begin(), logits.end());
+      if (baseline) reference.insert(reference.end(), logits.begin(), logits.end());
       else AssertSameBits({reference.begin() + step * logits.size(), reference.begin() + (step + 1) * logits.size()},
                           logits, "GQA-3 slot AR", step);
     }
@@ -1785,7 +1869,7 @@ static void TestGqa3SlotDispatch(bool exact) {
     HIP_OK(hipMemcpy(&peak, ws.expert_gu + tail, sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(&bias, ws.bias_table + beyond_rel, sizeof(float), hipMemcpyDeviceToHost));
     assert(exact ? std::isnan(peak) && std::isfinite(bias) : std::isfinite(peak) && std::isnan(bias));
-    if (format == KvFormat::kF32) reference.insert(reference.end(), logits.begin(), logits.end());
+    if (baseline) reference.insert(reference.end(), logits.begin(), logits.end());
     else AssertSameBits({reference.end() - logits.size(), reference.end()}, logits, "GQA-3 slot verify", 0);
     CommitVerifyPrefix(a, va, 2, nullptr);
     CommitVerifyPrefix(b, vb, 3, nullptr);
@@ -1809,7 +1893,9 @@ int main() {
   TestRouterOrdering();
   TestExpertGroups();
   TestVerifyPrefix();
-  TestTreeCommit();
+  TestTreeCommit(false);
+  TestTreeCommit(true);
+  TestPagedGraphReplay();
   TestForwardGraphReplay();
   TestBf16Head();
   for (int in : {32, 128, 1152, 2304}) TestBlockFp(in);

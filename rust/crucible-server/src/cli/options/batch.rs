@@ -14,7 +14,7 @@ pub(super) fn slot_actions() -> Vec<Action> {
             default: Arg::Int(0),
             default_is_str: false,
             metavar: None,
-            help: Some("Batch slots that hold only --short-ctx tokens.".into()),
+            help: Some("Use N shorter contexts of --short-ctx tokens. This selects static KV on Qwen4 and Flash-Next.".into()),
             required: false,
         },
         Action {

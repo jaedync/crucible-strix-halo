@@ -39,21 +39,27 @@ constexpr bool HeadScreenCanSelect(const Specs& specs, int rows) {
 enum class HeadScreenHint : uint8_t {
   kTopK = 0,    // Default: rescore top-64 128-token blocks (8,192 exact tokens)
   kGreedy = 1,  // Greedy decode: rescore top-32 128-token blocks (4,096 exact tokens)
-  kExact = 2,   // Bypass screening completely (grammar, logprobs, top_k=0, LoRA, dump)
+  kExact = 2,   // Native projection. Only the full logits permit a certified support screen.
 };
+
+// The offline cache includes the head digest. A missing or stale cache selects the full head.
+inline const char* RabitqPath(const char* raw) {
+  return raw && std::strncmp(raw, "v2:", 3) == 0 && raw[3] ? raw + 3 : nullptr;
+}
 
 // Runtime CRUCIBLE_HEAD_SCREEN policy:
 //   - CRUCIBLE_EXACT=1 forces disabled unconditionally, while still validating invalid switch text.
-//   - unset, "", "auto", or "1" enables screening in numerics mode B.
+//   - unset, "", "auto", or "1" enables Q2 or native support screening in numerics mode B.
+//   - "v2:<PCA file>" selects the RaBitQ path instead of either legacy screen.
 //   - "0" disables screening.
 inline bool ResolveHeadScreenMode(const char* raw, bool exact) {
-  if (!raw || !*raw || std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "1") == 0) {
+  if (!raw || !*raw || RabitqPath(raw) || std::strcmp(raw, "auto") == 0 || std::strcmp(raw, "1") == 0) {
     return !exact;
   }
   if (std::strcmp(raw, "0") == 0) {
     return false;
   }
-  throw std::invalid_argument("CRUCIBLE_HEAD_SCREEN must be 0, 1, or auto");
+  throw std::invalid_argument("CRUCIBLE_HEAD_SCREEN must be 0, 1, auto, or v2:<PCA file>");
 }
 
 // Only the K6 Hy4.1 head has a 3072-wide rescore specialization.

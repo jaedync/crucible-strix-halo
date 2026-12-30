@@ -1,6 +1,126 @@
 // BatchSpecDecoderT: solo steps, the accepted tokens and the pending draft pairs.
 #pragma once
 #include "batch_spec_decoder.h"
+#include "../runtime/head_support.h"
+
+// Only the complete accepted prefix determines the phase, mask and provisional penalties of a row.
+template <class E>
+sampling::ShortlistPackets BatchSpecDecoderT<E>::ConstraintPackets(State& s, int first, std::span<const int> greedy) {
+  if constexpr (requires { engine_.MaskedSelector(); }) {
+    const auto& p = s.proposal;
+    const int vocab = engine_.Vocabulary(), n = int(p.input.size());
+    if (p.masks.empty() || n > sampling::kShortlistMaxRows) return {};
+    sampling::ShortlistRowSpecs specs{};
+    auto phase = s.phase;
+    bool any = false, retain_history = false, include_prompt = false;
+    for (int r = 0; r < n; ++r) {
+      const auto& mask = p.masks[r];
+      auto opts = s.phases.Active(s.sampling, phase);
+      if (r + 1 < n) phase = s.phases.Next(phase, p.input[r + 1]);
+      if (mask.skipped || !mask.values.empty() || (!opts.HostDraw() && crucible::MaskAllows(mask.mask, greedy[r])))
+        continue;
+      // A legal maximum also supplies the peak for an unrestricted race or nucleus certificate.
+      const bool wide_penalties = opts.temperature > 0 && !opts.top_k && opts.Penalized();
+      retain_history |= wide_penalties || sampling::MayPromote(opts);
+      include_prompt |= opts.repetition_penalty < 1 || (wide_penalties && opts.repetition_penalty != 1);
+      if (opts.temperature == 0 || !opts.top_k) {
+        opts.temperature = 1;
+        opts.top_k = 1;
+      }
+      if (sampling::MayPromote(opts)) {
+        opts.presence_penalty = std::max(0., opts.presence_penalty);
+        opts.frequency_penalty = std::max(0., opts.frequency_penalty);
+        opts.repetition_penalty = std::max(1., opts.repetition_penalty);
+      }
+      if (!sampling::CanPenaltyShortlist(opts)) continue;
+      const auto extra = std::span<const int>(p.input).subspan(1, size_t(r));
+      sampling::FillShortlistRowSpec(specs, r, opts, std::nullopt, false, &s.penalties, extra);
+      any = true;
+    }
+    if (!any) return {};
+    std::vector<uint32_t> words;
+    words.reserve(size_t(n) * ((vocab + 31) / 32));
+    for (const auto& row : p.masks) words.insert(words.end(), row.mask.begin(), row.mask.end());
+    std::vector<uint32_t> required;
+    if (retain_history)
+      required = crucible::PromotionMask(s.penalties, std::span<const int>(p.input).subspan(1), vocab, include_prompt);
+    const auto packets = engine_.MaskedSelector().SelectMaskedPackets(engine_.TargetLogits(n, first), n, vocab,
+                                                                       vocab, specs, words, required);
+    engine_.CheckLogitRead();
+    return packets;
+  }
+  return {};
+}
+
+template <class E>
+std::optional<int> BatchSpecDecoderT<E>::DrawConstraintPacket(State& s, int first, int r,
+    const sampling::Options& active, const sampling::ShortlistPacket& packet) {
+  const auto& p = s.proposal;
+  const auto& mask = p.masks[r].mask;
+  if (active.top_k || active.temperature == 0)
+    return sampling::DrawMaskedPacket(packet, active, s.penalties, mask, p.next + r);
+  if constexpr (requires { engine_.MaskedSelector(); }) {
+    const int vocab = engine_.Vocabulary();
+    auto greedy = active;
+    greedy.temperature = 0;
+    const auto peak = sampling::DrawMaskedPacket(packet, greedy, s.penalties, mask, p.next + r);
+    if (peak && vocab <= kVocab) {
+      const auto* required = active.Penalized() ? engine_.MaskedSelector().RequiredMask() : nullptr;
+      const auto raw = sampling::ChosenLogit(packet, *peak);
+      if (!raw || (active.Penalized() && !required)) return std::nullopt;
+      const float value = active.Penalized() && s.penalties.Listed(*peak)
+          ? s.penalties.Penalize(*raw, *peak, active) : *raw;
+      if (!shortlists_) shortlists_.reset(Scratch<sampling::Shortlist>(kPackedRows));
+      const auto lists = sampling::CollectShortlists<true>(engine_.TargetLogits(1, first + r), vocab,
+          {&*peak, 1}, active, p.next + r, shortlists_.get(), engine_.MaskedSelector().MaskRow(r, vocab),
+          required, &s.penalties, value);
+      engine_.CheckLogitRead();
+      return sampling::ShortlistDraw(lists.front(), active, p.next + r);
+    }
+  }
+  return std::nullopt;
+}
+
+template <class E>
+std::vector<int> BatchSpecDecoderT<E>::AcceptConstrained(State& s, int first, std::span<const int> greedy) {
+  const auto& p = s.proposal;
+  const int vocab = engine_.Vocabulary();
+  const auto packets = ConstraintPackets(s, first, greedy);
+  auto choose = [&](int r, const sampling::Options& active) -> std::optional<int> {
+    if (p.masks.empty()) return std::nullopt;
+    const auto& row = p.masks[r];
+    if (row.skipped || !row.values.empty()) {
+      if (auto id = crucible::DrawLegal(row, active, s.penalties, p.next + r)) {
+        if (row.skipped) ++s.forced;
+        else ++s.sparse;
+        return id;
+      }
+      if constexpr (requires { engine_.RestoreConstraintLogits(); }) engine_.RestoreConstraintLogits();
+      return std::nullopt;
+    }
+    if (!active.HostDraw() && crucible::MaskAllows(row.mask, greedy[r])) return greedy[r];
+    if (!packets.empty()) {
+      if (auto id = DrawConstraintPacket(s, first, r, active, packets[r])) {
+        ++s.shortlisted;
+        return id;
+      }
+    }
+    if constexpr (requires { engine_.TargetHeadSupport(1, first, active.temperature); }) {
+      if (sampling::CanScreenSupport(active) && HeadScreenFromEnv()) {
+        const auto support = engine_.TargetHeadSupport(1, first + r, active.temperature);
+        if (!support.empty()) {
+          if (auto dist = sampling::VerifyHeadSupport(support.front(), vocab, active, s.penalties, row.mask)) {
+            ++s.shortlisted;
+            return dist->KeyedSample(active.seed, p.next + r);
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  return crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, {}, vocab,
+      [&](int row) { ++s.fallback; return engine_.CopyLogits(1, first + row); }, &s.penalties, s.phases, s.phase, choose);
+}
 
 // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
 // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
@@ -16,7 +136,10 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
   const bool sampled = !o.GreedyProposal();
   const bool independent = !s.grammar && !s.phases.HasSampling() && !o.Penalized() && o.temperature > 0;
   const size_t vocab = size_t(engine_.Vocabulary());
-  const auto copy_row = [&](int row) { return engine_.CopyLogits(1, first + row); };
+  const auto copy_row = [&](int row) {
+    if (s.grammar) ++s.fallback;
+    return engine_.CopyLogits(1, first + row);
+  };
   std::vector<int> verified;
   bool row_eligible = false;
   s.phases.Reachable(s.sampling, s.phase, [&](const auto& opts) { row_eligible |= sampling::CanPenaltyShortlist(opts); });
@@ -37,6 +160,14 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
       }
     }
   }
+  if constexpr (requires { engine_.TargetHeadSupport(depth + 1, first, o.temperature); }) {
+    if (!use_packets && p.masks.empty() && (!o.top_k || s.grammar) && sampling::CanScreenSupport(o) && HeadScreenFromEnv()) {
+      const auto support = engine_.TargetHeadSupport(depth + 1, first, o.temperature);
+      if (!support.empty())
+        verified = sampling::MatchHeadRows(support, p.input, greedy, int(vocab), s.sampling, s.phases, s.phase,
+                                            p.next, s.penalties, s.grammar.get(), copy_row);
+    }
+  }
   if (!use_packets && independent && sampling::UseShortlist(o)) {
     auto compact = sampling::TargetCandidates(engine_, o, depth + 1, first);
     if (!compact.empty()) {
@@ -46,22 +177,22 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
     }
   }
 #ifdef QWEN4_MODEL_TARGET
-  else if (!use_packets && independent && o.top_k == 0 && o.top_p == 1 && o.min_p > 0 && vocab == kVocab &&
-           engine_.HasDeepConf()) {
+  else if (verified.empty() && !use_packets && independent && o.top_k == 0 && o.top_p == 1 && o.min_p > 0 &&
+           vocab == kVocab && engine_.HasDeepConf() && !NumericsExact()) {
     verified = ShortlistVerify(p, first, greedy, o);
   }
 #else
-  else if (!use_packets && independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
+  else if (verified.empty() && !use_packets && independent && o.top_k == 0 && !mtp_overlapped &&
+           vocab == kVocab && !NumericsExact()) {
     verified = ShortlistVerify(p, first, greedy, o);
   }
 #endif
   // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
   const bool lazy_penalties = !s.grammar && o.temperature == 0 && (p.packed_draw || (o.DryActive() && !sampled));
-  if (sampled && !lazy_penalties && !use_packets && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
-  if (s.grammar) {
-    // Structured output: the masked targets (constraint.h), committed to the grammar.
-    verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
-                                    copy_row, &s.penalties, s.phases, s.phase);
+  if (!s.grammar && sampled && !lazy_penalties && !use_packets && verified.empty())
+    logits = engine_.CopyLogits(depth + 1, first);
+  if (s.grammar && verified.empty()) {
+    verified = AcceptConstrained(s, first, greedy);
   } else if (verified.empty()) {
     // The penalties of row r see the drafts before r (MatchAcceptPhased), as a run without drafts would see them.
     verified = crucible::sampling::MatchAcceptPhased(
@@ -91,7 +222,8 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
     else s.dflash_burst.Observe(s.dflash_block, depth, accepted, !packed);
   }
 #endif
-  if (s.value && !p.lookup && depth > 0) (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
+  if (s.value && !p.lookup && depth > 0 && s.buckets.size() == size_t(depth))
+    (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
   Emit(s, verified);
   if (s.mtp_off) return verified;
   if (p.consumed) {
@@ -127,8 +259,10 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
 // (G6d) runs the same Propose and Accept around one shared pass, so both apply the same policy.
 template <class E>
 std::vector<int> BatchSpecDecoderT<E>::Solo(State& s, int last, size_t remaining, uint64_t next) {
-  const auto input = Propose(s, last, remaining, next, s.spec > 0 ? std::max(s.spec, s.lookup) : 0);
-  // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
+  int cap = s.spec > 0 ? std::max(s.spec, s.lookup) : 0;
+  if (s.grammar && cap > 0) cap = std::max(cap, kMaxRows - 1);
+  const auto input = Propose(s, last, remaining, next, cap);
+  // The packed API also accepts a single causal span and carries its target masks to the projection.
   engine_.SelectStream(s.slot);
   bool overlap = false;
 #ifdef QWEN4_MODEL_TARGET
@@ -142,7 +276,12 @@ std::vector<int> BatchSpecDecoderT<E>::Solo(State& s, int last, size_t remaining
   }(engine_);
 #endif
   crucible::ScopedHeadScreenHint hs_scope(engine_, StateHeadScreenHint(s));
-  const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
+  const auto greedy = [&] {
+    if constexpr (requires { engine_.ForwardConstraintSpan(crucible::VerifySpan{}); }) {
+      if (!s.proposal.masks.empty()) return engine_.ForwardConstraintSpan({s.slot, input, s.replay, 1, s.proposal.masks});
+    }
+    return engine_.Forward(input.data(), int(input.size()), s.replay, 1, "", overlap ? s.mpos : -1);
+  }();
   const auto verified_phase = s.phase;
   auto output = Accept(s, 0, greedy, overlap);
   if (s.resumed && s.proposal.consumed) {

@@ -7,7 +7,7 @@ use super::{
 use crate::api::{MAX_COUNT, MAX_MTP_WINDOW};
 use crate::cli::argparse::Arg;
 use crate::cli::defaults::{Field, PyDefaults};
-use crate::cli::family::{FamilyId, KvPoolKind};
+use crate::cli::family::FamilyId;
 use crate::cli::formats::{self, Num};
 use crate::cli::options::{normalize_path, Args};
 use crate::cli::sd_notify::Notifier;
@@ -196,9 +196,6 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     if serial && !args.get("fit").is_none() {
         return Err(m.error("--fit applies to the batched server only; remove it with --serial"));
     }
-    if serial && !args.get("streams").is_none() {
-        return Err(m.error("--serial runs one request at a time; do not use it with --streams"));
-    }
     if !serial && args.get("streams").is_none() {
         args.set("streams", Arg::Int(1)); // #84: the batched stack is the default.
     }
@@ -209,11 +206,8 @@ fn resolve_systemd_and_stack_mode<S: Startup>(
     let qsa = family.model.is_qsa();
     let static_backend = serial || m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some();
     let short_streams_initial = args.int("short_streams").unwrap_or(0);
-    let paged_pool = match caps.kv_pool {
-        KvPoolKind::QsaPaged => !static_backend && short_streams_initial == 0,
-        KvPoolKind::AlwaysPaged => !serial,
-        KvPoolKind::None => false,
-    };
+    let step_width = family.model.paged_step_width(static_backend, short_streams_initial, args.flag("dflash_tree"));
+    let paged_pool = !serial && step_width.is_some();
     let paged_qsa = qsa && paged_pool;
     let has_cache_at_zero = paged_pool && caps.has_cache_at_zero;
     if args.get("conversation_cache_mib").is_none() {
@@ -680,7 +674,7 @@ pub(super) fn resolve_memory_and_cache_layout<S: Startup>(
         let ok = max_tree > 0 && args.str("dflash").is_some() && streams.is_some_and(|s| (1..=max_tree).contains(&s));
         if !ok {
             return Err(m.error(
-                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk (--streams 1..8) with --dflash",
+                "--dflash-tree requires Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk with --dflash",
             ));
         }
     }

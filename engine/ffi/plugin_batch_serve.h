@@ -292,6 +292,13 @@ inline Event OpenedEvent(uint64_t id, uint64_t generation, int slot_context, uin
   return e;
 }
 
+// A lease can close without a done event. Keep cumulative counters on the wire before that close.
+inline std::string PluginDraftFields(const Event& e) {
+  if (!e.has_draft) return {};
+  return R"(,"draft_proposed":)" + std::to_string(e.draft_proposed) +
+         R"(,"draft_accepted":)" + std::to_string(e.draft_accepted) + R"(,"spec_steps":)" + std::to_string(e.draft_steps);
+}
+
 inline std::string FormatDoneFields(const Event& e, int slot_context) {
   const auto field = [](const char* name, const std::string& value) { return std::string(name) + value; };
   const uint64_t prefilled = e.prompt_tokens - std::min(e.prompt_tokens, e.cached_tokens);
@@ -311,10 +318,7 @@ inline std::string FormatDoneFields(const Event& e, int slot_context) {
   if (e.slot_device_bytes)
     out += field(R"(,"slot_device_bytes":)", std::to_string(e.slot_device_bytes)) +
            field(R"(,"slot_checkpoint_bytes":)", std::to_string(e.slot_checkpoint_bytes));
-  if (e.has_draft)
-    out += field(R"(,"draft_proposed":)", std::to_string(e.draft_proposed)) +
-           field(R"(,"draft_accepted":)", std::to_string(e.draft_accepted)) +
-           field(R"(,"spec_steps":)", std::to_string(e.draft_steps));
+  out += PluginDraftFields(e);
   if (e.constraint_counts) out += R"(,"constraint":)" + ConstraintCountsJson(*e.constraint_counts);
   return out;
 }
@@ -335,14 +339,16 @@ inline std::string FormatPluginEventJson(const Event& e, int slot_context) {
       for (size_t i = 0; i < e.logprobs.size(); ++i)
         fields += (i ? ",[" : R"(,"logprobs":[[)") + std::to_string(e.logprobs[i].id) + "," +
                   JsonNumber(e.logprobs[i].logprob, std::chars_format::general, 9) + "]";
-      return line("token", e.logprobs.empty() ? fields : fields + "]");
+      if (!e.logprobs.empty()) fields += "]";
+      if (e.has_draft && e.draft_steps) fields += PluginDraftFields(e);
+      return line("token", fields);
     }
     case CRUCIBLE_EVENT_DONE:
       return line("done", FormatDoneFields(e, slot_context));
     case kEventHeld:
       return line("held", {});
     case kEventPaused:
-      return line("paused", R"(,"reason":)" + JsonQuote(e.message.empty() ? "kv_pool_lifo" : e.message));
+      return line("paused", R"(,"reason":)" + JsonQuote(e.message.empty() ? "kv_pool_lifo" : e.message) + PluginDraftFields(e));
     default:
       return line("error", R"(,"error":)" + JsonQuote(e.message) + R"(,"recoverable":true)");
   }

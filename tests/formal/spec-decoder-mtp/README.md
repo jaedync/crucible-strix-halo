@@ -117,7 +117,7 @@ At commit `8dd7a77cc6ae5df34450f30fc5fda97413e6b7c5` on Linux x86_64:
 | `mtp-off-not-set` | `batch_spec_propose.h` | Leave `s.mtp_off` false when `bound <= 0` in `Propose` |
 | `mtp-off-propose-all-bypass` | `batch_spec_propose.h` | Drop `s.mtp_off` bypass guard in `ProposeAll` |
 | `stop-chain-past-stop` | `batch_spec_propose.h` | Ignore `IsStopToken` when chaining in `GreedyDrafts` |
-| `grammar-no-cut` | `batch_spec_propose.h` | Omit `CutConstrained` before adding drafts in `Propose` |
+| `grammar-no-cut` | `batch_spec_propose.h` | Omit `PlanTargets` before verification in `Propose` |
 | `skip-drafts-off` | `batch_spec_propose.h` | Disable high-concurrency `SkipDrafts` in `ProposeAll` |
 | `lookup-skip-mpos` | `batch_spec_propose.h` | Omit `s.mpos += rows` on stacked lookup catch-up in `Propose` |
 | `lead-disabled` | `batch_spec_propose.h` | Return early in `Lead` before launching lookahead MTP |

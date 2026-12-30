@@ -198,7 +198,7 @@ module slotLru {
     val family = if (Set("host", "hostShort", "hostOver", "hostNone").contains(kind)) "nemochonk"
       else if (kind == "glm" or kind == "glmPrivate") "glm5_next" else "qwen4_moe"
     val left = if (kind == "tail") 328 else if (kind == "glmPrivate") 320 else 329
-    val right = if (kind == "private") 320 else left
+    val right = if (kind == "private") 320 else if (kind == "imageShort") 324 else left
     val common = if (kind == "short" or kind == "glm") 255
       else if (kind == "equal") 256 else if (kind == "uneven") 319 else right
     val mark = if (kind == "hostShort") 255 else if (kind == "hostOver") 329
@@ -208,7 +208,7 @@ module slotLru {
       bound: if (kind == "bound") 290 else 0 }
   }
   pure val CASES = Set("same", "private", "uneven", "tail", "short", "tenant", "route", "refresh",
-    "image", "exact", "bound", "equal", "marked", "upgrade", "glm", "glmPrivate",
+    "image", "imageSame", "imageSplit", "imageShort", "exact", "bound", "equal", "marked", "upgrade", "glm", "glmPrivate",
     "host", "hostShort", "hostOver", "hostNone")
   type Admission = { pair: Pair, cut: int, wire: int, rows: int, producer: bool, consumer: bool,
                      queued: bool, waits: int, cancelled: bool, deferred: bool, peerSlot: int, watermark: int }
@@ -221,9 +221,15 @@ module slotLru {
   pure def commonRows(p: Pair, limit: int): int = {
     val compatible = not(Set("tenant", "marked", "route", "refresh", "image").contains(p.kind))
     val span = lo(p.left - 1, p.right - 1)
-    if (not(compatible)) 0 else aligned(lo(limit, lo(p.common, span)), grid(p))
+    // After image [128,160), image [288,328) contains the candidate page boundary at 320.
+    val safe = if (p.kind == "imageShort") lo(span, p.right - 1 - LAST_CHUNK) else span
+    val point = aligned(lo(limit, lo(p.common, safe)), grid(p))
+    if (not(compatible)) 0
+    else if (p.kind == "imageSplit" and point > 288 and point < 328) aligned(288, grid(p))
+    else if (p.kind == "imageShort" and point > 240 and point < 272) aligned(240, grid(p))
+    else point
   }
-  // family_policy.rs:61-78; prefix_admission.rs:82-133; batch/admit.rs:219-270,613-662;
+  // family_policy.rs:59-77; prefix_admission.rs:82-133; batch/admit.rs:219-270,613-662;
   // batch/events.rs:448-474. An open pins a tracker entry, not a device index.
   // batch/dispatch.rs:306-374. A positive cut excludes a cold pair from a packed prefill.
   action plan(p: Pair): bool = all {
@@ -409,9 +415,9 @@ module slotLru {
   }
   val sharing = (a.producer or a.cancelled or a.consumer or a.waits > 0) implies and {
     a.wire != pair.mark implies (a.wire == a.cut and a.cut <= pair.common and a.cut < pair.right),
-    Set("tenant", "route", "image", "refresh", "exact", "short").contains(pair.kind) implies a.cut == 0,
-    Set("same", "upgrade").contains(pair.kind) implies (a.wire == 320 and a.cut == 320),
-    Set("equal", "marked", "tail", "bound", "uneven", "private", "glmPrivate", "host").contains(pair.kind)
+    Set("tenant", "route", "image", "imageShort", "refresh", "exact", "short").contains(pair.kind) implies a.cut == 0,
+    Set("same", "imageSame", "upgrade").contains(pair.kind) implies (a.wire == 320 and a.cut == 320),
+    Set("equal", "imageSplit", "marked", "tail", "bound", "uneven", "private", "glmPrivate", "host").contains(pair.kind)
       implies a.cut == 256,
     pair.kind == "glm" implies a.cut == 192,
   }
@@ -473,6 +479,9 @@ module slotLru {
   val witnessEqual = not(a.consumer and pair.kind == "equal" and a.rows == 256)
   val witnessPromote = not(a.consumer and pair.kind == "upgrade")
   val witnessImage = not(a.consumer and pair.kind == "image")
+  val witnessImageShort = not(a.consumer and pair.kind == "imageShort")
+  val witnessImageSame = not(a.consumer and pair.kind == "imageSame" and a.rows == 320)
+  val witnessImageSplit = not(a.consumer and pair.kind == "imageSplit" and a.rows == 256)
   val witnessRefresh = not(a.consumer and pair.kind == "refresh")
   val witnessUneven = not(a.consumer and pair.kind == "uneven" and a.rows == 256)
 }

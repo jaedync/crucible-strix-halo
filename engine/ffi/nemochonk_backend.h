@@ -2,6 +2,7 @@
 #include "nemochonk_cache.h"
 #include "nemochonk_prompt_fifo.h"
 #include "nemochonk_screen.h"
+#include "../runtime/rabitq_sampling.h"
 #include "../switches.h"
 #include <cstdio>
 #include "../layers/numerics.h"
@@ -45,13 +46,7 @@ class NemoSession final : public ffi::SessionBackend {
   using Events = ffi::Events;
   using Event = ffi::Event;
   using RouteHistory = NemoRouteHistory;
-  // A resumed request replays its tokens. Its state must come from the same history as before the pause.
-  struct PausedRoutes {
-    uint64_t id = 0;  // slot_generation of the paused event
-    std::vector<int> ids;
-    size_t start = 0;  // where the paused reply began
-    RouteHistory routes;
-  };
+  using PausedRoutes = NemoPausedRoutes;
   struct OffGridCheckpoint {
     StateTenant tenant{};
     // Set when the recurrent state includes routed rows. The pages follow this history, not the native chain.
@@ -193,9 +188,9 @@ class NemoSession final : public ffi::SessionBackend {
         config.initial_segments = std::max<uint32_t>(min_s, actual_pages / pps);
         config.max_segments = max_s;
       } else {
-        const uint32_t req_pages = paged_opts.kv_pool_pages
-            ? paged_opts.kv_pool_pages
-            : std::max<uint32_t>(1, uint32_t(KvPagePool::PagesForTokens(size_t(capacity))) * uint32_t(slots));
+        // A fixed pool cannot expand. Give small contexts one segment for independent tails.
+        const uint32_t req_pages = paged_opts.kv_pool_pages ? paged_opts.kv_pool_pages
+            : std::max<uint32_t>(kKvDefaultPagesPerSegment, KvPagePool::PagesForTokens(size_t(capacity)));
         config.total_pages = model_.ConfigureKvPool(req_pages, slots, resume);
       }
       config.max_active_sequences = uint32_t(slots);
@@ -334,7 +329,11 @@ class NemoSession final : public ffi::SessionBackend {
   }
   void Close(uint64_t id) override {
     auto& s = Find(id);
-    Guard([&] { Release(s); return Events{}; });
+    Guard([&] {
+      if (s.progress.completion_tokens) RememberPause(s, /*explicit_only=*/true);
+      Release(s);
+      return Events{};
+    });
   }
   // Fast decode with the prompt-order rebase cannot publish an appended tail, so that mode keeps the replay path.
   bool SupportsAppend() const override { return !model_.NeedsRebase(); }
@@ -441,7 +440,8 @@ class NemoSession final : public ffi::SessionBackend {
     if (paged_) {
       const bool ok = kv_pool_->OpenSequenceWithPlan(
           next_gen, pool_tenant, r.ids, img_spans, kv_->NowClock(), next_admit_order, open_plan, nullptr,
-          match.tokens, /*canonicalize_unmatched=*/false, match.routes.Chain());
+          match.tokens, /*canonicalize_unmatched=*/false, match.routes.Chain(),
+          ClassifyPrefix(r.penalty_prompt, r.ids.size()));
       Checkpoints().ReclaimEvicted(*kv_pool_);
       if (!ok) {
         throw ffi::Failure(CRUCIBLE_E_REFUSED, "kv_pool_busy: unified KV pool active pages full");
@@ -883,13 +883,15 @@ class NemoSession final : public ffi::SessionBackend {
       return Events{};
     });
   }
-  // The output count that ends the current run of decode passes: the pause, or max_tokens.
-  static int RunLimit(const Slot& s) { return s.request.pause_at ? s.request.pause_at : s.request.max_tokens; }
+  int RemainingBeforeCheckpoint(const Slot& s) const {
+    const int limit = s.request.pause_at ? s.request.pause_at : s.request.max_tokens;
+    const int n = limit - int(s.progress.completion_tokens);
+    return CheckpointsReply(s) ? std::min(n, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows) : n;
+  }
   bool HasActiveDecoder(uint64_t exclude_id) const {
-    for (const auto& s : slots_) {
-      if (s.id && s.id != exclude_id && s.progress.completion_tokens > 0) return true;
-    }
-    return false;
+    return std::any_of(slots_.begin(), slots_.end(), [exclude_id](const Slot& s) {
+      return s.id && s.id != exclude_id && s.progress.completion_tokens > 0;
+    });
   }
   static Race RaceFor(const Slot& s) {
     return screen_cert::BuildRace(s.request.phases.Active(s.options,s.phase.phase),s.request.top_logprobs);
@@ -939,6 +941,15 @@ class NemoSession final : public ffi::SessionBackend {
   void NoteRoute(Slot& s, int row, bool routed) {
     if (s.reply_tenant && s.routes.Note(row, routed)) kv_pool_->SetSequenceChain(s.pool_seq_id, s.routes.Chain());
   }
+  void RememberPause(const Slot& s, bool explicit_only) {
+    const bool prefilled = size_t(s.cursor) >= s.request.ids.size();
+    if (!s.reply_tenant || !(prefilled || s.replay)) return;
+    const auto& ids = prefilled ? s.cache.ids : s.request.ids;
+    const size_t start = s.route.safe_prompt_tokens;
+    paused_routes_.push_front({s.progress.slot_generation, ids.size(), PausedRoutes::Digest(ids), explicit_only, start,
+                               s.replay ? *s.replay : s.routes.Prefix(start)});
+    if (paused_routes_.size() > kMaxPausedRoutes) paused_routes_.pop_back();
+  }
   // The server resubmits a paused request under a new request ID, with the prompt, the tokens so far and
   // think_moe_start. Two pauses can have equal tokens and different histories, so pause_id decides. A client
   // that does not send it gets the newest pause with these tokens.
@@ -946,8 +957,7 @@ class NemoSession final : public ffi::SessionBackend {
                                                      const PromptRoute& route) {
     if (route.safe_prompt_tokens == r.ids.size()) return paused_routes_.end();
     return std::find_if(paused_routes_.begin(), paused_routes_.end(), [&](const PausedRoutes& p) {
-      return (!r.pause_id || p.id == r.pause_id) && p.routes.route == reply_tenant && p.start == route.safe_prompt_tokens && p.ids.size() <= r.ids.size() &&
-             PrefixMatches(p.ids, r.ids);
+      return p.Matches(r.pause_id, reply_tenant, route.safe_prompt_tokens, r.ids);
     });
   }
   static void InvalidateLive(Slot& s) {
@@ -1260,14 +1270,18 @@ class NemoSession final : public ffi::SessionBackend {
   }
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
-    if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
+    if (const auto* q = model_.rabitq_request; q && q->packet) {
+      if (auto token = rabitq::Draw(*q,kVocab,active,s.history,position)) return *token;
+    } else if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
     return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
   void Emit(Slot& s, Events& out, int row) {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
     const bool have_greedy = !greedy.empty() && greedy[row]!=-2;
-    const bool greedy_certified = screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
+    const bool sparse = model_.rabitq_request && model_.rabitq_request->packet;  // Draw must verify this ID.
+    const bool greedy_certified = !sparse &&
+        screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
     if (s.grammar) {
       const auto position = s.request.ids.size() + s.progress.completion_tokens;
       const bool penalized = active.Penalized() && s.history.Active();
@@ -1303,8 +1317,7 @@ class NemoSession final : public ffi::SessionBackend {
         out.push_back(std::move(event));
         return;
       }
-    } else if (greedy_certified) {
-      // Rejected rows never reach this point. Only a committed row can fail the request.
+    } else if (greedy_certified) {  // Only a committed row can fail the request.
       sampling::RequireFiniteHeadIds(greedy.subspan(row,1));
       s.last = greedy[row];
     } else {
@@ -1441,11 +1454,8 @@ class NemoSession final : public ffi::SessionBackend {
         // slot cannot roll its recurrent state back by truncating its token IDs.
         // A paged routed reply publishes under the tenants of its history instead.
         if (s.route.Routed() && !s.reply_tenant && s.cache.live) InvalidateLive(s);
-        int remaining = RunLimit(s)-int(s.progress.completion_tokens);
         // A speculative commit must not jump over a spill checkpoint.
-        if (CheckpointsReply(s)) {
-          remaining = std::min(remaining, kDecodeCheckpointRows - s.cursor % kDecodeCheckpointRows);
-        }
+        const int remaining = RemainingBeforeCheckpoint(s);
         const auto route=RouteFor(s.request.phases,s.phase.phase,model_.HasRouterBias());
         if (s.request.phases.HasSampling()) {
           model_.Select(s.index);
@@ -1474,6 +1484,9 @@ class NemoSession final : public ffi::SessionBackend {
                    draft_ && (s.request.spec || s.cache.live),matches[i],route,
                    s.phase.phase == sampling::Phase::Thinking};
       }
+      const auto& first = *batch.front();
+      rabitq::Scope screen(model_, rabitq::MakePlan(first.request.phases.Active(first.options,first.phase.phase),
+          verify || ids.size()!=1 || first.grammar || first.request.top_logprobs));
       auto handle_accept = [&](int i, int offset, std::span<const int> input, auto fork) {
         auto& s=*batch[i];
         const auto before=s.progress.draft_accepted;
@@ -1876,13 +1889,7 @@ class NemoSession final : public ffi::SessionBackend {
     // A routed reply stays unpublished: the resumed request replays it from the prompt.
     // A pause during a replay keeps the history that the replay follows. A pause before the first token of a
     // fresh request needs none, because nothing was generated from it.
-    const size_t start = victim.route.safe_prompt_tokens;
-    const bool prefilled = size_t(victim.cursor) >= victim.request.ids.size();
-    if (victim.reply_tenant && (prefilled || victim.replay)) {
-      paused_routes_.push_front({victim.progress.slot_generation, prefilled ? victim.cache.ids : victim.request.ids, start,
-                                 victim.replay ? *victim.replay : victim.routes.Prefix(start)});
-      if (paused_routes_.size() > kMaxPausedRoutes) paused_routes_.pop_back();
-    }
+    RememberPause(victim, /*explicit_only=*/false);
     if (victim.pool_seq_opened) {
       if (!victim.route.Routed() && !model_.NeedsRebase() && victim.request.cache_control == "auto" &&
           (!draft_ || victim.request.spec > 0 || victim.cache.live)) {
@@ -2259,7 +2266,8 @@ class NemoSession final : public ffi::SessionBackend {
   NemoPromptFifo* admission_ = nullptr;
   KvPageSpillStore* spill_store_ = nullptr;  // null without --state-dir
   // Both lists are bounded and hold no KV. Without an entry, a request reads the reply again.
-  static constexpr size_t kMaxRouteHistories = 1024, kMaxPausedRoutes = 32;
+  // Keep room for every choice of the default HTTP connection budget (256 connections, n <= 16).
+  static constexpr size_t kMaxRouteHistories = 1024, kMaxPausedRoutes = 256 * 16;
   std::list<RouteHistory> route_histories_;
   std::list<PausedRoutes> paused_routes_;
   struct LayerPauseState {
@@ -2370,7 +2378,7 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid conversation cache budget");
     if (cfg.slots<1 || cfg.slots>kMaxSlots ||
         (!cfg.slot_contexts.empty() && cfg.slot_contexts.size()!=size_t(cfg.slots)))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs one to sixteen slots");
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"invalid NemoChonk batch width");
     const int cap = cfg.slot_contexts.empty() ? context_ : cfg.slot_contexts[0];
     if (cap<1 || cap>context_ || !std::all_of(cfg.slot_contexts.begin(),cfg.slot_contexts.end(),
                                              [cap](int n) { return n==cap; }))
@@ -2397,7 +2405,7 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
     HIP_OK(hipMemGetInfo(&available,&total));
     const uint64_t host_avail = AvailableHostMemoryForStart().value_or(0);
     if (!FitsSession(need,cfg.cache_mib,host_avail,available,reserve_mib_))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for these slots and cache");
+      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free memory for the workspace and cache");
     if (paged_opts.kv_pool_pages == 0 && paged_opts.kv_pages_per_segment == 0)
       PlanNemoPool(cfg,cap,{Flash,draft_},need,host_avail,available,reserve_mib_,paged_opts);
 #endif
@@ -2436,14 +2444,7 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
       throw ffi::Failure(CRUCIBLE_E_CONFIG,"Flash requires a native MTP sidecar without draft overlays");
 #ifdef __HIPCC__
     flash::ParseConfig(ReadText(cfg.checkpoint+"/config.json"));
-    const bool draft = Draft(cfg);
-    const uint64_t weights = FlashPayload(cfg,draft);
-    const uint64_t workspace = (2048ULL + (FlashTower(cfg).empty() ? 0 : 576)) << 20;
-    const uint64_t pages = KvPagePool::PagesForTokens(size_t(cfg.context));
-    const uint64_t segment = kKvDefaultPagesPerSegment;
-    const uint64_t pool = ((pages+segment-1)/segment*segment+1)*NemoLayout{true,draft}.PageBudget();
-    const uint64_t need = weights + workspace + pool + flash::State::kCheckpointBytes +
-        FlashSessionExtra(cfg.context,1,false,0);
+    const uint64_t need = FlashStartupBytes(cfg,Draft(cfg));
     if (!FitsNano(need,AvailableHostMemoryForStart().value_or(0),cfg.host_reserve_mib))
       throw ffi::Failure(CRUCIBLE_E_REFUSED,"Flash needs more free host memory for this context");
 #endif

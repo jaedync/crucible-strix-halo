@@ -15,6 +15,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../engine/gfx1151/runtime_memory_policy.h"
 #include "../../engine/ffi/crucible_plugin_v1.h"
 #include "../../engine/model/glm5next/config.h"
 #include "../../engine/model/glm5next/cpu_ref.h"
@@ -1291,9 +1292,7 @@ std::string Sha256Image(int h, int w, const std::vector<uint8_t>& rgb) {
 
 int main(int argc, char** argv) {
   // Set runtime memory defaults before any HIP call spawns ROCr threads so plugin serve_start passes its guard.
-  CHECK(setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) == 0);
-  CHECK(setenv("HSA_USE_SVM", "0", 0) == 0);
-  CHECK(setenv("GPU_PINNED_MIN_XFER_SIZE", "65536", 0) == 0);
+  CHECK(crucible::SetRuntimeMemoryDefaults());
   const fs::path tmp = fs::temp_directory_path() / ("crucible_glm5next_e2e_" + std::to_string(::getpid()));
   fs::remove_all(tmp);
   const fs::path ckpt_dir = tmp / "ckpt";

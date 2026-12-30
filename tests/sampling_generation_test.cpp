@@ -1,5 +1,6 @@
 #include "../engine/runtime/sampling_generation.h"
 #include "../engine/runtime/retained_prefix.h"
+#include "../engine/runtime/head_support.h"
 #include <cassert>
 #include <cstring>
 #include <array>
@@ -238,7 +239,57 @@ static void WideCopies() {
   assert(run().ids == wide.ids);
 }
 
+static void NativeHeadRuns() {
+  struct ScreenEngine : Engine {
+    int packets = 0;
+    bool reject = false;
+    rabitq::Request* rabitq_request = nullptr;
+    rabitq::Packet bad{};
+    std::vector<int> Forward(const int* tokens, int rows, int replay, int commit, const std::string& dump = "") {
+      if (reject && rabitq_request) rabitq_request->packet = &bad;
+      return Engine::Forward(tokens, rows, replay, commit, dump);
+    }
+    HeadScreenHint hint = HeadScreenHint::kExact;
+    HeadScreenHint SetHeadScreenHint(HeadScreenHint value) {
+      assert(value == HeadScreenHint::kExact);
+      return std::exchange(hint, value);
+    }
+    std::vector<sampling::HeadSupport> TargetHeadSupport(int rows, int first, double temp) {
+      std::vector<sampling::HeadSupport> out;
+      for (int r = 0; r < rows; ++r) {
+        out.push_back(sampling::ScreenHostHead(CopyLogits(1, first + r), temp));
+        out.back().invalid = ++packets % 3 == 0;
+      }
+      return out;
+    }
+  } engine;
+  Metrics metrics;
+  std::vector<float> stacks((kMaxRows + 1) * kWide), carry(kWide);
+  const auto copy = [](float* dst, const float* src, size_t n) { std::copy_n(src, n, dst); };
+  const std::vector<int> prompt{0, 1, 2, 1};
+  SampledGenerationOptions o;
+  o.n = 24;
+  o.sampling = {.temperature = .8, .top_k = 2, .top_p = .95, .repetition_penalty = 1.1};
+  for (int k : {2, 0}) {
+    o.sampling.top_k = k;
+    o.spec = 0;
+    const auto run = [&] { return GenerateSampled(engine, prompt, o, stacks.data(), carry.data(), copy, [](int) {}, metrics); };
+    const auto expected = run().ids;
+    const int before = engine.packets;
+    // A rejected RaBitQ packet requires the full row, not a second screen.
+    engine.reject = true;
+    assert(run().ids == expected);
+    assert(engine.packets == before);
+    engine.reject = false;
+    o.spec = 4;
+    assert(run().ids == expected);
+    if (!k && HeadScreenFromEnv()) assert(before > 0 && engine.packets > before);
+    else assert(!before && !engine.packets);
+  }
+}
+
 int main() {
+  NativeHeadRuns();
   RetainWidePrefix();
   WideCopies();
   ShortlistRuns();

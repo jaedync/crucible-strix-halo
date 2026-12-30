@@ -236,9 +236,7 @@ fn configure_nemochonk_startup<S: Startup>(
     args.set("vision", Arg::Bool(layout.vision));
     args.set("host_reserve_mib", Arg::Int(layout.reserve));
     args.set("ctx", Arg::Int(layout.ctx));
-    if args.int("streams").is_none() {
-        args.set("streams", Arg::Int(layout.streams));
-    }
+    args.set("streams", Arg::Int(layout.streams));
     if args.int("conversation_cache_mib").is_none() {
         args.set("conversation_cache_mib", Arg::Int(layout.cache));
     }
@@ -368,6 +366,7 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
     // Parse family-specific config.json before applying engine/name defaults.
     let native_positions = family_id.read_max_positions(&ckpt).map_err(|msg| m.error(&msg))?;
     validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
+    args.normalize_streams(family_id, m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some()).map_err(|msg| m.error(msg))?;
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if args.get("engine").is_none() {
         args.set("engine", Arg::Str(path_text(build.join(caps.engine_binary))));

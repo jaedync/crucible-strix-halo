@@ -28,8 +28,12 @@
     "idleShrinkKeepsUsablePages",
     "pressureShrinkTakesTheDeficit"
   ],
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "covers": [
+    {
+      "path": "engine/runtime/kv_page_pool_eviction.h",
+      "what": "Demand eviction by replay rows per byte, LRU ties and oldest-first contraction. The model uses ordinary opens without recent shared-start hints."
+    },
     {
       "path": "engine/runtime/qwen4_kv_pool.h",
       "what": "QsaUnifiedKvController: open, fork, prefill, grow and pause, release, checkpoint store, sharing policy, spill, shrink"

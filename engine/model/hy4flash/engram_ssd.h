@@ -46,10 +46,13 @@ inline TokenWindow Hy4EngramWindow(Hy4EngramHistory& history, int32_t token) {
 
 namespace engram_ssd {
 using Path = std::filesystem::path;
+using PackedCacheK3 = engram::RawRowCache<38>;
 using PackedCache = engram::RawRowCache<50>;
 using DenseCache = engram::RawRowCache<192>;
-static_assert(sizeof(PackedCache) <= (254u << 20) && sizeof(DenseCache) <= (254u << 20));
-static_assert(sizeof(PackedCache::Row) == 2 * kPackedWords && sizeof(DenseCache::Row) == 2 * kChannels);
+static_assert(sizeof(PackedCacheK3) <= (254u << 20) && sizeof(PackedCache) <= (254u << 20) &&
+              sizeof(DenseCache) <= (254u << 20));
+static_assert(sizeof(PackedCacheK3::Row) == 2 * PackedWordsForK(3) &&
+              sizeof(PackedCache::Row) == 2 * kPackedWords && sizeof(DenseCache::Row) == 2 * kChannels);
 static_assert(sizeof(off_t) >= 8 && std::endian::native == std::endian::little);
 
 struct Counters {
@@ -184,17 +187,20 @@ class Shard {
 
   // Match CheckTableMetadata, but validate the header we already read. Reopening
   // the path could check the metadata of a different file after a replacement.
-  void CheckPackedMetadata(const Hy4FlashConfig& cfg) const {
+  int CheckPackedMetadata(const Hy4FlashConfig& cfg) const {
     Require(json_.size() <= (1u << 20), "Engram header size");
     const config::Fields metadata(fields_.Get("__metadata__"));
     metadata.Text("format", "exl3_ngram_trellis");
     metadata.Text("version", "1");
-    metadata.Text("K", "4");
+    const std::string ks = metadata.Reader("K").Str();
+    Require(ks == "3" || ks == "4", "K");
+    const int k = ks[0] - '0';
     metadata.Text("codebook", "mul1");
     metadata.Text("row_dim", std::to_string(kChannels));
     int64_t total = 0;
     for (int i = 0; i < kEngramLayerCount; ++i) total += cfg.Rows(i);
     metadata.Text("rows", std::to_string(total));
+    return k;
   }
 
   uint64_t Bind(const std::string& key, const char* dtype, const std::vector<int64_t>& shape, uint64_t bytes) {
@@ -352,7 +358,7 @@ struct Layer {
   Moduli offsets{};
   EngramRows bias{};
 
-  void BindPacked(Shard& table, const std::string& key) {
+  void BindPacked(Shard& table, const std::string& key, int packed_k) {
     Moduli sizes;
     Multipliers multipliers;
     std::array<uint16_t, kEngramDim> values;
@@ -367,7 +373,8 @@ struct Layer {
       base += sizes[h];
       for (int j = 0; j < kChannels; ++j) bias[h][j] = exl3_host::HalfBitsToF32(values[h * kChannels + j]);
     }
-    offset = table.Bind(key + "trellis", "I16", {rows, kPackedWords}, rows * sizeof(PackedCache::Row));
+    const int words = PackedWordsForK(packed_k);
+    offset = table.Bind(key + "trellis", "I16", {rows, words}, uint64_t(rows) * uint64_t(words) * 2ULL);
   }
 };
 
@@ -405,8 +412,11 @@ class Hy4EngramReader {
     std::optional<st::Checkpoint> local;
     if (!index) index = &local.emplace(model_dir.string());
     std::map<engram_ssd::Path, engram_ssd::Shard> backbone;
+    if (layout.packed) {
+      packed_k_ = tables_.at(layout.layer_file[0])->CheckPackedMetadata(cfg);
+    }
     Sha256 digest;
-    const uint8_t format = layout.packed ? 4 : 16;
+    const uint8_t format = layout.packed ? uint8_t(packed_k_) : 16;
     digest.Update(&format, sizeof(format));
     for (int i = 0; i < kEngramLayerCount; ++i) {
       auto& layer = layers_[i];
@@ -419,30 +429,31 @@ class Hy4EngramReader {
       layer.fd = table.Fd();
       layer.rows = cfg.Rows(i);
       const auto key = engram_ssd::TableKey(i);
-      if (layout.packed) layer.BindPacked(table, key);
+      if (layout.packed) layer.BindPacked(table, key, packed_k_);
       else layer.offset = table.Bind(key + "weight", "BF16", {layer.rows, kChannels},
                                      layer.rows * sizeof(engram_ssd::DenseCache::Row));
     }
     const auto id = digest.Digest();
     std::memcpy(&hash_, id.data(), sizeof(hash_));
     if (layout.packed) {
-      tables_.at(layout.layer_file[0])->CheckPackedMetadata(cfg);
-      packed_ = std::make_unique_for_overwrite<engram_ssd::PackedCache>();
+      if (packed_k_ == 3) packed_k3_ = std::make_unique_for_overwrite<engram_ssd::PackedCacheK3>();
+      else packed_ = std::make_unique_for_overwrite<engram_ssd::PackedCache>();
     } else {
       dense_ = std::make_unique_for_overwrite<engram_ssd::DenseCache>();
     }
   }
 
-  bool IsOpen() const noexcept { return packed_ || dense_; }
-  bool Packed() const noexcept { return bool(packed_); }
+  bool IsOpen() const noexcept { return packed_ || packed_k3_ || dense_; }
+  bool Packed() const noexcept { return bool(packed_) || bool(packed_k3_); }
   uint64_t Hash() const noexcept { return hash_; }
   const auto& Layers() const noexcept { return layers_; }
 
   // Count row reads, not header reads or physical NVMe commands. Drain first for a complete pass.
   RowStats Stats() const noexcept {
+    const size_t cbytes = packed_k3_ ? sizeof(*packed_k3_) : packed_ ? sizeof(*packed_) : sizeof(*dense_);
     return {io_.hits.load(std::memory_order_relaxed), io_.pread_calls.load(std::memory_order_relaxed),
             io_.pread_bytes.load(std::memory_order_relaxed), io_.advice_calls.load(std::memory_order_relaxed),
-            Packed() ? sizeof(*packed_) : sizeof(*dense_)};
+            cbytes};
   }
 
   std::vector<int64_t> Hashes(std::span<const TokenWindow> windows) const {
@@ -470,8 +481,13 @@ class Hy4EngramReader {
     if (row == kMasked) return true;
     const auto& layer = layers_[slot];
     if (row < 0 || row >= layer.rows) return false;
-    if (Packed() ? packed_->Find(slot, row, nullptr) : dense_->Find(slot, row, nullptr)) return true;
-    const size_t width = Packed() ? sizeof(engram_ssd::PackedCache::Row) : sizeof(engram_ssd::DenseCache::Row);
+    const bool hit = packed_k3_ ? packed_k3_->Find(slot, row, nullptr)
+                   : packed_    ? packed_->Find(slot, row, nullptr)
+                                : dense_->Find(slot, row, nullptr);
+    if (hit) return true;
+    const size_t width = packed_k3_ ? sizeof(engram_ssd::PackedCacheK3::Row)
+                       : packed_    ? sizeof(engram_ssd::PackedCache::Row)
+                                    : sizeof(engram_ssd::DenseCache::Row);
     io_.advice_calls.fetch_add(1, std::memory_order_relaxed);
     return ::posix_fadvise(layer.fd, off_t(layer.offset + row * width), off_t(width), POSIX_FADV_WILLNEED) == 0;
   }
@@ -484,7 +500,13 @@ class Hy4EngramReader {
       return;
     }
     if (row < 0 || row >= layer.rows) throw std::out_of_range("Hy4.1: Engram row");
-    if (Packed()) {
+    if (packed_k3_) {
+      const auto words = Read(*packed_k3_, slot, row);
+      const auto& offsets = layer.offsets;
+      const auto h = std::upper_bound(offsets.begin(), offsets.end(), row) - offsets.begin() - 1;
+      const auto values = DecodeK3(words.data(), layer.bias[h]);
+      std::copy(values.begin(), values.end(), dst);
+    } else if (packed_) {
       const auto words = Read(*packed_, slot, row);
       const auto& offsets = layer.offsets;
       const auto h = std::upper_bound(offsets.begin(), offsets.end(), row) - offsets.begin() - 1;
@@ -515,6 +537,8 @@ class Hy4EngramReader {
   uint64_t hash_ = 0;
   std::vector<std::unique_ptr<engram_ssd::Shard>> tables_;
   std::array<engram_ssd::Layer, kEngramLayerCount> layers_;
+  int packed_k_ = 4;
+  std::unique_ptr<engram_ssd::PackedCacheK3> packed_k3_;
   std::unique_ptr<engram_ssd::PackedCache> packed_;
   std::unique_ptr<engram_ssd::DenseCache> dense_;
   mutable engram_ssd::Counters io_;

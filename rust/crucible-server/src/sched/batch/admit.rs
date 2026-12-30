@@ -27,6 +27,20 @@ fn tokens_needed(job: &SchedJob) -> i64 {
     job.ids_len() + job.max_tokens() - 1
 }
 
+impl PdRetry {
+    // Poll before requesting a lane too. Keep a completed ticket until open consumes it.
+    pub(super) fn poll_prepared(&mut self) -> bool {
+        let Self::Preparing(rx) = self else { return true };
+        let prepared = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        *self = Self::Staging(prepared.map(Box::new));
+        true
+    }
+}
+
 impl Batch {
     /// server/batch_backend.py: _slot_for. The engine's rule: the smallest free slot that holds the prompt and every
     /// requested token. A kept slot is already closed in the engine, so opening a regular turn that fits a smaller
@@ -67,7 +81,7 @@ impl Batch {
             *looped_blocked = true;
             return None;
         }
-        self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot))
+        self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot, job.arrived()))
     }
 
     /// A job without a free slot does not wait on its disk read. That wait starts again with the next free slot.
@@ -85,18 +99,13 @@ impl Batch {
             self.forget_slot_wait(job);
             return Ok(CandidateOutcome::Skip);
         };
-        let retry = self.pd_retries.remove(&job.key()).expect("retry is owned by the worker");
-        let prepared = match retry {
-            PdRetry::Preparing(rx) => match rx.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
-                    return Ok(CandidateOutcome::Skip);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => None,
-            },
-            PdRetry::Staging(result) => result.map(|p| *p),
+        if !self.pd_retries.get_mut(&job.key()).expect("retry is owned by the worker").poll_prepared() {
+            return Ok(CandidateOutcome::Skip);
+        }
+        let Some(PdRetry::Staging(ready)) = self.pd_retries.remove(&job.key()) else {
+            unreachable!("the worker just prepared this ticket")
         };
+        let prepared = ready.map(|p| *p);
         // The retry can observe a disconnect after our first check.
         // A failed attachment must not start a local read or prefill.
         if job.is_cancelled() || self.shared.closed.is_set() {
@@ -213,7 +222,7 @@ impl Batch {
         Ok(CandidateOutcome::Open { slot_context: Some(slot), prepared: None })
     }
 
-    /// server/batch_backend.py: _admit. FIFO among turns that fit a free slot.
+    /// FIFO by arrival cohort. Within a cohort, prefer a ready image cluster or expert overlap.
     /// Stock turns (0 loop banks) bypass a bank-blocked looped head; looped turns stay FIFO behind the head looped
     /// turn so wide requests (such as T=4) never starve behind smaller T=2 turns.
     pub fn admit(&mut self) -> SchedResult<bool> {
@@ -231,7 +240,8 @@ impl Batch {
             return Ok(true);
         }
         // Resume LIFO-paused sessions ahead of brand-new waiting sessions as soon as pages free up.
-        match self.admit_paused()? {
+        let first = self.waiting.front().map_or(u64::MAX, |job| job.arrived());
+        match self.admit_paused(first)? {
             PausedAdmit::Admitted => return Ok(true),
             PausedAdmit::Busy => return Ok(false),
             PausedAdmit::None => {}
@@ -246,7 +256,8 @@ impl Batch {
         self.kv_pool_blocked = false;
         let mut looped_blocked = false;
         let mut held_slots = 0;
-        let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
+        let mut snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
+        self.prefer_locality(&mut snapshot);
         for (idx, job) in snapshot.iter().enumerate() {
             match self.evaluate_waiting_candidate(idx, job, &snapshot, &mut looped_blocked, &mut held_slots)? {
                 CandidateOutcome::Skip => continue,
@@ -266,6 +277,10 @@ impl Batch {
                     return self.open_waiting(job, slot, prepared.map(|p| *p));
                 }
             }
+        }
+        // A grammar or prefix wait can leave a lane free despite an earlier arrival.
+        if first != u64::MAX && !self.free_contexts.is_empty() && self.paused.iter().any(|p| p.turn.is_some()) {
+            return Ok(matches!(self.admit_paused(u64::MAX)?, PausedAdmit::Admitted));
         }
         Ok(false)
     }
@@ -300,7 +315,7 @@ impl Batch {
 
     /// The preempted job got the last token below its think cap. Its client answers with a continuation, so a resume would
     /// decode past the cap. As in a held slot (append.rs), the wait ends after output_timeout or when the thought closed.
-    fn waits_at_cap(&self, pj: &PausedJob) -> bool {
+    pub(super) fn waits_at_cap(&self, pj: &PausedJob) -> bool {
         let generated = pj.generated_tokens.len() as i64;
         !pj.job.is_cancelled()
             && generated < pj.original_max_tokens
@@ -311,10 +326,12 @@ impl Batch {
     /// True if any resumable paused job can use `slot` (anti-starvation without blocking smaller slots or
     /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff). The backoff of an
     /// implicit grammar is short, so its job keeps its place.
-    pub(in crate::sched) fn paused_blocks_slot(&self, slot: i64) -> bool {
+    pub(in crate::sched) fn paused_blocks_slot(&self, slot: i64, arrival: u64) -> bool {
         let now = self.mono();
         self.paused.iter().any(|pj| {
-            !pj.job.is_cancelled()
+            pj.turn.is_none_or(|t| t < arrival)
+                && !self.rotation_waits(pj)
+                && !pj.job.is_cancelled()
                 && !self.waits_at_cap(pj)
                 && (pj.job.has_implicit_constraint()
                     || !self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1))
@@ -322,10 +339,11 @@ impl Batch {
         })
     }
 
-    /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
+    /// Pressure pauses keep the original ID order. Voluntary yields follow in turn order.
     pub(in crate::sched) fn insert_paused(&mut self, pj: PausedJob) {
         pj.job.show_waiting();
-        let later = |other: &PausedJob| other.original_request_id > pj.original_request_id;
+        let key = |p: &PausedJob| (p.turn, p.original_request_id);
+        let later = |other: &PausedJob| key(other) > key(&pj);
         let pos = self.paused.iter().position(later).unwrap_or(self.paused.len());
         self.paused.insert(pos, pj);
     }
@@ -333,7 +351,7 @@ impl Batch {
     /// Re-admit the oldest eligible LIFO-paused session as soon as an older session completes or a fitting slot opens.
     /// Scans in arrival order so a paused head waiting on `compile_waits` or a larger slot class never deadlocks a
     /// smaller free slot, while preserving strict FIFO among paused jobs competing for the same slot class.
-    fn admit_paused(&mut self) -> SchedResult<PausedAdmit> {
+    fn admit_paused(&mut self, before: u64) -> SchedResult<PausedAdmit> {
         let now = self.mono();
         let mut blocked_min_need: Option<i64> = None;
         let mut chosen: Option<(usize, i64)> = None;
@@ -344,7 +362,10 @@ impl Batch {
                 self.kv_pool_blocked = false;
                 return Ok(PausedAdmit::Admitted);
             }
-            if self.waits_at_cap(pj) {
+            if pj.turn.is_some_and(|turn| turn >= before) {
+                break;
+            }
+            if self.waits_at_cap(pj) || self.rotation_waits(pj) {
                 continue;
             }
             let need = pj.original_prompt_len + pj.original_max_tokens - 1;
@@ -359,7 +380,7 @@ impl Batch {
                 continue;
             };
             // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
-            if !self.active.is_empty() && self.completion_epoch <= pj.paused_epoch {
+            if self.needs_lease_end(pj) {
                 blocked_min_need = Some(blocked_min_need.map_or(need, |m| m.min(need)));
                 continue;
             }

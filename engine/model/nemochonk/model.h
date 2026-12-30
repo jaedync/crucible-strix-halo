@@ -1,6 +1,7 @@
 #pragma once
 #include "schema.h"
 #include "tree.h"
+#include "../../exl3/rabitq_policy.h"
 #include <functional>
 #include <span>
 #include <stdexcept>
@@ -119,6 +120,7 @@ struct DFlashKvSnapshot {
 class Model {
  public:
   virtual ~Model() = default;
+  rabitq::Request* rabitq_request = nullptr;
   // Routes live only for the target pass. A draft, a cache rebase or an interleaved
   // slot must not inherit the previous target's policy, even after an exception.
   template<class F> void WithRoutes(std::span<const MoeRoute> routes, F run) {

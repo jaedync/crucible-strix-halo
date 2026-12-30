@@ -5,7 +5,8 @@ Parent: [tests/formal/README.md](../README.md).
 Three Quint models of the code that keeps the state files on the SSD. TLC checks each order of events inside the bounds.
 A replay runs the same event orders against the real C++ code.
 
-- Base: commit `e4dc421` for `siblings.qnt` and `store.qnt`, and commit `f437a2a` for `ledger.qnt` (unchanged through `e4dc421`).
+- The store and sibling records cover `0cbe605`. The ledger record retains its separate base.
+- On 2026-12-30, all 51 store and sibling checks gave the expected results. The replay detected all 32 code mutations.
 - The checks ran on 2026-12-27 with Quint 0.33.1 and TLC on Linux 7.3.5 and ext4. After that, only comments and line numbers of the models changed.
 - All 60 checks gave the expected results, including the violations for earlier defects and mutants.
 - The models found seven defects (F1 to F7) in commit `c257703`. This code has the fixes, and each property holds.
@@ -109,6 +110,11 @@ The models leave out these parts:
 | `ledger.itf.jsonl.gz` | 123 (3 witnesses) | 3,671 |
 
 The code agrees with the models at each step.
+The store replay uses a 4,096-byte payload plus a header and digest. This puts the file end inside the second sector.
+The 130 store traces matched with registered reads and with a zero lock limit.
+The model treats the verified read as one action. Both paths use the same open file and check the digest before publication.
+The buffer lock protects scratch bytes, not disk membership. The generation check still protects a newer file.
+The sibling model counts nonnegative file lengths. Startup and write admission still trim other folders before local eviction.
 A witness is a trace that reaches a rare state.
 Examples include ENOSPC in a removal, two engines at one lock, a hold on an old lock inode, and a reload during a rename.
 

@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+mod bf16;
 mod dsv41_sidecar;
 mod ladders;
 pub(super) mod lora;
@@ -55,13 +56,13 @@ fn mtp_rows(context: i64, window: i64) -> i64 {
     if window == 0 { context } else { context.min((window + 32_768 + 256).min(crate::api::MAX_MTP_WINDOW)) }
 }
 /// Runtime scratch and working set for wide layouts, including four dense streams.
-const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
+pub(super) const WIDE_STREAM_SCRATCH_CUSHION_BYTES: u64 = 4 * BYTES_PER_GIB;
 /// VisionEncoder::ScratchBytesFor at the largest accepted image (16,384 patches).
 pub const QWEN_VISION_SCRATCH_BYTES: u64 = 456 * BYTES_PER_MIB;
 const CACHE_96G_MIB: i64 = 4096;
 const CACHE_TIGHT_MIB: i64 = 2048;
 /// Smaller default conversation caches for a layout that does not fit with the first choice.
-pub(super) const SMALLER_CACHES_MIB: [i64; 3] = [CACHE_96G_MIB, CACHE_TIGHT_MIB, 0];
+const SMALLER_CACHES_MIB: [i64; 4] = [CACHE_96G_MIB, CACHE_TIGHT_MIB, 1024, 0];
 
 /// Device footprint (2-bit front-ordered table + scales + workspace) of the EXL3 lm_head screen
 /// matching `engine/exl3/head_screen_policy.h::HeadScreenTotalBytes`.
@@ -248,6 +249,15 @@ pub enum MemoryClass {
 }
 
 impl MemoryClass {
+    /// Initial GPU batch width for the large-context paged engines, before the workspace check.
+    pub(super) fn step_width(self) -> i64 {
+        match self {
+            Self::Full128G => 8,
+            Self::Mid96G => 4,
+            Self::Low64G | Self::Small | Self::Unknown => 2,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             MemoryClass::Full128G => "128 GB",
@@ -819,14 +829,18 @@ impl FamilyConfigs {
                 }
                 None => memory_fit::glm5next_stream_bytes(&formats::Glm5NextConfig::flash_53(true), CTX_DEFAULT, mtp),
             },
+            UmaSizing::Inkling => {
+                let stock = formats::Inkling2Config::mini(true);
+                memory_fit::inkling_lane_bytes(self.inkling2.as_ref().unwrap_or(&stock), CTX_DEFAULT)
+            }
             UmaSizing::MuseGlimmer => {
                 let stock = formats::MuseGlimmerConfig::model_15_30b();
-                memory_fit::muse_glimmer_stream_bytes(self.muse_glimmer.as_ref().unwrap_or(&stock), CTX_DEFAULT)
+                memory_fit::muse_lane_bytes(self.muse_glimmer.as_ref().unwrap_or(&stock), CTX_DEFAULT)
             }
             UmaSizing::DenseQsa => formats::qwen4_dense_config(checkpoint)
                 .map(|cfg| storage.dense_slot_bytes(&cfg, CTX_DEFAULT, CTX_DEFAULT))
                 .unwrap_or_else(|_| storage.moe_slot_bytes(true)),
-            UmaSizing::Inkling | UmaSizing::Qsa => storage.moe_slot_bytes(family.is_qwen4()),
+            UmaSizing::Qsa => storage.moe_slot_bytes(family.is_qwen4()),
         }
     }
 }
@@ -1421,6 +1435,9 @@ impl QsaLayout {
             };
             let live = (cache / checkpoint.max(1)).max(4).saturating_add(1).saturating_mul(checkpoint);
             state = state.saturating_add(slots).saturating_add(live.saturating_sub(cache));
+            if fp.family.is_qsa() && super::stage_fit::uses_paged_cut(moe.prefill) {
+                state = state.saturating_add(checkpoint);
+            }
             (pool, label)
         };
         let ple = if !fp.family.caps().has_ple_table || self.ple_host_active { 0 } else { fp.ple_bytes };
@@ -1429,36 +1446,6 @@ impl QsaLayout {
             cache,
             reserve: u64::try_from(self.reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB),
         }
-    }
-}
-
-impl UmaDefaults {
-    // DFlash replaces the MTP cache. Price its own buffers at the actual batch width
-    // for the default ladder, explicit options, and the final server layout.
-    pub(super) fn inkling_fit(
-        &self,
-        budget: u64,
-        fp: &CheckpointFootprint,
-        cfg: &formats::Inkling2Config,
-        moe: MoeFit,
-        exact: bool,
-    ) -> Result<u64, u64> {
-        let mtp = cfg.has_mtp && !moe.dflash;
-        let draft = if mtp {
-            super::moe_fit::INKLING_MTP_EXPANSION + moe.inkling_mtp_bytes(exact)
-        } else {
-            moe.inkling_draft_bytes(self.streams, exact)
-        };
-        let weights = fp.weights_bytes.saturating_add(draft);
-        let reserve = u64::try_from(self.host_reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB);
-        let load = fp.weights_bytes.saturating_add(reserve).saturating_add(moe.inkling_upload_bytes(mtp));
-        let fixed = reserve.saturating_add(fp.head_screen_bytes).saturating_add(moe.inkling_workspace(self.streams, exact));
-        let session = memory_fit::inkling2_layout_fits_uma(
-            u64::MAX, weights, fixed, cfg, self.streams - self.short_streams, self.ctx,
-            self.short_streams, self.short_ctx, self.conversation_cache_mib, mtp,
-        )?;
-        let need = session.max(load);
-        if need < u64::MAX && need <= budget { Ok(need) } else { Err(need) }
     }
 }
 
@@ -1560,14 +1547,14 @@ mod tests {
 
         #[test]
         fn offline_auto_fit_rechecks_the_emitted_layout(
-            family in 0usize..3, ram in 32u64..=128, free in 0u64..=128,
+            family in 0usize..4, ram in 32u64..=128, free in 0u64..=128,
             weights in 12u64..=76, floor in 1u64..=256, reserve in 1i64..=16,
         ) {
             use crate::cli::{options, zero_config};
             let dir = std::env::temp_dir().join(format!("crucible-offline-grid-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            let model = ["glm5_next", "deepseek_v41", "inkling2_loop"][family];
+            let model = ["glm5_next", "deepseek_v41", "inkling2_loop", "muse_glimmer"][family];
             fs::write(dir.join("config.json"), format!(r#"{{"model_type":"{model}"}}"#)).unwrap();
             let index = format!(r#"{{"metadata":{{"total_size":{}}}}}"#, weights << 30);
             fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
@@ -1577,7 +1564,7 @@ mod tests {
                 kfd_gfx: vec![], class: classify_mem_kb(total) };
             let mut argv = ["crucible", "--offline", "--no-state-dir", "--no-vision", dir.to_str().unwrap()].map(String::from).to_vec();
             argv.push(format!("--memory-reserve-gib={reserve}"));
-            if family != 2 { argv.push(format!("--kv-min-segments={floor}")); }
+            argv.push(format!("--kv-min-segments={floor}"));
             let result = zero_config::prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default());
             match result {
                 Ok(prepared) => {
@@ -1592,21 +1579,27 @@ mod tests {
                         moe_base: MoeFit::default(), ple_host_active: false, mtp_window: parsed.int("mtp_window").unwrap_or(0),
                         kv_cache_dtype: None, expert_stream: None, draft_overlay: None,
                     };
-                    // The ladder emits the minimum even on an impossible host. Only the
-                    // final native check admits the run. Compare that decision with slot bytes.
+                    // Compare the emitted layout with an independent shared-pool calculation.
                     let decision = check_serve_text_uma(&req);
-                    if family == 2 {
-                        let cfg = formats::Inkling2Config::mini(false);
+                    if family >= 2 {
                         let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
-                        let work = req.moe_base.inkling_workspace(streams, exact);
-                        let slots = streams as u64 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+                        let table = ((ctx as u64).div_ceil(64) + 1) * 8;
+                        let (work, pool, lane) = if family == 2 {
+                            (req.moe_base.inkling_workspace(streams, exact),
+                             (ctx as u64).div_ceil(8192).max(floor) * (256 << 20),
+                             162 * BYTES_PER_MIB + 3_833_856 + table)
+                        } else {
+                            let cfg = formats::MuseGlimmerConfig::model_15_30b();
+                            (crate::cli::muse_fit::workspace(&cfg, streams, if exact { 256 } else { 2048 }, None, exact),
+                             (ctx as u64).div_ceil(16384).max(floor) * (208 << 20),
+                             78 * BYTES_PER_MIB + 64 * 13_312 + table)
+                        };
+                        let slots = pool + streams as u64 * lane;
                         let need = ((weights + reserve as u64) << 30) + work + slots + ((req.cache_mib as u64) << 20);
                         let budget_gib = if free == 0 { 0 } else { ram.min(free + 4) };
                         let fits = need <= budget_gib << 30;
                         prop_assert_eq!(matches!(decision, VisionUmaOutcome::Fit), fits);
-                        if !fits {
-                            prop_assert_eq!((streams, ctx, req.cache_mib), (1, 32_768, 0));
-                        }
+                        prop_assert!(fits);
                     } else {
                         prop_assert!(matches!(decision, VisionUmaOutcome::Fit));
                     }
@@ -1733,7 +1726,7 @@ mod tests {
         let draft = 1_836_511_232;
         assert_eq!(moe.inkling_draft_bytes(8, false), draft);
         for ctx in [4096, 262_144] {
-            let slots = 8 * memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+            let slots = memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &cfg, 8, ctx, 0, false).unwrap();
             // Include the standalone sidecar in measured weights, but not a second draft KV cache.
             let need = 15 * BYTES_PER_GIB + 1024 + slots + moe.inkling_workspace(8, false) + draft;
             let kb = need.div_ceil(1024);
@@ -1769,10 +1762,10 @@ mod tests {
         let moe = MoeFit { dflash: true, prefill: Some(256), ..Default::default() };
         let ctx = 262_144;
         let cfg = formats::Inkling2Config::mini(false);
-        let target = memory_fit::inkling2_stream_bytes(&cfg, ctx, false);
+        let target = memory_fit::inkling2_fits_uma(u64::MAX, 0, 0, &cfg, 2, ctx, 0, false).unwrap();
         // 81 BF16 tensors, two rings and pending buffers, three verify buffers, taps and workspace.
         let draft = 1_198_561_792;
-        let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + 2 * target + draft;
+        let need = 15 * BYTES_PER_GIB + moe.inkling_workspace(2, false) + target + draft;
         let check = |kb| {
             let host = HostMemory { mem_total_kb: Some(kb), mem_available_kb: None, hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Small };
             check_serve_text_uma(&ServeVisionCheck {
@@ -2551,13 +2544,14 @@ mod tests {
         // M4: Qwen4-27B Dense slot scaling changes with ctx and short slots instead of hardcoding slot_256k_bytes.
         let need = |ctx, short_streams| QsaLayout {
             streams: 2, ctx, short_streams, short_ctx: 32_768, vision: true, ..Default::default()
-        }.budget(&dir, &fp_vis, st_vis, moe_vis).total();
+        }.budget(&dir, &fp_vis, st_vis, moe_vis);
         let need_32k = need(32_768, 0);
         let need_256k = need(262_144, 0);
         let need_524k = need(524_288, 0);
         let need_short = need(262_144, 1);
-        assert!(need_32k < need_256k && need_256k < need_524k);
-        assert!(need_256k < need_short, "the short slot disables the shared pool");
+        assert!(need_32k.total() < need_256k.total() && need_256k.total() < need_524k.total());
+        // Compare KV directly: only the paged layout pays for the checkpoint store and cut buffer.
+        assert!(need_256k.kv < need_short.kv, "the short slot disables the shared pool");
         let cfg = formats::qwen4_dense_config(&dir).unwrap();
         let dense = QsaLayout { streams: 3, ctx: 524_288, ..Default::default() };
         // This dense config has four 256-wide KV heads. The standard two-head page would omit 16 GiB.
@@ -2572,7 +2566,7 @@ mod tests {
         let larger = QsaLayout { kv_min_segments: 33, ..dense };
         assert_eq!(larger.budget(&dir, &fp_vis, st_vis, moe_vis).kv, 33 * segment);
         let images = 2 * ((72 << 20) + (19_968 + 8190) * 4096 * 2) + (262_144 + 32_768 + 8) * 16;
-        assert_eq!(need_short, fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
+        assert_eq!(need_short.total(), fp_vis.weights_bytes + QWEN_VISION_SCRATCH_BYTES + images
             + st_vis.dense_slot_bytes(&cfg, 262_144, 262_144)
             + st_vis.dense_slot_bytes(&cfg, 32_768 + crate::sched::batch::PASS_ROWS, 262_144));
 

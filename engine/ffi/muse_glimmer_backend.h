@@ -42,9 +42,11 @@
 #include "../runtime/sha256.h"
 #include "backend.h"
 #include "plugin_batch_serve.h"
+#include "full_kv_session.h"
 
 namespace crucible::ffi::muse_glimmer {
 
+static_assert(crucible::muse_glimmer::kMuseKvPageTokens == kKvPageTokens);
 inline constexpr int kMuseMaxServeStreams = 8;
 inline constexpr int kMuseMaxSpecDrafts = 15;  // DFlash2 block_size=16 -> up to 15 proposals
 inline constexpr int kMuseMaxPrefillRows = 2048;
@@ -270,7 +272,8 @@ struct MuseRequest {
   int generated = 0;
   int cached_tokens = 0;
   std::vector<int> kv_tokens;
-  size_t last_captured_len = 0;
+  FullKvLease lease;
+  const std::vector<int>& PromptKeys() const { return req.ids; }
   size_t cache_bytes = 0;
   double restore_seconds = 0.0;
   double capture_seconds = 0.0;
@@ -385,7 +388,7 @@ class MuseSessionBase : public SessionBackend {
   }
 
   // batch-v1 needs the absolute position even when sampling releases the request.
-  virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
+  virtual Events PrefillChunk(uint64_t id, size_t& cursor, size_t* restored = nullptr) = 0;
 
  protected:
   template <class Request>
@@ -398,88 +401,58 @@ class MuseSessionBase : public SessionBackend {
   }
 };
 
-// Pure-host prefix cache for CPU tests.
-struct HostPrefixSnapshot {
-  std::array<uint8_t, 32> tenant{};
-  std::vector<int> tokens;
-  crucible::muse_glimmer::MuseGlimmerCpuState state;
+using MuseHostRequest = MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>;
+
+template <class Request>
+class MusePagedSession : public FullKvSession<MuseSessionBase, Request> {
+ public:
+  Events PrefillChunk(uint64_t id, size_t& cursor, size_t* restored = nullptr) final {
+    auto& r = this->PrefillRequest(this->requests_, id);
+    try {
+      const size_t hit = this->TryLateRestore(r);
+      if (restored) *restored = hit;
+      const double t0 = SteadyNowSeconds();
+      const auto slice = r.NextPrefillChunk(this->PrefillLimit(r, this->Info().pass_rows));
+      const bool last = size_t(r.state.pos) + slice.size() == r.req.ids.size();
+      const auto logits = ForwardPrefill(r, slice, last);
+      r.ReleaseConsumedImages();
+      r.AppendKv(slice);
+      this->AfterPrefill(r);
+      r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
+      cursor = size_t(r.state.pos);
+      if (!last) return {};
+      if (logits.size() != size_t(r.state.geom.vocab))
+        throw std::runtime_error("muse_glimmer prefill: unexpected last-row logits size");
+      r.prefilled = true;
+      return this->Complete(FinishPrefill(r, logits));
+    } catch (...) {
+      this->poisoned_ = true;
+      throw;
+    }
+  }
+
+ private:
+  virtual std::vector<float> ForwardPrefill(Request&, const std::vector<int>&, bool last) = 0;
+  virtual Events FinishPrefill(Request&, const std::vector<float>&) = 0;
 };
 
-class MuseGlimmerHostSession final : public MuseSessionBase {
+class MuseGlimmerHostSession final : public MusePagedSession<MuseHostRequest> {
  public:
   MuseGlimmerHostSession(const crucible::muse_glimmer::HostModelWeights& weights, int slots, int context,
                          int prefill_rows, int cache_mib, std::vector<float>* last_logits,
-                         const crucible::muse_glimmer::HostVisionWeights* vision = nullptr)
-      : vision_(vision), weights_(weights),
-        info_{slots, context, prefill_rows, prefill_rows},
-        cache_enabled_(cache_mib > 0),
-        last_logits_(last_logits) {}
+                         const crucible::muse_glimmer::HostVisionWeights* vision = nullptr,
+                         const SessionConfig& sc = {}, const std::string& identity = {})
+      : vision_(vision), weights_(weights), info_{slots, context, prefill_rows, prefill_rows}, last_logits_(last_logits) {
+    InitPool(FullKvShape(weights.geom, context, sizeof(float)), sc, slots, cache_mib, identity);
+  }
 
   SessionInfo Info() const override { return info_; }
-  bool Poisoned() const override { return poisoned_; }
 
   Events Open(uint64_t id, const OpenRequest& request) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer host session: poisoned");
-    if (int(requests_.size()) >= info_.slots) {
-      throw Failure(CRUCIBLE_E_REFUSED, "muse_glimmer host session: all slots are busy");
-    }
     const int slot_ctx = ResolveSlotContext(request, info_.context);
     ValidateOpenRequest(request, weights_.geom.vocab, slot_ctx);
-    if (requests_.contains(id)) {
-      throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: duplicate request id");
-    }
-    const uint64_t gen = next_generation_++;
-    auto it = requests_.try_emplace(id, id, gen, request, weights_.geom.vocab, weights_.geom, slot_ctx).first;
-    auto& r = it->second;
-
-    if (cache_enabled_ && r.req.cache_control == "auto" && r.req.ids.size() >= 2) {
-      const double t0 = SteadyNowSeconds();
-      const int max_usable = std::min(int(r.req.ids.size()) - 1, slot_ctx - 1);
-      auto best = cache_.end();
-      int best_len = 0;
-      for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
-        if (cit->tenant != r.req.tenant) continue;
-        const int snap_len = int(cit->tokens.size());
-        const int lim = std::min(snap_len, max_usable);
-        int lcp = 0;
-        while (lcp < lim && cit->tokens[size_t(lcp)] == r.req.ids[size_t(lcp)]) ++lcp;
-        const bool unwrapped = cit->state.pos <= std::min(cit->state.swa_cap, r.state.swa_cap);
-        const int usable = (lcp == snap_len && (unwrapped || cit->state.swa_cap == r.state.swa_cap))
-                               ? snap_len
-                               : (unwrapped ? lcp : 0);
-        if (usable > best_len) {
-          best_len = usable;
-          best = cit;
-        }
-      }
-      if (best != cache_.end() && best_len >= 1) {
-        cache_.splice(cache_.begin(), cache_, best);
-        const auto& snap = cache_.front();
-        const auto& g = weights_.geom;
-        const size_t kv = size_t(g.KvDim());
-        const int pos = best_len;
-        const int swa_rows = std::min(pos, snap.state.swa_cap);
-        for (int s = 0; s < g.TotalSlidingLayers(); ++s) {
-          const size_t src_off = size_t(s) * size_t(snap.state.swa_cap) * kv;
-          const size_t dst_off = size_t(s) * size_t(r.state.swa_cap) * kv;
-          std::copy_n(snap.state.swa_k.data() + src_off, size_t(swa_rows) * kv, r.state.swa_k.data() + dst_off);
-          std::copy_n(snap.state.swa_v.data() + src_off, size_t(swa_rows) * kv, r.state.swa_v.data() + dst_off);
-        }
-        for (int f = 0; f < g.TotalFullLayers(); ++f) {
-          const size_t src_off = size_t(f) * size_t(snap.state.max_ctx) * kv;
-          const size_t dst_off = size_t(f) * size_t(r.state.max_ctx) * kv;
-          std::copy_n(snap.state.full_k.data() + src_off, size_t(pos) * kv, r.state.full_k.data() + dst_off);
-          std::copy_n(snap.state.full_v.data() + src_off, size_t(pos) * kv, r.state.full_v.data() + dst_off);
-        }
-        r.state.pos = pos;
-        r.cached_tokens = pos;
-        r.kv_tokens.assign(r.req.ids.begin(), r.req.ids.begin() + pos);
-        r.last_captured_len = size_t(pos);
-        r.restore_seconds = std::max(0.0, SteadyNowSeconds() - t0);
-      }
-    }
-
-    return {OpenedEvent(id, gen, slot_ctx, uint64_t(r.cached_tokens))};
+    return Admit(Start(id, next_generation_++, request, slot_ctx, weights_.geom.vocab, weights_.geom, slot_ctx, true));
   }
 
   Events OpenWithImages(uint64_t id, const OpenRequest& request, std::vector<MuseImage> images) override {
@@ -490,31 +463,19 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     return opened;
   }
 
-  Events PrefillChunk(uint64_t id, size_t& cursor) override {
-    auto& r = PrefillRequest(requests_, id);
-    const double t0 = SteadyNowSeconds();
-    const auto slice = r.NextPrefillChunk(info_.pass_rows);
-    try {
-      const auto spans = r.ChunkImages(slice.size(), weights_.geom.hidden, [&](const MuseImage& img) {
-        return crucible::muse_glimmer::EncodeVisionCpu(*vision_, img.height, img.width, img.rgb);
-      });
-      auto logits = crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, false, false, nullptr, nullptr, spans);
-      r.ReleaseConsumedImages();
-      r.AppendKv(slice);
-      r.prefill_seconds += std::max(0.0, SteadyNowSeconds() - t0);
-      cursor = size_t(r.state.pos);
-      if (cursor < r.req.ids.size()) return {};
-      if (last_logits_) *last_logits_ = logits;
-      r.prefilled = true;
-      CaptureSnapshot(r);
-      return EmitSampled(r, logits.data(), weights_.geom.vocab);
-    } catch (...) {
-      poisoned_ = true;
-      throw;
-    }
+  std::vector<float> ForwardPrefill(MuseHostRequest& r, const std::vector<int>& slice, bool) override {
+    const auto spans = r.ChunkImages(slice.size(), weights_.geom.hidden, [&](const MuseImage& img) {
+      return crucible::muse_glimmer::EncodeVisionCpu(*vision_, img.height, img.width, img.rgb);
+    });
+    return crucible::muse_glimmer::ForwardTokensCpu(weights_, slice, r.state, false, false, nullptr, nullptr, spans);
   }
 
-  Events Step(const std::vector<uint64_t>& ids) override {
+  Events FinishPrefill(MuseHostRequest& r, const std::vector<float>& logits) override {
+    if (last_logits_) *last_logits_ = logits;
+    return EmitSampled(r, logits.data(), weights_.geom.vocab);
+  }
+
+  Events RunStep(const std::vector<uint64_t>& ids) override {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "muse_glimmer host session: poisoned");
     if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "muse_glimmer host session: empty step ids");
     Events out;
@@ -545,55 +506,11 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
     }
   }
 
-  Events VerifyStep(const std::vector<uint64_t>& ids) override { return Step(ids); }
-  Events SpecStep(uint64_t id) override { return Step({id}); }
-  void Settle() override {}
-  void Close(uint64_t id) override {
-    auto it = requests_.find(id);
-    if (it != requests_.end()) {
-      CaptureSnapshot(it->second);
-      requests_.erase(it);
-    }
-  }
-
  private:
-  void CaptureSnapshot(MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r) {
-    if (!cache_enabled_ || poisoned_ || !r.prefilled || r.req.cache_control == "bypass") return;
-    if (r.kv_tokens.empty() || r.kv_tokens.size() != size_t(r.state.pos)) return;
-    if (r.kv_tokens.size() <= r.last_captured_len) return;
-    const double ct0 = SteadyNowSeconds();
-    const bool refresh = (r.req.cache_control == "refresh");
-    for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
-      if (cit->tenant == r.req.tenant && cit->tokens == r.kv_tokens) {
-        if (!refresh) {
-          cache_.splice(cache_.begin(), cache_, cit);
-          r.last_captured_len = r.kv_tokens.size();
-          return;
-        }
-        cache_.erase(cit);
-        break;
-      }
-    }
-    cache_.push_front(HostPrefixSnapshot{r.req.tenant, r.kv_tokens, r.state});
-    if (cache_.size() > 16) cache_.pop_back();
-    r.last_captured_len = r.kv_tokens.size();
-    r.capture_seconds += std::max(0.0, SteadyNowSeconds() - ct0);
-  }
-
-  static Event MakeDone(const MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r, bool stopped) {
-    Event done = DoneEvent(r, stopped, r.state.max_ctx);
-    done.cached_tokens = uint64_t(r.cached_tokens);
-    done.restore_seconds = r.restore_seconds;
-    done.capture_seconds = r.capture_seconds;
-    return done;
-  }
-
-  Events EmitSampled(MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>& r, const float* row_logits, int vocab) {
+  Events EmitSampled(MuseHostRequest& r, const float* row_logits, int vocab) {
     Events out;
     if (r.req.max_tokens <= 0) {
-      CaptureSnapshot(r);
-      out.push_back(MakeDone(r, /*stopped=*/false));
-      requests_.erase(r.id);
+      out.push_back(DoneEvent(r, false, r.state.max_ctx));
       return out;
     }
     const uint64_t draw_pos = uint64_t(r.req.ids.size()) + uint64_t(r.generated);
@@ -603,23 +520,15 @@ class MuseGlimmerHostSession final : public MuseSessionBase {
 
     out.push_back(TokenEvent(r, tok, r.state.max_ctx));
 
-    if (stopped || r.generated >= r.req.max_tokens) {
-      CaptureSnapshot(r);
-      out.push_back(MakeDone(r, stopped));
-      requests_.erase(r.id);
-    }
+    if (stopped || r.generated >= r.req.max_tokens) out.push_back(DoneEvent(r, stopped, r.state.max_ctx));
     return out;
   }
 
   const crucible::muse_glimmer::HostVisionWeights* vision_;
   const crucible::muse_glimmer::HostModelWeights& weights_;
   SessionInfo info_;
-  bool cache_enabled_ = false;
-  std::list<HostPrefixSnapshot> cache_;
   std::vector<float>* last_logits_ = nullptr;
   uint64_t next_generation_ = 1;
-  bool poisoned_ = false;
-  std::map<uint64_t, MuseRequest<crucible::muse_glimmer::MuseGlimmerCpuState>> requests_;
 };
 
 class MuseGlimmerHostEngine final : public EngineBackend {
@@ -636,6 +545,7 @@ class MuseGlimmerHostEngine final : public EngineBackend {
     }
     try {
       st::Checkpoint ck(config.checkpoint);
+      identity_ = FullKvPackIdentity(config.checkpoint, ck);
       summary_ = crucible::muse_glimmer::ValidatePack(ck, geom_);
       if (config.vision) {
         using namespace crucible::muse_glimmer;
@@ -680,7 +590,7 @@ class MuseGlimmerHostEngine final : public EngineBackend {
     }
     const int slots = config.slots > 0 ? config.slots : 1;
     return std::make_unique<MuseGlimmerHostSession>(*host_weights_, slots, info_.context, info_.prefill_rows,
-                                                    config.cache_mib, &last_logits_, vision_.get());
+                                                    config.cache_mib, &last_logits_, vision_.get(), config, identity_);
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {
@@ -697,6 +607,7 @@ class MuseGlimmerHostEngine final : public EngineBackend {
   }
 
  private:
+  std::string identity_;
   crucible::muse_glimmer::MuseGlimmerGeometry geom_;
   crucible::muse_glimmer::PackSummary summary_;
   std::unique_ptr<crucible::muse_glimmer::HostVisionWeights> vision_;
@@ -738,7 +649,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     bool adaptive = false;
     start.load.checkpoint = config.checkpoint;
     start.load.prefill_rows = 0;
-    start.session.cache_mib = 2048;  // The default GPU prefix cache is 2 GiB.
+    start.session.cache_mib = 2048;
     ServeArgs args(kCaps.family, config.args);
     while (args.Next()) {
       if (ParseCommonServeFlag(args, kLimits, start) || ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
@@ -749,7 +660,9 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
       } else if (args.Is("--cache-mib") || args.Is("--conversation-cache-mib")) {
         start.session.cache_mib = args.Int(0, 65536);
       } else if (args.Is("--host-reserve-mib")) {
-        start.load.host_reserve_mib = args.Int(0, 131072);
+        start.session.host_reserve_mib = start.load.host_reserve_mib = args.Int(0, 131072);
+      } else if (ParsePagedServeFlag(args, start)) {
+        continue;
       } else if (IsIgnoredFlag(args.Flag())) {
         (void)args.Value();
       } else {
@@ -764,6 +677,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     }
     CheckShortStreams(kCaps.family, start, "strictly less than --streams");
     start.session.slots = start.streams;
+    CheckPagedServeStart(kCaps.family, start.session);
     StartEngine(
         [&]() -> std::unique_ptr<EngineBackend> {
           const auto mode = adaptive ? DraftMode::Adaptive : start.draft_tree ? DraftMode::Tree : DraftMode::Linear;
@@ -774,7 +688,8 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     CheckShortContext(kCaps.family, start, info_.context, "below --ctx");
     const auto contexts = SplitSlotContexts(start, info_.context);
     slots_ = SlotTable(contexts);
-    Emit(FormatReadyHead(kCaps, info_, info_.context, contexts) + R"(,"ping":true,"cache_tail":false)" +
+    Emit(FormatReadyHead(kCaps, info_, info_.context, contexts) +
+         R"(,"ping":true,"cache_tail":false,"kv_pool":true,"kv_pool_release":true,"cache_breakpoints":true)" +
          (info_.has_vision ? R"(,"has_vision":true)" : "") + FormatReadyTail(kCaps, info_));
   }
 
@@ -788,11 +703,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
 
   // The host passes these to every family. Each takes a value, and this engine has no use for it.
   static bool IsIgnoredFlag(std::string_view flag) {
-    constexpr std::string_view kIgnored[] = {"--profile", "--admission-reserve-mib", "--fit", "--cache-idle-minutes",
-                                             "--session-replay", "--slot-resume", "--slot-checkpoints",
-                                             "--cache-probation", "--mtp-window", "--state-dir", "--state-disk-gib",
-                                             "--state-disk-write-gib-per-day", "--state-disk-max-temp-c",
-                                             "--state-disk-write-delay-ms", "--kv-cache-dtype"};
+    constexpr std::string_view kIgnored[] = {"--profile", "--admission-reserve-mib", "--fit", "--kv-cache-dtype"};
     return std::ranges::find(kIgnored, flag) != std::end(kIgnored);
   }
 
@@ -800,7 +711,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     cmd = ParseStrictBatchEnvelope(line, {.label = kCaps.request.label,
                                           .max_ids = kMuseMaxServeStreams,
                                           .max_every = 51,
-                                          .every_text = "prefill interval must be 1 to 51 layers"});
+                                          .every_text = "prefill interval must be 1 to 51 layers", .kv_pool = true});
   }
   MuseOpen ParseOpen(std::string_view json) const {
     MuseOpen open;
@@ -822,7 +733,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
   }
   Events PrefillSession(uint64_t id, size_t, std::optional<size_t>& cursor) {
     size_t position = 0;
-    Events events = dynamic_cast<MuseSessionBase&>(*session_).PrefillChunk(id, position);
+    Events events = dynamic_cast<MuseSessionBase&>(*session_).PrefillChunk(id, position, &prefill_restored_);
     cursor = position;
     return events;
   }

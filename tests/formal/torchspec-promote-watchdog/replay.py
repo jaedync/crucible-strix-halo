@@ -14,7 +14,7 @@ fixtures = SimpleNamespace(**runpy.run_path(str(HERE / 'fixtures.py')))
 production = fixtures.production
 
 
-class Mismatch(AssertionError):
+class Mismatch(BaseException):
     """Only an observed disagreement counts as detection in the mutant runner."""
 
 
@@ -48,10 +48,11 @@ class Replay:
         self.data = fixtures.Telemetry(conn, self.fault)
         self.store = code.drafts.Drafts(fixtures.PROFILE, root)
         self.old = self.store.initialize(self.evidence.old)
-        self.new = None
+        self.new = self.predecessor = self.fenced_id = None
         self.attempts = self.acks = self.elapsed = 0
         self.phase, self.identifier = 'active', '1' * 32
         self.served = 'previous'
+        self.kiln = 'ready'
         self.lost = False
         self.activation = True
         self.reload_index = 0
@@ -77,19 +78,37 @@ class Replay:
     def watch(self):
         return self.code.drafts.read(self.store.watch) if self.store.watch.exists() else {}
 
+    def set_kiln(self, phase):
+        self.kiln = phase
+        if phase == 'missing':
+            return
+        profile = None if phase in ('unowned', 'stopped') else fixtures.PROFILE
+        if phase == 'away':
+            profile = 'other'
+        status = {'unowned': 'failed', 'away': 'ready'}.get(phase, phase)
+        self.code.drafts.publish(self.evidence.args.kiln_state, dict(state=status, profile=profile))
+
     def snapshot(self, model):
         doc = self.watch()
         active = self.store.pointer()
         self.equal('active', active, self.old if model['active'] == 'previous' else self.new)
         previous = self.store.root / 'previous.json'
         self.equal('previous', self.store.pointer('previous') if previous.exists() else None,
-                   self.old if model['previous'] else None)
+                   self.old if model['previous'] or model['prior'] else None)
+        if model['prior'] and not model['status']:
+            # The model projects the predecessor onto the prior bit. It must
+            # retain the prior verdict until a new preparation.
+            self.equal('predecessor', doc, self.predecessor)
+            doc = {}
+        self.equal('kiln', self.kiln, model['kiln'])
+        self.equal('fence', doc.get('rollback_from'), self.fenced_id if model['fenced'] else None)
         self.equal('status', doc.get('status', ''), model['status'])
         self.equal('turns', doc.get('turns', 0), model['turns'])
         self.equal('attempts', self.attempts, model['attempts'])
         self.equal('acks', self.acks, model['acks'])
         self.equal('invocation', doc.get('invocation'), '2' * 32 if model['id'] else None)
         if doc:
+            self.equal('kiln_state', doc['kiln_state'], str(self.evidence.args.kiln_state))
             self.equal('initial', doc['initial'], '1' * 32)
             self.equal('previous record', doc['previous'], self.old)
             self.equal('candidate record', doc['candidate'], self.new)
@@ -104,6 +123,8 @@ class Replay:
         if model['status'] in ('rolling_back', 'rolled_back'):
             self.equal('reason', doc['reason'], model['cause'])
             self.equal('stopped', doc.get('stopped', False), model['stopped'])
+        if model['status'] == 'rolled_back':
+            self.equal('restored_at', doc.get('restored_at'), self.data.now)
         if model['id']:
             self.equal('since', doc['since'], fixtures.START)
         if model['window']['age'] >= 0:
@@ -148,6 +169,9 @@ class Replay:
             event = 'swap' if doc == self.new else 'restore'
         elif self.action == 'failArm':
             raise OSError('watching rename failed')
+        elif doc['status'] == 'rolling_back' and 'rollback_from' in doc and self.fenced_id is None:
+            self.fenced_id = self.identifier
+            event = 'fence'
         else:
             event = {'prepared': 'prepare', 'watching': 'observe', 'rolling_back': 'mark',
                      'rolled_back': 'finish', 'accepted': 'poll'}[doc['status']]
@@ -158,7 +182,7 @@ class Replay:
             self.emit(event)
 
     def restoring(self, store, state, reason, **options):
-        if self.action in ('failActivation', 'cancel', 'failArm', 'observe', 'poll'):
+        if self.action in ('failActivation', 'cancel', 'switchError', 'failArm', 'observe', 'poll'):
             self.equal('rollback cause', reason, self.steps[self.pos]['s']['cause'])
             self.emit(self.action, 'undo')
         self.activation = False
@@ -166,8 +190,10 @@ class Replay:
 
     def switching(self):
         if self.activation:
-            if self.action == 'cancel':
-                self.phase, self.served = 'inactive', ''
+            if self.action in ('cancel', 'switchError'):
+                self.set_kiln(self.pick('error', 'stopped'))
+                if self.kiln != 'stopping':
+                    self.phase, self.served = 'inactive', ''
                 raise subprocess.CalledProcessError(1, 'kiln')
             if self.action == 'failActivation':
                 raise OSError('reload failed')
@@ -180,14 +206,21 @@ class Replay:
         self.equal('reload on A', self.store.pointer(), self.old)
         if self.action == 'exhausted' or self.reload_index < self.pick('tries', 1):
             raise OSError('busy')
-        self.phase, self.identifier = 'active', str(3 + self.acks) * 32
-        self.acks += 1
+        self.phase, self.identifier = 'active', ('4' if self.identifier == '3' * 32 else '3') * 32
         self.served = 'previous'
+        if self.action == 'inFlight':
+            self.reload_index = 0
+            self.set_kiln('starting')
+            self.emit('inFlight')
+            raise Cut()
+        self.acks += 1
+        self.set_kiln('ready')
         self.lost = self.action == 'loseReply'
 
     def reloading(self, *args):
+        before = self.acks
         try:
-            self.real_reload(*args)
+            stopped = self.real_reload(*args)
         except subprocess.TimeoutExpired:
             self.equal('lost confirmation', self.lost, True)
             self.lost = False
@@ -195,9 +228,12 @@ class Replay:
             self.emit('loseReply')
             raise
         self.reload_index = 0
-        self.emit('reload')
+        if self.acks != before:
+            self.emit('reload')
+        return stopped
 
     def start_service(self):
+        self.set_kiln('ready')
         self.phase, self.identifier = 'active', '8' * 32
         self.served = 'previous' if self.store.pointer() == self.old else 'candidate'
 
@@ -212,38 +248,61 @@ class Replay:
         if self.action in ('observe', 'failArm'):
             unit = self.pick('unit', 'new')
             self.elapsed = self.pick('elapsed', 600)
+            self.set_kiln('stopped' if unit == 'inactive' else 'ready')
             self.phase = 'active' if unit in ('old', 'new') else unit
             self.identifier = '2' * 32 if unit == 'new' else '1' * 32
             self.served = {'new': 'candidate', 'old': 'previous'}.get(unit, '')
         if self.action == 'poll':
             if self.data.kind == 'restart':
                 self.identifier = '9' * 32
+            if self.data.kind == 'switchedAway':
+                self.set_kiln('away')
+                self.phase = 'failed'
             self.phase = {'stop': 'inactive', 'failed': 'failed'}.get(self.data.kind, self.phase)
             if self.phase in ('inactive', 'failed'):
                 self.served = ''
+            if self.phase == 'inactive':
+                self.set_kiln('failed' if self.data.kind == 'stop' else 'stopped')
         return self.phase, self.identifier
 
     def command(self, cmd, **kwargs):
-        assert kwargs['check']
+        self.equal('checked command', kwargs.get('check'), True)
         if cmd[0] == 'kiln':
-            assert cmd == ['kiln', 'switch', fixtures.PROFILE, '--reload-draft']
+            self.equal('switch command', cmd, ['kiln', 'switch', fixtures.PROFILE, '--reload-draft'])
             self.switching()
             return subprocess.CompletedProcess(cmd, 0)
-        assert cmd == ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'InvocationID', fixtures.UNIT]
+        self.equal('show command', cmd, ['systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'InvocationID',
+                                         '-p', 'Job', '-p', 'Result', fixtures.UNIT])
         phase, identifier = self.show()
-        return subprocess.CompletedProcess(cmd, 0, stdout=f'ActiveState={phase}\nInvocationID={identifier}\n')
+        reply = f'ActiveState={phase}\nInvocationID={identifier}\nResult=success\nJob=\n'
+        return subprocess.CompletedProcess(cmd, 0, stdout=reply)
 
     def sleep(self, delay):
-        assert delay in (1, 2)
+        self.equal('retry delay', delay in (1, 2), True)
         if self.action == 'observe':
             self.emit('observe', 'delay')
 
+    def defer(self, error):
+        expected = ValueError if self.kiln == 'unowned' else BlockingIOError
+        self.equal('pending Kiln state', type(error), expected)
+        self.emit('defer', 'waiting')
+
     def promote(self):
+        self.set_kiln({'missingState': 'missing', 'wrongProfile': 'away'}.get(self.fault, 'ready'))
+        if self.fault == 'priorRun':
+            rejected = self.real_install(fixtures.export(self.store.root / 'rejected', b'rejected'))
+            self.predecessor = dict(status='rolled_back', previous=self.old, candidate=rejected,
+                                    restored_at=60, turns=50, reason='acceptance drop')
+            self.code.drafts.publish(self.store.root / 'previous.json', self.old)
+            self.code.drafts.publish(self.store.watch, self.predecessor)
         lock = self.store.lock() if self.fault == 'busy' else nullcontext()
         try:
             with lock:
                 self.code.gate._promote(self.store, self.evidence.args, None)
         except subprocess.CalledProcessError:
+            if self.watch().get('status') == 'rolled_back':
+                self.equal('cancelled', self.steps[self.pos - 1]['s']['cause'], 'activation failed')
+                return
             self.equal('parked', self.action, 'park')
             self.reload_index = 0
             self.emit('park')
@@ -252,6 +311,8 @@ class Replay:
                 if self.fault == 'copy':
                     self.equal('published payloads', len(list(self.store.root.glob('runs/*/*.safetensors'))), 1)
                 self.emit('screen', 'refused')
+            elif self.action == 'defer':
+                self.defer(error)
             elif self.action == 'exhausted' and isinstance(error, OSError):
                 self.reload_index = 0
                 self.emit('exhausted')
@@ -294,12 +355,15 @@ class Replay:
         prior = self.watch()
         try:
             result = self.wd.poll(self.store, self.new['run_id'])
-        except OSError:
-            self.equal('retry exhaustion', self.action, 'exhausted')
-            self.reload_index = 0
-            self.emit('exhausted')
-            return
-        except ValueError as error:
+        except (OSError, ValueError) as error:
+            if self.action == 'defer':
+                self.defer(error)
+                return
+            if isinstance(error, OSError):
+                self.equal('retry exhaustion', self.action, 'exhausted')
+                self.reload_index = 0
+                self.emit('exhausted')
+                return
             if before == 'repeatPoll':
                 raise Mismatch('a final poll raised instead of returning the journal') from error
             raise
@@ -331,6 +395,18 @@ class Replay:
                     else:
                         self.phase, self.served = phase, ''
                     self.emit('restartEarly')
+                elif self.action == 'failedProbe':
+                    self.set_kiln('failed')
+                    self.phase, self.served = 'inactive', ''
+                    self.emit('failedProbe')
+                elif self.action == 'settleKiln':
+                    if self.kiln == 'starting':
+                        self.acks += 1
+                        self.set_kiln('ready')
+                    else:
+                        self.set_kiln('stopped')
+                        self.phase, self.served = 'inactive', ''
+                    self.emit('settleKiln')
                 elif self.action == 'returnToService':
                     self.start_service()
                     self.emit('returnToService')
@@ -340,7 +416,7 @@ class Replay:
                 else:
                     self.polling()
             except Cut:
-                if self.action not in (None, 'crash'):
+                if self.action not in (None, 'crash') and self.steps[self.pos - 1]['mbt::actionTaken'] != 'inFlight':
                     raise
             if pos == self.pos:
                 raise Mismatch(f'trace {self.label}: {self.action} did not advance at {pos}')

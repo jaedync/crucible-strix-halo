@@ -54,6 +54,9 @@ std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vect
                                      Dsv41VisionGpuWorkspace* vision_ws = nullptr,
                                      const std::vector<int>* override_rows = nullptr,
                                      const std::vector<float>* override_embeds = nullptr);
+Dsv41VerifyReadout RunDsv41VerifyTu(DeepseekV41GpuModel& model, const std::vector<int>& ids, Dsv41DeviceState& st,
+                                     bool exact, hipStream_t stream, Dsv41VerifyRollback& rollback, HeadScreenHint hint,
+                                     Dsv41MoeRoute route, double temperature);
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -159,7 +162,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
                         std::shared_ptr<std::mutex> model_mu, std::shared_ptr<Dsv41HipStream> stream, int default_ctx,
                         int prefill_rows, bool enable_dspark, const SessionConfig& sc,
                         std::shared_ptr<Dsv41ConstraintBundle> constraints = nullptr, std::string spill_identity = {},
-                        uint64_t expert_cache_bytes = 0)
+                        uint64_t expert_cache_bytes = 0, std::string vision_pack = "gpu")
       : cfg_(cfg),
         weights_(std::move(weights)),
         model_(std::move(model)),
@@ -173,7 +176,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         prefill_checkpoint_interval_(sc.prefill_checkpoint_interval),
         dspark_enabled_(enable_dspark && weights_ && weights_->dspark.loaded),
         slot_resume_(sc.slot_resume),
-        cache_(MakeDsv41HostCache(sc)) {
+        cache_(MakeDsv41HostCache(sc)), vision_pack_(std::move(vision_pack)) {
     if (sc.slots <= 0 || sc.slots > kDsv41MaxServeStreams) {
       throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "deepseekv41 gpu session: invalid slot count");
     }
@@ -559,7 +562,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     try {
       chosen.dev_state.Reset(stream_->handle);
       res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, policy.tenant, policy_key, req_cache_key, images, needs_mtp,
-                                  request.cache_control, /*allow_hit=*/true);
+                                  request.cache_control, /*allow_hit=*/true,
+                                  ClassifyPrefix(request.penalty_prompt, request.ids.size()));
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -606,7 +610,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
  public:
 
   static HeadScreenHint ScreenHint(const Slot& sl, bool exact, std::span<const int> drafts = {}) {
-    if (sl.req.top_logprobs > 0 || sl.grammar != nullptr) return HeadScreenHint::kExact;
+    if (sl.req.top_logprobs > 0 || sl.grammar || sl.req.phases.tool_sampling) return HeadScreenHint::kExact;
     auto hint = HeadScreenHint::kGreedy;
     sl.req.phases.Reachable(sl.sampler.base, sl.sampler.Phase(), [&](const sampling::Options& opt) {
       const bool penalized = opt.Penalized() && !sl.sampler.history.GreedySpan(opt, drafts);
@@ -967,8 +971,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
             bool finished_stop = false;
             bool dead_end = false;
             for (int r = 0; r <= k_draft; ++r) {
-              std::vector<float> row_logits(sub_logits[i].begin() + static_cast<ptrdiff_t>(r) * V,
-                                            sub_logits[i].begin() + static_cast<ptrdiff_t>(r + 1) * V);
+              auto row_logits = std::span(sub_logits[i]).subspan(size_t(r) * V, V);
               TapLogits(sl.request_id, row_logits);
               const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
               if (sl.grammar && sl.grammar->DeadEnd()) {
@@ -1056,10 +1059,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
         sl.cache_key.insert(sl.cache_key.end(), verify_ids[b].begin(), verify_ids[b].begin() + keep_steps);
         sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
         sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-        sl.has_draft = true;
-        sl.draft_proposed += static_cast<int64_t>(drafts_per_slot[b].size());
-        sl.draft_accepted += slot_accepted[b];
-        ++sl.draft_steps;
+        RecordDraftPass(sl, slot_events[b], static_cast<int64_t>(drafts_per_slot[b].size()), slot_accepted[b]);
         sl.decode_s += step_dt;
         out.insert(out.end(), std::make_move_iterator(slot_events[b].begin()),
                    std::make_move_iterator(slot_events[b].end()));
@@ -1248,19 +1248,18 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
     const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
-    const int rem_ctx = sl.capacity - kv_used;
-    const int rem = std::min(rem_tok, rem_ctx);
-    if (!dspark_enabled_ || sl.req.spec <= 0 || rem <= 1) {
+    const int rem = std::min(rem_tok, sl.capacity - kv_used);
+    auto plain = [&] {
       Events evs = StepLocked({id}, /*already_prepared=*/true);
       pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
-      return pre_events;
-    }
+      return std::move(pre_events);
+    };
+    if (!dspark_enabled_ || sl.req.spec <= 0 || rem <= 1) return plain();
 
     const double t0 = SteadyNowSeconds();
     const bool exact_mode = sl.exact_mode;
     const int blk_cap = std::max(1, cfg_.geom.dspark_block_size);
-    const int req_cap = std::min(sl.req.spec, blk_cap);
-    const int k_max = std::min(req_cap, rem - 1);
+    const int k_max = std::min({sl.req.spec, blk_cap, rem - 1});
 
     crucible::deepseekv41::DsparkProposal prop;
     try {
@@ -1288,25 +1287,22 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       if (keep < static_cast<int>(drafts.size())) drafts.resize(static_cast<size_t>(keep));
     }
     k_draft = static_cast<int>(drafts.size());
-    if (k_draft <= 0) {
-      Events evs = StepLocked({id}, /*already_prepared=*/true);
-      pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
-      return pre_events;
-    }
+    if (k_draft <= 0) return plain();
 
-    std::vector<int> verify_ids;
-    verify_ids.reserve(static_cast<size_t>(k_draft + 1));
-    verify_ids.push_back(sl.last_token);
-    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(drafts[static_cast<size_t>(i)]);
+    std::vector<int> verify_ids{sl.last_token};
+    verify_ids.insert(verify_ids.end(), drafts.begin(), drafts.end());
 
     bool mutated = false;
     try {
       mutated = true;
       const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
       CheckPagedWriteRoom(sl, verify_ids.size());
-      const std::vector<float> all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-          *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
-          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode, drafts), 0, route);
+      const auto& active = sl.req.phases.Active(sl.sampler.base, sl.sampler.Phase());
+      const auto hint = ScreenHint(sl, exact_mode, drafts);
+      const bool compact = !exact_mode && !logits_tap_ && !sl.req.top_logprobs && hint == HeadScreenHint::kExact &&
+                           sampling::CanScreenSupport(active) && HeadScreenFromEnv();
+      auto readout = crucible::deepseekv41::RunDsv41VerifyTu(*model_, verify_ids, sl.dev_state, exact_mode,
+          stream_->handle, sl.rollback, hint, route, compact ? active.temperature : 0);
 
       const int V = cfg_.geom.vocab_size;
       const int W = std::max(1, cfg_.geom.sliding_window);
@@ -1317,10 +1313,14 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       bool finished_stop = false;
       bool dead_end = false;
       for (int i = 0; i <= k_draft; ++i) {
-        std::vector<float> row_logits(all_logits.begin() + static_cast<ptrdiff_t>(i) * V,
-                                      all_logits.begin() + static_cast<ptrdiff_t>(i + 1) * V);
-        TapLogits(sl.request_id, row_logits);
-        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
+        auto token = readout.packets.empty() ? std::nullopt :
+            sl.sampler.DrawSupport(sl.req, readout.packets[i], V, sl.emitted, sl.grammar.get());
+        if (!token) {
+          auto row = readout.Row(i, V, stream_->handle);
+          TapLogits(sl.request_id, row);
+          token = sl.sampler.DrawFull(sl.req, row, sl.emitted, sl.grammar.get());
+        }
+        const int tok = *token;
         if (sl.grammar && sl.grammar->DeadEnd()) {
           dead_end = true;
           keep_steps = std::max(1, i);
@@ -1348,12 +1348,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
           keep_steps = i + 1;
           break;
         }
-        if (matched_draft) {
-          keep_steps = accepted + 1;
-        } else {
-          keep_steps = accepted + 1;
-          break;
-        }
+        keep_steps = accepted + 1;
+        if (!matched_draft) break;
       }
 
       crucible::deepseekv41::RunDsv41RestoreVerifyStepTu(*model_, sl.dev_state, sl.rollback, keep_steps,
@@ -1369,10 +1365,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       sl.cache_key.insert(sl.cache_key.end(), verify_ids.begin(), verify_ids.begin() + keep_steps);
       sl.decoder_contiguous_rows = std::min(W, sl.decoder_contiguous_rows + keep_steps);
       sl.mtp_contiguous_rows = std::min(W, sl.mtp_contiguous_rows + keep_steps);
-      sl.has_draft = true;
-      sl.draft_proposed += k_draft;
-      sl.draft_accepted += accepted;
-      ++sl.draft_steps;
+      RecordDraftPass(sl, out, k_draft, accepted);
       sl.decode_s += (SteadyNowSeconds() - t0);
       const auto kept_span = std::span<const int>(verify_ids.data(), static_cast<size_t>(keep_steps));
       if (finished) {
@@ -1592,8 +1585,9 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     sl.pool_open = false;
     kv_mgr_->PauseSequence(idx, sl.pool_seq_id, keep);
-    ClearSlotAfterDeactivate(sl);
     Event pev;
+    CopyDraftCounts(pev, sl);
+    ClearSlotAfterDeactivate(sl);
     pev.kind = kEventPaused;
     pev.request_id = req_id;
     pev.slot_generation = gen;
@@ -1727,39 +1721,14 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   }
 
   void EnsureChunkImagesEncoded(Slot& sl, size_t sub_off, size_t sub_end, bool exact_mode, bool& device_mutated) {
-    for (size_t i = 0; i < sl.images.size(); ++i) {
-      const auto& img = sl.images[i];
-      const size_t img_s = static_cast<size_t>(img.offset);
-      const size_t img_e = static_cast<size_t>(img.End(cfg_.vision));
-      if (img_s < sub_end && img_e > sub_off && sl.encoded_image_flags[i] == 0u) {
-        const std::vector<uint8_t> rgb =
-            (i < sl.staged_images.size())
-                ? crucible::deepseekv41::ConsumeDsv41StagedImage(sl.staged_images[i], img)
-                : crucible::deepseekv41::ReadDsv41ImagePixels(img);
-        crucible::deepseekv41::Dsv41EncodedImageSpan span;
-        span.offset = img.offset;
-        span.end = img.End(cfg_.vision);
-        const int n_tok = img.Tokens(cfg_.vision);
-        span.embeds.resize(static_cast<size_t>(n_tok) * static_cast<size_t>(cfg_.geom.hidden_size));
-        device_mutated = true;
-        crucible::deepseekv41::RunDsv41VisionEncodeSpanTu(*vision_weights_, *vision_ws_, rgb.data(), img.height,
-                                                          img.width, /*round_bf16=*/true, exact_mode,
-                                                          span.embeds.data(), stream_->handle);
-        sl.encoded_spans[i] = std::move(span);
-        sl.encoded_image_flags[i] = 1u;
-        ++vision_images_encoded_;
-      }
-    }
-  }
-
-  void ReleaseConsumedImageSpans(Slot& sl, size_t cursor_end) noexcept {
-    for (size_t i = 0; i < sl.encoded_spans.size(); ++i) {
-      if (sl.encoded_image_flags[i] == 1u && static_cast<size_t>(sl.encoded_spans[i].end) <= cursor_end) {
-        sl.encoded_spans[i].embeds.clear();
-        sl.encoded_spans[i].embeds.shrink_to_fit();
-        sl.encoded_image_flags[i] = 2u;
-      }
-    }
+    crucible::deepseekv41::EncodeDsv41ChunkImages(sl, cfg_, sub_off, sub_end, vision_tokens_, vision_pack_,
+                                                 exact_mode, vision_images_encoded_, [&](const auto& img, const uint8_t* rgb) {
+      std::vector<float> rows(size_t(img.Tokens(cfg_.vision)) * size_t(cfg_.geom.hidden_size));
+      device_mutated = true;
+      crucible::deepseekv41::RunDsv41VisionEncodeSpanTu(*vision_weights_, *vision_ws_, rgb, img.height, img.width,
+                                                        /*round_bf16=*/true, exact_mode, rows.data(), stream_->handle);
+      return rows;
+    });
   }
 
   void FinalizeCompletedSlot(Slot& sl) {
@@ -1890,10 +1859,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     ev.pool_limit = sl.pool_limited && !stopped;
     ev.restore_seconds = sl.restore_s;
     ev.capture_seconds = sl.capture_s;
-    ev.has_draft = sl.has_draft;
-    ev.draft_proposed = sl.draft_proposed;
-    ev.draft_accepted = sl.draft_accepted;
-    ev.draft_steps = sl.draft_steps;
+    CopyDraftCounts(ev, sl);
     if (sl.grammar) ev.constraint_counts = sl.grammar->counts;
     return ev;
   }
@@ -1920,6 +1886,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
   uint64_t engram_map_gen_ = 0;
   uint64_t next_gen_ = 0;
   uint64_t slot_tick_ = 0;
+  VisionTokenCache vision_tokens_;
+  std::string vision_pack_;
   uint64_t vision_images_encoded_ = 0;
   // Unified paged KV pool (paged sessions only). Destroyed first: the manager uses the storage, which uses the slab.
   bool paged_ = false;
@@ -1997,6 +1965,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
         if (enable_vision) {
           vision_weights_ = std::make_shared<crucible::deepseekv41::Dsv41DeviceVisionWeights>(
               crucible::deepseekv41::LoadDeepseekV41GpuVisionWeights(config.checkpoint, cfg_));
+          vision_pack_ = CheckpointSha256(checkpoint_);
           vision_ws_ = std::make_shared<crucible::deepseekv41::Dsv41VisionGpuWorkspace>();
           vision_ws_->Init(cfg_);
         }
@@ -2027,7 +1996,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
       return std::make_unique<DeepseekV41GpuSession>(cfg_, gpu_weights_, gpu_model_, vision_weights_, vision_ws_,
                                                      model_mu_, shared_stream_, info_.context, info_.prefill_rows,
                                                      enable_dspark_, config, constraints_, spill_identity,
-                                                     expert_cache_bytes_);
+                                                     expert_cache_bytes_, vision_pack_);
     }
     return std::make_unique<DeepseekV41HostSession>(cfg_, nullptr, nullptr, info_.context, config, info_.prefill_rows,
                                                     constraints_);
@@ -2046,6 +2015,7 @@ class DeepseekV41GpuEngine final : public EngineBackend {
   uint64_t expert_cache_bytes_ = 0;
   EngineInfo info_;
   std::string checkpoint_;
+  std::string vision_pack_;
 };
 
 }  // namespace

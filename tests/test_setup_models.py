@@ -478,8 +478,9 @@ class SettingsModelTest(Case):
         # qwen4 is paged_kv=True so it gets the default SSD state folder (not the old custom /x/y).
         self.assertEqual(s.state_dir, self.t / "home/.cache/crucible/states")
         self.assertEqual((s.port, s.bind), (9001, "0.0.0.0"))
-        # inkling2 is static-slot (paged_kv=False) so it gets no default state folder.
-        self.assertIsNone(self.build(model="inkling2").state_dir)
+        for alias in ("inkling2", "inkling2-5.10", "muse-glimmer"):
+            with self.subTest(model=alias):
+                self.assertEqual(self.build(model=alias).state_dir, s.state_dir)
 
     def test_back_to_flash_next_gets_its_defaults(self):
         self.save(**{**self.build(model="qwen4").to_json(), "port": 9001})

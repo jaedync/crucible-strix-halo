@@ -322,6 +322,33 @@ fn the_access_log_names_the_route_and_not_the_id() {
 }
 
 #[test]
+fn the_turn_times_breakpoint_resolution_even_without_a_usable_offset() {
+    let marked = r#"{"model":"crucible","max_tokens":1,"system":[
+        {"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+        "messages":[{"role":"user","content":"hi"}]}"#;
+    let plain = body("/v1/messages", 1, false, "");
+    for family in ["breakpoints", ""] {
+        let site = launch(&[("FAKE_SLOT_CONTEXTS", "2048")], vec![PIECE.to_owned(); 1024], family, false);
+        for prompt in [marked, &plain] {
+            let reply = read(send(site.addr, "POST", "/v1/messages", &LOCAL, prompt));
+            assert_eq!(reply.status, 200, "{}", reply.body);
+            assert!(!reply.body.contains("cache_breakpoint_s"));
+        }
+        let turns = site.lines("crucible_turn ");
+        assert_eq!(turns.len(), 2);
+        if family == "breakpoints" {
+            assert!(matches!(
+                turns[0].get("cache_breakpoint_s"),
+                Some(Value::Float(s)) if *s >= 0.0 && s.is_finite()
+            ));
+        } else {
+            assert!(turns[0].get("cache_breakpoint_s").is_none());
+        }
+        assert!(turns[1].get("cache_breakpoint_s").is_none());
+    }
+}
+
+#[test]
 fn the_list_follows_a_request_through_the_engine() {
     let site = site("2048", ".01", "1");
     assert!(site.list().is_empty());

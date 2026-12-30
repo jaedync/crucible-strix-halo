@@ -105,6 +105,44 @@ static void TestReads(const std::filesystem::path& dir, bool packed) {
   Reject([&] { hy::ReadRow(ck, name, 33, packed, bias); });
 }
 
+static void TestReadsK3(const std::filesystem::path& dir) {
+  const std::string name = "table_k3.trellis";
+  constexpr int width = hy::PackedWordsForK(3);
+  static_assert(width == 19);
+  std::vector<uint16_t> rows(33 * width);
+  for (int i = 0; i < 33; ++i) rows[i * width] = 0x3c00;
+  // Pack known 3-bit symbols s[i] = (i * 5 + 3) & 7 into row 32 (18 u16 words = 288 bits).
+  uint32_t sym[96];
+  uint16_t* stream = &rows[32 * width + 1];
+  for (int i = 0; i < 96; ++i) {
+    sym[i] = uint32_t((i * 5 + 3) & 7);
+    const int bit = i * 3, w = bit >> 4, sh = bit & 15;
+    stream[w] |= uint16_t((sym[i] << sh) & 0xFFFFu);
+    if (sh > 13) stream[(w + 1) % 18] |= uint16_t(sym[i] >> (16 - sh));
+  }
+  const auto bytes = rows.size() * 2;
+  std::string json = "{\"" + name + "\":{\"shape\":[33," + std::to_string(width) +
+                     "],\"dtype\":\"I16\",\"data_offsets\":[0," + std::to_string(bytes) + "]}}";
+  const uint64_t size = json.size();
+  std::ofstream out(dir / name, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(&size), 8) << json;
+  out.write(reinterpret_cast<const char*>(rows.data()), std::streamsize(bytes));
+  out.close();
+  assert(out);
+  st::Checkpoint ck(dir.string(), st::Checkpoint::Unindexed{});
+  ck.AddFile(name);
+  std::array<float, 96> bias{};
+  bias[0] = 0.5f;
+  bias[95] = -0.25f;
+  const auto row = hy::ReadRow(ck, name, 32, true, bias);
+  for (int i = 0; i < 96; ++i) {
+    unsigned state = 0;
+    for (int j = 0; j < 6; ++j) state |= sym[(i + 96 - j) % 96] << (3 * j);
+    assert(row[i] == crucible::exl3_host::DecodeMul1State(state & 0xFFFFu) + bias[i]);
+  }
+  Reject([&] { hy::ReadRow(ck, name, 33, true, bias); });
+}
+
 struct ScopedDir {
   std::filesystem::path path;
   explicit ScopedDir(std::filesystem::path p) : path(std::move(p)) { std::filesystem::create_directories(path); }
@@ -123,6 +161,7 @@ int main(int argc, char** argv) {
   TestHash(hy::ParseConfig(data));
   TestReads(work.path, true);
   TestReads(work.path, false);
+  TestReadsK3(work.path);
   hy::test::TestProjection(work.path);
   hy::test::TestTables(work.path);
 }

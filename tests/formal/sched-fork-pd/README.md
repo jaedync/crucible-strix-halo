@@ -12,6 +12,8 @@ from a review and finding 9 from [tool-loop-retry](../tool-loop-retry/README.md)
 
 ## Promise
 
+This model covers pressure pauses. The [turn model](../sched-fairness/pagedRotation.qnt) covers voluntary yields between decode passes.
+
 A client that sends a request gets each token once and exactly one end. This stays true when the request:
 
 - forks from another choice of the same prompt (`n > 1`),
@@ -53,9 +55,9 @@ shortest event order for each broken property.
 | `openFits` | The engine has a slot (and a loop bank) for each open, in the class that the server took. |
 | `ticketKept` | A remote payload stays with its job until an open takes it. |
 | `backoffKept` | No open while the grammar backoff runs. |
-| `pausedFirst` | A new request does not take a slot that a paused job can use. |
+| `pausedFirst` | A new request cannot take a lane that a job paused by the pool can use. |
 | `noThrash` | A paused job resumes only when a lease ended after its pause, or when no lease runs. |
-| `resumesInTime` | A paused job that can resume does resume in the same pass, also after a lease ended while the pool stops new requests. A job whose resume the engine refused in this pass can wait for the next pass. |
+| `resumesInTime` | The worker resumes an eligible pool pause in the same pass. An engine refusal can delay the resume until the next pass. |
 | `noStuckJob` | When the engine takes each open and each timer ran out, the next pass makes progress. |
 | `compileBudget` | `COMPILE_TIMEOUT` comes only after a grammar wait of 120 s. |
 | `siblingsWait` | Siblings wait for a leader that pauses before its first token. |

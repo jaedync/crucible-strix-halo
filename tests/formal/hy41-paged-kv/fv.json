@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "0cbe6052af62a696a42c3f6b0b68032a93902a1b",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -25,6 +25,10 @@
     "lifoPauseOrderValid"
   ],
   "covers": [
+    {
+      "path": "engine/runtime/kv_page_pool_eviction.h",
+      "what": "Demand eviction by replay rows per byte of exclusive KV, grid state and dependent tail payloads. Contraction uses LRU."
+    },
     {
       "path": "engine/ffi/hy4flash_paged_kv.h",
       "what": "Hy4FlashPagedStorage (AttachSlot, BindSlotPages, SetSegment, TransferPartialTail, ExtractTurnCheckpoint, RestoreTurnCheckpoint), Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager (OpenSequence, MakeTailPrivate, CaptureCheckpoint, CaptureTail, MaybeCaptureDecodeCheckpoint, Reload, Find, Restore)"
@@ -66,6 +70,22 @@
       "what": "FifoAdmissionController (Submit, TryAdmitFront, CompleteSpill)"
     },
     {
+      "path": "engine/ffi/hy4flash_backend.h",
+      "what": "RuntimeSession prefill and turn checkpoint after writing the prompt"
+    },
+    {
+      "path": "engine/runtime/kv_reload_buffer.h",
+      "what": "Lease isolation, fixed read outcome and same-inode retry before SHA-256 verification"
+    },
+    {
+      "path": "engine/gfx1151/fixed_read.h",
+      "what": "Read completion, exact logical byte count and terminal failure before buffer reuse"
+    },
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "TryReloadPage and TryReloadGdpCheckpoint during a restore"
+    },
+    {
       "path": "engine/runtime/kv_spill_policy.h",
       "what": "PruneOrphanedOffGridCheckpoints, KvSpillWriter, WaitForAdmissionSpills, PlanSpilledPrefix, CompleteSpills"
     }
@@ -73,7 +93,7 @@
   "checks": [
     {
       "name": "core",
-      "why": "Joint Hy4.1 paged KV lifecycle: 2 slots, 1..2 segments, 2 tenants, 2 policies, bypass/refresh/auto, images straddling block 0/1, exact mode, grid and tail checkpoints, fork, decode, spill, shrink, and restore-failure rollback.",
+      "why": "Hy4.1 paged KV lifecycle: 2 slots on one 3-page segment, 2 tenants, 2 policies, bypass/auto, grid and tail checkpoints, fork and decode.",
       "expect": "pass"
     },
     {

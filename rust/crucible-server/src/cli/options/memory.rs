@@ -1,23 +1,27 @@
-//! The options of the capacity: slots, memory fit, host cache and memory reserves.
+//! Batch width, memory fit, host cache and memory reserves.
 use super::{strings, to_int};
-use crate::cli::argparse::{Action, Arg, Kind};
+use crate::cli::argparse::{Action, Arg, Conv, Kind};
 use crate::cli::family;
 
-/// The slots, the memory fit, the host cache and the memory reserves.
+fn stream_hint(text: &str) -> Result<Arg, Conv> {
+    match to_int(text)? {
+        n @ Arg::Int(1..) => Ok(n),
+        _ => Err(Conv::Message("expected a positive integer".into())),
+    }
+}
+
 pub(super) fn capacity_actions() -> Vec<Action> {
     vec![
         Action {
             option_strings: vec!["--streams".into()],
             dest: "streams".into(),
             kind: Kind::Store,
-            convert: Some(to_int),
-            choices: Some(strings(&[
-                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
-            ])),
+            convert: Some(stream_hint),
+            choices: None,
             default: Arg::None,
             default_is_str: false,
-            metavar: None,
-            help: Some("Batch slots (default 1). The batched stack serves every request, including speculation.".into()),
+            metavar: Some("N".into()),
+            help: Some("Optional GPU batch width for paged KV. This legacy option does not limit concurrent requests. If N exceeds the engine width, Crucible selects the width automatically. Static backends use N slots (1 to 16).".into()),
             required: false,
         },
         Action {
@@ -29,7 +33,7 @@ pub(super) fn capacity_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: None,
-            help: Some("Memory fit at start of the batched server (default auto): when the layout does not fit the free memory, the engine starts with a smaller conversation cache, then fewer --streams at the same --ctx, then (with one slot) a lower --ctx, and prints one line that says why. Tokens do not change. off: a layout that does not fit stops the start (exit 4). Not with --serial.".into()),
+            help: Some("Memory fit at startup (default auto). Paged requests share one KV pool that adjusts to available memory. On static backends, auto can reduce the cache, batch width or context. Use off to refuse a layout that does not fit. Not with --serial.".into()),
             required: false,
         },
         Action {

@@ -1958,7 +1958,137 @@ static void TestOpenSequenceWithPlanValidation() {
   pool.CheckInvariants();
 }
 
+// Reused short prefixes reach the protected list too. Evicting the oldest leaf there
+// must not throw away a long session's checkpoint to retain a one-page helper.
+static void TestHotLargePrefixSurvivesRotation(bool expire) {
+  constexpr int kRequests = 33, kLong = 200000;
+  KvPagePoolConfig cfg;
+  cfg.total_pages = kLong / kKvPageTokens + kRequests;
+  cfg.cold_max_idle_seconds = 5;
+  KvPagePool pool(cfg);
+  PoolClock clock{1.0, 1, 45.0};
+  const auto long_turn = MakeTokens(500, kLong);
+  for (int id : {1, 2}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, long_turn, {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (expire) {
+    pool.ExpireColdPages(1);
+    pool.ExpireColdPages(7);
+    CHECK(pool.ExpiredColdPages() == kLong / kKvPageTokens);
+    clock.now_s = 8;
+  }
+  std::vector<std::vector<int32_t>> prompts;
+  for (int id = 3; id < 3 + kRequests; ++id) {
+    prompts.push_back(MakeTokens(1000 + id, kKvPageTokens));
+    CHECK(pool.OpenSequence(id, kLocalTenant, prompts.back(), {}, clock, id));
+  }
+  CHECK(pool.ActiveSequenceCount() == kRequests);
+  for (int id = 3; id < 3 + kRequests; ++id) {
+    CHECK(pool.ReleaseSequence(id));
+    CHECK(pool.OpenSequence(id, kLocalTenant, prompts[id - 3], {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (expire) {
+    CHECK(pool.EvictOneColdLeaf(clock, false).evicted);
+    CHECK(pool.ExpiredColdPages() == kLong / kKvPageTokens - 1);
+    pool.CheckInvariants();
+    return;
+  }
+  CHECK(pool.OpenSequence(100, kLocalTenant, MakeTokens(300, kRequests * kKvPageTokens), {}, clock, 100));
+  AdmitResult result;
+  CHECK(pool.OpenSequence(101, kLocalTenant, long_turn, {}, clock, 101, &result));
+  CHECK(result.matched_prefix_pages == kLong / kKvPageTokens);
+  pool.CheckInvariants();
+}
+
+static void TestParkedPromptDoesNotProveReuse(size_t match_limit, bool prefill = false) {
+  constexpr int kLong = 200000;
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 2 * kLong / kKvPageTokens + 10;
+  KvPagePool pool(cfg);
+  PoolClock clock{1.0, 1, 45.0};
+  const auto hot = MakeTokens(500, kLong);
+  auto parked = MakeTokens(1000, kLong);
+  for (int id : {1, 2, 3}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, id == 3 ? parked : hot, {}, clock, id));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  if (!prefill) parked.resize(kLong + 8, 17);
+  CHECK(pool.OpenSequence(4, kLocalTenant, parked, {}, clock, 4, nullptr, match_limit, true, {},
+                          ClassifyPrefix(kLong, parked.size())));
+  CHECK(pool.ReleaseSequence(4));
+  CHECK(pool.Stats().probation_promotions == kLong / kKvPageTokens);
+  CHECK(pool.OpenSequence(5, kLocalTenant, MakeTokens(9, 11 * kKvPageTokens), {}, clock, 5));
+  CHECK(pool.PlanPrefix(kLocalTenant, hot, {}).matched_nodes.size() == kLong / kKvPageTokens);
+  pool.CheckInvariants();
+}
+
+// A replacement saves only the rows since the last surviving recurrent checkpoint.
+static void TestJointCheckpointPrice() {
+  std::mt19937 rng(0x4155);
+  for (int trial = 0; trial < 200; ++trial) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 32;
+    cfg.page_bytes = 1 + rng() % 256;
+    KvPagePool pool(cfg);
+    int32_t expected = -1;
+    uint64_t best_rows = 0, best_bytes = 0;
+    for (int id = 1; id <= 4; ++id) {
+      const size_t length = 2 + rng() % 7;
+      const size_t base = rng() % length;
+      const uint64_t state = 1 + rng() % 2048;
+      CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(id * 1000, length * kKvPageTokens), {}, {}, id));
+      if (base) CHECK(pool.AttachGdpCheckpoint(id, base - 1, id + 100, 512));
+      CHECK(pool.AttachGdpCheckpoint(id, length - 1, id, state));
+      const uint64_t rows = (length - base) * kKvPageTokens;
+      const uint64_t bytes = state + (length - base) * cfg.page_bytes;
+      if (expected < 0 || rows * best_bytes < best_rows * bytes) {
+        expected = pool.GetPageTableView(id).page_ids[length - 1];
+        best_rows = rows;
+        best_bytes = bytes;
+      }
+      CHECK(pool.ReleaseSequence(id));
+    }
+    auto evicted = pool.EvictOneColdLeaf({}, false);
+    CHECK(evicted.evicted && evicted.page_id == expected);
+    CHECK(evicted.evicted_gdp_checkpoint && pool.DrainEvictedGdpCheckpoints().size() == 1);
+    pool.CheckInvariants();
+  }
+}
+
+// The page can outlive its state. A pending shared boundary keeps the whole chain, not only the last image page.
+static void TestSharedAncestorHint() {
+  using Retention = KvPagePool::CheckpointRetention;
+  for (const auto mode : {Retention::Missing, Retention::Shared, Retention::Resident}) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 6;
+    KvPagePool pool(cfg);
+    pool.SetCheckpointRetention([mode](uint64_t id) {
+      return id == (mode == Retention::Shared ? 1u : 2u) ? mode : Retention::Resident;
+    });
+    for (int id : {1, 2}) {
+      CHECK(pool.OpenSequence(id, MakeTenant(id), MakeTokens(10, 128), {}, {}, id));
+      CHECK(pool.AttachGdpCheckpoint(id, 1, id, 4096));
+      CHECK(pool.ReleaseSequence(id));
+    }
+    const auto evicted = pool.EvictOneColdLeaf({}, false);
+    const int victim = mode == Retention::Resident ? 1 : 2;
+    CHECK(evicted.evicted_gdp_checkpoint && evicted.evicted_gdp_checkpoint->checkpoint_id == uint64_t(victim));
+    CHECK(pool.PlanPrefix(MakeTenant(3 - victim), MakeTokens(10, 128), {}).matched_nodes.size() == 2);
+    CHECK(pool.OpenSequence(3, kLocalTenant, MakeTokens(20, 384), {}, {}, 3));  // progress even for a shared leaf
+    pool.CheckInvariants();
+  }
+}
+
 int main() {
+  TestSharedAncestorHint();
+  TestJointCheckpointPrice();
+  TestParkedPromptDoesNotProveReuse(200000);
+  TestParkedPromptDoesNotProveReuse(200000 - kKvPageTokens);
+  TestParkedPromptDoesNotProveReuse(200000, /*prefill=*/true);
+  TestHotLargePrefixSurvivesRotation(true);
+  TestHotLargePrefixSurvivesRotation(false);
   TestOpenSequenceWithPlanValidation();
   TestCheckpointHeadroom();
   TestInterleavedCheckpointAccounting();
@@ -1983,6 +2113,6 @@ int main() {
   TestDynamicSegmentRandomizedFuzzer(0.0);
   TestDynamicSegmentRandomizedFuzzer(2.0);
   TestForkMakeTailPrivate();
-  std::printf("PASS kv_page_pool_test all 22 suites\n");
+  std::printf("PASS kv_page_pool_test all 23 suites\n");
   return 0;
 }

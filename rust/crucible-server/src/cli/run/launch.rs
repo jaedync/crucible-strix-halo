@@ -40,12 +40,9 @@ impl Plan {
             })
             .map(Value::Str)
             .unwrap_or(Value::Null);
-        Value::Dict(crate::dict! {
+        let mut flags = crate::dict! {
             "serial" => self.serial,
             "ctx" => self.ctx,
-            "streams" => self.streams,
-            "short_streams" => self.short_streams,
-            "short_ctx" => self.short_ctx,
             "conversation_cache_mib" => self.conversation_cache_mib,
             "session_replay" => self.session_replay != 0,
             "paged_kv_pool" => self.paged_kv_pool,
@@ -55,8 +52,6 @@ impl Plan {
             "packed_op" => self.packed_op.as_str(),
             "prefill_interleave" => self.prefill_interleave,
             "interleave_min_rows" => self.interleave_min_rows,
-            "slot_resume" => opt_i64(self.slot_resume),
-            "slot_checkpoints" => opt_i64(self.slot_checkpoints),
             "fit" => self.fit.as_str(),
             "default_thinking" => self.default_thinking,
             "thinking_answer_room" => opt_i64(self.room),
@@ -93,7 +88,17 @@ impl Plan {
             "crucible_ablate_enabled" => env_present("CRUCIBLE_ABLATE"),
             "crucible_nemo_trunk_enabled" => env_present("CRUCIBLE_NEMO_TRUNK"),
             "crucible_pd_config_enabled" => env_present("CRUCIBLE_PD_CONFIG"),
-        })
+        };
+        if !self.paged_kv_pool {
+            flags.extend(crate::dict! {
+                "streams" => self.streams,
+                "short_streams" => self.short_streams,
+                "short_ctx" => self.short_ctx,
+                "slot_resume" => opt_i64(self.slot_resume),
+                "slot_checkpoints" => opt_i64(self.slot_checkpoints),
+            });
+        }
+        Value::Dict(flags)
     }
 }
 
@@ -216,11 +221,14 @@ fn log_startup_banner<S: Startup>(
     let fit = m.s.backend_fit(backend)?;
     if let Some(f) = &fit {
         let holders = m.s.memory_holders_now(backend)?;
-        let line = memory_fit::fit_line(f, holders.as_deref());
+        let line = memory_fit::fit_line_for(f, holders.as_deref(), p.paged_kv_pool);
         m.say(&line);
     }
     let (sessions, context) = m.s.session_facts(backend)?;
-    if let Some(line) = memory_fit::sessions_line(sessions, context, fit.as_ref()) {
+    if p.paged_kv_pool {
+        let limit = context.or_else(|| fit.as_ref().map(|f| f.context)).unwrap_or(p.ctx);
+        m.say(&format!("Shared KV pool. Maximum context: {} tokens per request.", memory_fit::commas(limit)));
+    } else if let Some(line) = memory_fit::sessions_line(sessions, context, fit.as_ref()) {
         m.say(&line);
     }
     // The switch changes prompt IDs, so the startup line records it with the address.

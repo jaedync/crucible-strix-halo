@@ -143,7 +143,7 @@ void TestBatch() {
   session.Open(1, req);
   session.Open(2, other);
   assert(session.PlanStepBuckets({1, 2}).size() == 2);
-  assert(engine.hints.front() == HeadScreenHint::kTopK);
+  assert(engine.hints.front() == HeadScreenHint::kExact);
   assert(engine.routes.front() == std::make_pair(4, true));
   assert(engine.routes.back() == std::make_pair(0, false));
   auto results = session.VerifyStep({1, 2});

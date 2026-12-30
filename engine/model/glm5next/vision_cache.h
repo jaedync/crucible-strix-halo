@@ -24,6 +24,7 @@
 #include "../../exl3/safetensors.h"
 #include "../../runtime/pixel_staging.h"
 #include "../../runtime/sha256.h"
+#include "../../runtime/vision_token_cache.h"
 #include "arena_plan.h"
 #include "config.h"
 #include "geometry.h"
@@ -113,11 +114,7 @@ struct Glm5NextCachedImageMeta {
   bool operator==(const Glm5NextCachedImageMeta&) const = default;
 };
 
-struct Glm5NextEncodedImageSpan {
-  int offset = 0;
-  int end = 0;
-  std::vector<float> embeds;  // [(end - offset) * hidden_size]
-};
+using Glm5NextEncodedImageSpan = VisionTokenSpan;
 
 inline std::string Glm5NextImageDigest(int height, int width, const uint8_t* rgb, size_t size) {
   uint8_t shape[8];
@@ -487,6 +484,43 @@ inline std::vector<size_t> Glm5NextImagesToEncode(std::span<const Glm5NextImageI
   return out;
 }
 
+struct Glm5NextPreparedImage {
+  size_t index;
+  std::vector<uint8_t> rgb;
+};
+
+// Recheck every pinned file before any device mutation, even on a cache hit or a duplicate span.
+inline std::vector<Glm5NextPreparedImage> PrepareGlm5NextImages(auto& r, const Glm5NextVisionGeometry& v,
+                                                               size_t start, size_t end) {
+  std::vector<Glm5NextPreparedImage> out;
+  for (size_t i = 0; i < r.images.size(); ++i) {
+    const auto& img = r.images[i];
+    if (size_t(img.offset) >= end || size_t(img.End(v)) <= start || r.encoded_image_flags[i]) continue;
+    out.push_back({i, i < r.staged_images.size() ? ConsumeGlm5NextStagedImage(r.staged_images[i], img)
+                                                : ReadGlm5NextImageRgb(img)});
+  }
+  return out;
+}
+
+inline void EncodeGlm5NextImages(auto& r, const Glm5NextConfig& cfg, std::span<const Glm5NextPreparedImage> prepared,
+                                 VisionTokenCache& cache, std::string_view pack, bool exact, uint64_t& calls,
+                                 auto encode) {
+  const auto& v = cfg.vision;
+  for (const auto& item : prepared) {
+    const auto& img = r.images[item.index];
+    const auto key = VisionTokenKey::FromRgb(pack, exact ? "glm5next:cthw-v1:exact" : "glm5next:cthw-v1",
+                                             img.height, img.width, item.rgb, r.req.tenant);
+    BindVisionSpan(cache, key, r.req.cache_control, r.images, r.encoded_spans, item.index, img.End(v),
+                   cfg.geom.hidden_size, [&] {
+      const auto pixels = NormalizeGlm5NextRgbToCthw(item.rgb, img.height, img.width, v.temporal_patch_size);
+      auto rows = encode(pixels.data(), img.height / v.patch_size, img.width / v.patch_size);
+      ++calls;
+      return rows;
+    });
+    r.encoded_image_flags[item.index] = 1u;
+  }
+}
+
 // Collect compact per-chunk image embeddings and slot map for chunk [chunk_off, chunk_off + chunk_len).
 // Leaves out_embeds and out_slot_map empty if no encoded image span overlaps this chunk.
 inline void CollectGlm5NextChunkImageEmbeds(std::span<const Glm5NextEncodedImageSpan> spans, size_t chunk_off,
@@ -498,9 +532,9 @@ inline void CollectGlm5NextChunkImageEmbeds(std::span<const Glm5NextEncodedImage
   const size_t chunk_end = chunk_off + chunk_len;
   size_t total_rows = 0;
   for (const auto& sp : spans) {
-    if (sp.embeds.empty() || sp.offset < 0 || sp.end <= sp.offset) continue;
+    if (!sp.rows || sp.offset < 0 || sp.end <= sp.offset) continue;
     const size_t span_rows = static_cast<size_t>(sp.end - sp.offset);
-    if (sp.embeds.size() < span_rows * static_cast<size_t>(hidden_size)) {
+    if (sp.rows->Size() < span_rows * static_cast<size_t>(hidden_size)) {
       throw std::runtime_error("glm5next vision cache: truncated encoded image span");
     }
     const size_t lo = std::max(chunk_off, static_cast<size_t>(sp.offset));
@@ -512,14 +546,13 @@ inline void CollectGlm5NextChunkImageEmbeds(std::span<const Glm5NextEncodedImage
   out_slot_map.assign(chunk_len, -1);
   int next_slot = 0;
   for (const auto& sp : spans) {
-    if (sp.embeds.empty() || sp.offset < 0 || sp.end <= sp.offset) continue;
+    if (!sp.rows || sp.offset < 0 || sp.end <= sp.offset) continue;
     const size_t lo = std::max(chunk_off, static_cast<size_t>(sp.offset));
     const size_t hi = std::min(chunk_end, static_cast<size_t>(sp.end));
     if (lo >= hi) continue;
     const size_t local_start = lo - static_cast<size_t>(sp.offset);
     const size_t count = hi - lo;
-    const float* src = sp.embeds.data() + local_start * static_cast<size_t>(hidden_size);
-    out_embeds.insert(out_embeds.end(), src, src + count * static_cast<size_t>(hidden_size));
+    sp.rows->AppendTo(out_embeds, local_start * size_t(hidden_size), count * size_t(hidden_size));
     for (size_t p = lo; p < hi; ++p) {
       out_slot_map[p - chunk_off] = next_slot++;
     }

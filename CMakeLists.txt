@@ -160,6 +160,11 @@ add_executable(head_screen_test tests/head_screen_test.cpp)
 target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME head_screen_test COMMAND head_screen_test)
+foreach(rabitq_target IN ITEMS rabitq_test rabitq_admission_test rabitq_audit_test)
+  add_executable(${rabitq_target} tests/${rabitq_target}.cpp)
+  target_compile_options(${rabitq_target} PRIVATE -O2 -UNDEBUG)
+  add_test(NAME ${rabitq_target} COMMAND ${rabitq_target})
+endforeach()
 
 add_executable(draft_overlap_test tests/draft_overlap_test.cpp)
 target_compile_options(draft_overlap_test PRIVATE -O2 -UNDEBUG)
@@ -170,6 +175,11 @@ target_compile_options(draft_quant_host_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME draft_quant_host_test COMMAND draft_quant_host_test)
 
 # Inkling 2 Mini pure-host C++20 unit tests (pack reader, 3-arena planner, DSpark MTP oracle, plugin ABI).
+add_executable(full_attention_paged_test tests/full_attention_paged_test.cpp)
+target_link_libraries(full_attention_paged_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(full_attention_paged_test PRIVATE -UNDEBUG)
+add_test(NAME full_attention_paged_test COMMAND full_attention_paged_test)
+
 add_executable(inkling2_pack_reader_test tests/inkling2/test_inkling2_pack_reader.cc)
 target_link_libraries(inkling2_pack_reader_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(inkling2_pack_reader_test PRIVATE -O2 -UNDEBUG)
@@ -1424,6 +1434,7 @@ add_custom_command(OUTPUT "${NEMO_SO}"
           $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
+include(bench/rabitq/targets.cmake)
 
 # Exercise private APIs without adding exports to the shared object.
 foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)
@@ -1514,6 +1525,13 @@ target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
 add_test(NAME kv_spill_thermal_test COMMAND kv_spill_thermal_test)
 
+foreach(test_name fixed_read_test runtime_memory_policy_test)
+  add_executable(${test_name} tests/${test_name}.cpp)
+  target_compile_options(${test_name} PRIVATE -UNDEBUG)
+  target_link_libraries(${test_name} PRIVATE Threads::Threads)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
 add_executable(kv_spill_store_test tests/kv_spill_store_test.cpp)
 target_compile_options(kv_spill_store_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_store_test PRIVATE Threads::Threads)
@@ -1523,6 +1541,13 @@ add_executable(state_siblings_test tests/state_siblings_test.cpp)
 target_compile_options(state_siblings_test PRIVATE -UNDEBUG)
 target_link_libraries(state_siblings_test PRIVATE Threads::Threads)
 add_test(NAME state_siblings_test COMMAND state_siblings_test)
+
+# CPU peer for the opt-in Rust scheduler test real_pool_rotation_and_spill.
+add_executable(paged_rotation_engine EXCLUDE_FROM_ALL tests/paged_rotation_engine.cpp)
+target_compile_options(paged_rotation_engine PRIVATE -UNDEBUG)
+target_include_directories(paged_rotation_engine PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(paged_rotation_engine PRIVATE crucible_host Threads::Threads)
+target_compile_definitions(paged_rotation_engine PRIVATE QWEN4_MODEL_TARGET=1)
 
 add_executable(qwen4_unified_kv_test tests/qwen4_unified_kv_test.cpp)
 target_compile_options(qwen4_unified_kv_test PRIVATE -O2 -UNDEBUG)
@@ -1570,10 +1595,11 @@ add_custom_command(
   COMMAND "${HIPCC}" --offload-arch=${GPU_ARCH} --rocm-path=${ROCM_PATH}
           "${PEFT_LORA_GPU_TEST_OBJ}"
           "${LAYERS_TU_OBJ}"
+          "${PREFILL_MOE_GEMM_F32_OBJ}"
           ${CRUCIBLE_LINK_RPATH} -pthread
           -o "${PEFT_LORA_GPU_TEST_BIN}"
-  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels
-          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}"
+  DEPENDS peft_lora_gpu_test_obj crucible_layers_kernels crucible_prefill_moe_gemm_f32
+          "${PEFT_LORA_GPU_TEST_OBJ}" "${LAYERS_TU_OBJ}" "${PREFILL_MOE_GEMM_F32_OBJ}"
   COMMENT "LINK ${PEFT_LORA_GPU_TEST_BIN}"
   COMMAND_EXPAND_LISTS
 )

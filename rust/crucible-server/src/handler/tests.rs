@@ -140,7 +140,8 @@ impl Tokenizer for Script {
         Ok(self.pieces[token as usize] == EOS)
     }
     fn has(&self, name: &str) -> bool {
-        self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
+        (self.family == "breakpoints" && name == "cache_breakpoint_tokens")
+            || (self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id"))
     }
     fn think_end_id(&self) -> Value {
         if self.family.starts_with("phase_") {
@@ -1405,7 +1406,12 @@ fn identity_endpoint_returns_engine_weights_triggers_full_digest_and_leaks_no_pa
     let body = json(&raw);
     assert_eq!(body.get("object").and_then(Value::as_str), Some("crucible.identity"));
     assert_eq!(body.get("model").and_then(|m| m.get("arch")).and_then(Value::as_str), Some("nemochonk"));
-    assert!(matches!(body.get("model").and_then(|m| m.get("streams")), Some(Value::Int(4))));
+    for key in ["kv_pool", "kv_pool_op"] {
+        assert!(matches!(body.get("model").unwrap().get(key), Some(Value::Bool(true))), "{key}");
+    }
+    assert!(body.get("model").unwrap().get("streams").is_none());
+    assert!(body.get("effective_runtime_flags").unwrap().get("streams").is_none());
+    assert!(matches!(body.get("model").unwrap().get("context"), Some(Value::Int(65536))));
     assert!(!raw.contains("lora_"));
     let weights = body.get("weights").unwrap();
     assert_eq!(weights.get("format").and_then(Value::as_str), Some("safetensors"));

@@ -74,7 +74,8 @@ def check_parity(result, spec):
         raise ValueError('Gate 2: missing greedy parity evidence')
     digest, arms = result.get('token_digest'), result.get('arms')
     if (not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)
-            or not isinstance(arms, list) or result.get('temperature') != 0):
+            or not isinstance(arms, list) or type(result.get('temperature')) not in (int, float)
+            or result['temperature'] != 0):
         raise ValueError('Gate 2: invalid greedy reference')
     seen = set()
     for arm in arms:

@@ -25,6 +25,7 @@
 
 #include <engine/exl3/head_screen_policy.h>
 #include <engine/gfx1151/limits.h>
+#include <engine/layers/numerics.h>
 #include <engine/model/flashnext/geometry.h>
 #include <engine/runtime/bounds.h>
 #include <engine/runtime/draft_vocab.h>
@@ -87,8 +88,6 @@ template <typename T>
 static T* Scratch(size_t count) {
   return Zeros<T>(count);
 }
-
-[[maybe_unused]] static bool NumericsExact() { return false; }
 
 namespace crucible {
 struct DraftChoice {
@@ -1287,6 +1286,73 @@ struct Harness {
   }
 };
 
+// Exercise the production lookup hooks across requests. The mock head proposes [30,31], not [30,39].
+void CheckSuffixDrafts(Harness& h, bool dflash) {
+  g_where = dflash ? "suffix-DFlash" : "suffix-MTP";
+  h.Reset(dflash ? "dflash" : "lifecycle");
+  auto r = MakeRequest(kPromptShort, 2, 2, 0, false, false, 7, false);
+  r.wire_tenant = r.tenant;
+  auto open = [&](const ServeRequest& request, int first) {
+    h.DoOpen(0, request, 0);
+    h.DoChunk(0, kPromptShort, false);
+    h.hooks.first(h.meta[0].id, first);
+    return h.meta[0].id;
+  };
+  auto teach = [&](const ServeRequest& request) {
+    const uint64_t id = open(request, 20);
+    for (int tok : {21, 30, 39}) h.hooks.packed({id}, {0}, {tok});
+    h.DoClose(0);
+  };
+  auto probe = [&](const ServeRequest& request, bool expect, bool grouped = false) {
+    const uint64_t id = open(request, 21);
+    Check(h.hooks.want(id, 21) == (expect ? 2 : 0), "tenant-scoped lookup width");
+    if (expect) {
+      const auto rows = grouped ? h.hooks.propose_all({id}, {21}, {5}, {5}, {2}).front()
+                                : h.hooks.propose(id, 21, 5, 5, 2);
+      Check(rows.tokens == std::vector<int>({21, 30, 39}), "suffix lookup feeds verify rows");
+      h.engine->step_accept_mode_ = 1;
+      const auto greedy = h.engine->Forward(rows.tokens.data(), int(rows.tokens.size()), rows.replay, rows.commit);
+      const auto verified = h.hooks.accept(id, 0, greedy);
+      Check(verified == std::vector<int>({30, TargetMissTok(kPromptShort, 1)}), "target replaces rejected suffix");
+      h.hooks.settle();
+    }
+    h.DoClose(0);
+  };
+  auto omitted = r;
+  omitted.wire_tenant = kLocalTenant;  // Even when an addon derived a nonzero effective tenant.
+  auto bypass = r;
+  bypass.cache_control = "bypass";
+  auto guarded = r;
+  guarded.cache_tail = "guard";
+  teach(omitted);
+  teach(bypass);
+  teach(guarded);
+  auto stopped = r;
+  stopped.stop_ids = {30};
+  teach(stopped);
+  auto prompt_only = r;
+  prompt_only.ids = {20, 21, 30, 39};
+  open(prompt_only, 42);
+  h.DoClose(0);
+  r.ids.back() = omitted.ids.back() = bypass.ids.back() = guarded.ids.back() = 20;
+  probe(omitted, false);
+  probe(r, false);
+  teach(r);
+  probe(omitted, false);
+  probe(bypass, false);
+  probe(guarded, false);
+  auto other = r;
+  ++other.wire_tenant.back();
+  probe(other, false);
+  other = r;
+  ++other.tenant.back();
+  probe(other, false);
+  probe(r, true, true);
+  r.sampling.temperature = 0.85;
+  r.sampling.seed = 73;
+  probe(r, true);
+}
+
 }  // namespace
 
 int main() {
@@ -1323,6 +1389,8 @@ int main() {
     Check(!MtpTailFlush(8, 4, 12, 8, 10).has_value(), "MtpTailFlush logical-1>mtp_rows");
     const auto plan = MtpTailFlush(3, 2, 5, 8, 10);
     Check(plan.has_value() && plan->flush == 1 && plan->carry == 1, "MtpTailFlush valid");
+    CheckSuffixDrafts(h, false);
+    CheckSuffixDrafts(h, true);
     // Verify single-use Settle consumption of closed_[slot].
     h.Reset("lifecycle");
     h.OpenReady(0, kPromptShort, 2, 0, 0, false, false);

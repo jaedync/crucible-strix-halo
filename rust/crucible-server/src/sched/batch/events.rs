@@ -14,6 +14,8 @@ use crucible_chat::{Dict, Value};
 use indexmap::{IndexMap, IndexSet};
 use std::sync::Arc;
 
+const PRIOR_SECONDS: [&str; 2] = ["prior_prefill_seconds", "prior_decode_seconds"];
+
 impl Batch {
     /// Non-blocking refresh of live unified KV pool telemetry (`kv_pool_status` batch-v1 op).
     pub fn refresh_kv_pool(&mut self) -> SchedResult<()> {
@@ -317,8 +319,7 @@ impl Batch {
             .keys()
             .map(|id| match self.active.get(id) {
                 Some(entry) if op != "step" && Self::speculative(entry) => {
-                    let lookup =
-                        if reported { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
+                    let lookup = if reported { int_of(entry.job.payload.fields.get("lookup")).unwrap_or(0) } else { 0 };
                     // A single active Nano decoder can verify two lateral leaves (TreeRows(3..=5) = 1 + depth + 2)
                     // regardless of configured stream count. Multi-decoder passes cap MTP depth at 3.
                     // With DFlash2 active, C=1 allows up to max_spec (15) proposals and C>1 shares the 32-row buffer.
@@ -352,11 +353,7 @@ impl Batch {
                 _ => return protocol("The engine returned an invalid decode row count."),
             }
         } else {
-            self.shared
-                .config()
-                .policy()
-                .pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams)
-                .min(asked)
+            self.shared.config().policy().pass_row_cap(&self.packed_rows, tokens.len() as i64, self.streams).min(asked)
         };
         let mut stepped = Vec::new();
         for (id, seen) in tokens {
@@ -386,7 +383,12 @@ impl Batch {
     /// server/batch_backend.py: _decode_lines. The live crucible_decode lines after a step or pass.
     /// Speculative turns with engine step counters keep the draft-counter line. Every other decoding turn
     /// writes a progress line (tokens, elapsed time, tok/s, active decoders).
-    pub(super) fn decode_lines(&self, stepped: &[(u64, Arc<SchedJob>)], finished: &IndexSet<u64>, dead: &IndexSet<u64>) {
+    pub(super) fn decode_lines(
+        &self,
+        stepped: &[(u64, Arc<SchedJob>)],
+        finished: &IndexSet<u64>,
+        dead: &IndexSet<u64>,
+    ) {
         let mut t = None;
         let active_decoders = self.active.values().filter(|e| e.ready && !e.job.is_cancelled()).count() as i64;
         for (id, job) in stepped {
@@ -444,6 +446,14 @@ impl Batch {
             done.shift_remove(key);
         }
         done.insert("cache_class_unknown".into(), Value::Bool(true));
+        for (prior, key, alias) in
+            [(PRIOR_SECONDS[0], "prefill_seconds", "prefill_s"), (PRIOR_SECONDS[1], "decode_seconds", "decode_s")]
+        {
+            if let Some(seconds) = crate::pyval::as_f64(job.turn_get(prior).as_ref()) {
+                let current = crate::pyval::as_f64(done.get(key).or_else(|| done.get(alias))).unwrap_or(0.0);
+                done.insert(key.into(), Value::Float(seconds + current));
+            }
+        }
         let cached = int_of(job.turn_get("opened_cached").as_ref()).unwrap_or(0);
         done.insert("cached_tokens".into(), Value::Int(cached));
         done.insert("cache_hit".into(), Value::Bool(cached > 0));
@@ -459,9 +469,8 @@ impl Batch {
         let ids_len = job.ids_len().max(0) as u64;
         let session_key = Self::job_session_key(job);
         let prefix = Self::job_prefix_tokens(job);
-        entry.slot_id = self
-            .slot_lru
-            .acquire_in_class_with_prefix(slot_context, id, session_key, ids_len, &prefix, mono);
+        entry.slot_id =
+            self.slot_lru.acquire_in_class_with_prefix(slot_context, id, session_key, ids_len, &prefix, mono);
         entry.generation = as_id(event.get("slot_generation")).unwrap_or_default();
         if let Some(cached) = int_of(event.get("cached_tokens")) {
             if (0..=entry.effective_prompt_len()).contains(&cached) {
@@ -492,11 +501,14 @@ impl Batch {
         Ok(())
     }
 
-    fn publish_token(&mut self, id: u64, event: Value, mono: f64) -> SchedResult<()> {
+    fn publish_token(&mut self, id: u64, mut event: Value, mono: f64) -> SchedResult<()> {
         let (job, total_tokens) = {
             let entry = self.entry_mut(id)?;
             entry.ready = true;
             entry.count += 1;
+            if let Value::Dict(fields) = &mut event {
+                entry.include_prior_drafts(fields);
+            }
             if let Some(token) = int_of(event.get("id")) {
                 entry.generated_tokens.push(token);
             }
@@ -516,20 +528,32 @@ impl Batch {
     /// ended: the leases that end in this pass. The engine publishes them before it takes pages for the other rows, so
     /// their pages are gone too, and this job waits for a later end.
     fn publish_paused(&mut self, id: u64, mono: f64, ended: u64) -> SchedResult<()> {
-        // Mid-generation LIFO pause: keep the client SchedJob open (SSE keepalive continues)
-        // and move this lease into `self.paused` for transparent FIFO resume with zero lost tokens.
+        self.park_lease(id, mono, ended, None)
+    }
+
+    pub(super) fn park_lease(&mut self, id: u64, mono: f64, ended: u64, turn: Option<u64>) -> SchedResult<()> {
         let entry = self.active.shift_remove(&id).ok_or_else(|| key_error("batch_backend.py: active.pop"))?;
         if self.last_prefill_id == Some(id) {
             self.last_prefill_id = None;
         }
-        self.slot_lru.release_if_busy(id, SlotFinishReason::Cancelled, mono);
+        // Rotation changes the physical owner, not the outcome of the conversation.
+        let outcome = if turn.is_some() { SlotFinishReason::Length } else { SlotFinishReason::Cancelled };
+        self.slot_lru.release_if_busy(id, outcome, mono);
         self.free_contexts.push(entry.slot_context);
         self.kv_pool_blocked = true;
         // The preemption took the slot of a hold too. An answer now opens a new request with a reservation.
         entry.job.set_held(false);
         let room = if Self::job_speculative(&entry.job) { self.pass_event_budget() } else { 3 };
-        let paused_since = entry.paused_since.or_else(|| {
-            (entry.job.events.qsize() + room > entry.job.events.maxsize()).then_some(mono)
+        let paused_since = entry
+            .paused_since
+            .or_else(|| (entry.job.events.qsize() + room > entry.job.events.maxsize()).then_some(mono));
+        entry.job.with_turn(|turn| {
+            for (key, elapsed) in PRIOR_SECONDS.into_iter().zip(entry.lease_seconds) {
+                if elapsed > 0.0 {
+                    let before = crate::pyval::as_f64(turn.get(key)).unwrap_or(0.0);
+                    turn.insert(key.into(), Value::Float(before + elapsed));
+                }
+            }
         });
         let orig_max = entry.already_emitted + entry.effective_max_tokens();
         let orig_id = entry.shown_id(id);
@@ -541,6 +565,8 @@ impl Batch {
             paused_at: mono,
             paused_count: entry.paused_count.saturating_add(1),
             paused_epoch: self.completion_epoch.saturating_add(ended),
+            turn,
+            tally: entry.tally,
             original_request_id: orig_id,
             paused_generation: entry.generation,
             paused_since,
@@ -577,6 +603,7 @@ impl Batch {
         let Value::Dict(mut done) = event else {
             return protocol("The engine returned a non-object batch event.");
         };
+        entry.finish_lease_drafts(&mut done);
         // Save the private rows only on the job, never in a client event or turn log.
         if let Some(private) = tally.and_then(|t| t.finish(&mut done, job.spec())) {
             job.turn_set("draft_event", private);
@@ -599,9 +626,10 @@ impl Batch {
         done.insert("slot_context".into(), Value::Int(slot_context));
         let done_val = Value::Dict(done);
         if self.shared.config().log_prefix_cache {
-            let prompt_tokens = int_of(done_val.get("prompt_tokens")).filter(|&p| p >= 0).unwrap_or(original_prompt_len);
-            let raw_cached = int_of(done_val.get("cached_tokens"))
-                .or_else(|| int_of(job.turn_get("opened_cached").as_ref()));
+            let prompt_tokens =
+                int_of(done_val.get("prompt_tokens")).filter(|&p| p >= 0).unwrap_or(original_prompt_len);
+            let raw_cached =
+                int_of(done_val.get("cached_tokens")).or_else(|| int_of(job.turn_get("opened_cached").as_ref()));
             let cached_tokens = raw_cached.filter(|&c| c >= 0).map(|c| c.clamp(0, prompt_tokens)).unwrap_or(0);
             let restore_s = lines::restore_seconds_of(&done_val);
             let cache_control = job.wire_cache_control();
@@ -654,13 +682,16 @@ impl Batch {
                     let room = if Self::speculative(self.entry(id)?) { self.pass_event_budget() } else { 3 };
                     let entry = self.entry_mut(id)?;
                     entry.held = Some(mono);
-                    if entry.paused_since.is_none()
-                        && entry.job.events.qsize() + room > entry.job.events.maxsize()
-                    {
+                    if entry.paused_since.is_none() && entry.job.events.qsize() + room > entry.job.events.maxsize() {
                         entry.paused_since = Some(mono);
                     }
                 }
                 "paused" => {
+                    if let Value::Dict(mut snapshot) = event {
+                        let entry = self.entry(id)?;
+                        entry.include_prior_drafts(&mut snapshot);
+                        entry.job.with_turn(|turn| crate::metrics_draft::note_draft_counts(turn, &snapshot));
+                    }
                     self.publish_paused(id, mono, ends.len() as u64)?;
                     paused = true;
                 }
@@ -702,7 +733,7 @@ impl Batch {
         Ok(())
     }
 
-    fn lease_ended(&mut self) {
+    pub(super) fn lease_ended(&mut self) {
         self.kv_pool_blocked = false;
         self.completion_epoch = self.completion_epoch.saturating_add(1);
     }

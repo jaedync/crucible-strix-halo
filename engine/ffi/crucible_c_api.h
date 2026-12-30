@@ -29,8 +29,9 @@
  *   - Other internal checks of the engine (std::exit and std::abort on an invariant or a context overflow, and HIP
  *     errors on engine threads other than the caller's) still end the process.
  *   - crucible_engine_load and crucible_serve_start apply HIP environment defaults (HSA_USERPTR_FOR_PAGED_MEM,
- *     HSA_USE_SVM and GPU_PINNED_MIN_XFER_SIZE; explicit values stay) via setenv only in a single-threaded process.
- *     In a multi-threaded process, pre-set all three variables before starting threads or the call fails closed
+ *     HSA_SVM_FOR_PAGED_MEM, HSA_USE_SVM and GPU_PINNED_MIN_XFER_SIZE). Explicit values stay.
+ *     Only a single-threaded process can call setenv here.
+ *     In a multi-threaded process, pre-set all four variables before starting threads or the call fails closed
  *     (errno = EPERM). The engine also reads CRUCIBLE_* variables during load and crucible_session_create; do not
  *     mutate the environment concurrently.
  */

@@ -328,11 +328,13 @@ static void CheckCachedPasses() {
   };
   pass(6);  // DSpark verify. No hints, even on a cold miss.
   CHECK(table.Stats().advice_calls == 0 && table.Stats().hits == 0);
-  CHECK(table.Stats().pread_calls == 6 * cols * layers * 2);
+  CHECK(table.Stats().pread_calls + table.Stats().fixed_calls == 6 * cols * layers * 2);
   pass(rows);
   const auto cold = table.Stats();
-  CHECK(cold.hits == 6 * cols * layers && cold.advice_calls > 0);
-  CHECK(cold.pread_calls == count * layers * 2 && cold.pread_bytes == count * layers * 264);
+  CHECK(cold.hits == 6 * cols * layers);
+  CHECK(cold.pread_calls + cold.fixed_calls == count * layers * 2);
+  CHECK(cold.pread_bytes + cold.fixed_bytes == count * layers * 264);
+  if (cold.fixed_calls && !cold.pread_calls) CHECK(cold.advice_calls == 0);
   std::array<std::vector<float>, layers> reference;
   for (int l = 0; l < layers; ++l) {
     const float* src = pool.WaitSlot(l);
@@ -343,6 +345,7 @@ static void CheckCachedPasses() {
   const auto warm = table.Stats();
   CHECK(warm.hits - cold.hits == count * layers);
   CHECK(warm.pread_calls == cold.pread_calls && warm.pread_bytes == cold.pread_bytes);
+  CHECK(warm.fixed_calls == cold.fixed_calls && warm.fixed_bytes == cold.fixed_bytes);
   CHECK(warm.advice_calls == cold.advice_calls);
   for (int l = 0; l < layers; ++l) {
     CHECK(std::memcmp(reference[l].data(), pool.WaitSlot(l), count * width * sizeof(float)) == 0);
@@ -690,7 +693,41 @@ static void TestEngramHashBounds() {
   CHECK(throws([&] { (void)BuildEngramBucketLayout(wide); }));
 }
 
+static void CheckDirectRowRanges() {
+  constexpr int width = 256, rows = 517;
+  const auto path = fs::temp_directory_path() / ("engram-ranges-" + std::to_string(::getpid()));
+  DeepseekV41Config cfg;
+  cfg.engram_layer_ids = {1};
+  cfg.engram_num_embeddings = {rows};
+  std::vector<uint8_t> weights(rows * width), scales(rows * 8, 127);
+  for (size_t i = 0; i < weights.size(); ++i) weights[i] = static_cast<uint8_t>(i % 120);
+  WriteSyntheticEngramFile(path, rows, width, weights, scales);
+  EngramSsdTable table;
+  table.Open(path.string(), cfg);
+  fs::remove(path);
+  CHECK(table.AdviseRow(0, rows - 1));
+  CHECK(table.Stats().advice_calls == 2);
+  std::array<float, width> got{};
+  for (int row = rows - 1; row >= 0; --row) {
+    table.LookupSingleRow(0, row, got.data());
+    if (row == rows - 1) {
+      const auto first = table.Stats();
+      CHECK(table.AdviseRow(0, row - 1));  // This row is not in the cache yet.
+      CHECK(table.Stats().advice_calls == (first.fixed_calls ? 2u : 4u));
+    }
+    for (int j = 0; j < width; ++j) CHECK(got[j] == F8E4M3FnToF32(weights[row * width + j]));
+  }
+  const auto stats = table.Stats();
+  CHECK(table.AdviseRow(0, 0));
+  CHECK(table.Stats().advice_calls == stats.advice_calls);
+  std::printf("Engram: fixed=%llu buffered=%llu\n", static_cast<unsigned long long>(stats.fixed_calls),
+              static_cast<unsigned long long>(stats.pread_calls));
+  CHECK(stats.fixed_calls + stats.pread_calls == 2 * rows);
+  CHECK(stats.fixed_bytes + stats.pread_bytes == 264 * rows);
+}
+
 int main() {
+  CheckDirectRowRanges();
   TestEngramHashNeedsTokenMap();
   TestEngramHashBounds();
   CheckSidecarContainment();

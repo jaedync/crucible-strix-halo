@@ -6,9 +6,23 @@ Crucible keeps the attention state of each conversation, so a later turn pays on
 
 | Place | What it holds | Size |
 |---|---|---|
-| GPU KV pool or slot | Live attention state of running conversations | Dynamic paged segments on 6 paged families (`55.6 KiB` to `1.58 MiB` per 64-token page; see [Unified KV pool](UNIFIED_KV_POOL.md)); fixed slot RAM in legacy static-slot mode (about `6.85 GB` per 262,144-token Flash-Next slot) |
-| Host cache (`--conversation-cache-mib`) | Turn checkpoints and resume points in RAM | `2.79 MiB` to `158.34 MiB` per paged checkpoint (see [Mid-prefill cache checkpoints](SERVER.md#mid-prefill-cache-checkpoints)); about `26.5 KB/token` plus `150 MB` per state in legacy Flash-Next static-slot mode |
+| GPU KV pool or slot | Live attention state of running conversations | Dynamic paged segments on all 8 catalog families (`55.6 KiB` to `2.00 MiB` per 64-token page; see [Unified KV pool](UNIFIED_KV_POOL.md)); fixed slot RAM in legacy static-slot mode (about `6.85 GB` per 262,144-token Flash-Next slot) |
+| Host cache (`--conversation-cache-mib`) | Turn checkpoints and resume points in RAM | `2.79 MiB` to `163.66 MiB` per full-window paged checkpoint (shorter Inkling 2 and Muse-Glimmer prompts save only live sliding rows; see [Mid-prefill cache checkpoints](SERVER.md#mid-prefill-cache-checkpoints)); about `26.5 KB/token` plus `150 MB` per state in legacy Flash-Next static-slot mode |
 | Disk cache (`--state-dir`) | Reusable pages and checkpoints, or legacy states, across restarts | By real size, up to `--state-disk-gib` (`200 GiB` default in `./crucible setup`, `64 GiB` default in `crucible serve`) |
+
+## Choosing a checkpoint interval
+
+A longer `--prefill-checkpoint-interval` leaves wider gaps, so an edit can require more work.
+When the host cache fills, wider spacing can also preserve an earlier checkpoint that a shorter
+interval would evict.
+
+On Nano, `--conversation-cache-mib 2048` leaves room for 67 full checkpoints. A 310,741-token
+prompt has 75 periodic cuts at 4,096 tokens and 37 at 8,192. Turn checkpoints and explicit
+breakpoints share the [same budget](SERVER.md#mid-prefill-cache-checkpoints).
+
+To compare intervals, start each run with an empty cache and replay the same edits in the same
+order. Compare time to first token and `usage.prompt_tokens_details.cached_tokens` for each
+chat completion.
 
 ## Pauses between turns
 
@@ -28,24 +42,29 @@ Memory pressure can still cause immediate eviction. Check `stats.pressure_shrink
 
 ## What the server writes to `--state-dir`
 
-**Unified paged KV pool.** In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1 and Hy4.1-flash write to
-`kv_pages_v1/<identity>/` under `--state-dir`. Each `.kvp` file holds 64 tokens (411,904 payload bytes for NemoChonk).
-A `.gdp` file holds a checkpoint: GDP for NemoChonk, KDA for GLM-5.3, GDN for Qwen4 and Flash-Next,
-or the state for DeepSeek-V4.1 or Hy4.1-flash.
+**Unified paged KV pool.** In paged mode, all eight catalog families write to `kv_pages_v1/<identity>/` under `--state-dir`.
+Each `.kvp` file holds 64 tokens (`411,904` payload bytes on NemoChonk, `2,097,152` on Inkling 2 Mini, and `851,968` on Muse-Glimmer-1.5-30B).
+A `.gdp` file holds a turn checkpoint: GDP for NemoChonk, KDA for GLM-5.3, or GDN and PLE for Qwen4 and Flash-Next.
+DeepSeek-V4.1 and Hy4.1-flash store their fixed sliding-window and Engram state.
+Inkling 2 stores sliding-window rings and FP32 short-convolution history, and Muse-Glimmer stores sliding-window rings.
 
 On prefix reuse, eviction, and clean shutdown, the pool writes eligible cold pages and checkpoints under the
 temperature, daily write, queue, and rate limits.
 A restart needs both the prefix pages and a matching checkpoint.
-For example, a 200-token prompt reuses 192 tokens after a restart and all 200 while the partial tail stays in RAM.
+On Inkling 2 and Muse-Glimmer, disk checkpoints store target state only; optional MTP or DFlash2 draft state stays in host RAM.
+For example, a saved checkpoint at token 192 lets a 200-token prompt reuse 192 tokens after a restart.
 See [Unified KV pool](UNIFIED_KV_POOL.md#disk-layout-and-restart) for the write paths, retry rules, shutdown limits, and drop counters.
+
+**Host checkpoint requirement.** NemoChonk, Inkling 2, and Muse-Glimmer require a positive `--conversation-cache-mib` for checkpoints, prefix reuse, session replay, and `--state-dir`.
+At full window size, grid checkpoints need at least `164 MiB` on Inkling 2 Mini and `78 MiB` on Muse-Glimmer-1.5-30B.
+With `--conversation-cache-mib 0`, the paged pool still runs in batched mode without checkpoints or `--state-dir`.
 
 **Legacy host cache.** Qwen4 and Flash-Next use the legacy host and disk cache layout only in unpaged static-slot
 batched mode (`--short-streams` above 0 or `CRUCIBLE_LOOP_ADAPTER`).
 Each saved state uses a small metadata file and shared 4,096-token block files.
 The server writes eligible states of at least 16,384 tokens on eviction from the host cache or a slot, and at shutdown.
 `CRUCIBLE_EXACT=1` keeps paged families on the unified paged KV pool rather than switching to the legacy layout.
-Non-paged families (`inkling2` and `muse-glimmer`) keep conversation state in memory only and do not support `--state-dir`.
-`--serial`, `--session-replay 0`, and NemoChonk with `--conversation-cache-mib 0` also reject `--state-dir` at startup.
+`--serial`, `--session-replay 0`, and NemoChonk, Inkling 2, or Muse-Glimmer with `--conversation-cache-mib 0` reject `--state-dir` at startup.
 
 The queue sizes, speed estimates and shared blocks in the next three sections apply to the legacy layout. The disk limit
 applies to both layouts.
@@ -132,10 +151,9 @@ States with equal blocks share the block files, so the disk gets fewer bytes tha
 ## Where the state folder can be
 
 `serve` uses memory only unless you specify `--state-dir`.
-When `./crucible setup` detects a local SSD, it sets `--state-dir` to `~/.cache/crucible/states` by default for six paged KV families:
-`nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek` and `hy4flash`.
+When `./crucible setup` detects a local SSD, it sets `--state-dir` to `~/.cache/crucible/states` by default for all eight catalog families.
+Those families are `nemochonk`, `qwen4`, `flash-next`, `glm5`, `deepseek`, `hy4flash`, `inkling2`, and `muse-glimmer`.
 Use `--no-state-dir` to keep the cache in memory.
-The static-slot families (`inkling2` and `muse-glimmer`) use memory only.
 `./crucible doctor` measures disk speed whenever `--state-dir` is enabled or an NVMe Engram model (`deepseek` or `hy4flash`) is selected.
 The state folder can be on any disk, also outside your home folder (for example a second, faster SSD).
 Set it with `./crucible setup --state-dir DIR`, or start the server with `--state-dir DIR`.

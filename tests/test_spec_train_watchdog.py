@@ -48,7 +48,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(watchdog, 'invocation', lambda unit: running(calls[-1] if calls else a['run_id']))
 
     def now():
-        if store.watch.exists() and drafts.read(store.watch)['status'] == 'watching':
+        if store.watch.exists() and drafts.read(store.watch)['status'] != 'prepared':
             return 200.0
         return 100.0
 
@@ -215,9 +215,58 @@ def test_profile_and_pointer_cannot_escape_store(setup):
         store.pointer()
 
 
+@pytest.mark.parametrize('source', ['engine_pending', 'gateway'])
+def test_pending_baseline_join_blocks_publication(setup, source):
+    store, a, b, db, calls = setup
+    with closing(sqlite3.connect(db)) as conn, conn:
+        hits = 60 if source == 'engine_pending' else None
+        conn.execute("INSERT INTO requests VALUES ('demo', 60, 60, ?, 20, ?, 60, 0)", (source, hits))
+    with store.lock(), pytest.raises(ValueError, match='baseline'):
+        watchdog.activate(store, a, b, db, 'demo.service')
+    assert store.pointer() == a and not calls and not store.watch.exists()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE requests SET source='direct', series_done=1, draft_accepted=60 WHERE ts_end=60")
+    start(setup)
+    assert drafts.read(store.watch)['baseline_ratio'] == [106, 51]
+
+
+def test_baseline_uses_its_own_settled_cutoff(setup):
+    store, a, b, db, calls = setup
+    insert(db, 1, 90, 0)
+    insert(db, 1, 91, 30)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO requests VALUES ('demo', 0, 0, 'engine_pending', 20, 60, 60, 0)")
+    start(setup)
+    assert drafts.read(store.watch)['baseline_ratio'] == [99, 50]
+
+
+@pytest.mark.parametrize('outcome', ['accepted', 'rolled_back'])
+def test_next_baseline_belongs_to_current_draft(setup, monkeypatch, outcome):
+    store, a, b, db, calls = start(setup)
+    insert(db, 50, 101, 2 if outcome == 'rolled_back' else 11)
+    assert watchdog.poll(store)['status'] == outcome
+    c = version(store, 'c')
+    active = store.pointer()
+    monkeypatch.setattr(watchdog.time, 'time', lambda: 300)
+    if outcome == 'rolled_back':
+        insert(db, 49, 201, 12)
+        with store.lock(), pytest.raises(ValueError, match='baseline'):
+            watchdog.activate(store, active, c, db, 'demo.service')
+        assert store.pointer() == a and calls == [b['run_id'], a['run_id']]
+        insert(db, 1, 250, 12)
+    else:
+        # A long request from the previous draft finished after the switch.
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("INSERT INTO requests VALUES ('demo', 99, 201, 'direct', 20, 60, 60, 1)")
+    with store.lock():
+        watchdog.activate(store, active, c, db, 'demo.service')
+    assert drafts.read(store.watch)['baseline'] == (2.2 if outcome == 'rolled_back' else 2.1)
+
+
 def test_decimal_drop_boundary(setup):
     store, a, b, db, calls = setup
-    insert(db, 50, 50, accepted=6, rounds=20)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('UPDATE requests SET draft_accepted = 6, spec_rounds = 20')
     start(setup)
     insert(db, 50, 101, accepted=3, rounds=20)
     assert watchdog.poll(store)['status'] == 'accepted'
@@ -324,6 +373,8 @@ def test_retry_failed_rollback_in_same_poll(setup, monkeypatch):
         if len(calls) == 2:
             raise OSError('switch busy')
 
+    # A refused command leaves the candidate invocation unchanged.
+    monkeypatch.setattr(watchdog, 'invocation', lambda _: running(b['run_id'] if len(calls) < 3 else a['run_id']))
     monkeypatch.setattr(watchdog, 'reload_draft', transient)
     monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
     assert watchdog.poll(store)['status'] == 'rolled_back'
@@ -361,30 +412,255 @@ def test_wait_for_gateway_join_with_deadline(setup, monkeypatch):
 def test_crash_reloads_known_good_even_if_service_is_down(setup, monkeypatch, stage, phase):
     store, a, b, db, calls = setup
     status = {'phase': 'active', 'id': a['run_id']}
+    state_file = store.root / 'kiln.json'
+    drafts.publish(state_file, dict(state='ready', profile='demo'))
 
     def show(cmd, **kwargs):
         assert cmd[:3] == ['systemctl', '--user', 'show']
-        out = f"ActiveState={status['phase']}\nInvocationID={status['id']}\n"
+        out = f"ActiveState={status['phase']}\nInvocationID={status['id']}\nResult=success\nJob=\n"
         return subprocess.CompletedProcess(cmd, 0, stdout=out)
 
     def switch(profile):
         loaded = store.pointer()['run_id']
         calls.append(loaded)
         status.update(phase=phase if stage == 'startup' and loaded == b['run_id'] else 'active', id=loaded)
+        drafts.publish(state_file, dict(state='ready' if status['phase'] == 'active' else 'failed', profile='demo'))
 
     monkeypatch.setattr(watchdog, 'invocation', real_invocation)
     monkeypatch.setattr(subprocess, 'run', show)
     monkeypatch.setattr(watchdog, 'reload_draft', switch)
     monkeypatch.setattr(watchdog, 'RELOAD_WAIT', 0)
     if stage == 'startup':
+        # Kiln stops the unit on readiness failure, even after a clean exit.
         with store.lock(), pytest.raises(TimeoutError):
-            watchdog.activate(store, a, b, db, 'demo.service')
+            watchdog.activate(store, a, b, db, 'demo.service', kiln_state=state_file)
     else:
         start(setup)
         status.update(phase=phase)
         assert watchdog.poll(store)['status'] == 'rolled_back'
     assert store.pointer() == a and calls == [b['run_id'], a['run_id']]
     assert status == {'phase': 'active', 'id': a['run_id']}
+
+
+@pytest.mark.parametrize('cancel', [True, False])
+def test_activation_stop_finishes_without_waking_profile(setup, monkeypatch, cancel):
+    store, a, b, db, calls = setup
+
+    def switch(profile):
+        calls.append(store.pointer()['run_id'])
+        if cancel or len(calls) > 1:
+            raise subprocess.CalledProcessError(1, 'kiln')
+
+    monkeypatch.setattr(watchdog, 'reload_draft', switch)
+    monkeypatch.setattr(watchdog, 'invocation', lambda unit: watchdog.Unit('inactive') if calls else running('1' * 32))
+    monkeypatch.setattr(watchdog, 'RELOAD_WAIT', 0)
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+    with store.lock(), pytest.raises(subprocess.CalledProcessError if cancel else TimeoutError):
+        watchdog.activate(store, a, b, db, 'demo.service')
+    assert drafts.read(store.watch)['status'] == 'rolled_back'
+    assert watchdog.poll(store)['stopped'] and calls == [b['run_id']]
+    assert store.pointer() == a
+
+
+def test_restart_before_restore_rename_reloads_previous(setup, monkeypatch):
+    store, a, b, db, calls = start(setup)
+
+    def interrupt(path, doc):
+        drafts.publish(path, doc)
+        if doc.get('status') == 'rolling_back':
+            sys_exit()
+
+    with monkeypatch.context() as cut:
+        cut.setattr(watchdog, 'invocation', lambda unit: watchdog.Unit('inactive'))
+        cut.setattr(watchdog, 'publish', interrupt)
+        with pytest.raises(SystemExit):
+            watchdog.poll(store)
+    assert store.pointer() == b
+    assert watchdog.poll(store)['status'] == 'rolled_back'
+    assert calls == [b['run_id'], a['run_id']] and store.pointer() == a
+
+
+@pytest.mark.parametrize('cut', ['switch', 'confirmation', 'journal', 'reply'])
+def test_restore_effect_survives_lost_confirmation_or_exit(setup, monkeypatch, cut):
+    store, a, b, db, calls = start(setup)
+    insert(db, 50, 101, 2)
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+
+    def switch(profile):
+        calls.append(store.pointer()['run_id'])
+        if len(calls) == 2:
+            if cut == 'switch':
+                sys_exit()
+            if cut == 'reply':
+                raise subprocess.TimeoutExpired('kiln', 600)
+
+    def publish(path, doc):
+        if cut == 'journal' and doc.get('status') == 'rolled_back':
+            sys_exit()
+        drafts.publish(path, doc)
+
+    def timeout(*args):
+        raise TimeoutError('confirmation unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watchdog, 'reload_draft', switch)
+        patch.setattr(watchdog, 'publish', publish)
+        if cut == 'confirmation':
+            patch.setattr(watchdog, '_new_invocation', timeout)
+        if cut in ('switch', 'journal'):
+            with pytest.raises(SystemExit):
+                watchdog.poll(store)
+        else:
+            assert watchdog.poll(store)['status'] == 'rolled_back'
+    assert watchdog.poll(store)['status'] == 'rolled_back'
+    assert calls == [b['run_id'], a['run_id']] and store.pointer() == a
+
+
+@pytest.mark.parametrize('bad_id', [None, False, 'invalid'])
+def test_invalid_recovery_fence_cannot_confirm_rollback(setup, monkeypatch, bad_id):
+    store, a, b, db, calls = start(setup)
+    insert(db, 50, 101, 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(watchdog, 'reload_draft', lambda profile: sys_exit())
+        with pytest.raises(SystemExit):
+            watchdog.poll(store)
+    state = drafts.read(store.watch)
+    drafts.publish(store.watch, dict(state, rollback_from=bad_id))
+    with pytest.raises(ValueError, match='rollback'):
+        watchdog.poll(store)
+    assert drafts.read(store.watch)['status'] == 'rolling_back' and calls == [b['run_id']]
+
+
+@pytest.mark.parametrize('phase', ['inactive', 'failed'])
+def test_queued_job_prevents_off_confirmation(monkeypatch, phase):
+    def show(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=f'ActiveState={phase}\nJob=42\nResult=success\n')
+
+    monkeypatch.setattr(subprocess, 'run', show)
+    with pytest.raises(BlockingIOError):
+        real_invocation('demo.service')
+
+
+@pytest.mark.parametrize('phase,profile', [('ready', 'other'), ('stopped', None)])
+def test_kiln_switch_away_leaves_failed_unit_off(setup, monkeypatch, phase, profile):
+    store, a, b, db, calls = start(setup)
+    state_file = store.root / 'state.json'
+    drafts.publish(store.watch, dict(drafts.read(store.watch), kiln_state=str(state_file)))
+    drafts.publish(state_file, dict(state=phase, profile=profile))
+    monkeypatch.setattr(watchdog, 'invocation', lambda _: watchdog.Unit('failed'))
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+    result = watchdog.poll(store)
+    assert result['stopped'] and result['status'] == 'rolled_back'
+    assert store.pointer() == a and calls == [b['run_id']]
+
+
+def test_restart_supersedes_old_stop_when_first_restore_fails(setup, monkeypatch):
+    store, a, b, db, calls = start(setup)
+    state_file = store.root / 'state.json'
+    drafts.publish(store.watch, dict(drafts.read(store.watch), kiln_state=str(state_file)))
+    drafts.publish(state_file, dict(state='ready', profile='demo'))
+    unit = watchdog.Unit('inactive')
+
+    def publish(path, doc):
+        nonlocal unit
+        drafts.publish(path, doc)
+        if doc.get('status') == 'rolling_back' and 'rollback_from' not in doc:
+            unit = running('2' * 32)
+
+    def switch(profile):
+        nonlocal unit
+        calls.append(store.pointer()['run_id'])
+        if len(calls) == 2:
+            drafts.publish(state_file, dict(state='failed', profile=profile))
+            unit = watchdog.Unit('inactive')
+            raise subprocess.CalledProcessError(1, 'kiln')
+        unit = running('3' * 32)
+        drafts.publish(state_file, dict(state='ready', profile=profile))
+
+    monkeypatch.setattr(watchdog, 'publish', publish)
+    monkeypatch.setattr(watchdog, 'invocation', lambda _: unit)
+    monkeypatch.setattr(watchdog, 'reload_draft', switch)
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+    result = watchdog.poll(store)
+    assert unit.phase == 'active' and not result['stopped']
+    assert result['status'] == 'rolled_back' and calls == [b['run_id'], a['run_id'], a['run_id']]
+
+
+def test_inactive_requires_a_known_systemd_result(monkeypatch):
+    def show(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout='ActiveState=inactive\nJob=\n')
+
+    monkeypatch.setattr(subprocess, 'run', show)
+    with pytest.raises(ValueError, match='inactive'):
+        real_invocation('demo.service')
+
+
+def test_manual_live_stop_stays_off_after_kiln_reports_failure(setup, monkeypatch):
+    store, a, b, db, calls = start(setup)
+    state_file = store.root / 'state.json'
+    drafts.publish(store.watch, dict(drafts.read(store.watch), kiln_state=str(state_file)))
+    drafts.publish(state_file, dict(state='failed', profile='demo'))
+    monkeypatch.setattr(watchdog, 'invocation', lambda _: watchdog.Unit('inactive') if len(calls) == 1 else running('3' * 32))
+    result = watchdog.poll(store)
+    assert result['stopped'] and result['status'] == 'rolled_back'
+    assert store.pointer() == a and calls == [b['run_id']]
+
+
+@pytest.mark.parametrize('initial', [None, 'other'])
+def test_missing_or_wrong_kiln_profile_blocks_publication(setup, initial):
+    store, a, b, db, calls = setup
+    state_file = store.root / 'state.json'
+    if initial:
+        drafts.publish(state_file, dict(state='ready', profile=initial))
+    with store.lock(), pytest.raises(ValueError, match='Kiln'):
+        watchdog.activate(store, a, b, db, 'demo.service', kiln_state=state_file)
+    assert not calls and store.pointer() == a and not store.watch.exists()
+
+
+def test_resume_requires_kiln_readiness_after_new_invocation(setup, monkeypatch):
+    store, a, b, db, calls = start(setup)
+    insert(db, 50, 101, 2)
+    state_file = store.root / 'state.json'
+    drafts.publish(store.watch, dict(drafts.read(store.watch), kiln_state=str(state_file)))
+    drafts.publish(state_file, dict(state='ready', profile='demo'))
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+
+    def switch(profile):
+        calls.append(store.pointer()['run_id'])
+        drafts.publish(state_file, dict(state='starting', profile='demo'))
+        sys_exit()
+
+    with monkeypatch.context() as cut:
+        cut.setattr(watchdog, 'reload_draft', switch)
+        with pytest.raises(SystemExit):
+            watchdog.poll(store)
+    with pytest.raises(BlockingIOError):
+        watchdog.poll(store)
+    assert drafts.read(store.watch)['status'] == 'rolling_back'
+    drafts.publish(state_file, dict(state='ready', profile='demo'))
+    assert watchdog.poll(store)['status'] == 'rolled_back'
+    assert calls == [b['run_id'], a['run_id']]
+
+
+def test_uncertain_kiln_stop_cannot_be_final(setup, monkeypatch):
+    store, a, b, db, calls = start(setup)
+    state_file = store.root / 'state.json'
+    drafts.publish(store.watch, dict(drafts.read(store.watch), kiln_state=str(state_file)))
+    monkeypatch.setattr(watchdog, 'invocation', lambda _: watchdog.Unit('inactive'))
+    monkeypatch.setattr(watchdog.time, 'sleep', lambda _: None)
+    drafts.publish(state_file, dict(state='stopping'))
+    with pytest.raises(BlockingIOError):
+        watchdog.poll(store)
+    drafts.publish(state_file, dict(state='unknown'))
+    with pytest.raises(ValueError, match='Kiln'):
+        watchdog.poll(store)
+    assert drafts.read(store.watch)['status'] == 'rolling_back'
+    drafts.publish(state_file, dict(state='failed', profile=None))
+    with pytest.raises(ValueError, match='Kiln'):
+        watchdog.poll(store)
+    drafts.publish(state_file, dict(state='stopped', profile=None))
+    assert watchdog.poll(store)['status'] == 'rolled_back'
+    assert calls == [b['run_id']]
 
 
 def test_first_fifty_completed_turns_exclude_long_inflight_turns(setup):

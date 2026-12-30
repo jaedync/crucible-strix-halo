@@ -78,7 +78,8 @@ const char* hipGetErrorString(hipError_t err) {
   return err == hipSuccess ? "hipSuccess" : "mockHipError";
 }
 
-hipError_t hipGetLastError(void) { return hipSuccess; }
+hipError_t query_error = hipSuccess;
+hipError_t hipGetLastError(void) { return std::exchange(query_error, hipSuccess); }
 
 hipError_t hipMalloc(void** ptr, size_t bytes) {
   if (mock_hip::ShouldTrigger(mock_hip::fail_dev_malloc_after)) return hipErrorOutOfMemory;
@@ -207,6 +208,14 @@ hipError_t hipEventDestroy(hipEvent_t event) {
 hipError_t hipEventRecord(hipEvent_t, hipStream_t) { return hipSuccess; }
 hipError_t hipEventSynchronize(hipEvent_t) { return hipSuccess; }
 
+int null_queries = 0;
+hipError_t query_status = hipSuccess;
+hipError_t hipStreamQuery(hipStream_t stream) {
+  if (stream) return hipErrorInvalidHandle;
+  ++null_queries;
+  if (query_status == hipErrorNotReady) query_error = query_status;
+  return query_status;
+}
 hipError_t hipStreamBeginCapture(hipStream_t, hipStreamCaptureMode) { return hipSuccess; }
 hipError_t hipStreamEndCapture(hipStream_t, hipGraph_t* graph) {
   auto* g = reinterpret_cast<hipGraph_t>(mock_hip::next_handle.fetch_add(16, std::memory_order_relaxed));
@@ -556,7 +565,29 @@ void TestNemochonkDFlash2GraphInstantiateFailureDestroysGraph() {
     CHECK(threw);
     CHECK(mock_hip::LiveGraphCount() == 0);
     CHECK(mock_hip::LiveGraphExecCount() == 0);
+    CHECK(null_queries == 0);
+    query_status = hipErrorUnknown;
+    threw = false;
+    try {
+      rt.RunSingleFastDraft(&emb, &codes, &scales, args, false, &out_lin, nullptr);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    CHECK(threw);
+    CHECK(null_queries == 1);
+    CHECK(mock_hip::LiveGraphCount() == 0);
+    CHECK(mock_hip::LiveGraphExecCount() == 0);
+    query_status = hipErrorNotReady;
+    rt.RunSingleFastDraft(&emb, &codes, &scales, args, false, &out_lin, nullptr);
+    CHECK(null_queries == 2);
+    CHECK(mock_hip::LiveGraphExecCount() == 1);
+    CHECK(hipGetLastError() == hipSuccess);
+    rt.RunSingleFastDraft(&emb, &codes, &scales, args, false, &out_lin, nullptr);
+    CHECK(null_queries == 2);
+    query_status = hipSuccess;
   }
+  CHECK(crucible::InstantiateGraph(nullptr, nullptr) == hipErrorInvalidValue);
+  CHECK(mock_hip::LiveGraphExecCount() == 0);
   CHECK(mock_hip::LiveDevCount() == 0);
   CHECK(mock_hip::double_frees.load() == 0);
 }

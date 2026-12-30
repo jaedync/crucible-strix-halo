@@ -12,6 +12,7 @@ pub(super) struct MoeFit {
     pub dflash: bool,
     pub dflash_tree: bool,
     pub serial: bool,
+    pub kv_min_segments: u64,
     pub pack: MoePack,
     pub lora: Option<super::uma_fit::lora::LoraFit>,
     pub muse: Option<super::muse_fit::Draft>,

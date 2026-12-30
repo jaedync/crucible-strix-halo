@@ -55,7 +55,7 @@ ORACLE_LOCK = Path('/tmp/crucible-oracle.lock')
 # Do not publish arbitrary environment values. Future prefixes can contain credentials.
 # The CRUCIBLE_* names are the kRecord switches of engine/switches.h (tests/test_switch_lists.py).
 RUNTIME_KNOBS = (
-    'HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
+    'HSA_SVM_FOR_PAGED_MEM','HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
     'HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES',
     'CRUCIBLE_WARMUP','CRUCIBLE_PROFILE','CRUCIBLE_TUNE_ROWS',
     'CRUCIBLE_FUSE','CRUCIBLE_LOOKAHEAD','CRUCIBLE_LOOKAHEAD_MIB',
@@ -136,7 +136,9 @@ def _env_enabled(value):
 
 
 def capture_environment(reference=False):
-    env = {**os.environ, 'HSA_USERPTR_FOR_PAGED_MEM': os.environ.get('HSA_USERPTR_FOR_PAGED_MEM', '0')}
+    env = os.environ.copy()
+    env.setdefault('HSA_USERPTR_FOR_PAGED_MEM', '0')
+    env.setdefault('HSA_SVM_FOR_PAGED_MEM', '0')
     # A storage qualification must compare the opt-in with the baseline's full layout.
     if reference and _env_enabled(env.get('CRUCIBLE_COMPACT_STATE')):
         env = {**env, 'CRUCIBLE_COMPACT_STATE': '0'}

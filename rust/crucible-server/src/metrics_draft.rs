@@ -156,6 +156,11 @@ pub fn note_token(turn: &mut Dict, event: &Dict) {
     if crate::metrics_load::increment(turn, "decode_tokens").is_err() {
         return; // A counter must never fail a request.
     }
+    note_draft_counts(turn, event);
+}
+
+// A pressure pause can carry a final counter snapshot without a token.
+pub(crate) fn note_draft_counts(turn: &mut Dict, event: &Dict) {
     if ENGINE_DRAFT_FIELDS.iter().all(|key| is_count(event.get(*key))) {
         let live: Dict = ENGINE_DRAFT_FIELDS.iter().map(|key| ((*key).to_string(), get(event, key))).collect();
         turn.insert("draft_live".into(), Value::Dict(live));

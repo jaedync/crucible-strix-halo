@@ -71,6 +71,14 @@ def parity(spec):
     return dict(temperature=0, token_digest=token, arms=arms)
 
 
+def test_greedy_temperature_requires_numeric_zero():
+    for value in (0, 0.0):
+        serving.check_parity(dict(parity(7), temperature=value), 7)
+    for value in (False, True, '0', None, 0.01):
+        with pytest.raises(ValueError, match='greedy reference'):
+            serving.check_parity(dict(parity(7), temperature=value), 7)
+
+
 @pytest.mark.parametrize('spec', [5, 7])
 def test_full_depth_greedy_parity(spec):
     serving.check_parity(parity(spec), spec)
@@ -195,9 +203,11 @@ print('InvocationID=' + (os.environ.get('INSTANCE', active['run_id']) if (root /
     root = tmp_path / 'drafts/demo'
     assert gate.main(['init', *common, '--draft', str(tmp_path / 'old')], geometry=g) == 0
     original = (root / 'active.json').read_bytes()
+    state = tmp_path / 'kiln-state.json'
+    state.write_text(json.dumps(dict(state='ready', profile='demo')))
     args = ['promote', *common, '--draft', str(tmp_path / 'new'), '--runner', runner,
             '--replay', str(tmp_path / 'replay'), '--target', str(tmp_path / 'target'),
-            '--kiln-db', str(db), '--unit', 'demo.service', '--once']
+            '--kiln-db', str(db), '--unit', 'demo.service', '--kiln-state', str(state), '--once']
     assert gate.main(args, geometry=g) == 0
     assert (root / 'previous.json').read_bytes() == original
     a, b = [json.loads((root / name).read_bytes())['sha256'] for name in ('previous.json', 'active.json')]

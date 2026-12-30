@@ -1,6 +1,8 @@
 //! server/memory_fit.py, the start side: the fit line, the sessions line, and the holder scan of
 //! tools/crucible_cli/memfit.py (memory_holders, which memory_holders_now calls).
 
+mod bf16;
+pub(super) use bf16::{Bf16Layout, MAX_BF16_LANES};
 pub(in crate::cli) mod hy4flash;
 
 /// HOLDERS_SHOWN
@@ -62,6 +64,17 @@ fn gib(value: i64) -> String {
 /// fit_line: one line: the requested layout and why it does not fit, the started layout, the holders and the
 /// choices. \`holders\` is None when the scan is not available.
 pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
+    fit_line_for(fit, holders, false)
+}
+
+pub(super) fn fit_line_for(fit: &MemoryFit, holders: Option<&[Holder]>, paged: bool) -> String {
+    let describe = |streams, context, cache_mib| {
+        if paged {
+            format!("a shared KV pool with a {}-token context and a {} MiB cache", commas(context), commas(cache_mib))
+        } else {
+            layout(streams, context, cache_mib)
+        }
+    };
     let names = match holders {
         None => "not known (the holder scan of tools/crucible_cli is not available)".to_string(),
         Some(list) => list
@@ -70,16 +83,16 @@ pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
             .collect::<Vec<_>>()
             .join("; "),
     };
-    let verb = if fit.requested_streams == 1 { "needs" } else { "need" };
+    let verb = if paged || fit.requested_streams == 1 { "needs" } else { "need" };
     let names = if names.is_empty() { "no readable process memory values".to_string() } else { names };
     format!(
         "Memory fit: {} {verb} {} free (with the start-time reserve), but only {} is free. Crucible starts {}. Programs \
          that hold the most memory: {names}. Crucible does not stop other programs. For the requested layout, free \
          memory and start again, or use a smaller model (for Flash-Next, the 3.05 pack). Use --fit off to refuse a layout that does not fit.",
-        layout(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
+        describe(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
         gib(fit.need_bytes),
         gib(fit.free_bytes),
-        layout(fit.streams, fit.context, fit.cache_mib),
+        describe(fit.streams, fit.context, fit.cache_mib),
     )
 }
 
@@ -109,8 +122,18 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     kv_elem_bytes: u64,
     mtp_kv_elem_bytes: u64,
 ) -> u64 {
+    inkling_state(cfg, ctx, include_mtp, kv_elem_bytes, mtp_kv_elem_bytes).contiguous(ctx)
+}
+
+fn inkling_state(
+    cfg: &super::formats::Inkling2Config,
+    ctx: i64,
+    include_mtp: bool,
+    kv_elem_bytes: u64,
+    mtp_kv_elem_bytes: u64,
+) -> bf16::State {
     if ctx <= 0 || kv_elem_bytes == 0 || mtp_kv_elem_bytes == 0 {
-        return 0;
+        return bf16::State::EMPTY;
     }
     if cfg.hidden_size <= 0
         || cfg.kv_heads <= 0
@@ -129,7 +152,7 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
                 || cfg.mtp_full_layers < 0
                 || cfg.mtp_sliding_layers < 0))
     {
-        return u64::MAX;
+        return bf16::State::INVALID;
     }
     const CONV_ELEM_BYTES: u64 = 4; // FP32 short-conv ring state
     let ctx_u = ctx as u64;
@@ -137,13 +160,13 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
     let per_slot_tok = 2u64.saturating_mul(kv_dim).saturating_mul(kv_elem_bytes);
     let swa_cap = ctx_u.min(cfg.sliding_window.max(0) as u64);
     let swa_bytes = (cfg.total_sliding_apps.max(0) as u64).saturating_mul(swa_cap).saturating_mul(per_slot_tok);
-    let full_bytes = (cfg.total_full_apps.max(0) as u64).saturating_mul(ctx_u).saturating_mul(per_slot_tok);
+    let full_row = (cfg.total_full_apps as u64).saturating_mul(per_slot_tok);
     let conv_channels = 2u64.saturating_mul(kv_dim).saturating_add(2u64.saturating_mul(cfg.hidden_size.max(0) as u64));
     let conv_bytes = (cfg.logical_apps.max(0) as u64)
         .saturating_mul(conv_channels)
         .saturating_mul(cfg.sconv_kernel.saturating_sub(1).max(0) as u64)
         .saturating_mul(CONV_ELEM_BYTES);
-    let mut total = swa_bytes.saturating_add(full_bytes).saturating_add(conv_bytes);
+    let mut total = swa_bytes.saturating_add(conv_bytes);
     if include_mtp && cfg.has_mtp {
         let mtp_kv_dim = (cfg.mtp_kv_heads.max(0) as u64).saturating_mul(cfg.mtp_head_dim.max(0) as u64);
         let mtp_tok = 2u64.saturating_mul(mtp_kv_dim).saturating_mul(mtp_kv_elem_bytes);
@@ -154,19 +177,20 @@ pub fn inkling2_stream_bytes_with_kv_bytes(
         let rnn = (cfg.hidden_size.max(0) as u64).saturating_mul(4);
         total = total.saturating_add(mtp_swa).saturating_add(mtp_full).saturating_add(rnn);
     }
-    total
+    bf16::State { private: total, full_row }
 }
 
-/// Exact per-stream KV cache + FP32 short-conv (+ optional DSpark MTP KV) byte footprint matching the live GPU
-/// allocator (`INKLING2_GPU_KV_ELEM_BYTES` and `INKLING2_GPU_MTP_KV_ELEM_BYTES`).
+/// Contiguous state of a serial Inkling stream. Batch admission prices the target pool separately.
 pub fn inkling2_stream_bytes(cfg: &super::formats::Inkling2Config, ctx: i64, include_mtp: bool) -> u64 {
-    inkling2_stream_bytes_with_kv_bytes(
-        cfg,
-        ctx,
-        include_mtp,
-        INKLING2_GPU_KV_ELEM_BYTES,
-        INKLING2_GPU_MTP_KV_ELEM_BYTES,
-    )
+    inkling_device_state(cfg, ctx, include_mtp).contiguous(ctx)
+}
+
+fn inkling_device_state(cfg: &super::formats::Inkling2Config, ctx: i64, mtp: bool) -> bf16::State {
+    inkling_state(cfg, ctx, mtp, INKLING2_GPU_KV_ELEM_BYTES, INKLING2_GPU_MTP_KV_ELEM_BYTES)
+}
+
+pub(super) fn inkling_lane_bytes(cfg: &super::formats::Inkling2Config, ctx: i64) -> u64 {
+    inkling_device_state(cfg, ctx, cfg.has_mtp).lane(ctx)
 }
 
 /// Check whether an Inkling 2 serving layout with optional split full/short slots fits within `budget_bytes`.
@@ -183,15 +207,13 @@ pub fn inkling2_layout_fits_uma(
     cache_mib: i64,
     include_mtp: bool,
 ) -> Result<u64, u64> {
-    let full_bytes =
-        (full_streams.max(0) as u64).saturating_mul(inkling2_stream_bytes(cfg, full_ctx, include_mtp));
-    let short_bytes =
-        (short_streams.max(0) as u64).saturating_mul(inkling2_stream_bytes(cfg, short_ctx, include_mtp));
+    let layout = Bf16Layout {
+        full: (full_streams, full_ctx), short: (short_streams, short_ctx), ..Default::default()
+    };
     let cache_bytes = (cache_mib.max(0) as u64).saturating_mul(1u64 << 20);
     let need = weights_bytes
         .saturating_add(reserve_bytes)
-        .saturating_add(full_bytes)
-        .saturating_add(short_bytes)
+        .saturating_add(layout.inkling(cfg, include_mtp))
         .saturating_add(cache_bytes);
     if need < u64::MAX && need <= budget_bytes {
         Ok(need)
@@ -222,8 +244,16 @@ pub const MUSE_GLIMMER_GPU_KV_ELEM_BYTES: u64 = 2;
 /// Per-stream BF16 KV cache footprint for Meta Muse-Glimmer-1.5-30B (39 SWA-2048 rings + 13 global layers).
 /// Mirrors `engine/model/muse_glimmer/state.h::TargetKvBytes`.
 pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i64) -> u64 {
+    muse_state(cfg, ctx).contiguous(ctx)
+}
+
+pub(super) fn muse_lane_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i64) -> u64 {
+    muse_state(cfg, ctx).lane(ctx)
+}
+
+fn muse_state(cfg: &super::formats::MuseGlimmerConfig, ctx: i64) -> bf16::State {
     if ctx <= 0 {
-        return 0;
+        return bf16::State::EMPTY;
     }
     if cfg.num_hidden_layers <= 0
         || cfg.kv_heads <= 0
@@ -232,15 +262,15 @@ pub fn muse_glimmer_stream_bytes(cfg: &super::formats::MuseGlimmerConfig, ctx: i
         || cfg.total_full_layers != cfg.num_hidden_layers / 4
         || cfg.total_sliding_layers != cfg.num_hidden_layers - cfg.total_full_layers
     {
-        return u64::MAX;
+        return bf16::State::INVALID;
     }
     let ctx_u = ctx as u64;
     let kv_dim = (cfg.kv_heads.max(0) as u64).saturating_mul(cfg.head_dim.max(0) as u64);
     let per_tok = 2u64.saturating_mul(kv_dim).saturating_mul(MUSE_GLIMMER_GPU_KV_ELEM_BYTES);
     let swa_cap = ctx_u.min(cfg.sliding_window.max(0) as u64);
     let swa = (cfg.total_sliding_layers.max(0) as u64).saturating_mul(swa_cap).saturating_mul(per_tok);
-    let full = (cfg.total_full_layers.max(0) as u64).saturating_mul(ctx_u).saturating_mul(per_tok);
-    swa.saturating_add(full)
+    let full_row = (cfg.total_full_layers as u64).saturating_mul(per_tok);
+    bf16::State { private: swa, full_row }
 }
 
 /// GPU workspace and FP16 prefill expansion tile, plus optional DFlash2 weights, taps, workspace,
@@ -271,7 +301,8 @@ pub fn muse_glimmer_layout_fits_uma_with_prefill(
     dflash: bool,
 ) -> Result<u64, u64> {
     super::muse_fit::Layout {
-        full: (full_streams, full_ctx), short: (short_streams, short_ctx), cache_mib,
+        kv: Bf16Layout { full: (full_streams, full_ctx), short: (short_streams, short_ctx), ..Default::default() },
+        cache_mib,
         prefill_rows, draft: dflash.then_some(super::muse_fit::DENSE), exact: false, vision: false,
     }.fits(budget_bytes, weights_bytes, reserve_bytes, cfg)
 }
@@ -1212,26 +1243,32 @@ mod tests {
 
     proptest! {
         #[test]
-        fn inkling_charges_each_slot_and_one_shared_cache(
+        fn inkling_charges_one_target_pool_and_private_lanes(
             ctx in 4096i64..=1_048_576, streams in 1i64..=16, split in 0i64..16,
             cache in 0i64..=131_072, reserve in 1024u64..=131_072, draft: bool,
         ) {
             let cfg = crate::cli::formats::Inkling2Config::mini(true);
             let short = split % streams;
-            // gpu_state.h and gpu_mtp_state.h: 48 short-conv rings, BF16 target K and V, FP32 MTP K and V.
-            let slot = |rows: u64| {
+            // Each lane keeps its rings, FP32 draft, overflow page and pointer table. Only the target pool is shared.
+            let lane = |rows: u64| {
                 let swa = rows.min(1024);
-                let mtp = if draft { 2 * swa + rows } else { 0 };
-                48 * 6656 * 3 * 4 + (40 * swa + 8 * rows) * 4096 + mtp * 8192 + if draft { 9216 } else { 0 }
+                let mtp = if draft { (2 * swa + rows) * 8192 + 9216 } else { 0 };
+                let table = (rows.div_ceil(64) + 1) * 8;
+                48 * 6656 * 3 * 4 + 40 * swa * 4096 + mtp + 64 * 32_768 + table
             };
-            let need = (14 << 30) + ((reserve + cache as u64) << 20)
-                + (streams - short) as u64 * slot(ctx as u64) + short as u64 * slot(ctx as u64 / 2);
+            let pool = (ctx as u64).div_ceil(8192).max(2) * 8192 * 32_768;
+            let need = (14 << 30) + ((reserve + cache as u64) << 20) + pool
+                + (streams - short) as u64 * lane(ctx as u64) + short as u64 * lane(ctx as u64 / 2);
             let fit = |budget, mtp| inkling2_layout_fits_uma(
                 budget, 14 << 30, reserve << 20, &cfg, streams - short, ctx, short, ctx / 2, cache, mtp,
             );
-            prop_assert_eq!(fit(need, draft), Ok(need));
-            prop_assert_eq!(fit(need - 1, draft), Err(need));
-            prop_assert!(fit(need, false).is_ok());
+            if streams > 8 {
+                prop_assert_eq!(fit(u64::MAX, draft), Err(u64::MAX));
+            } else {
+                prop_assert_eq!(fit(need, draft), Ok(need));
+                prop_assert_eq!(fit(need - 1, draft), Err(need));
+                prop_assert!(fit(need, false).is_ok());
+            }
         }
 
         #[test]
@@ -1326,6 +1363,9 @@ mod tests {
         assert!(line.contains("PID 4120 ollama: 0.4 GB host, 31.2 GB GPU; PID 2210 firefox: 6.1 GB host, 0.0 GB GPU"));
         assert!(line.contains("Crucible does not stop other programs"));
         assert!(line.contains("a smaller model (for Flash-Next, the 3.05 pack)") && line.contains("--fit off"));
+        let paged = fit_line_for(&f, None, true);
+        assert!(paged.contains("shared KV pool") && paged.contains("262,144-token context"), "{paged}");
+        assert!(!paged.contains("session") && !paged.contains("slot"), "{paged}");
         let one = fit_line(&fit("context", [1, 262144, 0, 1, 131072, 0, 8 * GIB, 16 * GIB]), Some(&[]));
         assert!(
             one.contains("1 session of 262,144 tokens needs")

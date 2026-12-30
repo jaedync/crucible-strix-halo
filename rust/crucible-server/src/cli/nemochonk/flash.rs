@@ -357,8 +357,7 @@ impl Search {
                         if need.total() <= available {
                             return Ok((plan, need));
                         }
-                        let layout =
-                            format!("NemoChonk Flash UMA memory fit refused: --streams {streams}, --ctx {ctx}");
+                        let layout = format!("NemoChonk Flash UMA memory fit refused: --ctx {ctx}");
                         refusal = need.refusal(&layout, available);
                     }
                 }

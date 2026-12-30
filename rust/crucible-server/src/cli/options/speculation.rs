@@ -39,7 +39,7 @@ pub(super) fn draft_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("0..262144".into()),
-            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096), Hy4.1-flash and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to MTP-5 for single-slot greedy requests and MTP-3 otherwise. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
+            help: Some("MTP warm-up rows (mtp_prefix). On Qwen4 (default 0) and Flash-Next (default 4096), 0 sets an unbounded full-prompt MTP window; send \"spec\": 0 in the request JSON to disable MTP during serving. On GLM-5.3 (default 4096), Hy4.1-flash and DeepSeek-V4.1, 0 disables MTP at startup. NemoChonk defaults to MTP-5 for greedy requests at batch width 1 and MTP-3 otherwise. Set 0 to disable it. Set CRUCIBLE_EXACT=1 for byte-exact greedy runs.".into()),
             required: false,
         },
         Action {
@@ -114,7 +114,7 @@ pub(super) fn draft_actions() -> Vec<Action> {
             default: Arg::Bool(false),
             default_is_str: false,
             metavar: None,
-            help: Some("Verify draft tokens in a tree. Requires --dflash (Inkling 2 with --streams 1, Muse-Glimmer with --streams 1..8, or NemoChonk with --streams 1..8).".into()),
+            help: Some("Verify draft tokens in a tree. Requires --dflash with Inkling 2 (--streams 1), Muse-Glimmer (--streams 1..8), or NemoChonk.".into()),
             required: false,
         },
         Action {

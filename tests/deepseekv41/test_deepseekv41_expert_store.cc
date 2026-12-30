@@ -5,6 +5,7 @@
 #include "../../engine/model/deepseekv41/expert_store.h"
 #include "../../engine/model/deepseekv41/pinned_host_buf.h"
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -44,6 +46,10 @@ int g_fail_async_call = 0;
 bool g_arm_oom_on_async_fail = false;
 bool g_fail_host_malloc = false;
 bool g_fail_host_get_device_pointer = false;
+bool g_missing_alias = false;
+bool g_fail_arena_register = false;
+int g_arena_registrations = 0;
+void* g_registered_arena = nullptr;
 int g_host_register_calls = 0;
 int g_fail_host_register_from = -1;
 bool g_integrated = true;
@@ -84,7 +90,14 @@ hipError_t hipFree(void* ptr) {
   return hipSuccess;
 }
 
-hipError_t hipHostRegister(void*, size_t, unsigned int) {
+hipError_t hipHostRegister(void* ptr, size_t bytes, unsigned int) {
+  if (bytes >= (2u << 20)) {
+    CHECK(reinterpret_cast<uintptr_t>(ptr) % (2u << 20) == 0);
+    if (g_fail_arena_register) return g_last_error = 1;
+    CHECK(g_registered_arena == nullptr);
+    g_registered_arena = ptr;
+    ++g_arena_registrations;
+  }
   const int call = g_host_register_calls++;
   if (g_fail_host_register_from >= 0 && call >= g_fail_host_register_from) {
     g_last_error = 1;
@@ -92,7 +105,10 @@ hipError_t hipHostRegister(void*, size_t, unsigned int) {
   }
   return hipSuccess;
 }
-hipError_t hipHostUnregister(void*) { return hipSuccess; }
+hipError_t hipHostUnregister(void* p) {
+  if (p == g_registered_arena) g_registered_arena = nullptr;
+  return hipSuccess;
+}
 
 hipError_t hipHostMalloc(void** ptr, size_t bytes, unsigned int) {
   if (g_fail_host_malloc) {
@@ -129,7 +145,7 @@ hipError_t hipHostGetDevicePointer(void** ptr, void* host_ptr, unsigned int) {
     g_last_error = 1;
     return 1;
   }
-  *ptr = host_ptr;
+  *ptr = g_missing_alias ? nullptr : host_ptr;
   return hipSuccess;
 }
 
@@ -563,7 +579,7 @@ void TestEvictionCompactionAndRollback() {
     }
   }
 
-  g_fail_host_malloc = true;
+  g_fail_arena_register = true;
   {
     Dsv41ExpertStore store(settings, 2, 6, 128, 128);
     DriveCompactionSequence(store, stream);
@@ -578,7 +594,7 @@ void TestEvictionCompactionAndRollback() {
     store.PrepareLayer(1, {4, 0, 1, 2}, stream);
     store.PrepareLayer(1, {4, 0, 1, 2, 5}, stream);
   }
-  g_fail_host_malloc = false;
+  g_fail_arena_register = false;
 
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
@@ -641,19 +657,19 @@ void TestDeviceTableClearingAndFallbackArena() {
   // Failed optional host-arena probes must consume their sticky HIP error before the fallback
   // allocation/registration path or a later hipGetLastError() check would see a stale failure.
   (void)hipGetLastError();
-  g_fail_host_malloc = true;
+  g_fail_arena_register = true;
   {
     Dsv41ExpertStore store(settings, 2, 2, 128, 128);
     CHECK(hipGetLastError() == hipSuccess);
     store.PrepareLayer(0, {0}, stream);
     CHECK(store.DeviceTable(0)[0].w1.tiles != nullptr);
   }
-  g_fail_host_malloc = false;
+  g_fail_arena_register = false;
 
   (void)hipGetLastError();
   g_fail_host_get_device_pointer = true;
   g_host_register_calls = 0;
-  g_fail_host_register_from = 1;  // table staging succeeds; both optional staging registrations fail.
+  g_fail_host_register_from = 2;  // arena and table staging succeeds; both optional staging registrations fail.
   {
     Dsv41ExpertStore store(settings, 2, 2, 128, 128);
     CHECK(hipGetLastError() == hipSuccess);
@@ -750,6 +766,7 @@ void TestLayerWorkingSetAdmission() {
   std::vector<int> ids(126);
   for (int i = 0; i < 126; ++i) ids[static_cast<size_t>(i)] = i;
   store.PrepareLayer(0, ids, stream);
+  for (int id : ids) CheckResidentDescriptorPattern(store, data, 0, id, 200);
   store.PrepareLayer(0, {0, 1, 2, 3, 4, 5}, stream);
   CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
@@ -1145,7 +1162,88 @@ void TestCruH12LruUafPartialCommitAndDirectFallback() {
   }
 }
 
+// An independent full-cache oracle. Production only needs the first eligible entry per layer.
+void TestLeastStale() {
+  TempDir dir("least-stale");
+  WriteCheckpoint(dir.path / "ckpt");
+  constexpr int layers = 4, width = 3, capacity = 6;
+  const auto data = MakeSidecar(dir.path / "ckpt", layers, width, 128, 128, std::vector<int>(12, 1));
+  WriteSidecar(dir.path / "sidecar", data);
+  const auto settings = Settings(dir, capacity * std::stoull(data.rows[0][3]));
+  const int before = g_arena_registrations;
+  Dsv41ExpertStore store(settings, layers, width, 128, 128);
+  rlimit budget{};
+  CHECK(::getrlimit(RLIMIT_MEMLOCK, &budget) == 0);
+  if (budget.rlim_cur >= (2u << 20)) CHECK(g_arena_registrations == before + 1);
+  std::vector<int> age(layers * width, -1);
+  int pass = 0, previous = -1, count = 0, order = 0;
+  unsigned seed = 737;
+  for (int step = 0; step < 160; ++step) {
+    seed = seed * 1664525u + 1013904223u;
+    const int layer = (seed >> 24) % layers;
+    if (layer <= previous) ++pass;
+    previous = layer;
+    const int first = (seed >> 12) % width;
+    std::vector<int> ids{first, first, (seed & 1) ? (first + 1) % width : first};
+    store.PrepareLayer(layer, ids, nullptr);
+    ids.erase(ids.begin());
+    if (ids[0] == ids[1]) ids.pop_back();
+    const int now = pass * layers + layer;
+    for (int id : ids) {
+      int& stamp = age[layer * width + id];
+      if (stamp < 0 && count == capacity) {
+        int victim = -1;
+        auto key = [&](int i) {
+          const int then = age[i] / 1024;
+          const int distance = (i / width - layer + layers) % layers;
+          return std::tuple{then / layers < pass, (now - then) / layers, distance, -age[i]};
+        };
+        for (int i = 0; i < layers * width; ++i) {
+          if (age[i] < 0) continue;
+          if (i / width == layer && std::find(ids.begin(), ids.end(), i % width) != ids.end()) continue;
+          if (victim == -1 || key(i) > key(victim)) victim = i;
+        }
+        CHECK(victim >= 0);
+        age.at(victim) = -1;
+        --count;
+      }
+      if (stamp < 0) ++count;
+      stamp = now * 1024 + order++;
+    }
+    for (int i = 0; i < layers * width; ++i) {
+      const bool resident = store.DeviceTable(i / width)[i % width].w1.tiles != nullptr;
+      CHECK(resident == (age[i] >= 0));
+      if (resident != (age[i] >= 0)) return;
+    }
+  }
+}
+
+void TestNullAliasDiagnostic() {
+  std::FILE* log = std::tmpfile();
+  CHECK(log != nullptr);
+  std::fflush(stderr);
+  const int saved = ::dup(STDERR_FILENO);
+  CHECK(::dup2(::fileno(log), STDERR_FILENO) == STDERR_FILENO);
+  const int before = g_arena_registrations;
+  g_missing_alias = true;
+  crucible::uma::RegisteredArena arena;
+  CHECK(!arena.Allocate(4096));
+  g_missing_alias = false;
+  CHECK(!g_registered_arena && !arena.Data() && !arena.Device());
+  std::fflush(stderr);
+  CHECK(::dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+  ::close(saved);
+  std::rewind(log);
+  std::string line(1024, 0);
+  line.resize(std::fread(line.data(), 1, line.size(), log));
+  std::fclose(log);
+  if (g_arena_registrations != before) CHECK(line.find("null device pointer") != std::string::npos);
+}
+
 int main() {
+  TestNullAliasDiagnostic();
+  TestLeastStale();
+  CHECK(g_registered_arena == nullptr);
   TestFingerprintReadErrors();
   TestGeometryAndSizeOverflow();
   TestPinnedHostBufFallbackConsumesHipError();

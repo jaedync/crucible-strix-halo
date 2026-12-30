@@ -1,7 +1,7 @@
 {
   "spec": "schedForkPd.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e4dc4213d5967fa1208f1eeb7396055bf7961f08",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "invariants": [
     "slotOwnership",
     "noLostJob",
@@ -34,8 +34,20 @@
   ],
   "covers": [
     {
+      "path": "rust/crucible-server/src/sched/prefix_admission/images.rs",
+      "what": "Image span alignment and identity checks before admission."
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/locality.rs",
+      "what": "The cohort can change the next candidate. Lease rotation, prefix waiting and pending token accounting follow the same transitions."
+    },
+    {
       "path": "rust/crucible-server/src/sched/batch.rs",
       "what": "work_once, its phases and its state, LiveRequest::shown_id"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch/rotation.rs",
+      "what": "A lease close ends an epoch. The model checks pool pauses. Voluntary yields after a token budget or on output backpressure are outside its bounds. The paged_rotation tests cover those transitions."
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",

@@ -1,7 +1,7 @@
 // Runtime routed-expert store for DeepSeek-V4.1-Flash.
 //
 // The checkpoint's routed experts stay in an O_DIRECT-friendly sidecar on NVMe. A bounded UMA
-// arena holds a byte-addressed LRU cache of complete expert records (tiles already in Crucible
+// arena holds a byte-addressed layered LRU cache of complete expert records (tiles already in Crucible
 // layout + F16 scales). Before each MoE sublayer the caller copies the router ids to host, this
 // store makes the selected experts resident, points one device descriptor table at their cache
 // slots, and the existing kernels run unchanged.
@@ -39,12 +39,15 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "../../exl3/host_exl3.h"
+#include "../../gfx1151/fixed_read.h"
+#include "../../gfx1151/registered_arena.h"
 #include "../../runtime/fatal.h"
 #include "../../runtime/sha256.h"
 #include "arena_plan.h"
@@ -221,14 +224,18 @@ class Dsv41ExpertStore {
       records_.resize(total);
       entries_.resize(total);
       protected_epoch_.resize(total, 0);
-      in_lru_.resize(total, 0);
+      lru_.resize(static_cast<size_t>(n_layers));
       lru_iter_.resize(total);
       LoadManifest();
       const std::string bin = settings_.store_dir + "/experts.bin";
       const int open_flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
       fd_ = ::open(bin.c_str(), open_flags | O_DIRECT);
       if (fd_ >= 0) direct_ = true;
-      if (fd_ < 0) fd_ = ::open(bin.c_str(), open_flags);
+      if (fd_ < 0) {
+        std::fprintf(stderr, "deepseek_v41: O_DIRECT open failed (errno=%d). Trying buffered reads.\n", errno);
+        fd_ = ::open(bin.c_str(), open_flags);
+        if (fd_ >= 0) (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+      }
       if (fd_ < 0) {
         throw std::runtime_error("deepseek_v41 expert_store: cannot open " + bin + ": " +
                                  std::system_category().message(errno));
@@ -277,38 +284,22 @@ class Dsv41ExpertStore {
             "deepseek_v41 expert_store: cache is smaller than one layer's routed-expert working set");
       }
 
-      // On integrated UMA devices (gfx1151), pinned host memory is device-accessible at full
-      // memory bandwidth. Keeping the arena host-pinned lets buffered pread fill the cache
-      // directly: no staging buffer and no per-record H2D copy on the critical path. Discrete
-      // GPUs keep the device arena with staged H2D uploads.
+      // Ordinary anonymous pages support both Linux direct I/O and a HIP
+      // alias. Only the configured capacity participates in admission.
       const size_t arena_cap = static_cast<size_t>(AlignUpTo(settings_.cache_bytes, 4096));
-      bool use_host_arena = false;
-      int device = 0;
-      int integrated = 0;
+      int device = 0, integrated = 0;
       if (hipGetDevice(&device) == hipSuccess &&
           hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device) == hipSuccess &&
-          integrated != 0) {
-        void* host_ptr = nullptr;
-        if (hipHostMalloc(&host_ptr, arena_cap, hipHostMallocDefault) == hipSuccess && host_ptr != nullptr) {
-          void* device_ptr = nullptr;
-          if (hipHostGetDevicePointer(&device_ptr, host_ptr, 0) == hipSuccess && device_ptr != nullptr) {
-            arena_ = static_cast<uint8_t*>(host_ptr);
-            arena_dev_ = static_cast<uint8_t*>(device_ptr);
-            host_arena_ = true;
-            use_host_arena = true;
-          } else {
-            (void)hipHostFree(host_ptr);
-          }
-        }
-      }
-      if (!use_host_arena) {
-        // A failed optional host-arena probe (hipHostMalloc or hipHostGetDevicePointer) leaves a
-        // sticky error in ROCm CLR that successful fallback calls do not clear. Consume it before
-        // the fallback allocation so the next hipGetLastError() check sees a clean state.
+          integrated && host_mapping_.Allocate(arena_cap)) {
+        arena_ = host_mapping_.Data();
+        arena_dev_ = host_mapping_.Device();
+        host_arena_ = true;
+        if (direct_) fixed_.Register(arena_, host_mapping_.Size());
+      } else {
+        // Consume a failed optional HIP probe before the next kernel check.
         (void)hipGetLastError();
         HIP_OK(hipMalloc(&arena_, arena_cap));
         arena_dev_ = arena_;
-        host_arena_ = false;
       }
       arena_cap_ = arena_cap;
       free_.emplace(0, static_cast<uint64_t>(arena_cap));
@@ -353,23 +344,14 @@ class Dsv41ExpertStore {
         }
         stage_cap_ = stage_cap;
       }
-      // Under HSA_USE_SVM=0 (set by the server before ROCr init), Linux O_DIRECT cannot pin
-      // hipHostMalloc pages: pread returns EFAULT. Buffered reads into the pinned arena are
-      // faster here and POSIX_FADV_DONTNEED keeps the read pages out of the page cache.
-      if (host_arena_ && direct_) SwitchToBuffered();
-      if (direct_ &&
-          (!host_arena_ &&
-           ((reinterpret_cast<uintptr_t>(stage_) % 4096) != 0 ||
-            (reinterpret_cast<uintptr_t>(stage2_) % 4096) != 0))) {
-        SwitchToBuffered();
-      }
       if (!host_arena_) {
         HIP_OK(hipStreamCreateWithFlags(&load_stream_, hipStreamNonBlocking));
       }
       std::fprintf(stderr,
                    "deepseek_v41 expert_store: %d layers x %d experts, cache %.2f GiB, sidecar %s (%s%s)\n", n_layers_,
                    n_experts_, static_cast<double>(arena_cap) / (1024.0 * 1024.0 * 1024.0), settings_.store_dir.c_str(),
-                   direct_ ? "O_DIRECT" : "buffered", host_arena_ ? ", direct-to-pinned-arena" : "");
+                   fixed_.Ready() ? "O_DIRECT io_uring" : (direct_ ? "O_DIRECT" : "buffered"),
+                   host_arena_ ? ", registered UMA arena" : ", staged");
       StartWorkers();
     } catch (...) {
       StopWorkers();
@@ -432,6 +414,7 @@ class Dsv41ExpertStore {
   void PrepareLayer(int layer, const std::vector<int>& ids, hipStream_t compute_stream) {
     std::lock_guard<std::mutex> lock(mu_);
     if (layer < 0 || layer >= n_layers_) throw std::runtime_error("deepseek_v41 expert_store: bad layer");
+    if (fixed_.LostCompletions()) throw std::runtime_error("deepseek_v41: reload the expert store after an I/O wait failure");
     const auto t0 = std::chrono::steady_clock::now();
     // The caller synchronized compute_stream after the router gate; no kernel is using the old table.
 
@@ -447,6 +430,10 @@ class Dsv41ExpertStore {
     }
     if (uniq.empty()) return;
 
+    // With no pass marker in the router API, a repeated or lower layer
+    // starts a new pass. Skipped layers still count towards distance.
+    if (layer <= previous_layer_) ++pass_;
+    previous_layer_ = layer;
     ++epoch_;
     for (int id : uniq) protected_epoch_[Index(layer, id)] = epoch_;
 
@@ -463,7 +450,6 @@ class Dsv41ExpertStore {
         if (ent.resident) {
           ++call_hits;
           ++hits_;
-          Touch(idx);
           continue;
         }
         ++call_misses;
@@ -496,18 +482,12 @@ class Dsv41ExpertStore {
       // Pre-allocate all new LRU nodes before mutating resident flags so committing misses cannot
       // throw partway through and leave half-committed LRU entries or stale device tables.
       std::list<uint32_t> new_lru_nodes;
+      for (const auto& m : misses) new_lru_nodes.push_back(m.idx);
+      auto& queue = lru_[layer];
       for (const auto& m : misses) {
-        if (!in_lru_[m.idx]) new_lru_nodes.push_back(m.idx);
-      }
-      for (const auto& m : misses) {
-        if (in_lru_[m.idx]) {
-          lru_.splice(lru_.end(), lru_, lru_iter_[m.idx]);
-        } else {
-          auto it = new_lru_nodes.begin();
-          lru_.splice(lru_.end(), new_lru_nodes, it);
-          lru_iter_[m.idx] = it;
-          in_lru_[m.idx] = 1;
-        }
+        auto it = new_lru_nodes.begin();
+        queue.splice(queue.end(), new_lru_nodes, it);
+        lru_iter_[m.idx] = it;
         auto& ent = entries_[m.idx];
         ent.resident = 1;
         ent.arena_off = m.off;
@@ -517,7 +497,13 @@ class Dsv41ExpertStore {
 
       // Only the descriptors that changed need uploading. On a cache hit the per-layer device
       // table already points at the same arena slots, so the common decode path copies nothing.
-      for (int id : uniq) WriteTableEntry(Index(layer, id));
+      // Keep FIFO order within a round, including mixed hits and misses.
+      for (int id : uniq) {
+        const uint32_t idx = Index(layer, id);
+        queue.splice(queue.end(), queue, lru_iter_[idx]);
+        entries_[idx].last_pass = pass_;
+        WriteTableEntry(idx);
+      }
       UploadDirtyTables(compute_stream);
     } catch (...) {
       // Always synchronize dirty device tables on rollback, even under sustained host OOM.
@@ -561,6 +547,7 @@ class Dsv41ExpertStore {
   struct Entry {
     uint8_t resident = 0;
     uint64_t arena_off = 0;
+    uint64_t last_pass = 0;
   };
 
   struct Miss {
@@ -682,7 +669,8 @@ class Dsv41ExpertStore {
     }
     if (arena_) {
       if (host_arena_) {
-        HIP_OK_CLEANUP(hipHostFree(arena_));
+        fixed_.Reset();
+        host_mapping_.Reset();
         host_arena_ = false;
       } else {
         HIP_OK_CLEANUP(hipFree(arena_));
@@ -1001,10 +989,7 @@ class Dsv41ExpertStore {
   }
 
   void DropResident(uint32_t idx) noexcept {
-    if (in_lru_[idx]) {
-      in_lru_[idx] = 0;
-      lru_.erase(lru_iter_[idx]);
-    }
+    if (entries_[idx].resident) lru_[idx / n_experts_].erase(lru_iter_[idx]);
     entries_[idx].resident = 0;
     entries_[idx].arena_off = 0;
     ClearTableEntry(idx);
@@ -1104,42 +1089,31 @@ class Dsv41ExpertStore {
     }
   }
 
-  void EvictOne(int prefer_layer = -1) {
-    auto evict = [&](bool same_layer_only) -> bool {
-      for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-        const uint32_t idx = *it;
-        if (protected_epoch_[idx] == epoch_) continue;
-        if (same_layer_only && static_cast<int>(idx / static_cast<uint32_t>(n_experts_)) != prefer_layer) continue;
-        auto& ent = entries_[idx];
-        FreeBlock(ent.arena_off, static_cast<size_t>(records_[idx].length));
-        ent.resident = 0;
-        ent.arena_off = 0;
-        in_lru_[idx] = 0;
-        lru_.erase(it);
-        ClearTableEntry(idx);
-        ++evictions_;
-        return true;
+  void EvictOne(int current) {
+    // Least-Stale protects the current pass. Within each class use LLRU:
+    // completed rounds since the last request, then cyclic distance to the
+    // next use of the layer. Only the oldest eligible node per layer matters.
+    uint32_t victim = static_cast<uint32_t>(entries_.size());
+    std::tuple<bool, uint64_t, int> best{};
+    for (int layer = 0; layer < n_layers_; ++layer) {
+      const auto& queue = lru_[layer];
+      auto it = queue.begin();
+      while (it != queue.end() && protected_epoch_[*it] == epoch_) ++it;
+      if (it == queue.end()) continue;
+      const uint64_t last = entries_[*it].last_pass;
+      const uint64_t rounds = pass_ - last - (layer > current);
+      const int distance = (layer + n_layers_ - current) % n_layers_;
+      const auto priority = std::tuple{last < pass_, rounds, distance};
+      if (victim == entries_.size() || priority > best) {
+        victim = *it;
+        best = priority;
       }
-      return false;
-    };
-    // Layers are scanned in order on every pass, so a global LRU under capacity pressure
-    // evicts the beginning of the pass to cache rare records from the end (cyclic thrash).
-    // Prefer evicting the least-recently-used expert from the same layer first; fall back
-    // to any unprotected layer when the current layer needs its whole working set.
-    if (prefer_layer >= 0 && evict(true)) return;
-    if (evict(false)) return;
-    throw std::runtime_error("deepseek_v41 expert_store: cache exhausted with no evictable expert");
-  }
-
-  void Touch(uint32_t idx) {
-    if (in_lru_[idx]) {
-      // Splice moves the existing node to the tail with zero allocation and noexcept.
-      lru_.splice(lru_.end(), lru_, lru_iter_[idx]);
-      return;
     }
-    lru_.push_back(idx);
-    lru_iter_[idx] = std::prev(lru_.end());
-    in_lru_[idx] = 1;
+    if (victim == entries_.size())
+      throw std::runtime_error("deepseek_v41 expert_store: cache exhausted with no evictable expert");
+    FreeBlock(entries_[victim].arena_off, static_cast<size_t>(records_[victim].length));
+    DropResident(victim);
+    ++evictions_;
   }
 
   void SwitchToBuffered() {
@@ -1153,6 +1127,7 @@ class Dsv41ExpertStore {
       throw std::runtime_error(std::string("deepseek_v41 expert_store: cannot switch to buffered I/O: ") +
                                std::system_category().message(errno));
     }
+    std::fprintf(stderr, "deepseek_v41: O_DIRECT read failed. Retrying with buffered reads.\n");
     direct_ = false;
     // Record reads are random, not sequential metadata scans. Without this hint, buffered pread
     // of multi-MiB records triggers readahead past the record end and wastes NVMe bandwidth.
@@ -1166,7 +1141,7 @@ class Dsv41ExpertStore {
       const size_t want = n - done;
       const ssize_t got = ::pread(fd_, dst + done, want, static_cast<off_t>(off + done));
       if (got < 0 && errno == EINTR) continue;
-      if (got < 0 && (errno == EINVAL || errno == EFAULT) && direct_) return RawRead::kRetryBuffered;
+      if (got < 0 && (errno == EINVAL || errno == EFAULT || errno == EOPNOTSUPP) && direct_) return RawRead::kRetryBuffered;
       if (got < 0) {
         const int saved_errno = errno;
         err = std::string("deepseek_v41 expert_store: pread failed: ") +
@@ -1216,10 +1191,12 @@ class Dsv41ExpertStore {
     }
   }
 
-  RawRead LoadOne(const Miss& m, size_t index, std::string& err) const {
+  RawRead LoadOne(const Miss& m, size_t index, std::string& err, bool preloaded = false) const {
     uint8_t* dst = host_arena_ ? arena_ + m.off : (index ? stage2_ : stage_);
-    const RawRead r = ReadRecordRaw(dst, static_cast<size_t>(m.len), m.file_off, err);
-    if (r != RawRead::kOk) return r;
+    if (!preloaded) {
+      const RawRead r = ReadRecordRaw(dst, static_cast<size_t>(m.len), m.file_off, err);
+      if (r != RawRead::kOk) return r;
+    }
     crucible::Sha256 record_hash;
     record_hash.Update(dst, static_cast<size_t>(m.len));
     if (record_hash.HexDigest() != records_[m.idx].sha256) {
@@ -1231,6 +1208,7 @@ class Dsv41ExpertStore {
 
   struct LoadJob {
     std::span<const Miss> misses;
+    bool preloaded = false;
     std::atomic<size_t> next{0};
     std::atomic<bool> retry_buffered{false};
     std::atomic<bool> fatal{false};
@@ -1289,7 +1267,7 @@ class Dsv41ExpertStore {
       std::string err;
       RawRead r;
       try {
-        r = LoadOne(misses[i], i, err);
+        r = LoadOne(misses[i], i, err, job_.preloaded);
       } catch (const std::exception& e) {
         err = e.what();
         r = RawRead::kFailed;
@@ -1312,10 +1290,11 @@ class Dsv41ExpertStore {
     }
   }
 
-  void StartWorkersJob(std::span<const Miss> misses) {
+  void StartWorkersJob(std::span<const Miss> misses, bool preloaded = false) {
     {
       std::lock_guard<std::mutex> lk(job_mu_);
       job_.misses = misses;
+      job_.preloaded = preloaded;
       job_.next.store(0, std::memory_order_relaxed);
       job_.retry_buffered.store(false, std::memory_order_release);
       job_.fatal.store(false, std::memory_order_release);
@@ -1354,8 +1333,50 @@ class Dsv41ExpertStore {
     }
   }
 
+  // The caller owns the ring. The workers can hash the previous group while
+  // the next group fills disjoint slots. Always join before retry or rollback.
+  bool LoadFixed(std::span<const Miss> pending) {
+    std::array<uma::ReadRange, uma::FixedReadRing::kDepth> ranges{};
+    bool hashing = false;
+    auto finish = [&] {
+      if (!hashing) return;
+      WaitWorkersJob();
+      hashing = false;
+      if (job_.fatal.load(std::memory_order_acquire)) throw std::runtime_error(job_.err);
+    };
+    while (!pending.empty()) {
+      const auto group = pending.first(std::min(pending.size(), ranges.size()));
+      for (size_t i = 0; i < group.size(); ++i)
+        ranges[i] = {group[i].file_off, group[i].off, static_cast<size_t>(group[i].len)};
+      const int error = fixed_.Read(fd_, std::span(ranges).first(group.size()));
+      finish();
+      if (fixed_.LostCompletions()) {
+        // Never reuse a slot that the kernel may still be filling.
+        throw std::runtime_error("deepseek_v41: lost an I/O completion; reload the expert store");
+      }
+      if (error) {
+        std::fprintf(stderr, "deepseek_v41: fixed read failed (errno=%d). Retrying with pread.\n", error);
+        fixed_.Reset();
+        if (error == EINVAL || error == EFAULT || error == EOPNOTSUPP) SwitchToBuffered();
+        return false;
+      }
+      if (workers_.empty() || group.size() == 1) {
+        std::string err;
+        for (const auto& m : group)
+          if (LoadOne(m, 0, err, true) != RawRead::kOk) throw std::runtime_error(err);
+      } else {
+        StartWorkersJob(group, true);
+        hashing = true;
+      }
+      pending = pending.subspan(group.size());
+    }
+    finish();
+    return true;
+  }
+
   void LoadVerified(std::span<const Miss> misses) {
     if (misses.empty()) return;
+    if (fixed_.Ready() && direct_ && !raw_read_hook_for_test_ && LoadFixed(misses)) return;
     for (;;) {
       if (misses.size() == 1 || workers_.empty()) {
         size_t i = 0;
@@ -1403,13 +1424,16 @@ class Dsv41ExpertStore {
   int inter_ = 0;
   std::vector<Dsv41ExpertRecord> records_;
   std::vector<Entry> entries_;
-  std::vector<uint32_t> protected_epoch_;
-  std::vector<uint8_t> in_lru_;
+  std::vector<uint64_t> protected_epoch_;
   std::vector<std::list<uint32_t>::iterator> lru_iter_;
-  std::list<uint32_t> lru_;
+  std::vector<std::list<uint32_t>> lru_;
+  int previous_layer_ = -1;
+  uint64_t pass_ = 0;
   std::map<uint64_t, uint64_t> free_;
   std::vector<std::map<uint64_t, uint64_t>::node_type> free_nodes_;
-  uint32_t epoch_ = 0;
+  uint64_t epoch_ = 0;
+  uma::RegisteredArena host_mapping_;
+  uma::FixedReadRing fixed_;
   int fd_ = -1;
   bool direct_ = false;
   bool host_arena_ = false;

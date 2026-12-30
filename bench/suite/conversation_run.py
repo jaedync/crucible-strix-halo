@@ -151,13 +151,15 @@ def markdown(report):
 def worker(config_path):
     config = json.loads(Path(config_path).read_text())
     os.environ.setdefault("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    os.environ.setdefault("HSA_SVM_FOR_PAGED_MEM", "0")
     manifest = Path(config["manifest"])
     turns = load_turns(manifest, config["fixture"])
     if digest(Path(config["engine"])) != config["engine_sha256"] or digest(manifest) != config["manifest_sha256"]:
         raise ValueError("engine or fixture changed while queued")
     out = Path(config["output"])
     host = {"meminfo": Path("/proc/meminfo").read_text(), "buddyinfo": Path("/proc/buddyinfo").read_text(),
-            "HSA_USERPTR_FOR_PAGED_MEM": os.environ["HSA_USERPTR_FOR_PAGED_MEM"]}
+            "HSA_USERPTR_FOR_PAGED_MEM": os.environ["HSA_USERPTR_FOR_PAGED_MEM"],
+            "HSA_SVM_FOR_PAGED_MEM": os.environ["HSA_SVM_FOR_PAGED_MEM"]}
     (out / "host.json").write_text(json.dumps(host, indent=2) + "\n")
     result = measure(Path(config["engine"]), Path(config["checkpoint"]), turns,
                      config["cache_control"], config["legacy_protocol"], out / "events.jsonl")

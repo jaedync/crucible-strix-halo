@@ -130,7 +130,7 @@ def main():
                         'cmd': [str(engine), 'gen', str(args.checkpoint), '--jobs', str(path)],
                         'stdout': str(args.output / f'jobs{index}.stdout.log'),
                         'stderr': str(args.output / f'jobs{index}.stderr.log'),
-                        'env_set': {'HSA_USERPTR_FOR_PAGED_MEM': '0'}}
+                        'env_set': {'HSA_USERPTR_FOR_PAGED_MEM': '0', 'HSA_SVM_FOR_PAGED_MEM': '0'}}
             units.append((process['name'], prepare))
         lease_args = argparse.Namespace(output=args.output, gpu_run=args.gpu_run, priority=args.priority,
                                         queue_wait=args.queue_wait)

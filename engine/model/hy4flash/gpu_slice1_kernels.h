@@ -200,37 +200,59 @@ template <int K>
 struct Hy4MoeChunk {
   static constexpr int kWords = 8 * TileDwords(K);
   static constexpr int kLines = kWords / 32;
-  U32x4 full[K / 2];
+  static_assert(kWords % 32 == 0);
+  static constexpr int kFull = kLines / 4;
+  static constexpr bool kHasHalf = (kLines % 4) >= 2;
+  static constexpr bool kHasWord = (kLines % 2) == 1;
+  U32x4 full[kFull > 0 ? kFull : 1];
   HalfPair tail;
+  uint32_t word_tail;
 
   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int step) {
     const unsigned offset = step * kWords * sizeof(uint32_t);
 #pragma unroll
-    for (int i = 0; i < K / 2; ++i) full[i] = LoadB128<kCacheSlcDlc>(rs, offset + lane * 16 + i * 512, 0);
-    if constexpr (K % 2) tail = __builtin_amdgcn_raw_buffer_load_b64(rs, offset + lane * 8 + K / 2 * 512, 0, kCacheSlcDlc);
+    for (int i = 0; i < kFull; ++i) full[i] = LoadB128<kCacheSlcDlc>(rs, offset + lane * 16 + i * 512, 0);
+    if constexpr (kHasHalf)
+      tail = __builtin_amdgcn_raw_buffer_load_b64(rs, offset + lane * 8 + kFull * 512, 0, kCacheSlcDlc);
+    if constexpr (kHasWord)
+      word_tail = __builtin_amdgcn_raw_buffer_load_b32(
+          rs, offset + lane * 4 + kFull * 512 + (kHasHalf ? 256 : 0), 0, kCacheSlcDlc);
   }
   __device__ __forceinline__ void Store(uint32_t* dst, int lane) const {
 #pragma unroll
-    for (int i = 0; i < K / 2; ++i) reinterpret_cast<U32x4*>(dst)[i * 32 + lane] = full[i];
-    if constexpr (K % 2) reinterpret_cast<HalfPair*>(dst + K / 2 * 128)[lane] = tail;
+    for (int i = 0; i < kFull; ++i) reinterpret_cast<U32x4*>(dst)[i * 32 + lane] = full[i];
+    if constexpr (kHasHalf) reinterpret_cast<HalfPair*>(dst + kFull * 128)[lane] = tail;
+    if constexpr (kHasWord) dst[kFull * 128 + (kHasHalf ? 64 : 0) + lane] = word_tail;
   }
 };
-static_assert(Hy4MoeChunk<4>::kLines == 8 && Hy4MoeChunk<5>::kLines == 10);
+static_assert(Hy4MoeChunk<3>::kLines == 6 && Hy4MoeChunk<35>::kLines == 7 &&
+              Hy4MoeChunk<4>::kLines == 8 && Hy4MoeChunk<5>::kLines == 10);
 
 template <int K>
 __device__ __forceinline__ void FrontChunk(Hy4DeviceLinear w, int b, int a, int lane, uint32_t* wt) {
+  constexpr int kRunWords = kFrontTiles * TileDwords(K);
+  constexpr int kRunLines = kRunWords / 32;
+  constexpr int kRemWords = kRunWords % 32;
   // The two runs can straddle a front split. Resolve each independently.
 #pragma unroll
   for (int f = 0; f < 2; ++f) {
     const size_t tile = FrontTile(b, a + f * kFrontTiles, w.in_dim / 16, w.out_dim / 16, w.front_s);
-    const auto rs = StreamRsrc(w.tiles + tile * TileDwords(K), K * 128);
-    auto* dst = wt + f * K * 32;
+    const auto rs = StreamRsrc(w.tiles + tile * TileDwords(K), kRunWords * sizeof(uint32_t));
+    auto* dst = wt + f * kRunWords;
 #pragma unroll
-    for (int i = 0; i < K / 4; ++i) reinterpret_cast<U32x4*>(dst)[32 * i + lane] = LoadB128<kCacheSlcDlc>(rs, lane * 16, 512 * i);
-    if constexpr (K % 4 >= 2) reinterpret_cast<HalfPair*>(dst + K / 4 * 128)[lane] =
-        __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, K / 4 * 512, kCacheSlcDlc);
-    if constexpr (K % 2) dst[(K - 1) * 32 + lane] =
-        __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, (K - 1) * 128, kCacheSlcDlc);
+    for (int i = 0; i < kRunLines / 4; ++i)
+      reinterpret_cast<U32x4*>(dst)[32 * i + lane] = LoadB128<kCacheSlcDlc>(rs, lane * 16, 512 * i);
+    if constexpr (kRunLines % 4 >= 2)
+      reinterpret_cast<HalfPair*>(dst + (kRunLines / 4) * 128)[lane] =
+          __builtin_amdgcn_raw_buffer_load_b64(rs, lane * 8, (kRunLines / 4) * 512, kCacheSlcDlc);
+    if constexpr (kRunLines % 2)
+      dst[(kRunLines - 1) * 32 + lane] =
+          __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, (kRunLines - 1) * 128, kCacheSlcDlc);
+    if constexpr (kRemWords > 0) {
+      if (lane < kRemWords)
+        dst[kRunLines * 32 + lane] =
+            __builtin_amdgcn_raw_buffer_load_b32(rs, lane * 4, kRunLines * 128, kCacheSlcDlc);
+    }
   }
 }
 
@@ -1323,11 +1345,12 @@ __global__ void __launch_bounds__(128) Hy4MoeExactGemvKernel(ExpertJob j) {
   if (n == 0) return;
   const int id = Hy4ReadUniformDesc(j.ids, j.RouteIndex(first));
   const auto w = j.Linear(id);
-  if (!Exact && (w.exl3_k == 4 || w.exl3_k == 5) && !w.front_s) return;
+  if (!Exact && (w.exl3_k == 3 || w.exl3_k == 35 || w.exl3_k == 4 || w.exl3_k == 5) && !w.front_s) return;
   const int pair = blockIdx.x % (kLatentMoe / 256) * 128 + threadIdx.x;
   for (int row = first; row < first + n; ++row) {
     switch (w.exl3_k) {
       case 3: ExpertPair<3, Packed>(w, j, row, pair); break;
+      case 35: ExpertPair<35, Packed>(w, j, row, pair); break;
       case 4: ExpertPair<4, Packed>(w, j, row, pair); break;
       case 5: ExpertPair<5, Packed>(w, j, row, pair); break;
       case 6: ExpertPair<6, Packed>(w, j, row, pair); break;
@@ -1368,7 +1391,7 @@ __global__ void __launch_bounds__(128) Hy4UnpackFallbackRoutesKernel(ExpertJob j
   const auto tile = Hy4ReadUniformDesc(j.tiles, blockIdx.x);
   if (!tile.count) return;
   const auto w = j.Linear(tile.id);
-  if ((w.exl3_k == 4 || w.exl3_k == 5) && !w.front_s) return;
+  if ((w.exl3_k == 3 || w.exl3_k == 35 || w.exl3_k == 4 || w.exl3_k == 5) && !w.front_s) return;
   for (int r = threadIdx.x / 32; r < tile.count; r += 4) {
     const int row = tile.first + r, slot = j.RouteIndex(row);
     for (int d = (threadIdx.x & 31) * 4; d < kLatentMoe; d += 128) {

@@ -503,6 +503,7 @@ impl Replay {
                 assert_eq!(pad.wait(), Gate::SendingHead);
             }
             "join" => go(Go::On, Gate::Joined),
+            "cancelBeforeHead" => run.held = Some(Go::On),
             "openHead" if text(last, "reg") == "cancelled" && self.cancel_at_send != Some(r) => {
                 // The new check fails before the first read. Advance to the same failSettle or panic.
                 run.cancelled_before_head = true;
@@ -535,7 +536,9 @@ impl Replay {
                 }
             }
             "settle" if pc == "deliver" => go(Go::On, Gate::Deliver),
-            "settle" => run.held = Some(Go::On),
+            // Tracked::settle releases the permit even when cancellation wins. The next
+            // observable gate is the error reply. failSettle has no further work in this case.
+            "settle" => go(Go::On, Gate::Reply),
             "deliver" => match step.pick("how").as_str().unwrap() {
                 "ok" => go(Go::On, Gate::Written),
                 "broken" => {
@@ -650,7 +653,11 @@ fn the_handler_follows_the_reply_ownership_model() {
                     panic!("trace {index}, step {}: {}", n + 1, pyjson::dumps(&pair[1].0));
                 }
             }
-            let early = replay.runs.iter().position(|run| run.cancelled_before_head);
+            // Only a streaming response with early headers can race send_response. Whole
+            // replies and explicit grammars wait for an event without entering that gate.
+            let early = replay.runs.iter().enumerate().position(|(i, run)| {
+                run.cancelled_before_head && steps.iter().any(|step| yes(step.request(i + 1), "head"))
+            });
             replay.end();
             early
         };
@@ -666,7 +673,7 @@ fn the_handler_follows_the_reply_ownership_model() {
     println!("{traces} traces: {actions:?}");
     assert!(traces >= 300, "{traces} traces");
     let driven =
-        "admit submit join openHead keepalive timeout take settle deliver failSettle reply cancelJobs release \
+        "admit submit join openHead cancelBeforeHead keepalive timeout take settle deliver failSettle reply cancelJobs release \
                   lastResort panic apiCancel leave shutdown";
     let absent: Vec<&str> = driven.split_whitespace().filter(|action| !actions.contains_key(*action)).collect();
     assert!(absent.is_empty(), "no trace has {absent:?}");

@@ -501,7 +501,27 @@ static void TestPaddedChunk() {
   std::printf("PASS: padded sliding chunk matches (%zu values, pitch 1088 and 1152)\n", f.size());
 }
 
+// The transpose writes one half per lane at a fixed key. Eight adjacent
+// vectors must reach eight different bank groups, without aliasing rows.
+static void TestPackedValueBanks() {
+  bool seen[kFlashHd]{};
+  for (int element = 0; element < 8; ++element) {
+    for (int base = 0; base < kFlashHd; base += 64) {
+      unsigned banks = 0;
+      for (int lane = 0; lane < 8; ++lane) {
+        const int row = PackedValueRow(base + 8 * lane + element);
+        Require(row >= 0 && row < kFlashHd && !seen[row], "invalid packed value permutation");
+        seen[row] = true;
+        const int bank = (row * (kFlashBn + 8) / 2) % 32;
+        Require(!(banks & (1u << bank)), "packed value bank conflict");
+        banks |= 1u << bank;
+      }
+    }
+  }
+}
+
 int main() try {
+  TestPackedValueBanks();
   TestElements();
   TestWriter();
   TestPaddedChunk();

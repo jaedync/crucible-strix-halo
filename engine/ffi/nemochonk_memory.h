@@ -71,6 +71,17 @@ inline uint64_t FlashSessionExtra(int context, int slots, bool resume, int cache
   return 64*mib + 3*flash::State::kGdpBankBytes + slots*slot - bank + peak-cache;
 }
 
+// Load precedes session creation, so budget one slot and its overflow page here.
+inline uint64_t FlashStartupBytes(const ffi::LoadConfig& cfg, bool draft) {
+  const uint64_t weights = FlashPayload(cfg,draft);
+  const uint64_t workspace = (2048ULL + (FlashTower(cfg).empty() ? 0 : 576)) << 20;
+  const uint64_t pages = KvPagePool::PagesForTokens(size_t(cfg.context));
+  const uint64_t segment = kKvDefaultPagesPerSegment;
+  const uint64_t pool = ((pages+segment-1)/segment*segment+1)*NemoLayout{true,draft}.PageBudget();
+  return weights + workspace + pool + flash::State::kCheckpointBytes +
+      FlashSessionExtra(cfg.context,1,false,0);
+}
+
 inline void PlanNemoPool(const ffi::SessionConfig& cfg, int cap, const NemoLayout& layout,
                          uint64_t need, uint64_t host_avail, uint64_t available,
                          int reserve_mib, NemoPagedOptions& paged_opts) {
@@ -89,20 +100,13 @@ inline void PlanNemoPool(const ffi::SessionConfig& cfg, int cap, const NemoLayou
   if (max_uma_pages < min_pages || max_uma_segs < uint64_t(min_ctx_segs)) {
     throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk unified KV pool needs more free UMA memory for this context");
   }
-  // Round allocations up to whole segments and the UMA ceiling down.
-  // An explicit floor can exceed the non-fit target, but never the UMA limit.
-  const uint64_t target_pages = cfg.fit
-      ? std::min<uint64_t>(max_uma_pages, uint64_t(kKvMaxSegments) * kKvDefaultPagesPerSegment)
-      : std::min<uint64_t>(std::max<uint64_t>(min_pages * uint64_t(std::max(cfg.slots, 2)),
-                                              min_pages + cache_bytes / layout.PagePayload()),
-                           max_uma_pages);
-  const uint32_t target_segs = uint32_t((target_pages + kKvDefaultPagesPerSegment - 1) / kKvDefaultPagesPerSegment);
-  const uint32_t max_segs = std::clamp<uint32_t>(
-      std::min<uint32_t>(std::max(target_segs, cfg.kv_min_segments),
-                         uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments))),
-      min_ctx_segs, kKvMaxSegments);
+  // The fit option controls startup fallback, not how much spare UMA a live pool may use.
+  // Reserve only the floor now. Each growth step checks host pressure again.
+  const auto max_segs = uint32_t(std::min<uint64_t>(max_uma_segs, kKvMaxSegments));
+  if (cfg.kv_min_segments > max_segs)
+    throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk KV segment floor exceeds available UMA memory");
   paged_opts.kv_pages_per_segment = kKvDefaultPagesPerSegment;
   paged_opts.kv_max_segments = max_segs;
-  paged_opts.kv_min_segments = std::min(cfg.kv_min_segments ? cfg.kv_min_segments : 1u, max_segs);
+  paged_opts.kv_min_segments = cfg.kv_min_segments ? cfg.kv_min_segments : 1u;
 }
 }  // namespace crucible::nemochonk

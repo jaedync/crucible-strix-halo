@@ -4,11 +4,76 @@
   bool VerificationSpansActive() const { return !verify_spans_.empty(); }
   struct ActiveVerifySpan { int stream,row,pos,rows,replay,commit; };
   std::vector<ActiveVerifySpan> verify_spans_;
+  ConstraintHeadGpu constraint_head_;
+  int constraint_rows_ = 0;
+  // A later request in the same pass may still hold a borrowed packet from the ordinary selector.
+  std::unique_ptr<sampling::GpuShortlist> masked_selector_;
+
+  std::vector<int> VerifyHead(const std::vector<VerifySpan>& spans, const Plans& plan, int rows,
+                              const std::string& dump) {
+    // Loop regrouping, diagnostics and confidence can read entire rows after the pass.
+#if CRUCIBLE_DEBUG_NONFINITE
+    return Head(m_.final_hc, plan, rows);
+#endif
+    if (confidence_ || interleave_check_ || loop_request_ || !dump.empty() || plan.head_wmma.fused ||
+        m_.head.IsBf16() || HasPeftLmHeadLora() ||
+        std::none_of(spans.begin(), spans.end(), [](const auto& span) { return !span.constraint.empty(); }))
+      return Head(m_.final_hc, plan, rows);
+    ConstraintRow plain;
+    std::vector<ConstraintRow*> targets;
+    targets.reserve(rows);
+    for (const auto& span : spans) {
+      if (span.constraint.empty()) targets.insert(targets.end(), span.tokens.size(), &plain);
+      else if (span.constraint.size() != span.tokens.size()) return Head(m_.final_hc, plan, rows);
+      else for (auto& mask : span.constraint) targets.push_back(&mask);
+    }
+    if (std::none_of(targets.begin(), targets.end(), [](const auto* row) { return !row->ids.empty(); }))
+      return Head(m_.final_hc, plan, rows);
+    overlap_logits_.Clear();
+    head_screen_ws_.active = false;
+    head_screen_plan_ = nullptr;
+    HcRead(m_.final_hc, rows, false);
+    Mark("hc_mix");
+    // A descriptor upload may synchronize the device. Stop the persistent prefetch first.
+    lookahead_.Stop();
+    auto ids = constraint_head_.Project(plan.head, targets, [&](const Group& group) { RunGroup(group, false, true); },
+        [&](int count) {
+          LaunchHeadArgmax(logits_, count, ids_, partial_, nullptr);
+          HIP_OK(hipMemcpy(host_ids_.data(), ids_, sizeof(int) * count, hipMemcpyDeviceToHost));
+          return std::vector<int>(host_ids_.data(), host_ids_.data() + count);
+        });
+    if (ids.empty()) return Head(m_.final_hc, plan, rows);
+    constraint_rows_ = rows;
+    Mark("head");
+    Collect();
+    HIP_OK(hipStreamSynchronize(0));
+    FinishPleGather();
+    CheckLogitRead();
+    sampling::RequireFiniteHeadIds(ids);
+    return ids;
+  }
  public:
+  sampling::GpuShortlist& MaskedSelector() {
+    if (!masked_selector_) masked_selector_ = std::make_unique<sampling::GpuShortlist>();
+    return *masked_selector_;
+  }
+  // The final HC input is still live throughout acceptance. Rebuild only on a failed compact draw.
+  void RestoreConstraintLogits() {
+    if (constraint_rows_) RunGroup(PlansFor(std::exchange(constraint_rows_, 0)).head, true, true);
+  }
+  std::vector<int> ForwardConstraintSpan(const VerifySpan& span) {
+    auto ids = ForwardVerifySpans({span});
+#ifdef QWEN4_MODEL_TARGET
+    // Forward normally commits a one-row DFlash step. Multi-row steps wait for acceptance.
+    if (dflash2_ && span.tokens.size() == 1) DFlashCommit(int(Length()) - 1, 1);
+#endif
+    return ids;
+  }
   std::vector<int> ForwardVerifySpans(const std::vector<VerifySpan>& spans,const std::string& dump="") {
     InPrefillScope decode_scope(in_prefill_, false);
     pass_wait_.Begin(false);
     if (!batch_streams_.empty() || VerificationSpansActive()) throw std::invalid_argument("nested verification pass");
+    constraint_rows_ = 0;
     if (loop_request_ && spans.size() > 1) {
       bool valid_streams = true;
       for (const auto& sp : spans)
@@ -102,7 +167,7 @@
                    [&](int layer) {
                      Dump(dump,layer+1,rows);
                    });
-    auto out=Head(m_.final_hc,P,rows);
+    auto out=VerifyHead(spans,P,rows,dump);
     side_guard.armed=false;
     return out;
   }
@@ -778,7 +843,7 @@
         gdn_split_.y != nullptr || lead_ready_ != nullptr || choice_lead_ != nullptr || !marks_.empty() ||
         has_peft_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
         vision_ != nullptr || paged_kv_ctrl_ != nullptr || paged_kv_slab_ != nullptr || head_screen_ != nullptr ||
-        lookahead_.State() != nullptr
+        rq_ != nullptr || lookahead_.State() != nullptr
 #ifdef QWEN4_MODEL_TARGET
         || bf16_draft_blocks_dev_ != nullptr || bf16_draft_q_ != nullptr || dflash2_ != nullptr
 #endif
@@ -797,6 +862,7 @@
     paged_kv_ctrl_.reset();
     paged_kv_slab_.reset();
     head_screen_.reset();
+    rq_.reset();
     ReleaseDraftAndSideResources();
     ReleaseSharedFallbackPlans();
     for (void* p : std::exchange(owned_allocs_, {})) {

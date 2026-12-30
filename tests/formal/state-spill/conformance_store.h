@@ -5,7 +5,9 @@
 
 namespace replay::store {
 
-constexpr uint64_t kPayload = 512;
+// A header plus this payload ends inside the second sector. Exercise both
+// the fixed read path and the exact-length digest on every successful reload.
+constexpr uint64_t kPayload = 4096;
 constexpr uint64_t kFile = 144 + kPayload + 32;
 constexpr uint64_t kCap = 2;  // CAP of the check traces-base
 

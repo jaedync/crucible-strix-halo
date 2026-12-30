@@ -10,100 +10,38 @@ use super::{
 };
 use std::path::Path;
 
-fn recommend_inkling2_defaults(
-    moe: MoeFit,
-    exact: bool,
-    host: &HostMemory,
-    ckpt: &CheckpointFootprint,
-    budget_bytes: u64,
+// One whole context sets the target-pool budget. Keep it while reducing private state and cache.
+fn bf16_defaults(
+    class: MemoryClass,
+    max_ctx: i64,
+    max_width: i64,
     reserve_mib: i64,
+    require_host_cache: bool,
+    fits: impl Fn(&UmaDefaults) -> bool,
 ) -> UmaDefaults {
-    let cfg = ckpt.inkling2_config.clone().unwrap_or_else(|| formats::Inkling2Config::mini(true));
-    let cap = |ctx: i64| ctx.min(cfg.max_position_embeddings);
-    // The cache takes what a layout leaves: it never costs a stream or context.
-    let (layouts, caches): (&[(i64, i64)], &[i64]) = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => (
-            &[(4, cap(CTX_DEFAULT)), (3, cap(CTX_DEFAULT)), (2, cap(CTX_DEFAULT)), (2, cap(131_072)), (1, cap(65_536))],
-            &[OTHER_BATCH_CACHE_MIB, CACHE_96G_MIB, CACHE_TIGHT_MIB, 0],
-        ),
-        MemoryClass::Mid96G => (
-            &[(4, cap(CTX_DEFAULT)), (3, cap(CTX_DEFAULT)), (2, cap(CTX_DEFAULT)), (2, cap(131_072)), (1, cap(65_536))],
-            &[CACHE_96G_MIB, CACHE_TIGHT_MIB, 0],
-        ),
-        MemoryClass::Low64G | MemoryClass::Small => (&[(1, cap(65_536)), (1, cap(32_768))], &[CACHE_TIGHT_MIB, 0]),
+    let (ctx, cache) = match class {
+        MemoryClass::Full128G => (CTX_DEFAULT, OTHER_BATCH_CACHE_MIB),
+        MemoryClass::Mid96G => (CTX_DEFAULT, CACHE_96G_MIB),
+        MemoryClass::Low64G | MemoryClass::Small | MemoryClass::Unknown => (65_536, CACHE_TIGHT_MIB),
     };
-    let candidates = layouts.iter().flat_map(|&(streams, ctx)| caches.iter().map(move |&mib| (streams, ctx, mib)));
-    for (streams, ctx, cache_mib) in candidates {
-        let layout = UmaDefaults {
-            class: host.class, streams, ctx, short_streams: 0, short_ctx: 0,
-            conversation_cache_mib: cache_mib,
-            host_reserve_mib: reserve_mib,
-        };
-        if ckpt.weights_bytes == 0 || layout.inkling_fit(budget_bytes, ckpt, &cfg, moe, exact).is_ok() {
-            return layout;
+    let mut layout = UmaDefaults {
+        class, streams: class.step_width().min(max_width), ctx: ctx.min(max_ctx), short_streams: 0, short_ctx: 0,
+        conversation_cache_mib: cache, host_reserve_mib: reserve_mib,
+    };
+    while !fits(&layout) {
+        let smaller = super::SMALLER_CACHES_MIB.into_iter()
+            .find(|&mib| mib < layout.conversation_cache_mib && (mib > 0 || !require_host_cache));
+        if let Some(mib) = smaller {
+            layout.conversation_cache_mib = mib;
+        } else if layout.streams > 1 {
+            layout.streams /= 2;
+        } else if layout.ctx > 32_768 {
+            layout.ctx = (layout.ctx / 2).max(32_768);
+        } else {
+            break;
         }
     }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: 32_768.min(cfg.max_position_embeddings),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
-}
-
-fn recommend_muse_glimmer_defaults_inner(
-    layout: crate::cli::muse_fit::Layout,
-    host: &HostMemory,
-    cfg: &formats::MuseGlimmerConfig,
-    weights_bytes: u64,
-    budget_bytes: u64,
-    reserve_mib: i64,
-) -> UmaDefaults {
-    let candidates: &[(i64, i64, i64)] = match host.class {
-        MemoryClass::Full128G | MemoryClass::Unknown => &[
-            (4, 131_072.min(cfg.max_position_embeddings), OTHER_BATCH_CACHE_MIB),
-            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (1, 131_072.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Mid96G => &[
-            (4, 65_536.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (2, 131_072.min(cfg.max_position_embeddings), CACHE_96G_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-        MemoryClass::Low64G | MemoryClass::Small => &[
-            (2, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 65_536.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-            (1, 32_768.min(cfg.max_position_embeddings), CACHE_TIGHT_MIB),
-        ],
-    };
-    let reserve_bytes = u64::try_from(reserve_mib).unwrap_or(0).saturating_mul(BYTES_PER_MIB);
-    for &(streams, ctx, cache_mib) in candidates {
-        let plan = crate::cli::muse_fit::Layout { full: (streams, ctx), cache_mib, ..layout };
-        if weights_bytes == 0 || plan.fits(budget_bytes, weights_bytes, reserve_bytes, cfg).is_ok() {
-            return UmaDefaults {
-                class: host.class,
-                streams,
-                ctx,
-                short_streams: 0,
-                short_ctx: 0,
-                conversation_cache_mib: cache_mib,
-                host_reserve_mib: reserve_mib,
-            };
-        }
-    }
-    UmaDefaults {
-        class: host.class,
-        streams: 1,
-        ctx: 32_768.min(cfg.max_position_embeddings),
-        short_streams: 0,
-        short_ctx: 0,
-        conversation_cache_mib: 0,
-        host_reserve_mib: reserve_mib,
-    }
+    layout
 }
 
 /// Recommend UMA defaults for a Muse-Glimmer checkpoint given host memory, parsed config, weight size, and prefill grid.
@@ -115,21 +53,13 @@ pub fn recommend_muse_glimmer_defaults_with_prefill(
     prefill_rows: i64,
     reserve_override_mib: Option<i64>,
 ) -> UmaDefaults {
-    let Some(budget_bytes) = effective_budget_bytes(host) else {
-        let mut defaults = full_128g_defaults(host.class, 0);
-        defaults.conversation_cache_mib = OTHER_BATCH_CACHE_MIB;
-        if let Some(r) = reserve_override_mib {
-            defaults.host_reserve_mib = r;
-        }
-        return defaults;
-    };
-    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
-    recommend_muse_glimmer_defaults_inner(
-        crate::cli::muse_fit::Layout {
-            draft: dflash.then_some(crate::cli::muse_fit::DENSE), prefill_rows, ..Default::default()
-        },
-        host, cfg, weights_bytes, budget_bytes, reserve_mib,
-    )
+    let budget = effective_budget_bytes(host).unwrap_or(u64::MAX);
+    let reserve = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
+    let moe = MoeFit { dflash, prefill: Some(prefill_rows), ..Default::default() };
+    let run = memory_fit::GlmRun { vision: false, exact: false, ..Default::default() };
+    bf16_defaults(host.class, cfg.max_position_embeddings, memory_fit::MAX_BF16_LANES, reserve, false, |layout| {
+        weights_bytes == 0 || layout.muse_fit(budget, weights_bytes, cfg, moe, run).is_ok()
+    })
 }
 
 /// Recommend UMA defaults for a Muse-Glimmer checkpoint using the default fast prefill grid.
@@ -295,18 +225,15 @@ pub(in crate::cli) fn hy4flash_defaults(
     host: &HostMemory, budget: u64, arena: memory_fit::hy4flash::Arena, reserve_mib: i64,
     streams: Option<i64>, context: Option<i64>, cache_mib: i64,
 ) -> UmaDefaults {
-    use memory_fit::hy4flash::{MAX_CTX, MAX_SLOTS};
-    let slots = streams.unwrap_or_else(|| (MAX_CTX as i64 / context.unwrap_or(MAX_CTX as i64).max(1)).clamp(1, MAX_SLOTS as i64));
-    let target = if arena.pooled != 0 { MAX_CTX as i64 } else { MAX_CTX as i64 / slots.max(1) };
+    use memory_fit::hy4flash::MAX_CTX;
+    let width = streams.unwrap_or_else(|| host.class.step_width());
     let mut rec = UmaDefaults {
-        class: host.class, streams: slots, ctx: context.unwrap_or(target), short_streams: 0, short_ctx: 0,
+        class: host.class, streams: width, ctx: context.unwrap_or(MAX_CTX as i64), short_streams: 0, short_ctx: 0,
         conversation_cache_mib: cache_mib, host_reserve_mib: reserve_mib,
     };
-    // 1 × 1M, 4 × 256K, 8 × 128K and 16 × 64K all reserve the same independent token total.
-    // A fixed pool sets a floor on slots. Shrinking context cannot reduce its resident bytes.
-    let min_slots = arena.pooled.div_ceil(rec.ctx.max(1) as u64).max(1) as i64;
+    // Narrow the step before reducing the context. A fixed pool costs the same at any context.
     while arena.layout(rec.streams, rec.ctx, reserve_mib, cache_mib, budget).plan().is_err() {
-        if streams.is_none() && rec.streams > min_slots {
+        if streams.is_none() && rec.streams > 1 {
             rec.streams -= 1;
         } else if arena.pooled == 0 && context.is_none() && rec.ctx > 16_384 {
             rec.ctx /= 2;
@@ -317,8 +244,8 @@ pub(in crate::cli) fn hy4flash_defaults(
     rec
 }
 
-/// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
-/// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
+/// Estimate defaults offline. Without checkpoint geometry, QSA assumes static KV. The CLI uses
+/// `recommend_with_checkpoint` and the measured page layout instead. Hy4 has a fixed contract.
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
     let vision = match ckpt.family.uma_policy().sizing {
@@ -346,6 +273,9 @@ pub(in crate::cli) struct RecommendRunOpts {
     pub moe: MoeFit,
     pub reserve_override_mib: Option<i64>,
     pub full_cache_mib: i64,
+    /// For a live paged QSA start, the caller runs the exact layout ladder after this first target.
+    pub paged_qsa: bool,
+    pub require_host_cache: bool,
 }
 
 pub(in crate::cli) fn recommend_with_checkpoint(
@@ -366,7 +296,9 @@ pub(in crate::cli) fn recommend_with_run(
     reserve_override_mib: Option<i64>,
     full_cache_mib: i64,
 ) -> Option<UmaDefaults> {
-    recommend_inner(None, host, ckpt, RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib })
+    // Without checkpoint geometry, this API can only give a conservative static estimate.
+    let opts = RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib, paged_qsa: false, require_host_cache: false };
+    recommend_inner(None, host, ckpt, opts)
 }
 
 fn recommend_inner(
@@ -375,10 +307,26 @@ fn recommend_inner(
     ckpt: &CheckpointFootprint,
     opts: RecommendRunOpts,
 ) -> Option<UmaDefaults> {
-    let RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib } = opts;
+    let RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib, paged_qsa, require_host_cache } = opts;
     let policy = ckpt.family.uma_policy();
     if !policy.recommends_layout {
         return None;
+    }
+    if paged_qsa {
+        // Never switch a paged start to split contexts. price_qsa checks the actual workspace for
+        // this width, then smaller steps, before it tries a shorter default context.
+        let streams = match host.class {
+            MemoryClass::Full128G | MemoryClass::Unknown if ckpt.weights_bytes == 0 => 4,
+            MemoryClass::Full128G | MemoryClass::Unknown => 12,
+            MemoryClass::Mid96G if policy.sizing == UmaSizing::DenseQsa => 4,
+            MemoryClass::Mid96G if ckpt.family.is_qwen4() => 8,
+            MemoryClass::Mid96G => 2,
+            MemoryClass::Low64G | MemoryClass::Small => 1,
+        };
+        return Some(UmaDefaults {
+            streams, host_reserve_mib: reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class)),
+            ..full_128g_defaults(host.class, full_cache_mib)
+        });
     }
     if policy.sizing == UmaSizing::Hy4Flash {
         use memory_fit::hy4flash::{Arena, EXL3_DRAFT, RESERVE_MIB, VISION};
@@ -395,6 +343,15 @@ fn recommend_inner(
         let budget = budget_for_family(host, ckpt.family).unwrap_or(u64::MAX);
         return Some(hy4flash_defaults(host, budget, arena, reserve_override_mib.unwrap_or(RESERVE_MIB), None, None, 0));
     }
+    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
+    if matches!(policy.sizing, UmaSizing::Inkling | UmaSizing::MuseGlimmer) {
+        let budget = budget_for_family(host, ckpt.family).unwrap_or(u64::MAX);
+        let width = ckpt.family.paged_step_width(false, 0, moe.dflash_tree).unwrap_or(1);
+        let max_ctx = ckpt.bf16_max_context().unwrap_or(ckpt.family.caps().default_native_positions);
+        return Some(bf16_defaults(host.class, max_ctx, width, reserve_mib, require_host_cache, |layout| {
+            ckpt.weights_bytes == 0 || layout.bf16_fit(budget, ckpt, moe, run).is_ok()
+        }));
+    }
     let Some(budget_bytes) = budget_for_family(host, ckpt.family) else {
         let mut defaults = full_128g_defaults(host.class, full_cache_mib);
         if !ckpt.family.caps().supports_conversation_cache {
@@ -407,24 +364,13 @@ fn recommend_inner(
         }
         return Some(defaults);
     };
-    let reserve_mib = reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class));
     Some(match policy.sizing {
         UmaSizing::Hy4Flash => unreachable!("Hy4.1 handles unknown budgets above"),
         UmaSizing::DeepseekV41 => {
             recommend_deepseekv41_defaults(host, ckpt, budget_bytes, run.prefill, run.vision, reserve_override_mib)
         }
         UmaSizing::Glm => recommend_glm5next_defaults(run, host, ckpt, budget_bytes, reserve_mib),
-        UmaSizing::Inkling => recommend_inkling2_defaults(moe, run.exact, host, ckpt, budget_bytes, reserve_mib),
-        UmaSizing::MuseGlimmer => {
-            let cfg = ckpt.muse_glimmer_config.clone().unwrap_or_else(formats::MuseGlimmerConfig::model_15_30b);
-            recommend_muse_glimmer_defaults_inner(
-                crate::cli::muse_fit::Layout {
-                    draft: moe.muse_draft(), prefill_rows: moe.prefill.unwrap_or(0), exact: run.exact,
-                    vision: run.vision, ..Default::default()
-                },
-                host, &cfg, ckpt.weights_bytes, budget_bytes, reserve_mib,
-            )
-        }
+        UmaSizing::Inkling | UmaSizing::MuseGlimmer => unreachable!("BF16 pools handle unknown budgets above"),
         UmaSizing::Qsa | UmaSizing::DenseQsa => {
             let fixed_bytes = qsa_fixed_bytes(ckpt, ple_host, moe, reserve_mib);
             let headroom = budget_bytes.saturating_sub(fixed_bytes);
@@ -476,8 +422,7 @@ fn recommend_qsa_defaults(
     let is_qwen4 = ckpt.family.is_qwen4();
     let dense = ckpt.family.uma_policy().sizing == UmaSizing::DenseQsa;
     let has_weights = ckpt.weights_bytes > 0;
-    // Choose concurrency conservatively: allow simultaneous full contexts, including the wide-stream
-    // scratch cushion. Only admission and the cache margin price the actual shared pool.
+    // Static KV, or an offline estimate without measured storage: allow simultaneous full contexts.
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
         ckpt.slot_256k_bytes
     } else if is_qwen4 {
@@ -641,7 +586,7 @@ mod tests {
             &format!(r#"{{"metadata":{{"total_size":{weights_bytes}}}}}"#),
         );
         dir.write("vision_k6.safetensors", "tower");
-        let (fp, _, moe) = measure_checkpoint_for_run(&dir.0, 0, None, MoeFit::default(), true, None).unwrap();
+        let (fp, storage, moe) = measure_checkpoint_for_run(&dir.0, 0, None, MoeFit::default(), true, None).unwrap();
         let aux_2048 = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, ..Default::default() }
             .auxiliary(&fp, moe, 2048);
         let aux_4096 = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, ..Default::default() }
@@ -650,10 +595,9 @@ mod tests {
 
         // Place budget right between 4-stream vision need for hidden=2048 and hidden=4096.
         let reserve_mib = reserve_mib_for_class(MemoryClass::Full128G);
-        let fixed = qsa_fixed_bytes(&fp, false, moe, reserve_mib);
-        let cache = super::super::qsa_cache_bytes(0, true);
-        let need_2048 = fixed + cache + fp.slot_256k_bytes * 4 + aux_2048 + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
-        let need_4096 = fixed + cache + fp.slot_256k_bytes * 4 + aux_4096 + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
+        let layout = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, reserve_mib, ..Default::default() };
+        let need_4096 = layout.budget(&dir.0, &fp, storage, moe).total() + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
+        let need_2048 = need_4096 - aux_4096 + aux_2048;
         let mid_budget = need_2048 + (need_4096 - need_2048) / 2;
         let mid_kb = mid_budget / 1024;
         let host = HostMemory {
@@ -681,7 +625,7 @@ mod tests {
             .map(|w| w[1].parse().unwrap())
             .unwrap();
         assert!(
-            has_short || streams < 4,
+            !has_short && streams < 4 && prep.argv.windows(2).any(|w| w == ["--ctx", "262144"]),
             "Qwen4Dense hidden_size=4096 vision ladder must not select 4 full streams at mid_budget: {:?}",
             prep.argv
         );

@@ -2721,35 +2721,24 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
       mgr.CanonicalizeCompletedBlocks(0, 1, 3);
       mgr.CaptureCheckpoint(0, 1, kLocalTenant, p192, {}, false);
       mgr.ReleaseSequence(0, 1, true);
-      const auto& budget = mgr.Pool().GetSpillBudget();
-      SpillTicket held;
-      CHECK(mgr.Pool().TryReserveAuxiliarySpill(budget.Config().max_pending_aux_bytes,
-                                               PoolClock{0, budget.CurrentDayId(), 40}, held) ==
-            SpillDecision::Enqueue);
-      mgr.SpillColdPages(1);
-      CHECK(mgr.Pool().CompleteAuxiliarySpill(held, false));
+      // Persist the cold prefix without removing its pages. Only the host payload must be
+      // missing for FindPagedMatch to attempt the optional reload.
+      mgr.Pool().QueueShutdownWriteThroughs(/*include_probation=*/true);
       mgr.FlushSpills();
-
       const auto key_b2 = spill_test::BlockKey(p192, 3);
       CHECK(mgr.SpillStore()->HasPage(key_b2) && mgr.SpillStore()->HasGdpCheckpoint(key_b2));
+      const auto stored = mgr.Pool().GetNodeGdpCheckpoint(mgr.Pool().FindNode(key_b2));
+      CHECK(stored && mgr.Checkpoints().FindGrid(stored->checkpoint_id));
+      if (stored) mgr.Checkpoints().EraseGrid(stored->checkpoint_id);
 
-      // Evict block 2's host grid checkpoint with 4 unrelated grid snapshots while keeping block 2's
-      // page resident in the pool, then capture an off-grid checkpoint at 127 tokens whose charge
-      // exceeds 3 * kda_checkpoint_bytes.
-      for (int id = 10; id < 14; ++id) {
-        std::vector<int> other(64, 1000 + id);
-        CHECK(mgr.OpenSequence(0, uint64_t(id), uint64_t(id), kLocalTenant, other, {}, 1, "auto", false).admitted);
-        mgr.MarkWrittenTokens(uint64_t(id), 64);
-        mgr.CanonicalizeCompletedBlocks(0, uint64_t(id), 1);
-        mgr.CaptureCheckpoint(0, uint64_t(id), kLocalTenant, other, {}, false);
-        mgr.ReleaseSequence(0, uint64_t(id), true);
-      }
       std::vector<int> p193 = p192;
       p193.push_back(999);
       CHECK(mgr.OpenSequence(0, 2, 2, kLocalTenant, p193, {}, 16, "auto", false).admitted);
       mgr.MarkWrittenTokens(2, 193);
       mgr.CanonicalizeCompletedBlocks(0, 2, 3);
+      storage.slot_kda[0][0] = 127;
       mgr.CaptureCheckpoint(0, 2, kLocalTenant, std::span<const int>(p192).first(127), {}, false);
+      storage.slot_kda[0][0] = 0;
       mgr.ReleaseSequence(0, 2, true);
 
       // Block 2's page is still resident in pool_, its host grid payload was evicted, and its disk
@@ -2766,6 +2755,8 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
       // and must not attach a dangling pool checkpoint ID to block 2.
       CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
       CHECK(opened.matched_tokens == 127u);
+      CHECK(storage.slot_kda[0][0] == 127);
+      CHECK(mgr.KdaStoreSizeForTest() == 0u);
       const auto meta_after = mgr.Pool().GetNodeGdpCheckpoint(b2_node);
       if (meta_after && (!meta_before || meta_after->checkpoint_id != meta_before->checkpoint_id)) {
         CHECK(mgr.Checkpoints().FindGrid(meta_after->checkpoint_id) != nullptr);
@@ -2800,8 +2791,9 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
     // and seq 3 on slot 1 holding the 3rd page (0 free, 0 cold pages left).
     std::vector<int> p128 = p64;
     p128.resize(128, 23);
-    auto r2 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p128, {}, 16, "auto", true);
+    auto r2 = mgr.OpenSequence(0, 2, 2, kLocalTenant, p128, {}, 16, "auto", true, crucible::PrefixUse::Replay);
     CHECK(r2.admitted && r2.matched_tokens == 64u);
+    CHECK(mgr.Pool().Stats().probation_promotions == 0);
     std::vector<int> p60(60, 41);
     CHECK(mgr.OpenSequence(1, 3, 3, kLocalTenant, p60, {}, 16, "auto", false).admitted);
     CHECK(mgr.AllocatableAndEvictablePages() == 0u);
@@ -2832,11 +2824,12 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
     std::vector<int> p128_b = p64;
     p128_b.resize(128, 31);
     auto ok = mgr.ReopenSequence(0, 2, 2, 5, kLocalTenant, p128_b, {}, 16, "auto", true,
-                                 [&]() { reset_called = true; });
+                                 [&]() { reset_called = true; }, crucible::PrefixUse::Replay);
     CHECK(ok.admitted);
     CHECK(ok.old_released);
     CHECK(reset_called);
     CHECK(ok.matched_tokens == 64u);
+    CHECK(mgr.Pool().Stats().probation_promotions == 0);
     CHECK(mgr.IsSequenceActive(5));
     mgr.ReleaseSequence(0, 5, false);
     mgr.ReleaseSequence(1, 3, false);

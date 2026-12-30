@@ -1,6 +1,7 @@
 // BatchSession: decode steps, packed verification and the token choice.
 #pragma once
 #include "batch_session.h"
+#include "../runtime/head_support.h"
 
 namespace crucible {
 template <class E>
@@ -139,13 +140,25 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
   crucible::ScopedHeadScreenHint step_hs(engine_, PassHeadHint(ids, HeadScreenHint::kGreedy));
   BindRoute(*active_.at(ids.front()));
   BindScores(ids, std::identity{});
+  const auto& single = *active_.at(ids.front());
+  rabitq::Scope screen(engine_, rabitq::MakePlan(single.ActiveSampling(), ids.size() != 1 ||
+      single.options.grammar || single.options.top_logprobs || check_));
   const auto greedy = engine_.ForwardBatch(tokens, slots);
   if (greedy.size() != ids.size()) throw std::runtime_error("engine returned the wrong batch width");
   std::vector<int> sampled;
   sampled.reserve(ids.size());
-  const auto packets = CollectBatchShortlistPackets(ids);
-  for (size_t row = 0; row < ids.size(); ++row)
-    sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets));
+  if (screen.request.packet) {
+    const auto& options = single.ActiveSampling();
+    const auto position = single.options.ids.size() + single.count;
+    const auto id = rabitq::Draw(screen.request, kVocab, options, single.penalties, position);
+    // Sample() can reuse the tentative argmax on a greedy row. A failed
+    // certificate invalidates that ID as well as the sparse distribution.
+    sampled.push_back(id ? *id : sampling::Draw(engine_.CopyLogits(1, 0), options, single.penalties, position));
+  } else {
+    const auto packets = CollectBatchShortlistPackets(ids);
+    for (size_t row = 0; row < ids.size(); ++row)
+      sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets));
+  }
   // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
   std::vector<uint64_t> spec_ids;
   std::vector<int> spec_rows, spec_tokens;
@@ -443,8 +456,19 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
     if (state.options.crucible_confidence && !(state.forked && !state.count))
       state.tok_conf = engine_.TokenConfidence(row);
   }
-  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   const sampling::Options& active = state.ActiveSampling();
+  if constexpr (requires { engine_.TargetHeadSupport(1, row, active.temperature); }) {
+    if (!saved && !state.options.top_logprobs && (!active.top_k || state.options.grammar) &&
+        sampling::CanScreenSupport(active) && HeadScreenFromEnv()) {
+      const auto support = engine_.TargetHeadSupport(1, row, active.temperature);
+      if (!support.empty()) {
+        if (auto token = sampling::TryHeadDraw(support.front(), engine_.Vocabulary(), active, state.penalties,
+                                               state.options.ids.size() + state.count, state.options.grammar.get()))
+          return *token;
+      }
+    }
+  }
+  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   if (!active.HostDraw() || state.penalties.DryKeepsGreedy(active, greedy)) {
     CheckToken(greedy);
     if (state.options.top_logprobs) {

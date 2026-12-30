@@ -117,10 +117,12 @@ constexpr int kHalfEpi = 1, kHalfPut = 1;
 // stage, two stages, one barrier per stage. Every output keeps its WMMA chain: k blocks in
 // ascending order, one WMMA per 16 k values, an fp32 accumulator from +0; DG and EP change only
 // when the loads run and how the lanes move data. EPI (at most one): as PrefillGemmOutKernel's.
-template <int DG, int EP, int PP, bool F16_OUT = false, class... EPI>
+template <int DG, int EP, int PP, bool F16_OUT = false, int LORA_MODE = 0, class... EPI>
 __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
-    const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
+    const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n,
+    const float* __restrict__ lora_mid, const void* __restrict__ lora_b_t, int lora_rank, EPI... epi) {
   static_assert(sizeof...(EPI) <= 1 && (!F16_OUT || sizeof...(EPI) == 0));
+  static_assert(LORA_MODE >= 0 && LORA_MODE <= 2 && (LORA_MODE == 0 || (!F16_OUT && sizeof...(EPI) == 0)));
   static_assert((DG == 1 || DG == 2) && (EP == 0 || EP == 1) && (PP == 0 || PP == 1));
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int kStage = kHalfKBlock;
@@ -342,6 +344,138 @@ __device__ __forceinline__ void HalfGemmOutBody(const LinJob* __restrict__ lin,
       for (int z = 0; z < 8; ++z)
         stage[(wr * 16 + 2 * z + (lane >> 4)) * kHalfStagePad + wc * 64 + n4 * 16 + (lane & 15)] = acc[n4][rt][z];
     __syncthreads();
+    if constexpr (LORA_MODE != 0) {
+      const int lr0 = wave * 8;
+      const int row_base = __builtin_amdgcn_readfirstlane(it.m0 + (lr0 >> 4) * 64 + rt * 16 + (lr0 & 15));
+      const bool mid_vec4 = ((lora_rank & 3) == 0) && ((reinterpret_cast<uintptr_t>(lora_mid) & 15u) == 0u);
+      auto load_b4 = [&](int k) -> float4 {
+        const size_t off = static_cast<size_t>(k) * static_cast<size_t>(j.O) + static_cast<size_t>(c);
+        if constexpr (LORA_MODE == 2) {
+          const uint2 bw = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(lora_b_t) + off);
+          return make_float4(Bf16(static_cast<uint16_t>(bw.x & 0xFFFFu)), Bf16(static_cast<uint16_t>(bw.x >> 16)),
+                             Bf16(static_cast<uint16_t>(bw.y & 0xFFFFu)), Bf16(static_cast<uint16_t>(bw.y >> 16)));
+        } else {
+          return *reinterpret_cast<const float4*>(static_cast<const float*>(lora_b_t) + off);
+        }
+      };
+      auto store_row = [&](int row, const float vr[4]) {
+        if (L.epi == kEpiStore) {
+          float* d = L.dst + (size_t)row * L.ldd + c;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) d[i] = vr[i];
+        } else if (L.epi == kEpiResidualFp16) {
+          uint16_t* base = reinterpret_cast<uint16_t*>(L.dst) + (size_t)row * (L.ldd ? L.ldd : kWide) + c;
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) {
+            const float gs = L.aux[row * kStreams + s];
+            Fp16ResidualAdd4(base + s * kHidden, vr, gs);
+          }
+        } else {
+#pragma unroll
+          for (int s = 0; s < kStreams; ++s) {
+            const float gs = L.aux[row * kStreams + s];
+            float* d = L.dst + (size_t)row * (L.ldd ? L.ldd : kWide) + s * kHidden + c;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) d[i] += gs * vr[i];
+          }
+        }
+      };
+      // 4-row wave blocking (scalar s_load_b128 for wave-uniform mid, 4-deep B_T loads) with 0 scratch and 0 extra LDS.
+#pragma unroll 1
+      for (int g4 = 0; g4 < 2; ++g4) {
+        const int r0 = __builtin_amdgcn_readfirstlane(row_base + g4 * 4);
+        if (r0 >= j.M) break;
+        if (r0 + 4 <= j.M) {
+          float v[4][4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            const int lr = lr0 + g4 * 4 + q;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[q][i] = 0.f + stage[lr * kHalfStagePad + lane * 4 + i];
+            if constexpr (EP == 1) Wht128Dpp(v[q]);
+            else Wht128(v[q]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[q][i] *= kHadNorm * svh[i];
+          }
+          const float* __restrict__ const m0 = lora_mid + static_cast<size_t>(r0) * static_cast<size_t>(lora_rank);
+          const float* __restrict__ const m1 = m0 + lora_rank;
+          const float* __restrict__ const m2 = m0 + 2 * lora_rank;
+          const float* __restrict__ const m3 = m0 + 3 * lora_rank;
+          if (mid_vec4) {
+#pragma unroll 1
+            for (int k = 0; k < lora_rank; k += 4) {
+              const float4 mv0 = *reinterpret_cast<const float4*>(m0 + k);
+              const float4 mv1 = *reinterpret_cast<const float4*>(m1 + k);
+              const float4 mv2 = *reinterpret_cast<const float4*>(m2 + k);
+              const float4 mv3 = *reinterpret_cast<const float4*>(m3 + k);
+              const float4 bw0 = load_b4(k + 0);
+              const float4 bw1 = load_b4(k + 1);
+              const float4 bw2 = load_b4(k + 2);
+              const float4 bw3 = load_b4(k + 3);
+              auto fma4 = [&](int q, float mv, float4 bw) {
+                v[q][0] = __fmaf_rn(mv, bw.x, v[q][0]);
+                v[q][1] = __fmaf_rn(mv, bw.y, v[q][1]);
+                v[q][2] = __fmaf_rn(mv, bw.z, v[q][2]);
+                v[q][3] = __fmaf_rn(mv, bw.w, v[q][3]);
+              };
+              fma4(0, mv0.x, bw0); fma4(1, mv1.x, bw0); fma4(2, mv2.x, bw0); fma4(3, mv3.x, bw0);
+              fma4(0, mv0.y, bw1); fma4(1, mv1.y, bw1); fma4(2, mv2.y, bw1); fma4(3, mv3.y, bw1);
+              fma4(0, mv0.z, bw2); fma4(1, mv1.z, bw2); fma4(2, mv2.z, bw2); fma4(3, mv3.z, bw2);
+              fma4(0, mv0.w, bw3); fma4(1, mv1.w, bw3); fma4(2, mv2.w, bw3); fma4(3, mv3.w, bw3);
+            }
+          } else {
+            for (int k = 0; k < lora_rank; ++k) {
+              const float mv0 = m0[k], mv1 = m1[k], mv2 = m2[k], mv3 = m3[k];
+              const float4 bw = load_b4(k);
+              v[0][0] = __fmaf_rn(mv0, bw.x, v[0][0]); v[0][1] = __fmaf_rn(mv0, bw.y, v[0][1]);
+              v[0][2] = __fmaf_rn(mv0, bw.z, v[0][2]); v[0][3] = __fmaf_rn(mv0, bw.w, v[0][3]);
+              v[1][0] = __fmaf_rn(mv1, bw.x, v[1][0]); v[1][1] = __fmaf_rn(mv1, bw.y, v[1][1]);
+              v[1][2] = __fmaf_rn(mv1, bw.z, v[1][2]); v[1][3] = __fmaf_rn(mv1, bw.w, v[1][3]);
+              v[2][0] = __fmaf_rn(mv2, bw.x, v[2][0]); v[2][1] = __fmaf_rn(mv2, bw.y, v[2][1]);
+              v[2][2] = __fmaf_rn(mv2, bw.z, v[2][2]); v[2][3] = __fmaf_rn(mv2, bw.w, v[2][3]);
+              v[3][0] = __fmaf_rn(mv3, bw.x, v[3][0]); v[3][1] = __fmaf_rn(mv3, bw.y, v[3][1]);
+              v[3][2] = __fmaf_rn(mv3, bw.z, v[3][2]); v[3][3] = __fmaf_rn(mv3, bw.w, v[3][3]);
+            }
+          }
+#pragma unroll
+          for (int q = 0; q < 4; ++q) store_row(r0 + q, v[q]);
+        } else {
+          const int valid_rows = j.M - r0;
+          float v[4][4];
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            if (q < valid_rows) {
+              const int lr = lr0 + g4 * 4 + q;
+#pragma unroll
+              for (int i = 0; i < 4; ++i) v[q][i] = 0.f + stage[lr * kHalfStagePad + lane * 4 + i];
+              if constexpr (EP == 1) Wht128Dpp(v[q]);
+              else Wht128(v[q]);
+#pragma unroll
+              for (int i = 0; i < 4; ++i) v[q][i] *= kHadNorm * svh[i];
+            }
+          }
+          const float* __restrict__ const m0 = lora_mid + static_cast<size_t>(r0) * static_cast<size_t>(lora_rank);
+          for (int k = 0; k < lora_rank; ++k) {
+            const float4 bw = load_b4(k);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+              if (q < valid_rows) {
+                const float mv = m0[static_cast<size_t>(q) * static_cast<size_t>(lora_rank) + k];
+                v[q][0] = __fmaf_rn(mv, bw.x, v[q][0]);
+                v[q][1] = __fmaf_rn(mv, bw.y, v[q][1]);
+                v[q][2] = __fmaf_rn(mv, bw.z, v[q][2]);
+                v[q][3] = __fmaf_rn(mv, bw.w, v[q][3]);
+              }
+            }
+          }
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            if (q < valid_rows) store_row(r0 + q, v[q]);
+          }
+        }
+      }
+      continue;
+    }
 #if defined(__clang_major__) && __clang_major__ >= 24
     // Keep one copy of the output transform per row tile instead of eight.
 #pragma unroll 1
@@ -396,7 +530,7 @@ template <int KC, class... EPI>
 __global__ void __launch_bounds__(128) HalfGemmOutKernel(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n, EPI... epi) {
   static_assert(KC == 1);
-  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut>(lin, jobs, items, n, epi...);
+  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, false, 0>(lin, jobs, items, n, nullptr, nullptr, 0, epi...);
 }
 
 // A separate entry point keeps the existing FP32 and streaming kernel signatures unchanged.
@@ -405,15 +539,36 @@ template <int KC>
 __global__ void __launch_bounds__(128) HalfGemmOutF16Kernel(const LinJob* __restrict__ lin,
     const HalfGemmJob* __restrict__ jobs, const Exl3GemmItem* __restrict__ items, int n) {
   static_assert(KC == 1);
-  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, true>(lin, jobs, items, n);
+  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, true, 0>(lin, jobs, items, n, nullptr, nullptr, 0);
+}
+
+// Fused PEFT LoRA output epilogue (adds mid @ B_T in FP32 before the single HC residual RMW), eliminating
+// the out-of-MALL 4-stream pf_h_fp16_ RMW pass while keeping HalfGemmOutKernel ISA untouched on stock models.
+template <int KC, bool kBf16B>
+__global__ void __launch_bounds__(128) HalfGemmOutLoraKernel(
+    const LinJob* __restrict__ lin, const HalfGemmJob* __restrict__ jobs,
+    const Exl3GemmItem* __restrict__ items, int n,
+    const float* __restrict__ lora_mid, const void* __restrict__ lora_b_t, int lora_rank) {
+  static_assert(KC == 1);
+  HalfGemmOutBody<kHalfDepth, kHalfEpi, kHalfPut, false, kBf16B ? 2 : 1>(
+      lin, jobs, items, n, lora_mid, lora_b_t, lora_rank);
 }
 
 #ifdef MODULAR_BUILD
 void LaunchHalfGemmOutModular(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items, int n);
+void LaunchHalfGemmOutLoraModular(bool b_bf16, const LinJob* lin, const HalfGemmJob* jobs,
+                                  const Exl3GemmItem* items, int n,
+                                  const float* lora_mid, const void* lora_b_t, int lora_rank);
 #endif
 #ifdef MODULAR_PREFILL_LINEAR_TU
 void LaunchHalfGemmOutModular(const LinJob* lin, const HalfGemmJob* jobs, const Exl3GemmItem* items, int n) {
   HalfGemmOutKernel<kHalfKC><<<n, 128>>>(lin, jobs, items, n);
+}
+void LaunchHalfGemmOutLoraModular(bool b_bf16, const LinJob* lin, const HalfGemmJob* jobs,
+                                  const Exl3GemmItem* items, int n,
+                                  const float* lora_mid, const void* lora_b_t, int lora_rank) {
+  if (b_bf16) HalfGemmOutLoraKernel<kHalfKC, true><<<n, 128>>>(lin, jobs, items, n, lora_mid, lora_b_t, lora_rank);
+  else HalfGemmOutLoraKernel<kHalfKC, false><<<n, 128>>>(lin, jobs, items, n, lora_mid, lora_b_t, lora_rank);
 }
 #endif
 

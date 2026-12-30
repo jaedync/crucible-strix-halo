@@ -59,6 +59,7 @@ class PenaltyHistory {
   }
   int Count(int token) const { return count_[size_t(Checked(token))]; }
   bool InPrompt(int token) const { return flags_[size_t(Checked(token))] & kPrompt; }
+  std::span<const int> ListedTokens() const { return listed_; }
   // True for a token that the prompt or the output ever held; any other token keeps its logit.
   bool Listed(int token) const {
     return token >= 0 && size_t(token) < flags_.size() && (flags_[size_t(token)] & kListed);
@@ -350,8 +351,9 @@ inline std::optional<int> SparseRace(std::span<const float> logits, const Option
 // The same prefix must cross both mass bounds. Within that prefix all weights
 // exceed the largest omitted weight. Thus sorting the full vocabulary cannot
 // change the selected set, including the lower-ID tie break at the boundary.
-inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double lo, double hi,
-                                           const Options& o, uint64_t pos, double omitted_bound) {
+inline std::optional<Distribution> CertifiedDistribution(std::vector<Candidate> high, double lo, double hi,
+                                                         const Options& o, double omitted_bound) {
+  if (high.empty() || !(lo > 0 && lo <= hi && std::isfinite(hi)) || !(omitted_bound >= 0)) return std::nullopt;
   Nucleus(high, hi, o.top_p);
   double before = 0;
   for (size_t i = 0; i + 1 < high.size(); ++i) before += high[i].value;
@@ -365,7 +367,14 @@ inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double l
     ids.push_back(item.token);
     weights.push_back(item.value);
   }
-  return Distribution(std::move(ids), std::move(weights)).KeyedSample(o.seed, pos);
+  return Distribution(std::move(ids), std::move(weights));
+}
+
+inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double lo, double hi,
+                                           const Options& o, uint64_t pos, double omitted_bound) {
+  if (auto dist = CertifiedDistribution(std::move(high), lo, hi, o, omitted_bound))
+    return dist->KeyedSample(o.seed, pos);
+  return std::nullopt;
 }
 
 // Preserve the full softmax sum in input order. Below the cutoff a token cannot
@@ -516,6 +525,15 @@ struct ShortlistPacket {
   struct Item { int token; float value; } items[kShortlistCapacity];
 };
 using ShortlistPackets = std::span<const ShortlistPacket>;
+
+// Confidence uses the raw logit, not the penalized value or normalized weight.
+// The same packet layout covers full and sparsely rescored target heads.
+inline std::optional<float> ChosenLogit(const ShortlistPacket& packet, int chosen) {
+  if (packet.invalid || packet.count > kShortlistCapacity) return std::nullopt;
+  for (int i = 0; i < packet.count; ++i)
+    if (packet.items[i].token == chosen) return packet.items[i].value;
+  return std::nullopt;
+}
 
 inline bool CanPenaltyShortlist(const Options& o) {
   return o.temperature > 0 && o.top_k > 0 && o.top_k <= kShortlistMaxK &&

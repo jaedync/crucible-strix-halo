@@ -37,6 +37,9 @@
 #include "split_attention.h"
 #include "tiled_index.h"
 #include "head_screen.h"
+#include "../../exl3/head_support_gpu.h"
+#include "markov_prefix.h"
+#include "phase_profiler.h"
 #include "decode_fused.h"
 #include "prefill_f16.h"
 #include "verify_rows.h"
@@ -789,71 +792,6 @@ inline int ScoringModeFromConfig(const std::string& sf) {
   return 0;
 }
 
-// Optional env-gated (CRUCIBLE_PROFILE=1) per-phase HIP event profiler (zero overhead when off).
-struct Dsv41PhaseProfiler {
-  bool enabled = false;
-  hipEvent_t ev_a = nullptr;
-  hipEvent_t ev_b = nullptr;
-
-  double engram_wait_ms = 0.0;
-  double engram_gpu_ms = 0.0;
-  double hc_ms = 0.0;
-  double attn_qkv_ms = 0.0;
-  double comp_ms = 0.0;
-  double idx_gpu_ms = 0.0;
-  double idx_host_ms = 0.0;
-  double attn_core_ms = 0.0;
-  double attn_out_ms = 0.0;
-  double moe_gate_ms = 0.0;
-  double moe_routed_ms = 0.0;
-  double moe_shared_ms = 0.0;
-  double head_ms = 0.0;
-  double rollback_ms = 0.0;
-
-  void Init() {
-    const char* env = crucible::SwitchText("CRUCIBLE_PROFILE");
-    enabled = (env != nullptr && env[0] == '1' && env[1] == '\0');
-    if (enabled) {
-      HIP_OK(hipEventCreate(&ev_a));
-      HIP_OK(hipEventCreate(&ev_b));
-    }
-  }
-  void Release() noexcept {
-    if (ev_a) {
-      HIP_OK_CLEANUP(hipEventDestroy(ev_a));
-      ev_a = nullptr;
-    }
-    if (ev_b) {
-      HIP_OK_CLEANUP(hipEventDestroy(ev_b));
-      ev_b = nullptr;
-    }
-    enabled = false;
-  }
-  ~Dsv41PhaseProfiler() { Release(); }
-
-  void ResetPass() noexcept {
-    engram_wait_ms = engram_gpu_ms = hc_ms = attn_qkv_ms = comp_ms = 0.0;
-    idx_gpu_ms = idx_host_ms = attn_core_ms = attn_out_ms = 0.0;
-    moe_gate_ms = moe_routed_ms = moe_shared_ms = head_ms = rollback_ms = 0.0;
-  }
-
-  void StartGpu(hipStream_t stream) const {
-    if (enabled) HIP_OK(hipEventRecord(ev_a, stream));
-  }
-  void StopGpu(hipStream_t stream, double& bucket) const {
-    if (!enabled) return;
-    HIP_OK(hipEventRecord(ev_b, stream));
-    HIP_OK(hipEventSynchronize(ev_b));
-    float ms = 0.0f;
-    HIP_OK(hipEventElapsedTime(&ms, ev_a, ev_b));
-    bucket += static_cast<double>(ms);
-  }
-  static double NowMs() noexcept {
-    using clock = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
-  }
-};
-
 // split: the K-split order of one-row decode. It has no expert buckets, so the slots are one row.
 inline void RunVerifyMoe(Dsv41MoeWidths widths, const Dsv41DeviceExpert* experts, int slots, int topk,
                         int H, int I, float limit, const float* src, Dsv41DeviceWorkspace& ws, hipStream_t stream,
@@ -1404,7 +1342,7 @@ class DeepseekV41GpuModel {
                              int prompt_tokens = 0, Dsv41MoeRoute moe_route = {},
                              Dsv41VisionGpuWorkspace* vision_ws = nullptr,
                              const std::vector<int>* override_rows = nullptr,
-                             const std::vector<float>* override_embeds = nullptr) {
+                             const std::vector<float>* override_embeds = nullptr, Dsv41VerifyReadout* readout = nullptr) {
     const DeepseekV41Config& cfg = w_->cfg;
     const DeepseekV41Geometry& g = cfg.geom;
     const int seqlen = static_cast<int>(input_ids.size());
@@ -1592,6 +1530,20 @@ class DeepseekV41GpuModel {
       return {};
     }
 
+    // Native projection partials are dead. Collect outside capture so graph replays
+    // can serve different temperatures without retaining a host pointer.
+    if (readout && readout->temperature > 0 && !exact_mode && !screen_blocks && !prof_ptr && screen_.Ready() &&
+        out_rows <= ws_.lm_head_max_rows && out_rows <= head_screen::kRows &&
+        ws_.exl3_part_a_cap * sizeof(float) >= size_t(out_rows) * sizeof(sampling::HeadSupport)) {
+      if (!capture) ProjectHead(0, out_rows, false, stream, 0);
+      pass_wait_.Sleep(stream);
+      auto* scratch = reinterpret_cast<sampling::HeadSupport*>(ws_.exl3_part_a);
+      readout->packets = sampling::CollectHeadSupport(ws_.logits, out_rows, g.vocab_size, readout->temperature,
+                                                       scratch, stream);
+      readout->device = ws_.logits;
+      drain_guard.pending = false;
+      return {};
+    }
     std::vector<float> host_logits(static_cast<size_t>(out_rows) * static_cast<size_t>(g.vocab_size), 0.0f);
     const int lm_chunk = std::max(1, ws_.lm_head_max_rows);
     for (int r0 = 0; r0 < out_rows; r0 += lm_chunk) {
@@ -1788,10 +1740,16 @@ class DeepseekV41GpuModel {
 
     const bool capture = graphs_.enabled && graphs_.draft_safe && stream && !prof_.enabled;
     const int screen_blocks = Dsv41DraftBlocks(ScreenBlocks(hint, exact_mode, B_blk), k_cap);
-    auto run = [&] { RunDraftLayers(st, k_cap, exact_mode, capture, stream, screen_blocks); };
+    const auto& d = w_->dspark;
+    const bool prefix = !exact_mode && hint == HeadScreenHint::kExact && screen_.Ready() &&
+                        conf_threshold == kDsv41DraftConfidence && d.has_confidence &&
+                        (d.confidence_proj.IsDenseF16() || d.confidence_proj.weight_f32) &&
+                        g.dspark_markov_rank == markov_detail::kRank && d.markov_w2.IsDenseF16() &&
+                        (d.markov_w1_f32 || d.markov_w1_bf16);
+    auto run = [&] { RunDraftLayers(st, k_cap, exact_mode, capture, stream, screen_blocks, prefix); };
     if (capture) {
       const gpu_detail::Dsv41GraphKey key{st.allocation_id, ws_.allocation_id, 0, 0, screen_blocks, k_cap, 0,
-                                         w_->dspark.topk, exact_mode, false, false, false};
+                                         w_->dspark.topk, exact_mode, false, false, false, prefix};
       graphs_.Draft(key).Run(key, stream, run, [](int) {});
     } else {
       run();
@@ -2927,7 +2885,7 @@ class DeepseekV41GpuModel {
   }
 
   void RunDraftLayers(const Dsv41DeviceState& st, int k_cap, bool exact_mode, bool capture, hipStream_t stream,
-                      int screen_blocks) {
+                      int screen_blocks, bool prefix) {
     const auto& g = w_->cfg.geom;
     const int B_blk = std::max(1, g.dspark_block_size), p0 = st.mtp_pos;
     const int* positions = capture ? ws_.d_positions : nullptr;
@@ -3039,6 +2997,19 @@ class DeepseekV41GpuModel {
     const int m_rank = g.dspark_markov_rank;
     for (int t = 0; t < k_cap; ++t) {
       float* row_logits = ws_.logits + static_cast<size_t>(t) * static_cast<size_t>(g.vocab_size);
+      if (prefix) {
+        const auto& d = w_->dspark;
+        auto* input = ws_.dspark_conf_in + size_t(t) * (H + m_rank);
+        auto* scores = ws_.dspark_conf_out;
+        Dsv41ConcatMarkovConfKernel<<<1, 256, 0, stream>>>(ws_.collapsed + size_t(t) * H, d.markov_w1_f32,
+            d.markov_w1_bf16, ws_.dspark_draft_ids + t, H, m_rank, input);
+        gpu_detail::RunDeviceLinear(d.confidence_proj, input, 1, false, false, ws_.exl3_xh_post, ws_.exl3_part_a,
+                                    scores + t, stream, ws_.exl3_part_a_cap);
+        Dsv41SigmoidInplaceKernel<<<1, 64, 0, stream>>>(scores + t, 1);
+        RunMarkovPrefix(input + H, d.markov_w2.weight_f16, row_logits, g.vocab_size, scores, t,
+                         ws_.dspark_markov_bias, ws_.dspark_draft_ids + t + 1, stream);
+        continue;
+      }
       const float* bias_ptr = nullptr;
       const int* blocks = screen_blocks ? screen_.Blocks(t, screen_blocks) : nullptr;
       if (m_rank > 0 && (w_->dspark.markov_w1_f32 != nullptr || w_->dspark.markov_w1_bf16 != nullptr)) {
@@ -3069,7 +3040,7 @@ class DeepseekV41GpuModel {
         gpu_detail::CheckLaunch("DsparkConfConcat");
       }
     }
-    if (w_->dspark.has_confidence) {
+    if (!prefix && w_->dspark.has_confidence) {
       gpu_detail::RunDeviceLinear(w_->dspark.confidence_proj, ws_.dspark_conf_in, k_cap, false, exact_mode,
                                   ws_.exl3_xh_post, ws_.exl3_part_a, ws_.dspark_conf_out, stream, ws_.exl3_part_a_cap);
       hipLaunchKernelGGL(Dsv41SigmoidInplaceKernel, dim3(static_cast<unsigned>((k_cap + 63) / 64)), dim3(64), 0, stream,

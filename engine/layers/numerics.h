@@ -137,13 +137,16 @@ inline bool GdnStateBf16FromEnv(bool use_pgdn = false) {
   return ResolveGdnStateBf16(v, !use_pgdn && !NumericsExact());
 }
 
-// Runtime CRUCIBLE_HEAD_SCREEN resolution: auto/unset/1 enables 2-bit EXL3 lm_head screening in numerics B,
-// 0 disables, and CRUCIBLE_EXACT=1 forces disabled unconditionally while still validating invalid values.
+// Legacy-only consumers must not silently use another approximation when
+// the user requests v2. Exact mode masks both paths.
+inline const char* RabitqPathFromEnv() {
+  return RabitqPath(NumericsEnv("CRUCIBLE_HEAD_SCREEN"));
+}
 inline bool HeadScreenFromEnv(bool* forced = nullptr) {
   ValidateNumericsSwitches();
   const char* raw = NumericsEnv("CRUCIBLE_HEAD_SCREEN");
   if (forced) *forced = raw && std::string_view(raw) == "1";
-  return ResolveHeadScreenMode(raw, NumericsExact());
+  return ResolveHeadScreenMode(raw, NumericsExact()) && !RabitqPath(raw);
 }
 // Runtime CRUCIBLE_NEMO_REUSE_REPLY resolution: unset/""/1 reuses committed Nano decode state directly
 // across turns (skips FinishTail rebase and 512-token multi-slot cap), 0 rolls back to FinishTail rebase,

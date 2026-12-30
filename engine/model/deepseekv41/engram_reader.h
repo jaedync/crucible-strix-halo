@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -26,6 +27,7 @@
 
 #include "../../exl3/host_exl3.h"
 #include "../../exl3/safetensors.h"
+#include "../../gfx1151/fixed_read.h"
 #include "../../layers/engram_hash.h"
 #include "../../layers/engram_row_cache.h"
 #include "config.h"
@@ -406,7 +408,7 @@ using RawRowCache = engram::RawRowCache<264, Fp8Row, kCacheBudget>;
 }  // namespace engram_detail
 
 // One owner opens, moves or closes the table only when all readers have stopped.
-// All slots share one descriptor per shard and one raw row cache.
+// Slots share checked shard descriptors and one raw row cache.
 class EngramSsdTable {
  public:
   struct Range {
@@ -434,6 +436,7 @@ class EngramSsdTable {
   struct RowStats {
     uint64_t hits, pread_calls, pread_bytes, advice_calls;
     size_t cache_bytes;
+    uint64_t fixed_calls, fixed_bytes;
   };
 
   EngramSsdTable() = default;
@@ -451,13 +454,14 @@ class EngramSsdTable {
   bool IsOpen() const noexcept { return io_ != nullptr; }
   const std::vector<LayerSlice>& Layers() const noexcept { return layers_; }
 
-  // Exclude the header. Count pread attempts and bytes returned, not physical
-  // SSD commands. Drain the workers before sampling a complete pass.
+  // Exclude headers and projections. Count logical fixed ranges and pread
+  // attempts, not physical SSD commands. Drain the workers before sampling.
   RowStats Stats() const noexcept {
     if (!io_) return {};
     return {io_->hits.load(std::memory_order_relaxed), io_->pread_calls.load(std::memory_order_relaxed),
             io_->pread_bytes.load(std::memory_order_relaxed), io_->advice_calls.load(std::memory_order_relaxed),
-            io_->cache ? sizeof(*io_->cache) + sizeof(*io_) + sizeof(io_) : 0};
+            io_->cache ? sizeof(*io_->cache) + sizeof(*io_) + sizeof(io_) + RowIo::kWindowBudget : 0,
+            io_->fixed_calls.load(std::memory_order_relaxed), io_->fixed_bytes.load(std::memory_order_relaxed)};
   }
 
   void Open(const std::string& path, const DeepseekV41Config& cfg) { OpenImpl(path, nullptr, cfg); }
@@ -737,6 +741,12 @@ class EngramSsdTable {
     }
 
     auto io = std::make_unique<RowIo>();
+    for (const auto& [file, shard] : shards) {
+      // Tiny tables fit in one cached sector. Keep their original descriptor.
+      if (shard.id.size < static_cast<off_t>(uma::kBlock)) continue;
+      auto& owned = io->direct.try_emplace(shard.fd, -1).first->second;
+      owned.fd = uma::OpenDirect(shard.fd);
+    }
     if (!slices.empty() && cfg.geom.engram_head_dim == 256) {
       io->cache = std::make_unique_for_overwrite<engram_detail::RawRowCache>();
     }
@@ -788,8 +798,8 @@ class EngramSsdTable {
                                          : std::min(capacity, p.cols - pos % p.cols);
       const size_t scale_pos = pos / strip * (p.cols / 32) + pos % p.cols / 32;
       const size_t scale_count = capacity >= strip ? n / (32 * 32) : n / 32;
-      PreadExact(p.weight.fd, raw.data(), n, p.weight.offset + pos, "wkv.weight");
-      PreadExact(p.scale.fd, raw.data() + n, scale_count, p.scale.offset + scale_pos, "wkv.scale");
+      ReadRange(p.weight.fd, raw.data(), n, p.weight.offset + pos, "wkv.weight");
+      ReadRange(p.scale.fd, raw.data() + n, scale_count, p.scale.offset + scale_pos, "wkv.scale");
       for (size_t i = 0; i < n; i += 32) {
         const float scale = s_lut[raw[n + i / strip * (p.cols / 32) + i % p.cols / 32]];
         for (size_t j = i; j < i + 32; ++j) {
@@ -808,7 +818,7 @@ class EngramSsdTable {
       const auto& src = query ? p.q : p.k;
       for (size_t pos = 0; pos < p.norm_elems;) {
         const size_t n = std::min(bytes / sizeof(float), p.norm_elems - pos);
-        PreadExact(src.fd, raw.data(), n * 2, src.offset + pos * 2, query ? "q_weight" : "k_weight");
+        ReadRange(src.fd, raw.data(), n * 2, src.offset + pos * 2, query ? "q_weight" : "k_weight");
         for (size_t i = 0; i < n; ++i) {
           uint16_t b;
           std::memcpy(&b, raw.data() + i * 2, 2);
@@ -834,6 +844,8 @@ class EngramSsdTable {
     if (row < 0 || row >= ls.rows) return false;
     if (io_->cache && CacheableRow(ls) && io_->cache->Find(layer_slot, row, nullptr)) return true;
     const auto advise = [&](int fd, uint64_t base, int width) {
+      // WILLNEED would fetch a second copy into a cache that O_DIRECT bypasses.
+      if (io_->ready.load(std::memory_order_relaxed) && io_->Direct(fd) >= 0) return true;
       const auto offset = static_cast<off_t>(base + static_cast<uint64_t>(row) * width);
       io_->advice_calls.fetch_add(1, std::memory_order_relaxed);
       return ::posix_fadvise(fd, offset, width, POSIX_FADV_WILLNEED) == 0;
@@ -842,7 +854,7 @@ class EngramSsdTable {
            advise(ls.scale_fd, ls.scale_file_offset, ls.scale_cols);
   }
 
-  // Fetches and dequantizes a single row from `layer_slot` into `dst_f32[head_dim]` via stack-buffered pread.
+  // Publish a row only after both the weight and the scale reads complete.
   // Thread-safe for concurrent callers sharing the read-only shard descriptors (NVMe QD>1).
   void LookupSingleRow(int layer_slot, int64_t row, float* dst_f32) const {
     if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
@@ -868,8 +880,8 @@ class EngramSsdTable {
       }
       const uint64_t w_off = ls.weight_file_offset + static_cast<uint64_t>(row) * ls.head_dim;
       const uint64_t s_off = ls.scale_file_offset + static_cast<uint64_t>(row) * ls.scale_cols;
-      PreadExact(ls.weight_fd, wptr, ls.head_dim, w_off, "embed.weight", io_.get());
-      PreadExact(ls.scale_fd, sptr, ls.scale_cols, s_off, "embed.scale", io_.get());
+      ReadRange(ls.weight_fd, wptr, ls.head_dim, w_off, "embed.weight", true);
+      ReadRange(ls.scale_fd, sptr, ls.scale_cols, s_off, "embed.scale", true);
       if (io_->cache && wide.empty()) io_->cache->Insert(layer_slot, row, raw);
     }
     const float* e8_lut = F8E8M0Table();
@@ -884,7 +896,7 @@ class EngramSsdTable {
     }
   }
 
-  // Fetches `n_cols` rows via pread for one token at `layer_slot`, dequantizes F8_E4M3 * F8_E8M0 into BF16-rounded
+  // Fetches `n_cols` rows for one token at `layer_slot`, dequantizes F8_E4M3 * F8_E8M0 into BF16-rounded
   // float32 output of length `n_cols * head_dim` (matching ParallelEngramEmbedding.forward).
   void LookupTokenRows(int layer_slot, const int64_t* hash_ids, int n_cols, float* out_f32) const {
     if (!IsOpen() || layer_slot < 0 || static_cast<size_t>(layer_slot) >= layers_.size()) {
@@ -899,11 +911,58 @@ class EngramSsdTable {
  private:
   struct RowIo {
     std::atomic<uint64_t> hits{0}, pread_calls{0}, pread_bytes{0}, advice_calls{0};
+    std::atomic<uint64_t> fixed_calls{0}, fixed_bytes{0};
     std::unique_ptr<engram_detail::RawRowCache> cache;
+    std::unordered_map<int, detail::ScopedFd> direct;
+    std::atomic<bool> disabled{false}, ready{false};
+    static constexpr size_t kWindowBytes = 64u << 10, kSlots = 8;
+    static constexpr size_t kWindowBudget = kSlots * kWindowBytes;
+    struct Slot {
+      std::mutex mu;
+      bool attempted = false;
+      uma::FixedWindow window;
+    };
+    std::array<Slot, kSlots> slots;
+    int Direct(int fd) const noexcept {
+      if (disabled.load(std::memory_order_relaxed)) return -1;
+      const auto it = direct.find(fd);
+      return it == direct.end() ? -1 : it->second.fd;
+    }
   };
   // Include tags, FIFO cursors, locks and counters. Reserve at least 1 MiB for
   // allocator metadata and page rounding within the 256 MiB cap.
-  static_assert(sizeof(engram_detail::RawRowCache) + sizeof(RowIo) + sizeof(std::unique_ptr<RowIo>) <= (255u << 20));
+  static_assert(sizeof(engram_detail::RawRowCache) + sizeof(RowIo) + sizeof(std::unique_ptr<RowIo>) +
+                RowIo::kWindowBudget <= (255u << 20));
+
+  void ReadRange(int fd, uint8_t* dst, size_t n, uint64_t offset, const char* label, bool row = false) const {
+    const int direct = io_->Direct(fd);
+    if (direct >= 0) {
+      // The eight prefetch workers can issue reads independently. Extra
+      // callers fall back rather than wait for a busy window.
+      for (auto& slot : io_->slots) {
+        std::unique_lock lock(slot.mu, std::try_to_lock);
+        if (!lock) continue;
+        if (!slot.attempted) {
+          slot.attempted = true;
+          if (!slot.window.Init(RowIo::kWindowBytes)) {
+            io_->disabled.store(true, std::memory_order_relaxed);
+            break;
+          }
+        }
+        if (!slot.window.Copy(direct, offset, dst, n)) {
+          io_->disabled.store(true, std::memory_order_relaxed);
+          break;
+        }
+        io_->ready.store(true, std::memory_order_relaxed);
+        if (row) {
+          io_->fixed_calls.fetch_add(1, std::memory_order_relaxed);
+          io_->fixed_bytes.fetch_add(n, std::memory_order_relaxed);
+        }
+        return;
+      }
+    }
+    PreadExact(fd, dst, n, offset, label, row ? io_.get() : nullptr);
+  }
 
   static void PreadExact(int fd, uint8_t* dst, size_t n, uint64_t offset, const char* label, RowIo* io = nullptr) {
     size_t done = 0;

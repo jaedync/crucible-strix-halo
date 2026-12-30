@@ -213,8 +213,9 @@ hipError_t hipMalloc(void** ptr, size_t bytes) {
       return hipSuccess;
     }
   }
-  p = std::calloc(1, bytes ? bytes : 1);
-  if (!p) return hipErrorOutOfMemory;
+  const size_t alloc_bytes = bytes ? bytes : 1;
+  if (posix_memalign(&p, 256, alloc_bytes) != 0 || !p) return hipErrorOutOfMemory;
+  std::memset(p, 0, alloc_bytes);
   {
     std::lock_guard<std::mutex> lk(mock_hip::mu);
     mock_hip::live_dev[p] = bytes;
@@ -1362,6 +1363,7 @@ struct EngineCleanupHarness {
   std::unique_ptr<MockDevHandle> paged_kv_ctrl_;
   std::unique_ptr<MockDevHandle> paged_kv_slab_;
   std::unique_ptr<MockDevHandle> head_screen_;
+  std::unique_ptr<MockDevHandle> rq_;
   LookaheadRunner lookahead_;
   FILE* route_dump_ = nullptr;
   float* partial_ = reinterpret_cast<float*>(0x1000);
@@ -1527,6 +1529,22 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::double_frees.load() == 0);
   }
 
+  // A partially initialized engine may own only a RaBitQ index.
+  mock_hip::ResetFaults();
+  {
+    EngineCleanupHarness eng;
+    eng.rq_ = std::make_unique<EngineCleanupHarness::MockDevHandle>(64);
+    mock_hip::ClearCallLog(true);
+    eng.ReleaseOwnedResources();
+    CHECK(!eng.rq_);
+    const auto log = mock_hip::SnapshotCallLog();
+    mock_hip::ClearCallLog(false);
+    const auto sync = std::find(log.begin(), log.end(), "hipDeviceSynchronize");
+    const auto release = std::find(log.begin(), log.end(), "hipFree");
+    CHECK(sync < release && release != log.end());
+    CHECK(mock_hip::LiveDevCount() == 0);
+  }
+
   // Case 2: Only lead_ready_, marks_, peft_lora_, and draft_groups_[2] present (no m_.buffers / owned_allocs_)
   // -> must STILL trigger hipDeviceSynchronize before destroying/freeing them.
   mock_hip::ResetFaults();
@@ -1555,12 +1573,40 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::LiveEventCount() == 0);
   }
 
-  // Case 2b: Only peft_lora_ present (no other GPU resources) -> still syncs before freeing peft_lora_.
+  // Case 2b: Only peft_lora_ present (no other GPU resources) -> allocates 1 contiguous 64-byte-aligned arena
+  // and syncs before freeing it. Also verify mock_hip::hipMalloc 64B alignment across varied small sizes (M2),
+  // arena-relative offsets, and OOM / H2D copy failure rollback with zero leaks.
   mock_hip::ResetFaults();
+  {
+    std::vector<void*> probe_ptrs;
+    for (size_t sz : {size_t(16), size_t(24), size_t(32), size_t(48), size_t(64), size_t(80), size_t(96)}) {
+      void* p = nullptr;
+      CHECK(hipMalloc(&p, sz) == hipSuccess && p != nullptr);
+      CHECK((reinterpret_cast<uintptr_t>(p) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+      probe_ptrs.push_back(p);
+    }
+    for (void* p : probe_ptrs) CHECK(hipFree(p) == hipSuccess);
+    CHECK(mock_hip::LiveDevCount() == 0);
+  }
   {
     EngineCleanupHarness eng;
     eng.peft_lora_.Load(active_peft, 8);
     CHECK(eng.peft_lora_.HasGpuAllocations());
+    CHECK(mock_hip::LiveDevCount() == 1);
+    const crucible::PeftLoraDev* d = eng.peft_lora_.Find(0, crucible::PeftLoraTarget::kGdnOut);
+    CHECK(d != nullptr && d->a_hilo != nullptr && d->b_f32_t != nullptr && eng.peft_lora_.Mid() != nullptr);
+    const uintptr_t a_addr = reinterpret_cast<uintptr_t>(d->a_hilo);
+    const uintptr_t b_addr = reinterpret_cast<uintptr_t>(d->b_f32_t);
+    const uintptr_t m_addr = reinterpret_cast<uintptr_t>(eng.peft_lora_.Mid());
+    CHECK((a_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((b_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK((m_addr & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK(((b_addr - a_addr) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    CHECK(((m_addr - a_addr) & (crucible::kPeftLoraArenaAlign - 1)) == 0u);
+    // Exact mode (allow_hilo_pack = false) must retain exact FP32 a_f32 instead of packing a_hilo.
+    eng.peft_lora_.Load(active_peft, 8, nullptr, nullptr, crucible::PeftLoraHipAllocOps::Default(), false);
+    const crucible::PeftLoraDev* d_exact = eng.peft_lora_.Find(0, crucible::PeftLoraTarget::kGdnOut);
+    CHECK(d_exact != nullptr && d_exact->a_f32 != nullptr && d_exact->a_hilo == nullptr);
     mock_hip::ClearCallLog(true);
   }
   {
@@ -1572,6 +1618,20 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
       if (log[size_t(i)] == "hipFree" && idx_first_free < 0) idx_first_free = i;
     }
     CHECK(idx_dev_sync >= 0 && idx_first_free > idx_dev_sync);
+    CHECK(mock_hip::LiveDevCount() == 0 && mock_hip::double_frees.load() == 0);
+  }
+  for (int fault_kind = 0; fault_kind < 2; ++fault_kind) {
+    mock_hip::ResetFaults();
+    if (fault_kind == 0) mock_hip::fail_dev_malloc_after.store(0);
+    else mock_hip::fail_memcpy_after.store(0);
+    crucible::PeftLoraGpuStorage gpu;
+    bool threw = false;
+    try {
+      gpu.Load(active_peft, 8);
+    } catch (const FatalError& err) {
+      threw = (err.Kind() == FatalKind::kDevice);
+    }
+    CHECK(threw && !gpu.HasGpuAllocations() && gpu.ArenaBytes() == 0 && gpu.Mid() == nullptr);
     CHECK(mock_hip::LiveDevCount() == 0 && mock_hip::double_frees.load() == 0);
   }
 

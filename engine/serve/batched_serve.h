@@ -308,9 +308,9 @@ class BatchedServeLoop {
       if (!budget_warn.empty()) std::fprintf(stderr, "%s\n", budget_warn.c_str());
     }
     std::fprintf(stderr,
-                 "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u slots=%d state_dir=%s\n",
+                 "unified kv pool: arch=%s page_bytes=%llu seg_bytes=%llu min_seg=%u max_seg=%u state_dir=%s\n",
                  kModelArch, static_cast<unsigned long long>(page_bytes), static_cast<unsigned long long>(seg_bytes),
-                 min_segments, max_segments, layout.streams, settings.state_dir.empty() ? "off" : "on");
+                 min_segments, max_segments, settings.state_dir.empty() ? "off" : "on");
     if (settings.pd.role.empty()) return;
     paged_pd_ = std::make_unique<PagedPdBridge>(engine, *engine.PagedKvController(), layout.cache_budget, settings.pd);
     session_->SetCacheHooks(paged_pd_->Hooks());
