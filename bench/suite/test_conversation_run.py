@@ -71,8 +71,11 @@ class ConversationRunTests(unittest.TestCase):
             return actual_digest(path)
         with mock.patch.object(runner, "digest", side_effect=fake_digest), contextlib.redirect_stdout(io.StringIO()):
             runner.launch(args)
-        runner.worker(root / "out/request.json")
+        with mock.patch.dict(runner.os.environ):
+            runner.os.environ.pop("HSA_SVM_FOR_PAGED_MEM", None)
+            runner.worker(root / "out/request.json")
         report = json.loads((root / "out/results.json").read_text())
+        self.assertEqual(report["host"]["HSA_SVM_FOR_PAGED_MEM"], "0")
         self.assertEqual(report["turns"][2]["output_ids"], [7])
         self.assertEqual(json.loads((root / "out/exit.json").read_text())["returncode"], 0)
         self.assertTrue((root / "out/host.json").exists())

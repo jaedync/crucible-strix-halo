@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../engine/gfx1151/runtime_memory_policy.h"
 #include "../engine/model/flashnext/model.h"
 #include "../engine/model/flashnext/vision.h"
 
@@ -961,9 +962,7 @@ void TestLoaderRejectsUnreadableSidecarId(const SyntheticPack& pack) {
 
 int main() {
   // Strix Halo memory policy defaults (never overwrite caller values); set before any child initializes HIP.
-  CHECK(setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) == 0);
-  CHECK(setenv("HSA_USE_SVM", "0", 0) == 0);
-  CHECK(setenv("GPU_PINNED_MIN_XFER_SIZE", "65536", 0) == 0);
+  CHECK(crucible::SetRuntimeMemoryDefaults());
 
   TestArenaOverflowAndOomRaii();
   TestUploadMoeOomCleanup();

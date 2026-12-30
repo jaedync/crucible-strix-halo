@@ -103,13 +103,14 @@ class CliTests(unittest.TestCase):
             path = Path(directory) / "host.json"
             argv = ["run.py", "_worker", "/fake", "ckpt", "requests", "4096", str(path)]
             with patch.object(run.sys, "argv", argv), patch.object(run.os, "execv") as execute, \
-                    patch.dict(run.os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}):
+                    patch.dict(run.os.environ, {"HSA_USERPTR_FOR_PAGED_MEM": "0"}, clear=True):
                 run.worker()
                 execute.assert_called_once_with("/fake", ["/fake", "ckpt", "requests", "4096"])
             state = json.loads(path.read_text())
             self.assertIn("MemAvailable", state["meminfo"])
             self.assertIn("buddyinfo", state)
             self.assertEqual(state["environment"]["HSA_USERPTR_FOR_PAGED_MEM"], "0")
+            self.assertEqual(state["environment"]["HSA_SVM_FOR_PAGED_MEM"], "0")
 
     def test_worker_redacts_unknown_environment_and_refuses_exec(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -136,7 +136,9 @@ def _env_enabled(value):
 
 
 def capture_environment(reference=False):
-    env = {**os.environ, 'HSA_USERPTR_FOR_PAGED_MEM': os.environ.get('HSA_USERPTR_FOR_PAGED_MEM', '0')}
+    env = os.environ.copy()
+    env.setdefault('HSA_USERPTR_FOR_PAGED_MEM', '0')
+    env.setdefault('HSA_SVM_FOR_PAGED_MEM', '0')
     # A storage qualification must compare the opt-in with the baseline's full layout.
     if reference and _env_enabled(env.get('CRUCIBLE_COMPACT_STATE')):
         env = {**env, 'CRUCIBLE_COMPACT_STATE': '0'}

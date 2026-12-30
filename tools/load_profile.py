@@ -52,8 +52,10 @@ def main():
     cmd = a.cmd[1:] if a.cmd[:1] == ['--'] else a.cmd
     before = {'fincore': fincore(a.checkpoint), 'meminfo': meminfo()}
     t0 = time.monotonic()
-    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             env={**os.environ, 'HSA_USERPTR_FOR_PAGED_MEM': os.environ.get('HSA_USERPTR_FOR_PAGED_MEM', '0')})
+    env = os.environ.copy()
+    env.setdefault('HSA_USERPTR_FOR_PAGED_MEM', '0')
+    env.setdefault('HSA_SVM_FOR_PAGED_MEM', '0')
+    child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     lines, samples = [], []
 
     def read(stream, name):

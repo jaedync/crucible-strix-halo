@@ -27,7 +27,8 @@ import time
 #    MTP sidecar's sha256, not its path (mtp-knob). The key also holds the source pin (key_inputs).
 # 5: neutralize strtol-truthy and boolean values ('+1', '01', ' 1', 'true') for CRUCIBLE_COMPACT_STATE,
 #    CRUCIBLE_PLE_HOST, and CRUCIBLE_EXACT in reference captures (A3-F4).
-CAPTURE_VERSION = 'gates-baseline-capture-5'
+# 6: set the paged SVM default before a capture starts any HIP threads.
+CAPTURE_VERSION = 'gates-baseline-capture-6'
 # sha256 of the sources of gates.capture_command, capture_environment, cache_environment and baseline_options
 # for each version (tests/test_gates_cache.py checks it; versions 1 to 3 pinned the sources without
 # cache_environment). A source change needs a new version and pin.
@@ -35,7 +36,8 @@ CAPTURE_SOURCE_SHA256 = {'gates-baseline-capture-1': '2b7ba7683753d6d3cc64a3c651
                          'gates-baseline-capture-2': '3184f922091264bcbd6c17994e2cee19a156d318a801b84a865cbe9775449136',
                          'gates-baseline-capture-3': 'af19fc72693ce364676601940703a9ba6b9e6f6656f191108ddd78a31ba38dcd',
                          'gates-baseline-capture-4': 'f626cda57b655616eb7f14dc3882effc2f998dd8131e9517c723f6cf305a1365',
-                         'gates-baseline-capture-5': '6a6ec215662ac2a4345884ac6c03afbbd948a65497ea14c73e049440888134db'}
+                         'gates-baseline-capture-5': '6a6ec215662ac2a4345884ac6c03afbbd948a65497ea14c73e049440888134db',
+                         'gates-baseline-capture-6': 'ccfab46b704be6e7c3eaa72c0a01537068d49fd2b8a6a574b70375a98ea67460'}
 WIDTH = 4 * 2560
 NAMES = tuple(f"h_{layer:02d}.f32" for layer in range(49))
 COPIED = ('run.json', 'stdout.log', 'stderr.log', 'ids.txt')

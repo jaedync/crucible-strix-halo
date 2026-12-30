@@ -530,6 +530,11 @@ class GatesTest(unittest.TestCase):
         with patch.object(g,'digest',side_effect=fake_digest),patch.object(g.subprocess,'run',process),\
                 self.assertRaisesRegex(ValueError,'gate tool changed'): g.run(args)
 
+    def test_uma_startup_defaults(self):
+        with patch.dict(g.os.environ, {}, clear=True):
+            for reference in (False, True):
+                self.assertEqual(g.capture_environment(reference)['HSA_SVM_FOR_PAGED_MEM'], '0')
+
     def test_runtime_environment_records_only_audited_knobs(self):
         args=self.arguments('env-provenance')
         with patch.dict(g.os.environ,{'CRUCIBLE_PF_PAD_H':'1','CRUCIBLE_PF_GDN_MICRO':'1',
