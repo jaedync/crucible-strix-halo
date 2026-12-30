@@ -86,7 +86,6 @@ FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {
     ('engine/ffi/deepseekv41_backend.h', 'crucible::ffi::deepseekv41::DeepseekV41HostSession::OpenWithImages'): 191,
     ('engine/ffi/deepseekv41_backend.h', 'crucible::ffi::deepseekv41::DeepseekV41HostSession::VerifyStep'): 233,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::OpenWithImages'): 161,
-    ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::SpecStepLocked'): 157,
     ('engine/ffi/deepseekv41_ffi.hip', 'crucible::ffi::deepseekv41::DeepseekV41GpuSession::VerifyStep'): 337,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::SpecStep'): 171,
     ('engine/ffi/glm5next_ffi.hip', 'crucible::ffi::Glm5NextGpuSession::Step'): 160,
@@ -129,7 +128,7 @@ RUST_FAMILY_REF_CEILINGS: dict[str, int] = {
 }
 
 FFI_CLONE_PAIR_CEILINGS: dict[tuple[str, str], int] = {
-    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 1038,
+    ('engine/ffi/deepseekv41_backend.h', 'engine/ffi/deepseekv41_ffi.hip'): 1001,
     ('engine/ffi/deepseekv41_paged_kv.h', 'engine/ffi/glm5next_paged_kv.h'): 25,
     ('engine/ffi/glm5next_backend.h', 'engine/ffi/glm5next_ffi.hip'): 138,
     ('engine/ffi/glm5next_ffi.hip', 'engine/ffi/inkling2_ffi.hip'): 34,

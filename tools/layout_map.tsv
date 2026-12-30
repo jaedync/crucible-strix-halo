@@ -191,6 +191,9 @@ engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SV
 engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
 engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
 engine/sampling_generation.h	engine/runtime/sampling_generation.h	runtime	Sampled decode and rejection.	
+engine/exl3/head_support_gpu.h	engine/exl3/head_support_gpu.h	exl3	Native logit reduction and support transfer on the caller stream.	tests/head_support_gpu_test.hip
+engine/exl3/head_support.h	engine/exl3/head_support.h	exl3	Native head support packet and error bound.	Tests: tests/head_support_test.cpp.
+engine/runtime/head_support.h	engine/runtime/head_support.h	runtime	Exact support checks for filtered sampling.	Tests: tests/head_support_test.cpp.
 engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
 engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
 engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
@@ -521,10 +524,13 @@ engine/model/deepseekv41/indexer_iu4.h	engine/model/deepseekv41/indexer_iu4.h	mo
 engine/model/deepseekv41/router_wmma.h	engine/model/deepseekv41/router_wmma.h	model/deepseekv41	Split-FP16 WMMA prefill router logits kernel with adaptive per-row scaling.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_router_wmma_host.cc.
 engine/model/deepseekv41/split_attention.h	engine/model/deepseekv41/split_attention.h	model/deepseekv41	Split-key sparse decode attention with ordered online normalization.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/tiled_index.h	engine/model/deepseekv41/tiled_index.h	model/deepseekv41	FP32 sparse index scores for groups of eight keys.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/phase_profiler.h	engine/model/deepseekv41/phase_profiler.h	model/deepseekv41	Optional DeepSeek phase timers.	CRUCIBLE_PROFILE
+engine/model/deepseekv41/markov_prefix.h	engine/model/deepseekv41/markov_prefix.h	model/deepseekv41	DSpark prefix-only Markov projection and argmax.	tests/deepseekv41/test_dsv41_markov_prefix.hip
 engine/model/deepseekv41/head_screen.h	engine/model/deepseekv41/head_screen.h	model/deepseekv41	Front-ordered group-64 Q2 screen and K=6 EXL3 block rescore.	tests/deepseekv41/test_deepseekv41_head_screen.hip.
 engine/model/deepseekv41/decode_graph.h	engine/model/deepseekv41/decode_graph.h	model/deepseekv41	Segmented decode and DSpark graph cache.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/gpu_model.h	engine/model/deepseekv41/gpu_model.h	model/deepseekv41	Full 40-layer GPU forward, chunked prefill, overlapped Engram, channel-staggered MoE, grouped WMMA, and DSpark orchestrator.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip.
 engine/model/deepseekv41/deepseekv41_kernels_tu.hip	engine/model/deepseekv41/deepseekv41_kernels_tu.hip	model/deepseekv41	Standalone gfx1151 translation unit for deepseek_v41 Wave32 kernels (zero -fgpu-rdc).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.
+engine/ffi/deepseekv41_sampling.h	engine/ffi/deepseekv41_sampling.h	ffi	DeepSeek phase cursor, penalty history and exact support checks.	tests/deepseekv41/test_deepseekv41_dspark.cc.
 engine/ffi/deepseekv41_backend.h	engine/ffi/deepseekv41_backend.h	ffi	Pure-host DeepSeek-V4.1-Flash backend and batch-v1 serve loop for crucible_plugin_v1.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
 engine/ffi/deepseekv41_backend.cc	engine/ffi/deepseekv41_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_deepseekv41_host.so.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
 engine/ffi/deepseekv41_ffi.hip	engine/ffi/deepseekv41_ffi.hip	ffi	Standalone gfx1151 HIP plugin backend for libcrucible_deepseekv41.so (independent of engine.hip).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.

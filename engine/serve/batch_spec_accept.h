@@ -1,6 +1,7 @@
 // BatchSpecDecoderT: solo steps, the accepted tokens and the pending draft pairs.
 #pragma once
 #include "batch_spec_decoder.h"
+#include "../runtime/head_support.h"
 
 // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
 // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
@@ -37,6 +38,14 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
       }
     }
   }
+  if constexpr (requires { engine_.TargetHeadSupport(depth + 1, first, o.temperature); }) {
+    if (!use_packets && (!o.top_k || s.grammar) && sampling::CanScreenSupport(o) && HeadScreenFromEnv()) {
+      const auto support = engine_.TargetHeadSupport(depth + 1, first, o.temperature);
+      if (!support.empty())
+        verified = sampling::MatchHeadRows(support, p.input, greedy, int(vocab), s.sampling, s.phases, s.phase,
+                                            p.next, s.penalties, s.grammar.get(), copy_row);
+    }
+  }
   if (!use_packets && independent && sampling::UseShortlist(o)) {
     auto compact = sampling::TargetCandidates(engine_, o, depth + 1, first);
     if (!compact.empty()) {
@@ -46,19 +55,20 @@ std::vector<int> BatchSpecDecoderT<E>::Accept(State& s, int first, std::span<con
     }
   }
 #ifdef QWEN4_MODEL_TARGET
-  else if (!use_packets && independent && o.top_k == 0 && o.top_p == 1 && o.min_p > 0 && vocab == kVocab &&
-           engine_.HasDeepConf()) {
+  else if (verified.empty() && !use_packets && independent && o.top_k == 0 && o.top_p == 1 && o.min_p > 0 &&
+           vocab == kVocab && engine_.HasDeepConf() && !NumericsExact()) {
     verified = ShortlistVerify(p, first, greedy, o);
   }
 #else
-  else if (!use_packets && independent && o.top_k == 0 && !mtp_overlapped && vocab == kVocab && !NumericsExact()) {
+  else if (verified.empty() && !use_packets && independent && o.top_k == 0 && !mtp_overlapped &&
+           vocab == kVocab && !NumericsExact()) {
     verified = ShortlistVerify(p, first, greedy, o);
   }
 #endif
   // A rejected draft invalidates the rest of its span. Copy only rows that can change the winner.
   const bool lazy_penalties = !s.grammar && o.temperature == 0 && (p.packed_draw || (o.DryActive() && !sampled));
   if (sampled && !lazy_penalties && !use_packets && verified.empty()) logits = engine_.CopyLogits(depth + 1, first);
-  if (s.grammar) {
+  if (s.grammar && verified.empty()) {
     // Structured output: the masked targets (constraint.h), committed to the grammar.
     verified = crucible::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
                                     copy_row, &s.penalties, s.phases, s.phase);

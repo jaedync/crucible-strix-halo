@@ -21,6 +21,8 @@
 #include "switches.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
+#include "runtime/head_support.h"
+#include "exl3/head_support_gpu.h"
 #include "runtime/sampling_topk_gpu.h"
 #include "runtime/draft_accept.h"
 #include "runtime/retained_prefix.h"
@@ -1520,6 +1522,15 @@ class Engine {
     auto result = shortlist_.Select(logits_ + size_t(first) * kVocab, 1, kVocab, vocab, k, draft_blocks_, individual);
     CheckLogitRead();
     return result;
+  }
+  std::vector<sampling::HeadSupport> TargetHeadSupport(int rows, int first, double temperature) const {
+    if (!head_screen_ || rows > kHeadScreenMaxRows) return {};
+    // The native head does not use the Q2 split partials. TargetLogits also resolves overlap.
+    static_assert(sizeof(sampling::HeadSupport) <= sizeof(float) * kHeadScreenMaxTopB * kHeadScreenSplits * 128);
+    auto* scratch = reinterpret_cast<sampling::HeadSupport*>(head_screen_ws_.partial);
+    auto packets = sampling::CollectHeadSupport(TargetLogits(rows, first), rows, kVocab, temperature, scratch, nullptr);
+    CheckLogitRead();
+    return packets;
   }
   std::vector<float> CopyLogits(int rows, int first = 0) const {
     const float* host = HostLogits(TargetLogits(rows, first), size_t(rows) * kVocab);

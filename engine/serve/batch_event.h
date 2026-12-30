@@ -128,10 +128,13 @@ inline bool PhaseAllowsDraftLead(const sampling::Options& base, const sampling::
 
 inline HeadScreenHint PhaseHeadScreenHint(const sampling::Options& base, const sampling::Phases& phases,
                                           sampling::Phase phase) {
+  // A tool delimiter can switch the sampling law within the same verify span.
+  if (phases.tool_sampling) return HeadScreenHint::kExact;
   auto hint = HeadScreenHint::kGreedy;
   phases.Reachable(base, phase, [&](const sampling::Options& o) {
     // CopyLogits can rebuild the full head if DRY becomes active during verification.
-    if (!o.GreedyProposal()) hint = CombineHeadScreenHint(hint, sampling::CanPenaltyShortlist(o)
+    // A penalty can expose a token outside the Q2 blocks, even on a later phase of this pass.
+    if (!o.GreedyProposal()) hint = CombineHeadScreenHint(hint, !o.Penalized() && sampling::CanPenaltyShortlist(o)
         ? HeadScreenHint::kTopK : HeadScreenHint::kExact);
   });
   return hint;
