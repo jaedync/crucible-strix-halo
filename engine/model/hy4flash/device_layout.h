@@ -30,7 +30,7 @@ struct Hy4DeviceLinear {
 // even when the general decode planner would choose two splits.
 inline Hy4DeviceLinear Hy4Exl3Shape(int in, int out, int k, int front_s = 0) {
   if (in <= 0 || in > kVocab || in % 128 || out <= 0 || out > kVocab ||
-      k < kMinExl3K || k > kMaxExl3K || front_s < 0)
+      !IsHy4Exl3K(k) || front_s < 0)
     throw std::invalid_argument("Hy4.1: invalid EXL3 projection");
   if (in == kHidden && out == kVocab) front_s = 1;
   const int padded = ((out + 127) / 128) * 128;
@@ -51,7 +51,7 @@ struct Hy4DeviceMlp {
 inline int Hy4UniformExpertK(const std::array<Hy4DeviceMlp, kExperts>& bank,
                              Hy4DeviceLinear Hy4DeviceMlp::* projection) {
   const int k = (bank.front().*projection).exl3_k;
-  if (k != 4 && k != 5) return 0;
+  if (k != 3 && k != 35 && k != 4 && k != 5) return 0;
   for (const auto& expert : bank) {
     const auto& w = expert.*projection;
     if (w.exl3_k != k || w.front_s) return 0;

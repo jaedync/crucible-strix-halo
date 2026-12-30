@@ -58,8 +58,11 @@ static void CheckWidths(const std::string& json) {
     assert(hy::CheckPackTensor(spec, actual) == k);
     if (k != 4) Reject([&] { hy::CheckTensor(spec, actual); });
   }
+  actual.shape[2] = 56;
+  assert(hy::CheckPackTensor(spec, actual) == 35);
+  Reject([&] { hy::CheckTensor(spec, actual); });
   for (auto shape : std::vector<hy::Shape>{{}, {192, 40}, {192, 40, 48, 1}, {192, 40, 32},
-                                            {192, 40, 56}, {192, 40, 144}, {191, 40, 64}, {192, 36, 64}}) {
+                                            {192, 40, 40}, {192, 40, 72}, {192, 40, 144}, {191, 40, 64}, {192, 36, 64}}) {
     actual.shape = shape;
     Reject([&] { hy::CheckPackTensor(spec, actual); });
   }
@@ -367,7 +370,10 @@ static void CheckLayouts() {
   assert(shape.front_s == 1 && shape.logical_out == 120832 && shape.exl3_k == 6);
   const auto kva = hy::Hy4Exl3Shape(3072, 576, 8);
   assert(kva.out_dim == 640 && kva.logical_out == 576);
-  Reject([] { hy::Hy4Exl3Shape(3072, 576, 35); });
+  const auto k35 = hy::Hy4Exl3Shape(1536, 1536, 35);
+  assert(k35.exl3_k == 35 && k35.front_s == 0);
+  Reject([] { hy::Hy4Exl3Shape(3072, 576, 25); });
+  Reject([] { hy::Hy4Exl3Shape(3072, 576, 45); });
   Reject([] { hy::Hy4Exl3Shape(3072, 576, 3, 32); });
   hy::Hy4DecodeGraphKey key{.allocation_id = 1, .index_limit = 4096};
   auto other = key;

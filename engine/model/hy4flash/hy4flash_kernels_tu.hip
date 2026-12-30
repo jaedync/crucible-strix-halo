@@ -82,7 +82,7 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
 
 void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
                   Hy4LinearScratch s, bool exact, bool paired, Hy4Stream stream) {
-  if (w.exl3_k < kMinExl3K || w.exl3_k > kMaxExl3K || !w.tiles || !w.in_scale || !w.out_scale ||
+  if (!IsHy4Exl3K(w.exl3_k) || !w.tiles || !w.in_scale || !w.out_scale ||
       w.in_dim % 128 || w.out_dim % 128 || (w.front_s && !FrontFitsShape(w.in_dim / 16, w.out_dim / 16, w.front_s)))
     throw std::invalid_argument("Hy4.1: invalid packed projection");
   const uint64_t input_bytes = uint64_t(rows) * w.in_dim * sizeof(uint16_t);
@@ -116,6 +116,7 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
   }
   switch (w.exl3_k) {
     case 3: ProjectPacked<3>(w, rows, layout, s, exact, stream); break;
+    case 35: ProjectPacked<35>(w, rows, layout, s, exact, stream); break;
     case 4: ProjectPacked<4>(w, rows, layout, s, exact, stream); break;
     case 5: ProjectPacked<5>(w, rows, layout, s, exact, stream); break;
     case 6: ProjectPacked<6>(w, rows, layout, s, exact, stream); break;
@@ -283,13 +284,18 @@ void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream st
       constexpr int columns = Height == kHy4PairRows ? 128 : 64;
       const dim3 grid(kLatentMoe / columns, capacity);
       if (fuse && j.kind == Projection::Up) {
-        Hy4RouteProjectKernel<4, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
+        if (width == 3) Hy4RouteProjectKernel<3, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
+        else Hy4RouteProjectKernel<4, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
       } else {
+        if (!width || width == 3) Hy4RouteProjectKernel<3, Height><<<grid, 128, 0, stream>>>(j);
+        if (!width || width == 35) Hy4RouteProjectKernel<35, Height><<<grid, 128, 0, stream>>>(j);
         if (!width || width == 4) Hy4RouteProjectKernel<4, Height><<<grid, 128, 0, stream>>>(j);
         if (!width || width == 5) Hy4RouteProjectKernel<5, Height><<<grid, 128, 0, stream>>>(j);
       }
     } else {
       const dim3 grid(kLatentMoe / 128, capacity);
+      if (!width || width == 3) Hy4MoeFastGemvKernel<3, Height><<<grid, 256, 0, stream>>>(j);
+      if (!width || width == 35) Hy4MoeFastGemvKernel<35, Height><<<grid, 256, 0, stream>>>(j);
       if (!width || width == 4) Hy4MoeFastGemvKernel<4, Height><<<grid, 256, 0, stream>>>(j);
       if (!width || width == 5) Hy4MoeFastGemvKernel<5, Height><<<grid, 256, 0, stream>>>(j);
     }
@@ -303,11 +309,11 @@ void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream st
 
 // The up projection writes its partials into the gate buffer. Restore up
 // first so the gate unpack can reuse that space without a second scratch row.
-template <int Height>
+template <int K, int Height>
 void DecodeGateUp(ExpertJob j, int capacity, Hy4Stream stream) {
   const int blocks = j.routes * kLatentMoe / 1024;
   Hy4PackDecodePairKernel<<<blocks, 256, 0, stream>>>(j);
-  Hy4MoeFastGemvKernel<4, Height, true><<<dim3(kLatentMoe / 128, capacity, 2), 256, 0, stream>>>(j);
+  Hy4MoeFastGemvKernel<K, Height, true><<<dim3(kLatentMoe / 128, capacity, 2), 256, 0, stream>>>(j);
   auto up = j;
   up.kind = Projection::Up;
   up.partial = j.gate;
@@ -339,7 +345,8 @@ void Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   auto* down = Hy4Ptr(p, l.moe_down);
   auto* latent = Hy4Ptr(p, l.latent);
   constexpr bool decode = Height == 1 || Height == kVerifyRows;
-  const bool join = decode && moe.uniform_k[int(Projection::Gate)] == 4 && moe.uniform_k[int(Projection::Up)] == 4;
+  const int gate_k = moe.uniform_k[int(Projection::Gate)];
+  const bool join = decode && (gate_k == 3 || gate_k == 4) && moe.uniform_k[int(Projection::Up)] == gate_k;
   for (auto kind : {Projection::Gate, Projection::Up, Projection::Down}) {
     if (join && kind == Projection::Up) continue;
     float* result = kind == Projection::Gate ? gate : kind == Projection::Up ? up : down;
@@ -353,14 +360,16 @@ void Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
     auto* packed = Hy4Ptr<uint16_t>(p, l.moe_packed);
     if (pitch != routes) packed = paired ? Hy4Ptr<uint16_t>(p, l.linear_partial) : reinterpret_cast<uint16_t*>(result);
     // A mixed bank still needs the FP32 up matrix for the fallback kernel.
-    const bool fuse = paired && moe.uniform_k[int(Projection::Up)] == 4 && moe.uniform_k[int(Projection::Down)] &&
+    const int up_k = moe.uniform_k[int(Projection::Up)];
+    const bool fuse = paired && (up_k == 3 || up_k == 4) && moe.uniform_k[int(Projection::Down)] &&
                       uint64_t(pitch) * kLatentMoe * sizeof(uint16_t) <= l.moe_up.bytes;
     if (fuse && kind == Projection::Down) packed = reinterpret_cast<uint16_t*>(up);
     ExpertJob j{moe.experts, ids, order, tiles, routes, pitch, kind, packed, partial, result,
                 latent, Hy4Stride(l.latent), gate, up};
     if constexpr (decode) {
       if (join && kind == Projection::Gate) {
-        DecodeGateUp<Height>(j, capacity, p.stream);
+        if (gate_k == 3) DecodeGateUp<3, Height>(j, capacity, p.stream);
+        else DecodeGateUp<4, Height>(j, capacity, p.stream);
         continue;
       }
     }

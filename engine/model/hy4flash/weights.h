@@ -182,7 +182,7 @@ inline int CheckPackTensor(const TensorSpec& spec, const st::TensorInfo& actual)
   Require(actual.dtype == "I16" && shape.size() == 3 && spec.shape.size() == 3 &&
           shape[0] == spec.shape[0] && shape[1] == spec.shape[1], spec.name);
   const int k = exl3_host::WidthCodeFromTrellisWords(shape[2]);
-  Require(k >= kMinExl3K && k <= kMaxExl3K, spec.name);
+  Require(IsHy4Exl3K(k), spec.name);
   return k;
 }
 

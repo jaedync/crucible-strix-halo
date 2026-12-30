@@ -26,6 +26,9 @@ inline constexpr int kMaxBatchSlots = 16, kMaxBatchRows = kMaxBatchSlots * kVeri
 inline constexpr int kHy4FlashMaxBatchSlots = kMaxBatchSlots, kHy4FlashMaxBatchRows = kMaxBatchRows;
 inline constexpr int kMaxPrefillRows = 4096, kVisionTileRows = 256;
 inline constexpr int kMinExl3K = 3, kMaxExl3K = 8;
+inline constexpr bool IsHy4Exl3K(int k) noexcept {
+  return (k >= kMinExl3K && k <= kMaxExl3K) || k == 35;
+}
 
 inline constexpr std::array<int, kSparseLayers> kSparseLayerIds{0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41};
 inline constexpr std::array<int, 4> kEngramLayers{1, 11, 21, 31};

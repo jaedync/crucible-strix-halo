@@ -19,10 +19,10 @@ struct Shard {
     header << '"' << name << R"(":{"dtype":")" << dtype << R"(","shape":[)" << dims
            << R"(],"data_offsets":[)" << start << ',' << bytes.size() << "]}";
   }
-  void Write(const std::filesystem::path& path, bool metadata = false) const {
+  void Write(const std::filesystem::path& path, bool metadata = false, int packed_k = 4) const {
     std::string json = "{" + header.str();
-    if (metadata) json += R"(,"__metadata__":{"format":"exl3_ngram_trellis","version":"1","K":"4",
-      "codebook":"mul1","row_dim":"96","rows":"1088"})";
+    if (metadata) json += R"(,"__metadata__":{"format":"exl3_ngram_trellis","version":"1","K":")" +
+                          std::to_string(packed_k) + R"(","codebook":"mul1","row_dim":"96","rows":"1088"})";
     json += "}";
     uint64_t size = json.size();
     std::ofstream out(path, std::ios::binary);
