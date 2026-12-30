@@ -372,22 +372,13 @@ static void TestSinkProjBitExact() {
 }
 
 static void TestMsgGateDownMultiRankBitExact() {
-  constexpr int d = 2304, rank = 64, branches = 3, kMaxN = 128;
-  const size_t row_s = GateRowStride(d, rank);
+  constexpr int d = 2304, max_rank = 64, branches = 3, kMaxN = 128;
+  const size_t max_row_s = GateRowStride(d, max_rank);
   std::mt19937 rng(0x51928u);
   std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
   std::vector<float> h_out(size_t(kMaxN) * d);
-  std::vector<float> h_sc(size_t(branches) * kMaxN * row_s, 0.0f);
-  std::vector<uint16_t> h_w(size_t(rank) * 2 * d);
+  std::vector<uint16_t> h_w(size_t(max_rank) * 2 * d);
   for (float& v : h_out) v = dist(rng);
-  for (int b = 0; b < branches; ++b) {
-    for (int t = 0; t < kMaxN; ++t) {
-      float* rp = h_sc.data() + (size_t(b) * kMaxN + t) * row_s;
-      for (int i = 0; i < d; ++i) rp[i] = dist(rng);
-      rp[d] = 0.73f + 0.01f * float(t % 7);
-      rp[d + 1] = 0.61f + 0.02f * float(b);
-    }
-  }
   for (uint16_t& w : h_w) {
     float f = dist(rng);
     uint32_t bits;
@@ -397,39 +388,52 @@ static void TestMsgGateDownMultiRankBitExact() {
   float *d_out = nullptr, *d_s1 = nullptr, *d_s2 = nullptr;
   uint16_t* d_w = nullptr;
   HIP_OK(hipMalloc(&d_out, h_out.size() * sizeof(float)));
-  HIP_OK(hipMalloc(&d_s1, h_sc.size() * sizeof(float)));
-  HIP_OK(hipMalloc(&d_s2, h_sc.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s1, size_t(branches) * kMaxN * max_row_s * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s2, size_t(branches) * kMaxN * max_row_s * sizeof(float)));
   HIP_OK(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)));
   HIP_OK(hipMemcpy(d_out, h_out.data(), h_out.size() * sizeof(float), hipMemcpyHostToDevice));
   HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
 
-  for (int n : {16, 65, 128}) {
-    HIP_OK(hipMemcpy(d_s1, h_sc.data(), size_t(branches) * n * row_s * sizeof(float), hipMemcpyHostToDevice));
-    HIP_OK(hipMemcpy(d_s2, h_sc.data(), size_t(branches) * n * row_s * sizeof(float), hipMemcpyHostToDevice));
-    InklingAttnPrepParams p1{}, p2{};
-    p1.n_tokens = p2.n_tokens = n;
-    p1.hidden = p2.hidden = d;
-    p1.rank = p2.rank = rank;
-    p1.scratch = d_s1;
-    p2.scratch = d_s2;
+  for (int rank : {61, 63, 64}) {
+    const size_t row_s = GateRowStride(d, rank);
+    std::vector<float> h_sc(size_t(branches) * kMaxN * row_s, 0.0f);
     for (int b = 0; b < branches; ++b) {
-      p1.out[b] = p2.out[b] = d_out;
-      p1.ctrl[b].down = p2.ctrl[b].down = DevicePrepMatrix{d_w, PrepType::kBf16};
+      for (int t = 0; t < kMaxN; ++t) {
+        float* rp = h_sc.data() + (size_t(b) * kMaxN + t) * row_s;
+        for (int i = 0; i < d; ++i) rp[i] = dist(rng);
+        rp[d] = 0.73f + 0.01f * float(t % 7);
+        rp[d + 1] = 0.61f + 0.02f * float(b);
+      }
     }
-    const int tiles = (n + 7) / 8;
-    InklingMsgGateDownFastBf16Kernel<8, false><<<dim3(rank, branches, tiles), 128>>>(p1);
-    InklingMsgGateDownMultiRankBf16Kernel<8, 4, false><<<dim3((rank + 3) / 4, branches, tiles), 128>>>(p2);
-    HIP_OK(hipDeviceSynchronize());
-    std::vector<uint32_t> z1(size_t(branches) * n * row_s), z2(size_t(branches) * n * row_s);
-    HIP_OK(hipMemcpy(z1.data(), d_s1, z1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
-    HIP_OK(hipMemcpy(z2.data(), d_s2, z2.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
-    Require(z1 == z2, "InklingMsgGateDownMultiRank 0-ULP mismatch");
+    for (int n : {16, 65, 128}) {
+      const size_t elems = size_t(branches) * n * row_s;
+      HIP_OK(hipMemcpy(d_s1, h_sc.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(d_s2, h_sc.data(), elems * sizeof(float), hipMemcpyHostToDevice));
+      InklingAttnPrepParams p1{}, p2{};
+      p1.n_tokens = p2.n_tokens = n;
+      p1.hidden = p2.hidden = d;
+      p1.rank = p2.rank = rank;
+      p1.scratch = d_s1;
+      p2.scratch = d_s2;
+      for (int b = 0; b < branches; ++b) {
+        p1.out[b] = p2.out[b] = d_out;
+        p1.ctrl[b].down = p2.ctrl[b].down = DevicePrepMatrix{d_w, PrepType::kBf16};
+      }
+      const int tiles = (n + 7) / 8;
+      InklingMsgGateDownFastBf16Kernel<8, false><<<dim3(rank, branches, tiles), 128>>>(p1);
+      InklingMsgGateDownMultiRankBf16Kernel<8, 4, false><<<dim3((rank + 3) / 4, branches, tiles), 128>>>(p2);
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<uint32_t> z1(elems), z2(elems);
+      HIP_OK(hipMemcpy(z1.data(), d_s1, elems * sizeof(uint32_t), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(z2.data(), d_s2, elems * sizeof(uint32_t), hipMemcpyDeviceToHost));
+      Require(z1 == z2, "InklingMsgGateDownMultiRank 0-ULP mismatch");
+    }
   }
   HIP_OK(hipFree(d_out));
   HIP_OK(hipFree(d_s1));
   HIP_OK(hipFree(d_s2));
   HIP_OK(hipFree(d_w));
-  std::printf("PASS: InklingMsgGateDownMultiRank 0-ULP bit-exact parity (d=2304, rank=64, n=16..128)\n");
+  std::printf("PASS: InklingMsgGateDownMultiRank 0-ULP bit-exact parity (d=2304, rank=61,63,64, n=16..128)\n");
 }
 
 int main() {

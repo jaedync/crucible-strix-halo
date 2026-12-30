@@ -306,7 +306,7 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
     const float* __restrict__ kb, const float* __restrict__ vb,
     int q_heads, int kv_heads, int head_dim, int rows, int row_base_global, int r_base, int window,
     int pos, int ctx_rows, int qh_base, float* __restrict__ out) {
-  __shared__ union {
+  alignas(16) __shared__ union {
     struct { uint16_t k[16][128], v[16][128]; } bf16;
     struct { float k[8][128], v[8][128]; } f32;
   } smem;

@@ -739,7 +739,7 @@ engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy
 engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
 engine/model/hy4flash/gpu_model.h	engine/model/hy4flash/gpu_model.h	model/hy4flash	Target passes, speculative verification and image staging.	Tests: tests/hy4flash/test_hy4flash_dfly2_gpu.hip.
 engine/model/hy4flash/gpu_slice1_kernels.h	engine/model/hy4flash/gpu_slice1_kernels.h	model/hy4flash	EXL3 and dense projections, identity streams, experts and Engram.	Tests: tests/hy4flash/slice1_parity.hip.
-engine/model/hy4flash/gpu_wide_kernels.h	engine/model/hy4flash/gpu_wide_kernels.h	model/hy4flash	Multi-column iHC pre and 256-column MoE staged kernels for Hy4.1 Flash.	Tests: tests/hy4flash/slice1_parity.hip.
+engine/model/hy4flash/gpu_wide_kernels.h	engine/model/hy4flash/gpu_wide_kernels.h	model/hy4flash	Zero-spill 64-row K4 staged MoE projection kernel (Hy4RouteProject64Kernel) for Hy4.1 Flash.	Tests: tests/hy4flash/slice1_parity.hip.
 engine/model/hy4flash/gpu_state.h	engine/model/hy4flash/gpu_state.h	model/hy4flash	Physical slots, workspace, stream and head screen.	Tests: tests/hy4flash/test_hy4flash_unified_kv_gpu.hip.
 engine/model/hy4flash/gpu_weights.h	engine/model/hy4flash/gpu_weights.h	model/hy4flash	Validated EXL3, vision and draft weight loading.	Tests: tests/hy4flash/test_hy4flash_arena_plan.cc.
 engine/model/hy4flash/hy4flash_dfly2_kernels_tu.hip	engine/model/hy4flash/hy4flash_dfly2_kernels_tu.hip	model/hy4flash	Causal DFly2 draft, logit correction and rollback.	Tests: tests/hy4flash/test_hy4flash_dfly2_gpu.hip.

@@ -88,7 +88,8 @@ void ProjectPacked(Hy4DeviceLinear w, int rows, Hy4LinearLayout layout, Hy4Linea
 void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
                   Hy4LinearScratch s, bool exact, int gemv_tile, int split_rows, Hy4Stream stream) {
   if (!IsHy4Exl3K(w.exl3_k) || !w.tiles || !w.in_scale || !w.out_scale ||
-      w.in_dim % 128 || w.out_dim % 128 || (w.front_s && !FrontFitsShape(w.in_dim / 16, w.out_dim / 16, w.front_s)))
+      w.in_dim < 128 || w.out_dim < 128 || w.in_dim % 128 || w.out_dim % 128 ||
+      (w.front_s && !FrontFitsShape(w.in_dim / 16, w.out_dim / 16, w.front_s)))
     throw std::invalid_argument("Hy4.1: invalid packed projection");
   const uint64_t input_bytes = uint64_t(rows) * w.in_dim * sizeof(uint16_t);
   const uint64_t output_bytes = uint64_t(rows) * w.out_dim * sizeof(float);
@@ -102,6 +103,9 @@ void PackedLinear(const Hy4DeviceLinear& w, const float* x, int rows, int stride
                            : exact ? Hy4ScratchPitch(w.in_dim, rows, 2, s.xh_bytes) : w.in_dim;
   const int out = packed || exact ? Hy4ScratchPitch(w.out_dim, rows, 4, s.partial_bytes) : w.out_dim;
   const int splits = Hy4LinearSplits(w, force_gemv ? split_rows : rows, s.partial_bytes, exact);
+  const uint64_t total_partial = uint64_t(rows) * out * splits * sizeof(float);
+  if (s.partial_bytes < total_partial || total_partial >= (1ull << 31))
+    throw std::invalid_argument("Hy4.1: insufficient multi-split projection partial scratch");
   const Hy4LinearLayout layout{pitch, out, splits, packed, gemv_tile == kHy4WideGemv};
   Hy4LinearInputKernel<<<dim3((w.in_dim + 1023) / 1024, rows), 256, 0, stream>>>(
       x, stride, w.in_scale, w.in_dim, layout, s.xh);
@@ -161,13 +165,21 @@ void RunHy4DflyBatchLinearTu(const Hy4DeviceLinear& w, const float* x, int rows,
     Linear(w, x, rows, stride, y, out_stride, s, false, kHy4SuperGemv, ref_rows, stream);
     return;
   }
+  if (w.in_dim < 128 || w.out_dim < 128 || w.in_dim % 128 || w.out_dim % 128) {
+    Linear(w, x, rows, stride, y, out_stride, s, false, 0, rows, stream);
+    return;
+  }
   const int splits = Hy4LinearSplits(w, ref_rows, s.partial_bytes, false);
   auto fits = [&](int tile) {
-    return s.xh_bytes >= uint64_t(tile) * w.in_dim * sizeof(uint16_t) &&
-           s.partial_bytes >= uint64_t(tile) * w.out_dim * splits * sizeof(float);
+    const uint64_t in_b = uint64_t(tile) * w.in_dim * sizeof(uint16_t);
+    const uint64_t out_b = uint64_t(tile) * w.out_dim * splits * sizeof(float);
+    return s.xh_bytes >= in_b && s.partial_bytes >= out_b && in_b < (1ull << 31) && out_b < (1ull << 31);
   };
   const bool wide_enough = (w.out_dim / 128) * splits >= 40 || rows >= 2 * kHy4SuperGemv;
-  const int cap = (wide_enough && fits(kHy4SuperGemv)) ? kHy4SuperGemv : fits(kHy4WideGemv) ? kHy4WideGemv : kVerifyRows;
+  const int cap = (wide_enough && fits(kHy4SuperGemv)) ? kHy4SuperGemv
+                : fits(kHy4WideGemv) ? kHy4WideGemv
+                : fits(kVerifyRows) ? kVerifyRows
+                : ref_rows;
   for (int first = 0; first < rows;) {
     const int n = std::min(cap, rows - first);
     const int gemv_tile = n > kHy4WideGemv ? kHy4SuperGemv : n > kVerifyRows ? kHy4WideGemv : kVerifyRows;
@@ -182,10 +194,10 @@ void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, in
   if (!src || !dst || rows <= 0 || stride < w.in_dim || out_stride < w.logical_out)
     throw std::invalid_argument("Hy4.1: invalid target projection");
   const bool decode = !p.exact_mode && p.DecodeMath();
-  const int super_splits = decode && rows > kHy4WideGemv ? Hy4LinearSplits(w, kVerifyRows, scratch.partial_bytes, false) : 1;
-  const bool super_wide = decode && rows > kHy4WideGemv &&
-                          ((w.out_dim / 128) * super_splits >= 40 || rows >= 2 * kHy4SuperGemv) &&
-                          Hy4CanWideDecode(w, kHy4SuperGemv, scratch.xh_bytes, scratch.partial_bytes);
+  const bool can_super = decode && rows > kHy4WideGemv &&
+                         Hy4CanWideDecode(w, kHy4SuperGemv, scratch.xh_bytes, scratch.partial_bytes);
+  const int super_splits = can_super ? Hy4LinearSplits(w, kVerifyRows, scratch.partial_bytes, false) : 1;
+  const bool super_wide = can_super && ((w.out_dim / 128) * super_splits >= 40 || rows >= 2 * kHy4SuperGemv);
   const bool wide = super_wide ||
                     (decode && rows > kVerifyRows && Hy4CanPairDecode(w, scratch.xh_bytes, scratch.partial_bytes));
   const int tile = !decode ? rows : super_wide ? kHy4SuperGemv : wide ? kHy4WideGemv : kVerifyRows;

@@ -47,7 +47,7 @@ struct Hy4LinearLayout {
 };
 
 inline int Hy4LinearSplits(const Hy4DeviceLinear& w, int rows, uint64_t partial_bytes, bool exact) {
-  if (exact) return 1;
+  if (exact || rows <= 0 || w.out_dim < 128 || w.in_dim < 128) return 1;
   if (rows >= 16) {
     // Keep long WMMA accumulators short. The epilogue reduces the four
     // quarters after they finish and before the output transform.

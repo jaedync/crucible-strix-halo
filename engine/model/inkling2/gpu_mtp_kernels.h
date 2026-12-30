@@ -239,10 +239,10 @@ __global__ void __launch_bounds__(256) InklingMtpBidirGqaKernel(
     const float beta = expf(sc - m_new);
     l_w = l_w * alpha + beta;
     m_w = m_new;
-    if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-    if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-    if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-    if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+    if (lane < head_dim) acc0 = fmaf(acc0, alpha, beta * vh[lane]);
+    if (lane + 32 < head_dim) acc1 = fmaf(acc1, alpha, beta * vh[lane + 32]);
+    if (lane + 64 < head_dim) acc2 = fmaf(acc2, alpha, beta * vh[lane + 64]);
+    if (lane + 96 < head_dim) acc3 = fmaf(acc3, alpha, beta * vh[lane + 96]);
   }
 
   if (lane == 0) {
@@ -782,13 +782,6 @@ inline MtpProposal ProposeMtpBlockGpu(
     bool pending = false;
     ~DownloadGuard() { if (pending) HIP_OK_CLEANUP(hipStreamSynchronize(stream)); }
   } guard{stream};
-  // Reuse the target Q2 head screen for draft argmax when full step logits are not requested (W5-22).
-  const bool use_head_screen =
-      !capture_step_logits && !NumericsExact() && exl3_ws && exl3_ws->screen && unembed_ref.IsExl3() &&
-      unembed_ref.in_dim == exl3_ws->screen->weights.I() &&
-      unembed_ref.out_dim == exl3_ws->screen->weights.O() &&
-      unembed_ref.k == exl3_ws->screen->weights.K() &&
-      g.unpadded_vocab == kHeadScreenInkling2Tokens;
   for (int step = 1; step <= steps; ++step) {
     const float* h_blk_step = ws.h_blk + size_t(step) * size_t(d);
     InklingMtpBuildRnnInputKernel<<<rnn_in_blocks, 256, 0, stream>>>(
@@ -805,21 +798,15 @@ inline MtpProposal ProposeMtpBlockGpu(
         h_blk_step, ws.h_delta, dw.hidden_out_b, d, ws.h_eff);
     HIP_OK(hipGetLastError());
 
-    if (use_head_screen) {
-      auto& screen = *exl3_ws->screen;
-      screen.weights.Score(ws.h_eff, exl3_ws->exl3_xh, 1, kHeadScreenTopBGreedy,
-                           ws.draft_tok + step, screen.scratch, stream);
-    } else {
-      RunInkling2MtpLinear(unembed_ref, ws.h_eff, 1, unembed_stride, ws.logits, exl3_ws, stream);
-      if (final_logit_softcap > 0.0f) {
-        InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, 1), 256, 0, stream>>>(
-            ws.logits, 1, g.unpadded_vocab, unembed_stride, final_logit_softcap);
-        HIP_OK(hipGetLastError());
-      }
-
-      InklingMtpArgmaxKernel<<<1, 256, 0, stream>>>(ws.logits, g.unpadded_vocab, ws.draft_tok + step);
+    RunInkling2MtpLinear(unembed_ref, ws.h_eff, 1, unembed_stride, ws.logits, exl3_ws, stream);
+    if (final_logit_softcap > 0.0f) {
+      InklingLogitSoftcapKernel<<<dim3((g.unpadded_vocab + 255) / 256, 1), 256, 0, stream>>>(
+          ws.logits, 1, g.unpadded_vocab, unembed_stride, final_logit_softcap);
       HIP_OK(hipGetLastError());
     }
+
+    InklingMtpArgmaxKernel<<<1, 256, 0, stream>>>(ws.logits, g.unpadded_vocab, ws.draft_tok + step);
+    HIP_OK(hipGetLastError());
     if (capture_step_logits) {
       HIP_OK(hipMemcpyAsync(out.step_logits[size_t(step - 1)].data(), ws.logits,
                             size_t(g.unpadded_vocab) * sizeof(float), hipMemcpyDeviceToHost, stream));
