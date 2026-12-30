@@ -149,6 +149,39 @@ static void ToolCall() {
   assert(draw() == 3 && grammar.Terminated());
 }
 
+static void VerifySpan() {
+  constexpr int n = 2048;
+  std::vector<float> row(n, -50);
+  row[1] = row[2] = row[3] = 0;
+  std::vector<HeadSupport> support(4, Packet(row, 1));
+  const int input[] = {0, 1, 2, 3};
+  const int greedy[] = {1, 1, 1, 1};
+  Options base{.temperature = 1., .top_p = .95, .repetition_penalty = 1.2};
+  Phases phases;
+  phases.tool_sampling = Options{.temperature = .5, .top_p = .9};
+  phases.tool_start_id = 1;
+  phases.tool_end_id = 2;
+  PenaltyHistory history({}, 0, n);
+  Constraint grammar(std::make_unique<ToolGrammar>(), n, 3, false);
+  std::vector<int> copies;
+  const auto copy = [&](int r) {
+    copies.push_back(r);
+    assert(history.Count(1) == 1);
+    return row;
+  };
+  const auto out = MatchHeadRows(support, input, greedy, n, base, phases, Phase::Output, 1, history, &grammar, copy);
+  assert((out == std::vector<int>{1, 2, 3}));
+  assert(copies == std::vector<int>{1});
+  assert(grammar.Terminated() && grammar.counts.tokens == 3);
+  for (int id : input) assert(!history.Count(id));
+  // A mismatch must not copy or draw the later rows. The first row uses the full sampler on overflow.
+  support[0].count = kSupportCapacity + 1;
+  const int mismatch[] = {0, 4, 5, 6};
+  const auto plain = MatchHeadRows(support, mismatch, greedy, n, base, phases, Phase::Output, 1, history, nullptr,
+                                   [&](int i) { assert(i == 0); return row; });
+  assert(plain == std::vector<int>{Draw(row, base, history, 1)});
+}
+
 static void ToolPhase() {
   Options base{.temperature = 0};
   Phases phases;
@@ -163,6 +196,7 @@ static void ToolPhase() {
 int main() {
   ToolPhase();
   ToolCall();
+  VerifySpan();
   for (int i = 0; i <= 100000; ++i) {
     const double gap = kSupportGap + (kSupportEnd - kSupportGap) * i / 100000.;
     assert(std::abs(SupportTailWeight(gap) / std::exp(-gap) - 1) < 1e-9);

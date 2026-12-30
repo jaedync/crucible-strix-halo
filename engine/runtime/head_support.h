@@ -62,6 +62,7 @@ inline std::optional<Distribution> VerifyHeadSupport(const HeadSupport& p, int v
 // A failed certificate leaves the grammar untouched for the full-row draw.
 inline std::optional<int> TryHeadDraw(const HeadSupport& p, int vocab, const Options& o,
                                       const PenaltyHistory& history, uint64_t position, Constraint* grammar) {
+  if (p.temperature != o.temperature || !CanScreenSupport(o)) return std::nullopt;
   std::vector<uint32_t> mask;
   if (grammar && !grammar->Free()) grammar->FillMask(mask);
   const auto dist = VerifyHeadSupport(p, vocab, o, history, mask);
@@ -69,6 +70,38 @@ inline std::optional<int> TryHeadDraw(const HeadSupport& p, int vocab, const Opt
   const int token = dist->KeyedSample(o.seed, position);
   if (grammar && !grammar->Accept(token)) return std::nullopt;
   return token;
+}
+
+// Later rows see only matched drafts. A phase change can invalidate the packet,
+// not the underlying native logits, which remain live for the whole walk.
+template <class CopyRow>
+std::vector<int> MatchHeadRows(std::span<const HeadSupport> packets, std::span<const int> input,
+                               std::span<const int> greedy, int vocab, const Options& base, const Phases& phases,
+                               Phase phase, uint64_t next, PenaltyHistory& history, Constraint* grammar,
+                               CopyRow&& copy_row) {
+  if (input.empty() || packets.size() != input.size() || greedy.size() < input.size())
+    throw std::invalid_argument("incorrect head support span");
+  ProvisionalTokens prefix(history);
+  std::vector<int> out;
+  const auto draw = [&](int row, int offset) {
+    const auto& o = phases.Active(base, phase);
+    const uint64_t pos = next + offset;
+    if (auto tok = TryHeadDraw(packets[row], vocab, o, history, pos, grammar)) return *tok;
+    if (!grammar) return o.HostDraw() ? Draw(copy_row(row), o, history, pos) : greedy[row];
+    if (o.Penalized()) return ChoosePenalized(*grammar, copy_row(row), o, history, pos);
+    if (o.temperature > 0) return ChooseKeyed(*grammar, copy_row(row), o, o.seed, pos);
+    return ChooseGreedy(*grammar, greedy[row], [&] { return copy_row(row); });
+  };
+  dflash::Walk(dflash::Linear{input.subspan(1)}, draw, [&](int token, bool matched) {
+    out.push_back(token);
+    if (grammar && (token == grammar->StopToken() || grammar->Terminated() || grammar->DeadEnd())) return true;
+    if (matched) {
+      prefix.Add(token);
+      phase = phases.Next(phase, token);
+    }
+    return false;
+  });
+  return out;
 }
 
 }  // namespace crucible::sampling
