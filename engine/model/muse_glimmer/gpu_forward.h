@@ -7,6 +7,7 @@
 #include "../../gfx1151/graph.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
+#include "gpu_decode_gqa16.h"
 #include "gpu_spec_attn_gqa4.h"
 #include "gpu_vision_attention.h"
 

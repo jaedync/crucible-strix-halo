@@ -1,7 +1,7 @@
 // Orthonormal 128-point Hadamard-rotated symmetric INT4 Lightning Indexer for deepseek_v41.
 // Uses RDNA3 v_wmma_i32_16x16x16_iu4_w32 at 32 keys per wave (256 keys per workgroup) on the default
 // (non-exact) path, preserving exact FP32 scoring under CRUCIBLE_EXACT=1 and falling back per tile to
-// Dsv41TiledIndexKernel whenever any query row or key block is non-finite or outside [1e-15, 1e15].
+// Dsv41TiledIndexFallbackPersistentKernel whenever any query row or key block is non-finite or outside [1e-15, 1e15].
 #pragma once
 
 #include <cmath>
@@ -163,97 +163,6 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
     for (int i = 0; i < 8; ++i) any_bad |= invalid[i];
     bad[tile] = any_bad;
     if (any_bad && fallback_any != nullptr) atomicOr(fallback_any, 1);
-  }
-}
-
-// 32 keys per wave (256 keys per workgroup) INT4 WMMA Lightning Indexer.
-// Keeps aux=0 on all global loads so L1/L2 caches reuse query fragments across key tiles and keys across rows.
-__global__ void __launch_bounds__(256) Dsv41Iu4IndexKernel(
-    const uint8_t* __restrict__ data, const float* __restrict__ weights, const float* __restrict__ scales,
-    const int* __restrict__ lengths, const uint8_t* __restrict__ mask, int cols, float scale,
-    float* __restrict__ scores, int score_stride = 0, int mask_stride = 0) {
-  using I2 = int __attribute__((ext_vector_type(2)));
-  using I8 = int __attribute__((ext_vector_type(8)));
-
-  const int row = blockIdx.y;
-  const int wave = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 15;
-  const int parity = (threadIdx.x >> 4) & 1;
-  const int first = blockIdx.x * kIu4KeysPerBlock + wave * kIu4KeysPerWave;
-  if (first >= cols) return;
-
-  const int len = lengths[row];
-  const int c0 = first + lane;
-  const int c1 = first + 16 + lane;
-  const size_t s_stride = static_cast<size_t>(score_stride > 0 ? score_stride : cols);
-  const size_t m_stride = static_cast<size_t>(mask_stride > 0 ? mask_stride : cols);
-  const size_t s_row_off = static_cast<size_t>(row) * s_stride;
-  const size_t m_row_off = static_cast<size_t>(row) * m_stride;
-  if (first >= len) {
-    if (!parity) {
-      if (c0 < cols) scores[s_row_off + static_cast<size_t>(c0)] = -INFINITY;
-      if (c1 < cols) scores[s_row_off + static_cast<size_t>(c1)] = -INFINITY;
-    }
-    return;
-  }
-
-  const int key0 = min(c0, cols - 1);
-  const int key1 = min(c1, cols - 1);
-  const size_t q_head_base = static_cast<size_t>(cols) + static_cast<size_t>(row) * 32u;
-  const size_t q_base0 = (q_head_base + static_cast<size_t>(lane)) * 64u;
-  const size_t q_base1 = (q_head_base + 16u + static_cast<size_t>(lane)) * 64u;
-  const size_t k_base0 = static_cast<size_t>(key0) * 64u;
-  const size_t k_base1 = static_cast<size_t>(key1) * 64u;
-
-  I8 dot0[2] = {};
-  I8 dot1[2] = {};
-#pragma unroll
-  for (int db = 0; db < 64; db += 8) {
-    const auto b0 = *reinterpret_cast<const I2*>(data + k_base0 + db);
-    const auto b1 = *reinterpret_cast<const I2*>(data + k_base1 + db);
-    const auto a0 = *reinterpret_cast<const I2*>(data + q_base0 + db);
-    const auto a1 = *reinterpret_cast<const I2*>(data + q_base1 + db);
-    dot0[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, true, b0, dot0[0], false);
-    dot0[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, true, b0, dot0[1], false);
-    dot1[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a0, true, b1, dot1[0], false);
-    dot1[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a1, true, b1, dot1[1], false);
-  }
-
-  const float ks0 = scales[static_cast<size_t>(key0)];
-  const float ks1 = scales[static_cast<size_t>(key1)];
-  float p0[4] = {};
-  float p1[4] = {};
-#pragma unroll
-  for (int h = 0; h < 2; ++h) {
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int head = row * 32 + h * 16 + 2 * j + parity;
-      const float w = weights[head] * scale;
-      const float qs = scales[static_cast<size_t>(cols) + static_cast<size_t>(head)];
-      const float v0 = static_cast<float>(dot0[h][j]) * (ks0 * qs);
-      const float v1 = static_cast<float>(dot1[h][j]) * (ks1 * qs);
-      const float n0 = fmaf(v0, w, p0[j & 3]);
-      const float n1 = fmaf(v1, w, p1[j & 3]);
-      p0[j & 3] = v0 > 0.0f ? n0 : p0[j & 3];
-      p1[j & 3] = v1 > 0.0f ? n1 : p1[j & 3];
-    }
-  }
-
-  const float s0 = (p0[0] + p0[2]) + (p0[1] + p0[3]);
-  const float s1 = (p1[0] + p1[2]) + (p1[1] + p1[3]);
-  const float tot0 = s0 + __shfl_xor(s0, 16);
-  const float tot1 = s1 + __shfl_xor(s1, 16);
-  if (!parity) {
-    if (c0 < cols) {
-      const size_t soff0 = s_row_off + static_cast<size_t>(c0);
-      const size_t moff0 = m_row_off + static_cast<size_t>(c0);
-      scores[soff0] = (c0 < len && (!mask || mask[moff0])) ? tot0 : -INFINITY;
-    }
-    if (c1 < cols) {
-      const size_t soff1 = s_row_off + static_cast<size_t>(c1);
-      const size_t moff1 = m_row_off + static_cast<size_t>(c1);
-      scores[soff1] = (c1 < len && (!mask || mask[moff1])) ? tot1 : -INFINITY;
-    }
   }
 }
 

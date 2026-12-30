@@ -5,7 +5,7 @@
 // rows on both banks. The outputs must match bit for bit (memcmp):
 //   attention (head_dim 512, 32 heads): scalar split, WMMA<16>, WMMA<32>, WMMA<32, prefill>, RunSplitAttention,
 //   StagePrefillKeys + WMMA<32, prefill, expanded>, batched WMMA<16|32> and RunBatchedSplitAttention;
-//   indexer (index_head_dim 128, 32 heads): Dsv41TiledIndexKernel, RunByteIndex and RunIu4Index, with and
+//   indexer (index_head_dim 128, 32 heads): Dsv41TiledIndexReuseKernel, RunByteIndex and RunIu4Index, with and
 //   without a candidate mask.
 // Runs for the native FP4/FP8 tier and the BF16 tier, at 32 and 64 rows per page.
 #ifndef MODULAR_BUILD
@@ -204,8 +204,8 @@ void CheckLongIndex(Dsv41DeviceArena& arena, const BankPair& banks, const float*
     auto* scores = reinterpret_cast<float*>(arena.AllocBytes(cols * sizeof(float)));
     const auto* len = arena.UploadVector(std::vector<int>{cols - 3});
     const auto* candidates = arena.UploadVector(mask);
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3(cols / 8), dim3(256), 0, stream, q, w, bank, len,
-                       candidates, cols, 0.125f, scores, nullptr, 0, 0);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3(1, ClampGridDimY(cols / 8)), dim3(256), 0, stream, q, w,
+                       bank, len, candidates, 1, cols, 0.125f, scores, 0, 0);
     HIP_OK(hipGetLastError());
     return scores + (cols - tail);
   };
@@ -382,8 +382,8 @@ void TestIndexer(bool native, int rows_shift, hipStream_t stream) {
   const auto* limits = arena.UploadVector(std::vector<int>{19, 17});
   const auto* flags = arena.UploadVector(std::vector<int>{1, 0, 1, 0, 1});
   HIP_OK(hipMemsetAsync(o_paged, 0, 48 * sizeof(float), stream));
-  hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3(3, 2), dim3(256), 0, stream, nullptr, nullptr,
-                     Dsv41KvBank(nullptr, false), limits, rejected, 19, scale, o_paged, flags, 24, 32);
+  hipLaunchKernelGGL(Dsv41TiledIndexFallbackPersistentKernel, dim3(3), dim3(256), 0, stream, nullptr, nullptr,
+                     Dsv41KvBank(nullptr, false), limits, rejected, 2, 19, scale, o_paged, flags, 24, 32);
   HIP_OK(hipGetLastError());
   const auto skipped = Download(o_paged, 48, stream);
   for (int i = 0; i < 48; ++i) {
@@ -401,8 +401,8 @@ void TestIndexer(bool native, int rows_shift, hipStream_t stream) {
       Same(o_flat, o_paged, out_n, what, stream);
     };
     run("tiled index", [&](Dsv41KvBank b, float* o) {
-      hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, d_q, d_w, b,
-                         d_lens, m, keys, scale, o, static_cast<const int*>(nullptr), 0, 0);
+      hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((rows + 7) / 8, (keys + 7) / 8), dim3(256), 0, stream, d_q,
+                         d_w, b, d_lens, m, rows, keys, scale, o, 0, 0);
     });
     const auto exact = Download(o_flat, out_n, stream);
     auto check_fallback = [&] {
@@ -419,10 +419,10 @@ void TestIndexer(bool native, int rows_shift, hipStream_t stream) {
     });
     check_fallback();
     // Negative control: a wrong page table must change the scores, so the parity checks above are not vacuous.
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, d_q, d_w,
-                       banks.flat, d_lens, m, keys, scale, o_flat, static_cast<const int*>(nullptr), 0, 0);
-    hipLaunchKernelGGL(Dsv41TiledIndexKernel, dim3((keys + 7) / 8, rows), dim3(256), 0, stream, d_q, d_w,
-                       banks.swapped, d_lens, m, keys, scale, o_paged, static_cast<const int*>(nullptr), 0, 0);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((rows + 7) / 8, (keys + 7) / 8), dim3(256), 0, stream, d_q,
+                       d_w, banks.flat, d_lens, m, rows, keys, scale, o_flat, 0, 0);
+    hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3((rows + 7) / 8, (keys + 7) / 8), dim3(256), 0, stream, d_q,
+                       d_w, banks.swapped, d_lens, m, rows, keys, scale, o_paged, 0, 0);
     CHECK(Download(o_flat, out_n, stream) != Download(o_paged, out_n, stream));
   }
 }

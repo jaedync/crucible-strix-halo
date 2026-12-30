@@ -31,6 +31,8 @@
 #include "gpu_weights.h"
 #include "hc_decode.h"
 #include "hc_fused.h"
+#include "indexer_cand_topk.h"
+#include "indexer_dispatch.h"
 #include "indexer_iu4.h"
 #include "prefill_wmma.h"
 #include "router_wmma.h"
@@ -58,18 +60,6 @@ inline void CheckLaunch(const char* op) {
   }
 }
 
-inline size_t ByteIndexFloats(int rows, int keys) {
-  // 128 signed bytes and one FP32 scale per vector, plus one fallback flag
-  // per group of eight keys and one per group of 32 query heads.
-  return (static_cast<size_t>(rows) * 32 + keys) * 33 + (keys + 7) / 8 + rows;
-}
-
-inline bool UseByteIndex(int batch, int rows, int keys, size_t capacity) {
-  // The 32 MiB score cap leaves only eight queries at 1M. Do not
-  // fall back to the FP32 dot product for the entire long prefill.
-  return batch >= 16 && rows >= 8 && keys >= 128 && ByteIndexFloats(rows, keys) <= capacity;
-}
-
 inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, size_t words, hipStream_t stream) {
   if (!scratch || !bank.CanStage(rows, words)) return bank;
   hipLaunchKernelGGL(Dsv41ExpandPrefillKeysKernel, dim3((rows + 3) / 4), dim3(256), 0, stream,
@@ -81,55 +71,6 @@ inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, 
 // Direct reads require flat BF16 storage, either original or gathered into scratch.
 inline bool UseExpandedPrefillKeys(Dsv41KvBank bank) {
   return bank.data && !bank.native && !bank.pg.Paged();
-}
-
-inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys, const int* lengths,
-                         const uint8_t* mask, int rows, int cols, float scale, float* scratch, float* scores,
-                         hipStream_t stream, int score_stride = 0, int mask_stride = 0, size_t scratch_cap = 0,
-                         bool pack_keys = true, int max_rows_layout = 0) {
-  const int layout_rows = (max_rows_layout >= rows) ? max_rows_layout : rows;
-  const size_t vectors = static_cast<size_t>(layout_rows) * 32u + static_cast<size_t>(cols);
-  const int blocks = (cols + 7) / 8;
-  auto* codes = reinterpret_cast<signed char*>(scratch);
-  auto* scales = scratch + vectors * 32u;
-  auto* fallback = reinterpret_cast<int*>(scales + vectors);
-  const bool has_any_flags = (scratch_cap >= ByteIndexFloats(layout_rows, cols) + 2u);
-  int* key_any = has_any_flags ? (fallback + blocks + layout_rows) : nullptr;
-  int* query_any = has_any_flags ? (key_any + 1) : nullptr;
-  if (pack_keys) {
-    if (has_any_flags) {
-      if (hipMemsetAsync(key_any, 0, 2u * sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 byte indexer hipMemsetAsync failed");
-      }
-      hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
-                         q, keys, cols, codes, scales, fallback, 0, key_any);
-      CheckLaunch("PackIndexKeys");
-      hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
-                         q, keys, cols, codes, scales, fallback, blocks, query_any);
-      CheckLaunch("PackIndexQueries");
-    } else {
-      hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(blocks + rows)), dim3(256), 0, stream,
-                         q, keys, cols, codes, scales, fallback, 0, nullptr);
-      CheckLaunch("PackIndex");
-    }
-  } else {
-    if (has_any_flags) {
-      if (hipMemsetAsync(query_any, 0, sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 byte indexer hipMemsetAsync failed");
-      }
-    }
-    hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
-                       q, keys, cols, codes, scales, fallback, blocks, query_any);
-    CheckLaunch("PackIndexQueriesReuse");
-  }
-  const unsigned y_tiles = ClampGridDimY((static_cast<size_t>(cols) + 127u) / 128u);
-  hipLaunchKernelGGL(Dsv41ByteIndexReuseKernel, dim3(static_cast<unsigned>(rows), y_tiles), dim3(256), 0, stream,
-                     codes, weights, scales, lengths, mask, rows, cols, scale, scores, score_stride, mask_stride);
-  CheckLaunch("ByteIndexReuse");
-  hipLaunchKernelGGL(Dsv41TiledIndexFallbackPersistentKernel, dim3(static_cast<unsigned>(std::min(blocks, 160))),
-                     dim3(256), 0, stream, q, weights, keys, lengths, mask, rows, cols, scale, scores, fallback,
-                     score_stride, mask_stride, key_any, query_any);
-  CheckLaunch("IndexFallbackPersistent");
 }
 
 inline void RunRouterPrefill(const float* x, const __half* weights, int rows, int width, int cols,
@@ -3476,109 +3417,47 @@ class DeepseekV41GpuModel {
       const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * INH * IHD;
       const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * INH;
 
-      // Level-2 consumer layers (24/28/32/36): score ONLY candidate blocks from layer 20 (abs-2 Rank 3).
-      if (use_cand_only) {
-        const int max_cand_keys = max_cand_blocks * 8;
-        int c_stride = Dsv41PadRowStrideElems(max_cand_keys, sizeof(float));
-        const size_t scores_cap =
-            static_cast<size_t>(idx_plan.chunk_rows) * static_cast<size_t>(idx_plan.score_stride);
-        if (c_stride <= 0 || static_cast<size_t>(rc) * static_cast<size_t>(c_stride) > scores_cap) {
-          c_stride = max_cand_keys;
-        }
-        const bool want_iu4_cand =
-            !exact_mode && simulate_act_quant_ && seqlen >= 16 && rc >= 8 && end_comp >= 128 &&
-            Iu4CandIndexFloats(rc, end_comp, max_cand_blocks) <= ws_.exl3_part_attn_cap;
-        if (want_iu4_cand) {
-          RunIu4CandIndex(queries, weights, keys, ws_.d_comp_lens + r0, ws_.shared_cand_blocks,
-                          ws_.shared_cand_counts, cand_stride, r0, rc, max_cand_blocks, end_comp, w_scale,
-                          ws_.exl3_part_attn, ws_.idx_scores, c_stride, stream);
-        } else {
-          const unsigned y_blks = ClampGridDimY(static_cast<size_t>(max_cand_blocks));
-          hipLaunchKernelGGL(Dsv41CandTiledIndexKernel, dim3(static_cast<unsigned>(rc), y_blks), dim3(256), 0, stream,
-                             queries, weights, keys, ws_.d_comp_lens + r0, ws_.shared_cand_blocks,
-                             ws_.shared_cand_counts, cand_stride, r0, rc, max_cand_blocks, end_comp, w_scale,
-                             ws_.idx_scores, c_stride);
-          gpu_detail::CheckLaunch("CandTiledIndex");
-        }
-        hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                           ws_.idx_scores, ws_.d_comp_lens + r0, ws_.shared_cand_blocks, ws_.shared_cand_counts,
-                           cand_stride, g.candidate_block_size, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                           ws_.shared_topk_raw, c_stride, /*gather_from_full=*/0);
-        gpu_detail::CheckLaunch("RadixCandOnlyTopK");
-        continue;
-      }
-
-      const bool use_iu4_path =
-          !exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-          UseIu4Index(seqlen, rc, end_comp, ws_.exl3_part_attn_cap);
-      const bool use_byte_path =
-          !use_iu4_path && !exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-          gpu_detail::UseByteIndex(seqlen, rc, end_comp, ws_.exl3_part_attn_cap);
-
-      const uint8_t* d_cand_ptr = nullptr;
-      if (uses_cand) {
-        hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                           ws_.shared_cand_blocks, ws_.shared_cand_counts, cand_stride, r0,
-                           rc, end_comp, g.candidate_block_size, ws_.cand_mask, idx_plan.mask_stride);
-        gpu_detail::CheckLaunch("ExpandCandMask");
-        d_cand_ptr = ws_.cand_mask;
-      }
-
-      // The PHASE_ATTN partial buffer (280 MiB at T >= 2048) is free after projecting the head weights.
-      // Default prefill uses the orthonormal Wht128 INT4 WMMA indexer (32 keys/wave, 68.52 MiB at 1M);
-      // CRUCIBLE_EXACT=1 keeps exact FP32 scoring.
-      if (use_iu4_path) {
-        const bool can_reuse_keys = Iu4IndexFloats(max_rc_layout, end_comp) <= ws_.exl3_part_attn_cap;
-        RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                    ws_.exl3_part_attn, ws_.idx_scores, stream, idx_plan.score_stride, idx_plan.mask_stride,
-                    ws_.exl3_part_attn_cap, !(can_reuse_keys && iu4_keys_packed),
-                    can_reuse_keys ? max_rc_layout : rc);
-        if (can_reuse_keys) iu4_keys_packed = true;
-      } else if (use_byte_path) {
-        const bool can_reuse_keys = gpu_detail::ByteIndexFloats(max_rc_layout, end_comp) <= ws_.exl3_part_attn_cap;
-        gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp,
-                                 w_scale, ws_.exl3_part_attn, ws_.idx_scores, stream,
-                                 idx_plan.score_stride, idx_plan.mask_stride, ws_.exl3_part_attn_cap,
-                                 !(can_reuse_keys && byte_keys_packed), can_reuse_keys ? max_rc_layout : rc);
-        if (can_reuse_keys) byte_keys_packed = true;
-      } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
-        const unsigned x_grps = static_cast<unsigned>((rc + 7) / 8);
-        const unsigned y_tiles = ClampGridDimY((static_cast<size_t>(end_comp) + 7u) / 8u);
-        hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3(x_grps, y_tiles), dim3(256), 0, stream,
-                           queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                           ws_.idx_scores, idx_plan.score_stride, idx_plan.mask_stride);
-      } else {
-        hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(end_comp, rc), dim3(256), 0, stream, queries, weights,
-                           keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores,
-                           idx_plan.score_stride, idx_plan.mask_stride);
-      }
-      gpu_detail::CheckLaunch("IndexerScore");
-
-      if (is_cand_src) {
-        const unsigned gx = static_cast<unsigned>((num_blocks + 255) / 256);
-        hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(gx, static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                           ws_.idx_scores, ws_.d_comp_lens + r0, rc, end_comp, g.candidate_block_size,
-                           ws_.cand_bscores, idx_plan.score_stride, idx_plan.bscore_stride);
-        gpu_detail::CheckLaunch("CandidateBlockMax");
-        hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                           ws_.cand_bscores, nullptr, r0, rc, num_blocks, kb, cand_stride,
-                           /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts,
-                           idx_plan.bscore_stride);
-        gpu_detail::CheckLaunch("RadixCandTopK");
-        if (kb > topk && g.candidate_block_size > 0 && (kb * g.candidate_block_size) < end_comp) {
-          hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                             ws_.idx_scores, ws_.d_comp_lens + r0, ws_.shared_cand_blocks, ws_.shared_cand_counts,
-                             cand_stride, g.candidate_block_size, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                             ws_.shared_topk_raw, idx_plan.score_stride, /*gather_from_full=*/1);
-          gpu_detail::CheckLaunch("RadixIdxCandGatherTopK");
-          continue;
-        }
-      }
-
-      hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                         ws_.idx_scores, ws_.d_comp_lens + r0, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                         /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr, idx_plan.score_stride);
-      gpu_detail::CheckLaunch("RadixIdxTopK");
+      gpu_detail::RunIndexerChunk(
+          {.queries = queries,
+           .weights = weights,
+           .keys = keys,
+           .comp_lens = ws_.d_comp_lens + r0,
+           .cand_mask_buf = ws_.cand_mask,
+           .cand_mask_mut = ws_.cand_mask,
+           .shared_cand_blocks = ws_.shared_cand_blocks,
+           .shared_cand_counts = ws_.shared_cand_counts,
+           .shared_cand_blocks_mut = ws_.shared_cand_blocks,
+           .shared_cand_counts_mut = ws_.shared_cand_counts,
+           .shared_topk_raw = ws_.shared_topk_raw,
+           .idx_scores = ws_.idx_scores,
+           .cand_bscores = ws_.cand_bscores,
+           .scratch = ws_.exl3_part_attn,
+           .scratch_cap = ws_.exl3_part_attn_cap,
+           .r0 = r0,
+           .rc = rc,
+           .batch_rows = seqlen,
+           .max_rc_layout = max_rc_layout,
+           .end_comp = end_comp,
+           .topk = topk,
+           .index_topk_stride = std::max(1, g.index_topk),
+           .inh = INH,
+           .ihd = IHD,
+           .cand_block_size = g.candidate_block_size,
+           .cand_stride = cand_stride,
+           .max_cand_blocks = max_cand_blocks,
+           .num_blocks = num_blocks,
+           .kb = kb,
+           .chunk_rows = idx_plan.chunk_rows,
+           .score_stride = idx_plan.score_stride,
+           .mask_stride = idx_plan.mask_stride,
+           .bscore_stride = idx_plan.bscore_stride,
+           .w_scale = w_scale,
+           .exact_mode = exact_mode,
+           .simulate_act_quant = simulate_act_quant_,
+           .uses_cand = uses_cand,
+           .is_cand_src = is_cand_src,
+           .use_cand_only = use_cand_only},
+          iu4_keys_packed, byte_keys_packed, stream);
     }
     if (prof_.enabled) prof_.StopGpu(stream, prof_.idx_gpu_ms);
     return topk;
@@ -3776,98 +3655,47 @@ class DeepseekV41GpuModel {
         const auto* queries = ws_.idx_q + static_cast<size_t>(r0) * static_cast<size_t>(INH * IHD);
         const auto* weights = ws_.idx_head_w + static_cast<size_t>(r0) * static_cast<size_t>(INH);
 
-        if (use_cand_only) {
-          const int max_cand_keys = max_cand_blocks * 8;
-          int c_stride = Dsv41PadRowStrideElems(max_cand_keys, sizeof(float));
-          const size_t scores_cap = static_cast<size_t>(chunk_rows) * static_cast<size_t>(s_st);
-          if (c_stride <= 0 || static_cast<size_t>(rc) * static_cast<size_t>(c_stride) > scores_cap) {
-            c_stride = max_cand_keys;
-          }
-          const bool want_iu4_cand =
-              !exact_mode && simulate_act_quant_ && row_cnt[b] >= 16 && rc >= 8 && end_comp >= 128 &&
-              Iu4CandIndexFloats(rc, end_comp, max_cand_blocks) <= ws_.exl3_part_attn_cap;
-          if (want_iu4_cand) {
-            RunIu4CandIndex(queries, weights, keys, ws_.d_comp_lens + r0, ws_.shared_cand_blocks,
-                            ws_.shared_cand_counts, cand_stride, r0, rc, max_cand_blocks, end_comp, w_scale,
-                            ws_.exl3_part_attn, ws_.idx_scores, c_stride, stream);
-          } else {
-            const unsigned y_blks = ClampGridDimY(static_cast<size_t>(max_cand_blocks));
-            hipLaunchKernelGGL(Dsv41CandTiledIndexKernel, dim3(static_cast<unsigned>(rc), y_blks), dim3(256), 0, stream,
-                               queries, weights, keys, ws_.d_comp_lens + r0, ws_.shared_cand_blocks,
-                               ws_.shared_cand_counts, cand_stride, r0, rc, max_cand_blocks, end_comp, w_scale,
-                               ws_.idx_scores, c_stride);
-            gpu_detail::CheckLaunch("BatchedCandTiledIndex");
-          }
-          hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                             ws_.idx_scores, ws_.d_comp_lens + r0, ws_.shared_cand_blocks, ws_.shared_cand_counts,
-                             cand_stride, g.candidate_block_size, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                             ws_.shared_topk_raw, c_stride, /*gather_from_full=*/0);
-          gpu_detail::CheckLaunch("BatchedRadixCandOnlyTopK");
-          continue;
-        }
-
-        const bool use_iu4_path =
-            !exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-            UseIu4Index(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap);
-        const bool use_byte_path =
-            !use_iu4_path && !exact_mode && simulate_act_quant_ && INH == 32 && IHD == 128 &&
-            gpu_detail::UseByteIndex(row_cnt[b], rc, end_comp, ws_.exl3_part_attn_cap);
-
-        const uint8_t* d_cand_ptr = nullptr;
-        if (uses_cand) {
-          hipLaunchKernelGGL(Dsv41ExpandCandMaskKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                             ws_.shared_cand_blocks, ws_.shared_cand_counts, cand_stride, r0,
-                             rc, end_comp, g.candidate_block_size, ws_.cand_mask, m_st);
-          gpu_detail::CheckLaunch("BatchedExpandCandMask");
-          d_cand_ptr = ws_.cand_mask;
-        }
-        if (use_iu4_path) {
-          const bool can_reuse_keys = Iu4IndexFloats(max_rc_layout, end_comp) <= ws_.exl3_part_attn_cap;
-          RunIu4Index(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                      ws_.exl3_part_attn, ws_.idx_scores, stream, s_st, m_st, ws_.exl3_part_attn_cap,
-                      !(can_reuse_keys && iu4_keys_packed), can_reuse_keys ? max_rc_layout : rc);
-          if (can_reuse_keys) iu4_keys_packed = true;
-        } else if (use_byte_path) {
-          const bool can_reuse_keys = gpu_detail::ByteIndexFloats(max_rc_layout, end_comp) <= ws_.exl3_part_attn_cap;
-          gpu_detail::RunByteIndex(queries, weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale,
-                                   ws_.exl3_part_attn, ws_.idx_scores, stream, s_st, m_st, ws_.exl3_part_attn_cap,
-                                   !(can_reuse_keys && byte_keys_packed), can_reuse_keys ? max_rc_layout : rc);
-          if (can_reuse_keys) byte_keys_packed = true;
-        } else if (INH == 32 && IHD == 128 && (rc > 1 || end_comp >= 2048)) {
-          const unsigned x_grps = static_cast<unsigned>((rc + 7) / 8);
-          const unsigned y_tiles = ClampGridDimY((static_cast<size_t>(end_comp) + 7u) / 8u);
-          hipLaunchKernelGGL(Dsv41TiledIndexReuseKernel, dim3(x_grps, y_tiles), dim3(256), 0, stream, queries,
-                             weights, keys, ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, w_scale, ws_.idx_scores,
-                             s_st, m_st);
-        } else {
-          hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(end_comp, rc), dim3(256), 0, stream, queries, weights, keys,
-                             ws_.d_comp_lens + r0, d_cand_ptr, rc, end_comp, INH, IHD, w_scale, ws_.idx_scores,
-                             s_st, m_st);
-        }
-        gpu_detail::CheckLaunch("BatchedIdxScore");
-
-        if (is_cand_src) {
-          const unsigned gx = static_cast<unsigned>((num_blocks + 255) / 256);
-          hipLaunchKernelGGL(Dsv41CandidateBlockMaxKernel, dim3(gx, static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                             ws_.idx_scores, ws_.d_comp_lens + r0, rc, end_comp, g.candidate_block_size,
-                             ws_.cand_bscores, s_st, b_st);
-          hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                             ws_.cand_bscores, nullptr, r0, rc, num_blocks, kb, cand_stride,
-                             /*is_cand_blocks=*/1, ws_.shared_cand_blocks, ws_.shared_cand_counts, b_st);
-          gpu_detail::CheckLaunch("BatchedRadixCandTopK");
-          if (kb > topk && g.candidate_block_size > 0 && (kb * g.candidate_block_size) < end_comp) {
-            hipLaunchKernelGGL(Dsv41RadixTopKSelectCandKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                               ws_.idx_scores, ws_.d_comp_lens + r0, ws_.shared_cand_blocks, ws_.shared_cand_counts,
-                               cand_stride, g.candidate_block_size, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                               ws_.shared_topk_raw, s_st, /*gather_from_full=*/1);
-            gpu_detail::CheckLaunch("BatchedRadixIdxCandGatherTopK");
-            continue;
-          }
-        }
-        hipLaunchKernelGGL(Dsv41RadixTopKSelectKernel, dim3(static_cast<unsigned>(rc)), dim3(256), 0, stream,
-                           ws_.idx_scores, ws_.d_comp_lens + r0, r0, rc, end_comp, topk, std::max(1, g.index_topk),
-                           /*is_cand_blocks=*/0, ws_.shared_topk_raw, nullptr, s_st);
-        gpu_detail::CheckLaunch("BatchedRadixIdxTopK");
+        gpu_detail::RunIndexerChunk(
+            {.queries = queries,
+             .weights = weights,
+             .keys = keys,
+             .comp_lens = ws_.d_comp_lens + r0,
+             .cand_mask_buf = ws_.cand_mask,
+             .cand_mask_mut = ws_.cand_mask,
+             .shared_cand_blocks = ws_.shared_cand_blocks,
+             .shared_cand_counts = ws_.shared_cand_counts,
+             .shared_cand_blocks_mut = ws_.shared_cand_blocks,
+             .shared_cand_counts_mut = ws_.shared_cand_counts,
+             .shared_topk_raw = ws_.shared_topk_raw,
+             .idx_scores = ws_.idx_scores,
+             .cand_bscores = ws_.cand_bscores,
+             .scratch = ws_.exl3_part_attn,
+             .scratch_cap = ws_.exl3_part_attn_cap,
+             .r0 = r0,
+             .rc = rc,
+             .batch_rows = row_cnt[b],
+             .max_rc_layout = max_rc_layout,
+             .end_comp = end_comp,
+             .topk = topk,
+             .index_topk_stride = std::max(1, g.index_topk),
+             .inh = INH,
+             .ihd = IHD,
+             .cand_block_size = g.candidate_block_size,
+             .cand_stride = cand_stride,
+             .max_cand_blocks = max_cand_blocks,
+             .num_blocks = num_blocks,
+             .kb = kb,
+             .chunk_rows = chunk_rows,
+             .score_stride = s_st,
+             .mask_stride = m_st,
+             .bscore_stride = b_st,
+             .w_scale = w_scale,
+             .exact_mode = exact_mode,
+             .simulate_act_quant = simulate_act_quant_,
+             .uses_cand = uses_cand,
+             .is_cand_src = is_cand_src,
+             .use_cand_only = use_cand_only},
+            iu4_keys_packed, byte_keys_packed, stream);
       }
     }
   }
