@@ -73,6 +73,9 @@ static void Certificates() {
   o.min_p = .005;
   sampling::PenaltyHistory history({}, 0, 32);
   assert(Verify(pkt, 32, o, history));
+  pkt.items[1].id = 5;
+  assert(!Verify(pkt, 32, o, history));
+  pkt.items[1].id = 2;
   history.Add(5);
   o.presence_penalty = 1;
   assert(!Verify(pkt, 32, o, history));

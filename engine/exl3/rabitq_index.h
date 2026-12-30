@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "rabitq_cache.h"
+#include "../runtime/meminfo.h"
 #include <memory>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -75,17 +76,19 @@ struct Index {
     memory.push_back(Allocate(sizeof(T) * n));
     return static_cast<T*>(memory.back().get());
   }
-  void Init(int d, int n, const char* path, const CacheKey& weights) {
-    if (d <= 0 || d > kMaxDim || d % 512 || n <= 0 || n % 128 || n > kHeadScreenMaxBlocks * 128)
+  void Init(int d, int n, const char* path, const CacheKey& weights, bool exl3 = false) {
+    // Stage 0 specializes these widths. Gather needs full blocks and
+    // each of the largest seed grid's shards needs at least 128 rows.
+    if ((d != kHeadScreenDimQwen4 && d != kHeadScreenDimFlashNext && d != kMaxDim) ||
+        n < kSeeds * 128 || n % 256 || n > kHeadScreenMaxBlocks * 128)
       throw std::invalid_argument("unsupported RaBitQ shape");
     const auto basis = ReadCache(path, d, weights);
     const int rank = int(basis.size() / d);
     const size_t codes = size_t(n) * d / 32;
     size_t avail = 0, total = 0;
     Check(hipMemGetInfo(&avail, &total));
-    // Include the bounded build tile and the dense FP32 projection scratch.
-    const size_t need = 8 * codes + size_t(n) * (rank + 64) + (64u << 20);
-    if (!HeadScreenFitsMemory(avail, avail, need)) throw std::runtime_error("insufficient headroom for RaBitQ");
+    if (!IndexFitsMemory(d, n, rank, exl3, avail, AvailableHostMemoryForStart()))
+      throw std::runtime_error("insufficient headroom for RaBitQ");
     std::vector<float> values(basis.begin(), basis.end());
     auto* b = Array<float>(values.size());
     Check(hipMemcpy(b, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice));
@@ -105,13 +108,15 @@ struct Index {
   int Winner() const {
     int id = -1;
     float peak = -INFINITY;
-    if (result.bad || result.count <= 0 || result.count >= kCap) return id;
+    if (result.bad || result.count <= 0 || result.count >= kCap || !std::isfinite(result.peak) ||
+        !std::isfinite(result.omitted) || !std::isfinite(result.mass)) return -1;
     for (int j = 0; j < result.count; ++j) {
       const auto c = result.items[j];
-      if (!std::isfinite(c.score)) return -1;
+      if (c.id < 0 || c.id >= view.rows || !std::isfinite(c.score)) return -1;
       if (c.score > peak || (c.score == peak && c.id < id)) { id = c.id; peak = c.score; }
     }
-    return id;
+    // The exact seed must survive. A tie with an omitted ID cannot prove argmax.
+    return peak >= result.peak && result.omitted < peak ? id : -1;
   }
 };
 

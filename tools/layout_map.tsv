@@ -729,4 +729,5 @@ engine/exl3/rabitq_encode.h	engine/exl3/rabitq_encode.h	exl3	Activation projecti
 engine/exl3/rabitq_gpu.h	engine/exl3/rabitq_gpu.h	exl3	Split score estimates, thresholds and packet gathering.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
 engine/exl3/rabitq_exl3.h	engine/exl3/rabitq_exl3.h	exl3	Front-order EXL3 adapter and exact rescore.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
 engine/model/nemochonk/rabitq.h	engine/model/nemochonk/rabitq.h	model/nemochonk	Nano Q8 and Q6 adapter and exact rescore.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/runtime/rabitq_head.h	engine/runtime/rabitq_head.h	runtime	Fragment inside class Engine: EXL3 RaBitQ initialization and single-row scoring.	Tests: tests/rabitq_gpu_test.hip and bench/rabitq/.
 engine/runtime/rabitq_sampling.h	engine/runtime/rabitq_sampling.h	runtime	Candidate certification and keyed sampling.	Tests: tests/rabitq_test.cpp and bench/rabitq/.

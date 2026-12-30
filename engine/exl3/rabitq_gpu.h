@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "rabitq_encode.h"
+#include <bit>
 
 namespace crucible::rabitq {
 // One wave per vocabulary ID. The binary dot is exact for the rounded
@@ -19,7 +20,7 @@ __device__ __forceinline__ int BinaryDot(const Query* x, const unsigned* words, 
 }
 
 struct Estimate { float mean, sigma, upper, cs_lo, cs_hi; };
-__device__ __forceinline__ Estimate Bound(const Query* x, Factors w, float sub, float dot, bool refine) {
+__device__ __forceinline__ Estimate Bound(const Query* x, int dim, Factors w, float sub, float dot, bool refine) {
   const float alpha = refine ? w.alpha2 : w.alpha0;
   const float sigma = (refine ? w.error2 : w.error0) * x->residual;
   const float mean = fmaf(alpha, dot, sub);
@@ -31,7 +32,7 @@ __device__ __forceinline__ Estimate Bound(const Query* x, Factors w, float sub, 
   const float err = refine ? w.error2 : w.error0;
   // The code error is perpendicular to w. Its squared length is
   // (D-1)*err², so Pythagoras gives a tighter query-rounding term.
-  const float code_norm = sqrtf(w.residual * w.residual + (kMaxDim - 1) * err * err);
+  const float code_norm = sqrtf(w.residual * w.residual + (dim - 1) * err * err);
   const float hi = mean + kZ * sigma + slack + x->error * code_norm;
   return {mean, sigma, fminf(hi, cs), sub - radius, cs};
 }
@@ -64,7 +65,7 @@ static __global__ void __launch_bounds__(128) Stage0(View v) {
   projection = Sum(projection);
   if (lane) return;
   const auto w = v.factors[id];
-  const auto e = Bound(v.x, w, projection * w.projection_step, dot * v.x->quantum, false);
+  const auto e = Bound(v.x, v.dim, w, projection * w.projection_step, dot * v.x->quantum, false);
   Save(v, id, e, 0);
   v.dots[id] = dot;
   v.rough[id] = e.mean;
@@ -139,7 +140,7 @@ __device__ __forceinline__ void Refine(View v, int id, bool live) {
   const auto w = v.factors[id];
   const int high = v.dots[id];
   const float sub = fmaf(-w.alpha0, high * v.x->quantum, v.rough[id]);
-  const auto e = Bound(v.x, w, sub, (2 * high + extra) * v.x->quantum, true);
+  const auto e = Bound(v.x, v.dim, w, sub, (2 * high + extra) * v.x->quantum, true);
   Save(v, id, e, 1);
   if (!live) return;
   atomicAdd(&v.packet->stage0, 1);
@@ -217,11 +218,12 @@ inline void Evaluate(Index& index, const T* input, Plan plan, bool audit, Rescor
   if (!audit) v.audit = nullptr;
   Start(v, input);
   LaunchStage0(v);
-  // A single exact witness suffices for peak cutoffs. Use several
-  // independent shards to keep the bound tight on flat distributions.
+  // A mixed nucleus still needs k distinct witnesses on flat rows.
+  // Powers of two divide every supported vocabulary without a tail.
   constexpr int peak_shards = 16;
+  static_assert(std::has_single_bit(unsigned(kSeeds)) && kSeeds <= 256);
   const bool peak = plan.margin < 0 || plan.k == 1;
-  const int seeds = peak ? peak_shards : kSeeds;
+  const int seeds = peak ? int(std::bit_ceil(unsigned(std::max(peak_shards, plan.k)))) : kSeeds;
   Seeds<<<seeds, 256>>>(v);
   exact(v, seeds);
   Cutoff<<<1, seeds>>>(v, plan);
@@ -234,5 +236,7 @@ inline void Evaluate(Index& index, const T* input, Plan plan, bool audit, Rescor
   Finish<<<1, 1>>>(v);
   Check(hipGetLastError());
   Check(hipMemcpy(&index.result, v.packet, sizeof(Packet), hipMemcpyDeviceToHost));
+  // Count host-side winner rejection as a fallback in the audit as well.
+  if (index.Winner() < 0) index.result.bad = 1;
 }
 }  // namespace crucible::rabitq

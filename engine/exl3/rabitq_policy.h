@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "head_screen_policy.h"
+#include <optional>
 
 namespace crucible::rabitq {
 inline constexpr int kCap = 8192;
@@ -8,6 +9,16 @@ inline constexpr int kSeeds = 64;
 inline constexpr int kMaxDim = 3072;
 inline constexpr int kMaxRank = 128;
 inline constexpr float kZ = 8.5f;
+
+// The build tile and projection scratch share the 64 MiB allowance.
+// Only EXL3 also allocates a workspace for delayed full projection.
+constexpr bool IndexFitsMemory(int d, int n, int rank, bool exl3, size_t device_free,
+                               std::optional<uint64_t> host_free) {
+  const size_t codes = size_t(n) * d / 32;
+  const size_t bytes = 8 * codes + size_t(n) * (rank + 64) + (64u << 20);
+  const size_t scratch = exl3 ? HeadScreenScratchBytes(d, n) : 0;
+  return HeadScreenFitsMemory(device_free, host_free.value_or(device_free), bytes + scratch);
+}
 
 struct Plan {
   bool enabled = false, mass = false;

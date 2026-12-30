@@ -2,6 +2,7 @@
 #pragma once
 #include "../exl3/rabitq_policy.h"
 #include "sampling_penalty.h"
+#include <array>
 
 namespace crucible::rabitq {
 // With omitted mass in [0, M], the same retained prefix must cross
@@ -46,16 +47,22 @@ inline std::optional<sampling::Distribution> Verify(const Packet& pkt, int vocab
       !std::isfinite(pkt.omitted) || !std::isfinite(pkt.mass) || (o.Penalized() && !history.Active())) return std::nullopt;
   std::vector<sampling::Candidate> ranked;
   ranked.reserve(pkt.count);
+  std::array<int, kCap> ids;
   float raw_peak = -INFINITY;
   for (int i = 0; i < pkt.count; ++i) {
     const auto [id, raw] = pkt.items[i];
     if (id < 0 || id >= vocab || !std::isfinite(raw)) return std::nullopt;
+    ids[i] = id;
     raw_peak = std::max(raw_peak, raw);
     const float score = o.Penalized() ? history.Penalize(raw, id, o) : raw;
     if (!std::isfinite(score)) return std::nullopt;
     ranked.push_back({id, score});
   }
   if (raw_peak < pkt.peak) return std::nullopt;
+  // Reject repeats before top-k truncation can hide a duplicate.
+  const auto end = ids.begin() + pkt.count;
+  std::sort(ids.begin(), end);
+  if (std::adjacent_find(ids.begin(), end) != end) return std::nullopt;
   if (o.top_k > 0 && o.temperature > 0) {
     const int count = std::min(plan.k, pkt.count);
     std::partial_sort(ranked.begin(), ranked.begin() + count, ranked.end(), sampling::Higher);

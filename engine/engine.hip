@@ -3175,34 +3175,7 @@ class Engine {
     }
   }
 
-  rabitq::Exl3Head RabitqHead() const {
-    const auto& h = m_.head;
-    return {h.tiles, h.suh, h.svh, h.I, h.O, h.K};
-  }
-
-  bool ScoreRabitq(const Plans& P) {
-    if (!rabitq_request || !rabitq_request->plan.enabled || !rq_ || rabitq::UseBaseline()) return false;
-    const auto h = RabitqHead();
-    LaunchHeadScreenLinIn(x_, h.su, xh_, h.dim, 1);
-#ifdef RABITQ_BENCH
-    if (rabitq::bench::mode == rabitq::bench::Mode::Calibrate) rabitq::bench::Record(*rq_, h.dim, xh_);
-#endif
-    if (!rq_->ready || !rabitq::UseIndex()) return false;
-    lookahead_.Stop();
-    rabitq::ScoreExl3(*rq_, h, xh_, rabitq_request->plan, rabitq::Auditing());
-#ifdef RABITQ_BENCH
-    rabitq::bench::Observe(rq_->result);
-    if (rabitq::Auditing()) return false;
-#endif
-    if (rq_->Winner() < 0) return false;
-    HIP_OK(hipMemcpyAsync(head_screen_ws_.x_saved, x_, kHidden * sizeof(float), hipMemcpyDeviceToDevice));
-    head_screen_ws_.active_rows = 1;
-    head_screen_ws_.active_top_b = 0;
-    head_screen_ws_.active = true;
-    head_screen_plan_ = &P;
-    rabitq_request->packet = &rq_->result;
-    return true;
-  }
+#include "runtime/rabitq_head.h"
 
   void InitHeadScreen() {
     const char* path = RabitqPathFromEnv();
@@ -3210,20 +3183,10 @@ class Engine {
     if (m_.head.IsBf16() || !m_.head.tiles || !m_.head.suh || !m_.head.svh) return;
     if (!crucible::HeadScreenSupportsLinear(m_.head.I, m_.head.O, m_.head.K, m_.head.front_s)) return;
     if (path) {
-      if (confidence_) return;
-      try {
-        rq_ = std::make_unique<rabitq::Index>();
+      InitRabitqHead(path);
 #ifdef RABITQ_BENCH
-        if (rabitq::bench::mode == rabitq::bench::Mode::Calibrate) { rq_->key = RabitqHead().Key(); return; }
-#endif
-        rabitq::BuildExl3(*rq_, RabitqHead(), path);
-        head_screen_ws_.Init(m_.head.I, m_.head.O);
-      } catch (const std::exception& e) {
-        rq_.reset();
-        std::fprintf(stderr, "RaBitQ: full head (%s)\n", e.what());
-        return;
-      }
-#ifndef RABITQ_BENCH
+      if (!rq_ || !rq_->ready) return;
+#else
       return;
 #endif
     }

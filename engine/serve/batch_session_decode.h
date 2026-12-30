@@ -148,9 +148,12 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
   std::vector<int> sampled;
   sampled.reserve(ids.size());
   if (screen.request.packet) {
-    const auto id = rabitq::Draw(screen.request, kVocab, single.ActiveSampling(), single.penalties,
-                                 single.options.ids.size() + single.count);
-    sampled.push_back(id ? *id : Sample(*active_.at(ids.front()), greedy[0], 0, nullptr, {}));
+    const auto& options = single.ActiveSampling();
+    const auto position = single.options.ids.size() + single.count;
+    const auto id = rabitq::Draw(screen.request, kVocab, options, single.penalties, position);
+    // Sample() can reuse the tentative argmax on a greedy row. A failed
+    // certificate invalidates that ID as well as the sparse distribution.
+    sampled.push_back(id ? *id : sampling::Draw(engine_.CopyLogits(1, 0), options, single.penalties, position));
   } else {
     const auto packets = CollectBatchShortlistPackets(ids);
     for (size_t row = 0; row < ids.size(); ++row)

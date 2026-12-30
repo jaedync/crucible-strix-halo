@@ -65,7 +65,7 @@ inline bool TryRabitq(rabitq::Index& index, rabitq::Request& req, g64::Matrix hi
   rabitq::bench::Observe(index.result);
   if (rabitq::Auditing()) return false;
 #endif
-  if (index.Winner() < 0) return false;
+  if (index.result.bad) return false;
   // Preserve the ordinary draft prior and a lazy exact readout separately.
   rabitq::Check(hipMemcpyAsync(prior, index.view.rough, vocab * sizeof(float), hipMemcpyDeviceToDevice));
   rabitq::Check(hipMemcpyAsync(table->hidden, input, kScreenWidth * sizeof(float), hipMemcpyDeviceToDevice));

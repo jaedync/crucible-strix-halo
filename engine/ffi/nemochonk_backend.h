@@ -1287,7 +1287,10 @@ class NemoSession final : public ffi::SessionBackend {
     const auto& active = s.request.phases.Active(s.options,s.phase.phase);
     const auto greedy = model_.Greedy();
     const bool have_greedy = !greedy.empty() && greedy[row]!=-2;
-    const bool greedy_certified = screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
+    // A RaBitQ argmax is provisional until Draw verifies the packet.
+    const bool sparse = model_.rabitq_request && model_.rabitq_request->packet;
+    const bool greedy_certified = !sparse &&
+        screen_cert::GreedyCertified(active,s.history,have_greedy ? greedy[row] : -2,have_greedy);
     if (s.grammar) {
       const auto position = s.request.ids.size() + s.progress.completion_tokens;
       const bool penalized = active.Penalized() && s.history.Active();

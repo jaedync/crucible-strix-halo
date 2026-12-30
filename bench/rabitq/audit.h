@@ -82,9 +82,11 @@ inline void Report() {
   constexpr const char* criteria[] = {"argmax", "top20", "top40", "top64", "minp005", "minp05", "topp95"};
   for (int s : {0, 1}) {
     auto& t = tails[s];
-    const double mean = t.sum / t.total, var = t.sum2 / t.total - mean * mean;
+    const double mean = t.total ? t.sum / t.total : 0;
+    const double var = t.total ? t.sum2 / t.total - mean * mean : 0;
+    const double kurtosis = var > 0 ? t.sum4 / t.total / (var * var) : 0;
     std::printf("stage=%d zero=%ld mean=%.5f variance=%.5f kurtosis_raw=%.5f min=%.4f max=%.4f\n",
-        s * 2, t.zero, mean, var, t.sum4 / t.total / (var * var), t.lo, t.hi);
+        s * 2, t.zero, mean, var, kurtosis, t.lo, t.hi);
     for (int k = 0; k < 7; ++k) {
       const double z = k + 2;
       const double limit = 2 * std::exp(-z*z / 2) * t.total;

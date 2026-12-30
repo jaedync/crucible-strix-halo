@@ -43,7 +43,7 @@ inline
 void BuildExl3(Index& index, Exl3Head h, const char* path) {
   if ((h.dim != kHeadScreenDimQwen4 && h.dim != kHeadScreenDimFlashNext) || h.rows < kSeeds * 128 || h.rows % 256)
     throw std::invalid_argument("unsupported RaBitQ EXL3 shape");
-  index.Init(h.dim, h.rows, path, h.Key());
+  index.Init(h.dim, h.rows, path, h.Key(), /*exl3=*/true);
   const View v = index.view;
   constexpr int tile = 4096;
   auto rows = Allocate(tile * h.dim * sizeof(float));
