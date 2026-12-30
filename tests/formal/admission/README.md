@@ -8,7 +8,7 @@ A cancellation or refusal must also return the slot and release the job without 
 
 ## Source review
 
-This record follows the code at `syncCommit` in `fv.json` (2026-12-28). It contains the decoder repair of #506 (`8fbe702`).
+This record follows `syncCommit` in `fv.json`. At `0cbe605`, the launcher sets the paged SVM default. The turn log includes the cache breakpoint time. Both changes preserve reservation and release order. It contains the decoder repair of #506 (`8fbe702`).
 That repair moved the release code in `batch/events.rs`. The four original files changed since `c2ff412e`.
 #504 (`01bc6fa`) added a refusal in `backend/submit.rs` and changed no admission rule.
 All paths below start at `rust/crucible-server/src/sched/`.

@@ -441,7 +441,9 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
     queued.prompt_tokens = MakeTokens(1, 0, 128);
     ExpectEq("guard3b.queued", int(AdmitStatus::Queued), int(m.Admission().Submit(queued, m.NowClock()).status));
     const auto reopen = m.OpenSequence(1, 10, 10, kLocalTenant, "fast", p);
-    CONF_CHECK(reopen.admitted && reopen.matched_tokens == 0 && m.WrittenTokens(10) == 0, "guard3b reopen");
+    CONF_CHECK(reopen.admitted, "guard3b reopen: " + reopen.error);
+    ExpectEq("guard3b.matched", size_t(0), reopen.matched_tokens);
+    ExpectEq("guard3b.written", size_t(0), m.WrittenTokens(10));
     CONF_CHECK(m.PageSpan(10)[0] != slot0_b0 && !m.Pool().SequenceBlockKey(10, 0).has_value(),
                "guard3b: unmatched reopen kept shared B0");
     m.ReleaseSequence(1, 10, false);

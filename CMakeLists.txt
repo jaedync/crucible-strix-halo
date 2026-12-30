@@ -1522,6 +1522,13 @@ target_compile_options(kv_spill_thermal_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_thermal_test PRIVATE crucible_host Threads::Threads)
 add_test(NAME kv_spill_thermal_test COMMAND kv_spill_thermal_test)
 
+foreach(test_name fixed_read_test runtime_memory_policy_test)
+  add_executable(${test_name} tests/${test_name}.cpp)
+  target_compile_options(${test_name} PRIVATE -UNDEBUG)
+  target_link_libraries(${test_name} PRIVATE Threads::Threads)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
+
 add_executable(kv_spill_store_test tests/kv_spill_store_test.cpp)
 target_compile_options(kv_spill_store_test PRIVATE -UNDEBUG)
 target_link_libraries(kv_spill_store_test PRIVATE Threads::Threads)

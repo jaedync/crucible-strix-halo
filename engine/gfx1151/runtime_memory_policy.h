@@ -57,15 +57,18 @@ inline bool IsSingleThreadedProcess() noexcept {
 
 inline bool SetRuntimeMemoryDefaults() {
   const bool have_userptr = crucible::SwitchText("HSA_USERPTR_FOR_PAGED_MEM") != nullptr;
+  const bool have_paged_svm = crucible::SwitchText("HSA_SVM_FOR_PAGED_MEM") != nullptr;
   const bool have_svm = crucible::SwitchText("HSA_USE_SVM") != nullptr;
   const bool have_xfer = crucible::SwitchText("GPU_PINNED_MIN_XFER_SIZE") != nullptr;
-  if (have_userptr && have_svm && have_xfer) return true;
+  if (have_userptr && have_paged_svm && have_svm && have_xfer) return true;
   if (!IsSingleThreadedProcess()) {
     errno = EPERM;
     return false;
   }
   // Migrating an SVM range stops every KFD queue, including decode queues.
   if (!have_userptr && setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0) != 0) return false;
+  // Newer ROCr releases select paged SVM independently of the userptr flag.
+  if (!have_paged_svm && setenv("HSA_SVM_FOR_PAGED_MEM", "0", 0) != 0) return false;
   if (!have_svm && setenv("HSA_USE_SVM", "0", 0) != 0) return false;
   // CLR measures this threshold in MiB. Stage pageable uploads, rather than
   // pin movable pages. Keep explicit user settings for controlled probes.

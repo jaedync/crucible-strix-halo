@@ -53,7 +53,8 @@ pub const HY4_MARKER_IDS: [i64; 3] = [120030, 120035, 120036];
 /// server/hy4_format.py: ALLOCATOR_ENV
 pub const HY4_ALLOCATOR_ENV: [(&str, &str); 1] = [("HSA_DISABLE_FRAGMENT_ALLOCATOR", "1")];
 /// Matches engine/gfx1151/runtime_memory_policy.h: disable SVM/userptr queue-stopping migration on gfx1151.
-pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 3] = [
+pub const RUNTIME_MEMORY_DEFAULTS_ENV: [(&str, &str); 4] = [
+    ("HSA_SVM_FOR_PAGED_MEM", "0"),
     ("HSA_USERPTR_FOR_PAGED_MEM", "0"),
     ("HSA_USE_SVM", "0"),
     ("GPU_PINNED_MIN_XFER_SIZE", "65536"),
@@ -530,6 +531,7 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let (kept, _) = engine_environment(&environ, Some(&dir));
+        assert_eq!(kept.get("HSA_SVM_FOR_PAGED_MEM").map(String::as_str), Some("0"));
         assert_eq!(kept.get("HSA_USERPTR_FOR_PAGED_MEM").map(String::as_str), Some("0"));
         assert_eq!(kept.get("HSA_USE_SVM").map(String::as_str), Some("1"), "explicit override preserved");
         assert_eq!(kept.get("GPU_PINNED_MIN_XFER_SIZE").map(String::as_str), Some("65536"));

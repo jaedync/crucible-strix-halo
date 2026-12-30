@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
+  "syncCommit": "0cbe6052af62a696a42c3f6b0b68032a93902a1b",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -72,6 +72,14 @@
     {
       "path": "engine/ffi/hy4flash_backend.h",
       "what": "RuntimeSession prefill and turn checkpoint after writing the prompt"
+    },
+    {
+      "path": "engine/runtime/kv_reload_buffer.h",
+      "what": "Lease isolation, fixed read outcome and same-inode retry before SHA-256 verification"
+    },
+    {
+      "path": "engine/gfx1151/fixed_read.h",
+      "what": "Read completion, exact logical byte count and terminal failure before buffer reuse"
     },
     {
       "path": "engine/runtime/kv_spill_io.h",
