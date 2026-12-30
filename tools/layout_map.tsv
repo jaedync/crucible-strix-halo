@@ -520,6 +520,7 @@ engine/model/deepseekv41/indexer_iu4.h	engine/model/deepseekv41/indexer_iu4.h	mo
 engine/model/deepseekv41/router_wmma.h	engine/model/deepseekv41/router_wmma.h	model/deepseekv41	Split-FP16 WMMA prefill router logits kernel with adaptive per-row scaling.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_router_wmma_host.cc.
 engine/model/deepseekv41/split_attention.h	engine/model/deepseekv41/split_attention.h	model/deepseekv41	Split-key sparse decode attention with ordered online normalization.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/tiled_index.h	engine/model/deepseekv41/tiled_index.h	model/deepseekv41	FP32 sparse index scores for groups of eight keys.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/phase_profiler.h	engine/model/deepseekv41/phase_profiler.h	model/deepseekv41	Optional DeepSeek phase timers.	CRUCIBLE_PROFILE
 engine/model/deepseekv41/markov_prefix.h	engine/model/deepseekv41/markov_prefix.h	model/deepseekv41	DSpark prefix-only Markov projection and argmax.	tests/deepseekv41/test_dsv41_markov_prefix.hip
 engine/model/deepseekv41/head_screen.h	engine/model/deepseekv41/head_screen.h	model/deepseekv41	Front-ordered group-64 Q2 screen and K=6 EXL3 block rescore.	tests/deepseekv41/test_deepseekv41_head_screen.hip.
 engine/model/deepseekv41/decode_graph.h	engine/model/deepseekv41/decode_graph.h	model/deepseekv41	Segmented decode and DSpark graph cache.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.

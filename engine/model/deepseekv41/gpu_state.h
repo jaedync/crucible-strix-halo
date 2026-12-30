@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../../exl3/head_screen_policy.h"
+#include "../../exl3/head_support.h"
 #include "../../gfx1151/common.h"
 #include "arena_plan.h"
 #include "config.h"
@@ -47,6 +48,23 @@ constexpr HeadScreenHint Dsv41ScreenHint(bool exact, double temperature, int top
 constexpr int Dsv41DraftBlocks(int eligible_blocks, int proposals) {
   return eligible_blocks && proposals <= 3 ? kHeadScreenTopBSampled : 0;
 }
+
+// The native logits remain in the workspace until rollback. Fallback must complete
+// inside the locked verify loop, before a new forward can reuse that memory.
+struct Dsv41VerifyReadout {
+  double temperature = 0;
+  const float* device = nullptr;
+  std::vector<sampling::HeadSupport> packets;
+  std::vector<float> host;
+
+  std::span<float> Row(int index, int width, hipStream_t stream) {
+    const size_t first = size_t(index) * width;
+    if (!device) return std::span(host).subspan(first, width);
+    host.resize(width);
+    HIP_OK(hipMemcpyWithStream(host.data(), device + first, width * sizeof(float), hipMemcpyDeviceToHost, stream));
+    return host;
+  }
+};
 
 using EngramPrefetchWorker = EngramPrefetchPool<Dsv41PinnedHostBuf>;
 

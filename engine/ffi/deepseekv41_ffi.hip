@@ -54,6 +54,9 @@ std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vect
                                      Dsv41VisionGpuWorkspace* vision_ws = nullptr,
                                      const std::vector<int>* override_rows = nullptr,
                                      const std::vector<float>* override_embeds = nullptr);
+Dsv41VerifyReadout RunDsv41VerifyTu(DeepseekV41GpuModel& model, const std::vector<int>& ids, Dsv41DeviceState& st,
+                                     bool exact, hipStream_t stream, Dsv41VerifyRollback& rollback, HeadScreenHint hint,
+                                     Dsv41MoeRoute route, double temperature);
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream);
 void RunDsv41UpdateDsparkKvTu(DeepseekV41GpuModel& model, Dsv41DeviceState& st, int n_rows, bool exact_mode,
@@ -1247,19 +1250,18 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     }
     const int rem_tok = sl.req.max_tokens - static_cast<int>(sl.emitted);
     const int kv_used = static_cast<int>(sl.req.ids.size() + sl.emitted) - 1;
-    const int rem_ctx = sl.capacity - kv_used;
-    const int rem = std::min(rem_tok, rem_ctx);
-    if (!dspark_enabled_ || sl.req.spec <= 0 || rem <= 1) {
+    const int rem = std::min(rem_tok, sl.capacity - kv_used);
+    auto plain = [&] {
       Events evs = StepLocked({id}, /*already_prepared=*/true);
       pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
-      return pre_events;
-    }
+      return std::move(pre_events);
+    };
+    if (!dspark_enabled_ || sl.req.spec <= 0 || rem <= 1) return plain();
 
     const double t0 = SteadyNowSeconds();
     const bool exact_mode = sl.exact_mode;
     const int blk_cap = std::max(1, cfg_.geom.dspark_block_size);
-    const int req_cap = std::min(sl.req.spec, blk_cap);
-    const int k_max = std::min(req_cap, rem - 1);
+    const int k_max = std::min({sl.req.spec, blk_cap, rem - 1});
 
     crucible::deepseekv41::DsparkProposal prop;
     try {
@@ -1287,25 +1289,22 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       if (keep < static_cast<int>(drafts.size())) drafts.resize(static_cast<size_t>(keep));
     }
     k_draft = static_cast<int>(drafts.size());
-    if (k_draft <= 0) {
-      Events evs = StepLocked({id}, /*already_prepared=*/true);
-      pre_events.insert(pre_events.end(), std::make_move_iterator(evs.begin()), std::make_move_iterator(evs.end()));
-      return pre_events;
-    }
+    if (k_draft <= 0) return plain();
 
-    std::vector<int> verify_ids;
-    verify_ids.reserve(static_cast<size_t>(k_draft + 1));
-    verify_ids.push_back(sl.last_token);
-    for (int i = 0; i < k_draft; ++i) verify_ids.push_back(drafts[static_cast<size_t>(i)]);
+    std::vector<int> verify_ids{sl.last_token};
+    verify_ids.insert(verify_ids.end(), drafts.begin(), drafts.end());
 
     bool mutated = false;
     try {
       mutated = true;
       const auto route = Dsv41RouteForPhase(cfg_, sl.req.phases, sl.sampler.Phase());
       CheckPagedWriteRoom(sl, verify_ids.size());
-      auto all_logits = crucible::deepseekv41::RunDsv41ForwardTu(
-          *model_, verify_ids, sl.dev_state, /*full_logits=*/true, exact_mode, stream_->handle, nullptr,
-          /*capture_dspark_taps=*/true, &sl.rollback, true, ScreenHint(sl, exact_mode, drafts), 0, route);
+      const auto& active = sl.req.phases.Active(sl.sampler.base, sl.sampler.Phase());
+      const auto hint = ScreenHint(sl, exact_mode, drafts);
+      const bool compact = !exact_mode && !logits_tap_ && !sl.req.top_logprobs && hint == HeadScreenHint::kExact &&
+                           sampling::CanScreenSupport(active) && HeadScreenFromEnv();
+      auto readout = crucible::deepseekv41::RunDsv41VerifyTu(*model_, verify_ids, sl.dev_state, exact_mode,
+          stream_->handle, sl.rollback, hint, route, compact ? active.temperature : 0);
 
       const int V = cfg_.geom.vocab_size;
       const int W = std::max(1, cfg_.geom.sliding_window);
@@ -1316,9 +1315,14 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       bool finished_stop = false;
       bool dead_end = false;
       for (int i = 0; i <= k_draft; ++i) {
-        auto row_logits = std::span(all_logits).subspan(size_t(i) * V, V);
-        TapLogits(sl.request_id, row_logits);
-        const int tok = sl.sampler.Draw(sl.req, row_logits, sl.emitted, sl.grammar.get(), nullptr);
+        auto token = readout.packets.empty() ? std::nullopt :
+            sl.sampler.DrawSupport(sl.req, readout.packets[i], V, sl.emitted, sl.grammar.get());
+        if (!token) {
+          auto row = readout.Row(i, V, stream_->handle);
+          TapLogits(sl.request_id, row);
+          token = sl.sampler.Draw(sl.req, row, sl.emitted, sl.grammar.get());
+        }
+        const int tok = *token;
         if (sl.grammar && sl.grammar->DeadEnd()) {
           dead_end = true;
           keep_steps = std::max(1, i);
