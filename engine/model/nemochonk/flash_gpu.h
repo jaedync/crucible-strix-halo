@@ -33,7 +33,7 @@ struct Expand {
 
 struct GpuExecution {
   using Ops = GpuOps;
-  static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v1" : "hip-panel-v1"; }
+  static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v2" : "hip-panel-v2"; }
   static constexpr int kStride = State::kMaxSegments+1;
   explicit GpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)),
       pages((size_t(capacity)/64+2)*sizeof(int32_t)) {}

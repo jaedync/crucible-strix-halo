@@ -71,7 +71,8 @@ __device__ __forceinline__ void ProjectBlock(float* y, const float* x, const uin
   job.S = 1;
   job.R = R;
   job.epi = kEpiStore;
-  LinGemvBody<K, R, kCacheSlcDlc, false, true, kCbMul1, kThreads / 32>(job, GemvItem{0, 0, 0, kBlock / 16}, lds, true);
+  LinGemvBody<K, R, kCacheSlcDlc, false, true, kCbMul1, kThreads / 32, kPrefetch, true>(
+      job, GemvItem{0, 0, 0, kBlock / 16}, lds, true);
   // LinGemvBody ends with a barrier, so all partial sums are visible here.
   const int wave = threadIdx.x >> 5;
   if (wave < R) LinWriteBlock(job, wave, 0);
@@ -179,13 +180,14 @@ template<bool Input> static __global__ void Transform(float* y, const float* x, 
                                                       const __half* scale, int dim) {
   const int c = blockIdx.x*128 + (threadIdx.x&31)*4;
   const size_t off = size_t(blockIdx.y)*dim+c;
-  float v[4];
-  if constexpr (Input) LinInLane<false,true>(x+off,scale+c,v);
-  else LinOutLane<true>(y+off,scale+c,v);
+  if constexpr (Input) {
+    float v[4] = {x[off],x[off+1],x[off+2],x[off+3]};
+    exl3::TransformIn(v,reinterpret_cast<const uint16_t*>(scale+c),reinterpret_cast<uint16_t*>(xh+off));
+  } else {
+    float v[4];
+    LinOutLane<true>(y+off,scale+c,v);
 #pragma unroll
-  for (int j=0;j<4;++j) {
-    if constexpr (Input) xh[off+j] = __float2half(v[j]*kHadNorm);
-    else y[off+j] = v[j];
+    for (int j=0;j<4;++j) y[off+j] = v[j];
   }
 }
 

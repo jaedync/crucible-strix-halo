@@ -37,6 +37,27 @@ struct Device {
   Device& operator=(const Device&) = delete;
 };
 
+// The exact product is just above an FP16 midpoint. Rounding the normalized
+// sum to FP32 first gives a tie, so the even half (0x2a08) must win.
+void NormalizationMidpoint() {
+  std::vector<float> x(128);
+  x[0] = 0x1.11p-1f;
+  x[1] = 0x1.03p-14f;
+  Device<float> input(x);
+  Device<uint16_t> scales(std::vector<uint16_t>(128,0x3c00)), result(std::vector<uint16_t>(128));
+  flash::Transform<true><<<1,32>>>(nullptr,input.p,reinterpret_cast<__half*>(result.p),
+                                   reinterpret_cast<const __half*>(scales.p),128);
+  Check(hipGetLastError());
+  std::vector<uint16_t> actual(128);
+  Check(hipMemcpy(actual.data(),result.p,actual.size()*sizeof(uint16_t),hipMemcpyDeviceToHost));
+  exl3_host::HostWht128Norm(x.data());
+  if (exl3_host::F32ToHalfBits(x[0]) != 0x2a08) throw std::runtime_error("invalid normalization fixture");
+  for (int i=0;i<128;++i) {
+    if (actual[i] != exl3_host::F32ToHalfBits(x[i]))
+      throw std::runtime_error("FP32 normalization did not precede FP16 conversion");
+  }
+}
+
 struct Matrix {
   int in, out, k;
   std::vector<uint32_t> tiles;
@@ -179,6 +200,7 @@ void TestContract() {
 
 int main() try {
   TestContract();
+  NormalizationMidpoint();
   RoutedPair();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {
