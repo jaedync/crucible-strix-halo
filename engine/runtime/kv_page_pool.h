@@ -1129,6 +1129,8 @@ class KvPagePool {
     std::vector<int32_t> free_list;
   };
 
+  struct ColdPageScan;  // kv_page_pool_segments.h
+
   uint32_t SegmentIndex(int32_t page_id) const noexcept {
     return static_cast<uint32_t>(page_id) / pages_per_segment_;
   }

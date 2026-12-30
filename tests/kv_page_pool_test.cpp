@@ -1474,6 +1474,62 @@ void TestColdMaxIdleReload() {
   }
 }
 
+// The expiry scans use the counts of the segments to skip pages. A scan must still reach each cold page, wherever the
+// opens, releases, evictions and segment moves put it.
+void TestExpiryScansReachEachColdPage() {
+  std::mt19937_64 rng(20261230);
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 4;
+  cfg.min_segments = 1;
+  cfg.initial_segments = 6;
+  cfg.max_segments = 8;
+  cfg.max_active_sequences = 8;
+  cfg.cold_max_idle_seconds = 0.5;
+  KvPagePool pool(cfg);
+  std::vector<uint64_t> open;
+  uint64_t next_id = 1;
+  double now = 0;
+  uint64_t aged = 0, stranded = 0, partial = 0;
+  for (int step = 0; step < 4000; ++step) {
+    now += 0.01;
+    const PoolClock clk{now, 1, 45.0};
+    const uint64_t op = rng() % 100;
+    if (op < 45 && open.size() < 6) {
+      const auto tokens = MakeTokens(int32_t(rng() % 6) * 1000 + 1, 1 + size_t(rng() % (4 * kKvPageTokens)));
+      if (pool.OpenSequence(next_id, kLocalTenant, tokens, {}, clk, next_id)) open.push_back(next_id);
+      ++next_id;
+    } else if (op < 80 && !open.empty()) {
+      const size_t at = size_t(rng() % open.size());
+      CHECK(pool.ReleaseSequence(open[at], true));
+      open.erase(open.begin() + std::ptrdiff_t(at));
+    } else if (op < 85 && pool.ColdLeafCount() > 0) {
+      pool.EvictOneColdLeaf(clk, false);
+    } else if (op < 90 && pool.CanExpandSegment()) {
+      pool.ExpandSegment();
+    } else if (op < 95) {
+      const auto shrink = pool.BeginShrinkTailSegment(clk, false, ShrinkReason::Manual);
+      if (shrink.started) CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+    }
+    if (step % 3) continue;
+    const uint32_t cold = pool.Counts().cold_cached_pages, before = pool.ExpiredColdPages();
+    partial += before > 0 && before < cold;
+    if (rng() % 2) {
+      now += 1.5;
+      pool.ExpireColdPages(now);  // The age of each cold page starts here or before.
+      now += 1.5;
+      pool.ExpireColdPages(now);
+      aged += cold - before;
+    } else {
+      now += 1.5;
+      CHECK(pool.ExpireStrandedPages(now, {}, [](uint64_t) { return false; }) == cold - before);
+      stranded += cold - before;
+    }
+    CHECK(pool.ExpiredColdPages() == cold);
+    pool.CheckInvariants();
+  }
+  CHECK(aged > 500 && stranded > 500 && partial > 100);
+}
+
 void TestDynamicSegmentExpandShrinkAndRelocation() {
   static_assert(kKvDefaultPagesPerSegment == 1024);
   static_assert(kKvMaxSegments == 256);
@@ -2109,10 +2165,11 @@ int main() {
   TestColdTailShrinkPolicy();
   TestColdMaxIdle();
   TestColdMaxIdleReload();
+  TestExpiryScansReachEachColdPage();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer(0.0);
   TestDynamicSegmentRandomizedFuzzer(2.0);
   TestForkMakeTailPrivate();
-  std::printf("PASS kv_page_pool_test all 23 suites\n");
+  std::printf("PASS kv_page_pool_test all 24 suites\n");
   return 0;
 }

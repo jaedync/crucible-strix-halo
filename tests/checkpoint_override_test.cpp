@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -113,6 +114,78 @@ static uint8_t First(st::Checkpoint& ck, const std::string& name) {
   uint8_t value = 0;
   ck.ReadBytes(name, &value, 1);
   return value;
+}
+
+static size_t OpenFiles() {
+  return size_t(std::distance(fs::directory_iterator("/proc/self/fd"), fs::directory_iterator{}));
+}
+
+// Prefetch reads the shard headers on several threads. The result must be that of one thread: the same tensors, the same
+// loaded shards and the same first error, printed once, for each damaged shard and each order of the names.
+static void PrefetchReadsHeadersAsOneThread() {
+  constexpr int kShards = 9, kEach = 6;
+  std::mt19937 rng(2026);
+  size_t refused = 0, loaded = 0;
+  for (int round = 0; round < 40; ++round) {
+    const Pack pack;
+    std::string map;
+    std::vector<std::string> names;
+    for (int s = 0; s < kShards; ++s) {
+      const std::string file = "part-" + std::to_string(s) + "-of-a-long-shard-name.safetensors";
+      std::vector<T> tensors;
+      for (int t = 0; t < kEach; ++t) {
+        names.push_back("layer." + std::to_string(s) + ".a.long.tensor.name." + std::to_string(t));
+        tensors.push_back({names.back(), "I16", {t + 1, 2}, uint8_t(16 * s + t)});
+        map += (map.empty() ? "\"" : ",\"") + names.back() + "\":\"" + file + "\"";
+      }
+      const int damage = round % 3 ? int(rng() % 24) : 99;
+      if (damage == 0) tensors.push_back(tensors.front());                       // a repeated name
+      if (damage == 1) tensors.push_back({"layer.0.a.long.tensor.name.0", "I16", {1, 2}, 1});  // a name of shard 0
+      if (damage == 2) tensors.pop_back();
+      if (damage == 3) tensors.back().dtype = "F8";  // unsupported
+      Write(pack.At(file.c_str()), tensors);
+      if (damage == 4) fs::remove(pack.At(file.c_str()));
+      if (damage == 5) fs::resize_file(pack.At(file.c_str()), 40);
+    }
+    pack.Index("{\"weight_map\":{" + map + "}}");
+    std::shuffle(names.begin(), names.end(), rng);
+    if (round % 5 == 0) names.insert(names.begin() + long(rng() % names.size()), "not.in.the.index");
+    const size_t files_before = OpenFiles();
+    std::string want, want_print;
+    size_t want_shards = 0;
+    for (const int threads : {1, 16}) {
+      std::string error, print;
+      size_t shards = 0;
+      const auto run = [&] {
+        st::Checkpoint ck(pack.root.string());
+        error = Fault([&] { assert(ck.Prefetch(names, threads) == names.size()); });
+        shards = ck.MappedShardCount();
+        assert(OpenFiles() == files_before + shards);
+        if (!error.empty()) return;
+        for (const auto& name : names) {
+          const auto& info = ck.Info(name);
+          const int shard = std::stoi(name.substr(6)), at = name.back() - '0';
+          assert(info.dtype == "I16" && info.shape == (std::vector<int64_t>{at + 1, 2}));
+          assert(info.end - info.begin == size_t(4 * (at + 1)) && info.file == ck.IndexMap().at(name));
+          assert(First(ck, name) == uint8_t(16 * shard + at) && *ck.Data(name) == uint8_t(16 * shard + at));
+        }
+        ck.EvictAndReleaseAll();
+        assert(OpenFiles() == files_before);
+        assert(Holds(Fault([&] { ck.Prefetch(names, threads); }), "shard mapping was released"));
+        assert(OpenFiles() == files_before);
+      };
+      run();
+      assert(Child([&] {
+        st::Checkpoint ck(pack.root.string());
+        ck.Prefetch(names, threads);
+      }, &print) == (error.empty() ? 0 : 1));
+      if (threads == 1) want = error, want_print = print, want_shards = shards;
+      assert(error == want && print == want_print && shards == want_shards);
+      assert(print == (error.empty() ? "" : error + "\n"));
+    }
+    ++(want.empty() ? loaded : refused);
+  }
+  assert(refused > 8 && loaded > 8);
 }
 
 // The sidecar path is a switch value, so it must name the file itself. A shard may be a link (a Hugging Face snapshot).
@@ -355,6 +428,7 @@ static void OverrideFdBindsSingleOpenAcrossPathSwap() {
 }
 
 int main() {
+  PrefetchReadsHeadersAsOneThread();
   OverrideFollowsNoLink();
   ReplacedNamesDropHeldValues();
   OverrideReportsItsNames();

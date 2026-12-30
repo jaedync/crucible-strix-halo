@@ -14,6 +14,33 @@ inline bool KvPagePool::CanIdleShrinkTailSegment() const noexcept {
   return room >= tail.pages_active + tail.pages_cold - tail.pages_expired;
 }
 
+// The cold pages in the order of their ids. The counts of a segment say how many it holds, so the scan does not read a
+// segment without one and leaves a segment after its last one. The caller can expire the page that Next gave.
+struct KvPagePool::ColdPageScan {
+  KvPagePool& pool;
+  bool with_expired;
+  size_t pid = 0;  // of the last page that Next gave
+  size_t next = 0, segment = 0;
+  uint32_t left = 0;  // pages to give before the scan leaves the current segment
+
+  bool Next() noexcept {
+    while (left == 0) {
+      if (segment == pool.segments_.size()) return false;
+      const SegmentDesc& seg = pool.segments_[segment];
+      left = seg.pages_cold - (with_expired ? 0 : seg.pages_expired);
+      next = segment++ * pool.pages_per_segment_;
+    }
+    for (; next < pool.pages_.size(); ++next) {
+      const PageDesc& page = pool.pages_[next];
+      if (page.state != PageState::ColdCached || (page.expired && !with_expired)) continue;
+      --left;
+      pid = next++;
+      return true;
+    }
+    return false;
+  }
+};
+
 // Expires at once the cold pages that no request can resume from: a resume needs a stored checkpoint at or after the page.
 // stored(checkpoint_id): the host still has the payload. off_grid_nodes: the last full page of each off-grid checkpoint.
 // A prompt matches the same tokens before and after an eviction of these pages. At most one scan a second.
@@ -39,7 +66,8 @@ inline uint32_t KvPagePool::ExpireStrandedPages(double now_s, std::span<const ui
     if (node.gdp_checkpoint && stored(node.gdp_checkpoint->checkpoint_id)) reach(id);
   }
   uint32_t found = 0;
-  for (size_t pid = 0; pid < pages_.size(); ++pid) {
+  for (ColdPageScan scan{*this, /*with_expired=*/true}; scan.Next();) {
+    const size_t pid = scan.pid;
     PageDesc& page = pages_[pid];
     if (page.state != PageState::ColdCached || nodes_[page.tree_node].reach_mark == reach_scan_) continue;
     if (!page.expired) {
@@ -63,13 +91,13 @@ inline uint32_t KvPagePool::ExpireStrandedPages(double now_s, std::span<const ui
 
 // #297: marks the cold pages that no request used for cold_max_idle_seconds. Marked pages stay cached until idle
 // contraction or an allocation needs them. The age counts from the first call that sees the page cold, so a page
-// never expires early. The scan reads each page, so it runs at most once a second.
+// never expires early. The scan reads many pages, so it runs at most once a second.
 inline void KvPagePool::ExpireColdPages(double now_s) noexcept {
   if (config_.cold_max_idle_seconds <= 0.0 || now_s - last_expire_scan_s_ < 1.0) return;
   last_expire_scan_s_ = now_s;
-  for (size_t pid = 0; pid < pages_.size(); ++pid) {
+  for (ColdPageScan scan{*this, /*with_expired=*/false}; scan.Next();) {
+    const size_t pid = scan.pid;
     PageDesc& page = pages_[pid];
-    if (page.state != PageState::ColdCached || page.expired) continue;
     if (page.cold_since_s < 0.0) page.cold_since_s = now_s;
     if (now_s - page.cold_since_s < config_.cold_max_idle_seconds) continue;
     page.expired = true;
