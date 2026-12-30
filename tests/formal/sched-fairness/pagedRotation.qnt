@@ -15,7 +15,7 @@ module pagedRotation {
   action init = s' = {line: [0, 1], sent: JOBS.mapBy(_ => 0), waited: JOBS.mapBy(_ => 0),
                       lane: -1, used: 0, nextJob: 2, cancelled: -1, last: -1, total: 0}
 
-  // sched/batch.rs:899-940, batch/admit.rs:219-278. A new arrival follows all older tickets.
+  // sched/batch.rs:906-945, batch/admit.rs:228-285. A new arrival follows all older tickets.
   // Cancel one front request before the worker opens the next lease or steps an active one.
   action pass(arrive: bool, dropHead: bool): bool = all {
     not(arrive) or s.nextJob == 2,
@@ -25,7 +25,7 @@ module pagedRotation {
     val live = if (dropHead) waiting.tail() else waiting
     val j = live[0]
     val used = if (s.lane == j) s.used + 1 else 1
-    // batch/events.rs:492-514 and batch/rotation.rs. Finish, rotate, or keep this lease.
+    // batch/events.rs:504-570 and batch/rotation.rs. Finish, rotate, or keep this lease.
     val sent = s.sent.set(j, s.sent.get(j) + 1)
     val finished = sent.get(j) == LIMIT
     val rotate = used >= QUANTUM and live.length() > 1

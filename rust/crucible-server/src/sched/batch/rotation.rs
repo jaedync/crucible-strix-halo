@@ -28,26 +28,72 @@ impl Batch {
         job.turn.is_some() && (job.paused_since.is_some() || self.kv_pool_blocked && !self.active.is_empty())
     }
 
-    fn lane_victims(&self) -> Vec<u64> {
-        let now = self.mono();
-        let ready = |key| self.compile_waits.get(&key).is_none_or(|w| now >= w.1);
-        let queued = self.waiting.iter().filter(|j| !j.is_cancelled() && ready(j.key()));
-        let paused = self.paused.iter().filter(|p| {
-            !p.job.is_cancelled() && p.paused_since.is_none() && !self.waits_at_cap(p) && ready(p.job.key())
-        });
-        let needs = paused
-            .map(|p| p.original_prompt_len + p.original_max_tokens - 1)
-            .chain(queued.map(|j| j.ids_len() + j.max_tokens() - 1));
-        // A refused open needs pages even when there are unused lanes. A real close
-        // returns pages before the next retry. Otherwise use free lanes before yielding.
-        let mut lanes: Vec<_> =
-            self.free_contexts.iter().filter(|_| !self.kv_pool_blocked).map(|&context| (context, None)).collect();
-        for (&id, e) in &self.active {
-            let due = e.count >= turn_tokens(e) || e.paused_since.is_some();
-            if due && e.ready && e.held.is_none() && !self.holding(e) && !e.job.is_cancelled() {
-                lanes.push((e.slot_context, Some(id)));
+    pub(super) fn needs_lease_end(&self, p: &PausedJob) -> bool {
+        !self.active.is_empty() && self.completion_epoch <= p.paused_epoch
+    }
+
+    fn queued_needs(&mut self, now: f64) -> Vec<i64> {
+        let mut needs = Vec::new();
+        for i in 0..self.waiting.len() {
+            let job = self.waiting[i].clone();
+            if job.is_cancelled() {
+                continue;
+            }
+            if job.after.as_ref().is_some_and(|after| self.running(after)) {
+                break; // Admission stops here, even if a later job fits.
+            }
+            if self.compile_waits.get(&job.key()).is_some_and(|w| now < w.1) {
+                continue;
+            }
+            // Like admission, prepared remote prompts bypass local prefix selection.
+            let ready = match self.pd_retries.get_mut(&job.key()) {
+                Some(retry) => retry.poll_prepared(),
+                None => !self.wait_for_prefix(&job),
+            };
+            if ready {
+                needs.push(job.ids_len() + job.max_tokens() - 1);
             }
         }
+        needs
+    }
+
+    fn lane_victims(&mut self) -> Vec<u64> {
+        let mut due = self
+            .active
+            .iter()
+            .filter_map(|(&id, e)| {
+                let due = e.count >= turn_tokens(e) || e.paused_since.is_some();
+                (due && e.ready && e.held.is_none() && !self.holding(e) && !e.job.is_cancelled())
+                    .then_some((e.slot_context, Some(id)))
+            })
+            .peekable();
+        let Some(&(_, Some(first))) = due.peek() else { return Vec::new() };
+        let now = self.mono();
+        let mut needs = Vec::new();
+        for p in &self.paused {
+            if p.job.is_cancelled()
+                || p.paused_since.is_some()
+                || self.waits_at_cap(p)
+                || self.compile_waits.get(&p.job.key()).is_some_and(|w| now < w.1)
+            {
+                continue;
+            }
+            let need = p.original_prompt_len + p.original_max_tokens - 1;
+            // A queue cancellation can clear the capacity flag without releasing any pages.
+            // One real close advances the epoch even if the free lane already fits this job.
+            if self.needs_lease_end(p) && self.free_contexts.iter().any(|&context| context >= need) {
+                return vec![first];
+            }
+            needs.push(need);
+        }
+        let mut lanes: Vec<_> = self
+            .free_contexts
+            .iter()
+            .filter(|_| !self.kv_pool_blocked)
+            .map(|&context| (context, None))
+            .chain(due)
+            .collect();
+        needs.extend(self.queued_needs(now));
         let mut victims = Vec::new();
         for need in needs {
             if lanes.is_empty() {

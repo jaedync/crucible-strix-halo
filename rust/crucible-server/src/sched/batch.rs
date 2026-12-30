@@ -7,6 +7,8 @@ mod dispatch;
 mod draft_tally;
 mod events;
 mod rotation;
+#[cfg(test)]
+mod rotation_tests;
 mod stage;
 
 use super::backend::{ActiveSlotDiag, InFlightSnapshot, Shared};

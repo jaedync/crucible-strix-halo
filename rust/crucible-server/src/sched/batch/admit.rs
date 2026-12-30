@@ -27,6 +27,20 @@ fn tokens_needed(job: &SchedJob) -> i64 {
     job.ids_len() + job.max_tokens() - 1
 }
 
+impl PdRetry {
+    // Poll before requesting a lane too. Keep a completed ticket until open consumes it.
+    pub(super) fn poll_prepared(&mut self) -> bool {
+        let Self::Preparing(rx) = self else { return true };
+        let prepared = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        *self = Self::Staging(prepared.map(Box::new));
+        true
+    }
+}
+
 impl Batch {
     /// server/batch_backend.py: _slot_for. The engine's rule: the smallest free slot that holds the prompt and every
     /// requested token. A kept slot is already closed in the engine, so opening a regular turn that fits a smaller
@@ -85,18 +99,13 @@ impl Batch {
             self.forget_slot_wait(job);
             return Ok(CandidateOutcome::Skip);
         };
-        let retry = self.pd_retries.remove(&job.key()).expect("retry is owned by the worker");
-        let prepared = match retry {
-            PdRetry::Preparing(rx) => match rx.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.pd_retries.insert(job.key(), PdRetry::Preparing(rx));
-                    return Ok(CandidateOutcome::Skip);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => None,
-            },
-            PdRetry::Staging(result) => result.map(|p| *p),
+        if !self.pd_retries.get_mut(&job.key()).expect("retry is owned by the worker").poll_prepared() {
+            return Ok(CandidateOutcome::Skip);
+        }
+        let Some(PdRetry::Staging(ready)) = self.pd_retries.remove(&job.key()) else {
+            unreachable!("the worker just prepared this ticket")
         };
+        let prepared = ready.map(|p| *p);
         // The retry can observe a disconnect after our first check.
         // A failed attachment must not start a local read or prefill.
         if job.is_cancelled() || self.shared.closed.is_set() {
@@ -370,7 +379,7 @@ impl Batch {
                 continue;
             };
             // Prevent thrash re-admission until at least one active session finishes/cancels or zero remain.
-            if !self.active.is_empty() && self.completion_epoch <= pj.paused_epoch {
+            if self.needs_lease_end(pj) {
                 blocked_min_need = Some(blocked_min_need.map_or(need, |m| m.min(need)));
                 continue;
             }
