@@ -4,6 +4,9 @@
 #include "../../engine/model/nemochonk/flash_state.h"
 #include "../../engine/runtime/kv_page_pool.h"
 
+#include "../../engine/model/nemochonk/flash_batch.h"
+#include <numeric>
+#include <random>
 #include <cstdio>
 #include <set>
 
@@ -560,6 +563,47 @@ void PagePoolLifecycle() {
   run.CheckBytes(0);
 }
 
+// Reorder live slots, vary the continuation margin, and reject arbitrary
+// suffixes. A capture always belongs to the prefix ending on that row.
+void PackedWindows() {
+  std::mt19937 rng(422);
+  for (int trial=0;trial<2000;trial++) {
+    std::array<int,kMaxSlots> order;
+    std::iota(order.begin(),order.end(),0);
+    std::shuffle(order.begin(),order.end(),rng);
+    std::vector<DecodeRow> rows;
+    const int n=1+int(rng()%kMaxSlots);
+    for (int i=0;i<n;i++) rows.push_back({order[i],i,1+int(rng()%4000),int(rng()%4),true});
+    flash::Batch batch(rows);
+    for (int d=0;d<3;d++) for (int i=0;i<n;i++) if (batch.Wants(i,d)) {
+      CHECK(d<rows[i].depth);
+      batch.Append(i,100*(i+1)+d,float(rng()%8));
+    }
+    batch.Pack();
+    int end=0,extra=0;
+    for (int i=0;i<n;i++) {
+      const auto input=batch.Input(i);
+      CHECK(batch.windows[i].first==end && input.front()==i);
+      CHECK(input.size()<=size_t(1+BatchProposeDepth(rows[i].depth,n,false)));
+      const int kept=1+int(rng()%input.size());
+      for (int j=0;j<int(input.size());j++) {
+        const auto& r=batch.rows[end+j];
+        CHECK(r.pos==rows[i].pos+j && r.window==i);
+        CHECK(!j || input[j]==100*(i+1)+j-1);
+        if (j+1==int(input.size())) CHECK(r.capture==-1);
+        else if (j==0) CHECK(r.capture==-2);
+        else CHECK(r.capture==extra++);
+      }
+      batch.Keep(i,kept);
+      CHECK(batch.windows[i].kept==kept);
+      CHECK(Throws([&]{batch.Keep(i,0);}));
+      CHECK(Throws([&]{batch.Keep(i,int(input.size())+1);}));
+      end+=int(input.size());
+    }
+    CHECK(end==batch.count && end<=kPackedRows && extra<=flash::Batch::kExtra);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -567,7 +611,7 @@ int main() {
       {"geometry", Geometry},       {"addressing", Addressing},   {"segments", Segments},
       {"copies", Copies},           {"checkpoints", Checkpoints}, {"speculation", SpeculationMatchesPlain},
       {"page_pool", PagePoolLifecycle}, {"window", WindowOwnership}, {"fences", HostFences}, {"tail", TailIndex},
-      {"captured_prefix", CapturedPrefixes},
+      {"captured_prefix", CapturedPrefixes}, {"packed_windows", PackedWindows},
   };
   int failed = 0;
   for (const auto& [name, run] : cases) {

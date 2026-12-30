@@ -19,8 +19,8 @@ static_assert(sizeof(PanelBuffers) < (768ULL<<20));
 
 class PromptPanel {
  public:
-  PromptPanel(Gpu& weights, GpuExecution& exec, State& state, int rows, int pos, PanelBuffers& data)
-      : w(weights), runtime(exec), state(state), m(rows), pos(pos), a(data) {}
+  PromptPanel(Gpu& weights, GpuExecution& exec, State& state, int rows, int pos, PanelBuffers& data, const Batch* packed)
+      : w(weights), runtime(exec), state(state), m(rows), pos(pos), a(data), batch(packed) {}
   void Run(std::span<const int> tokens, const std::vector<const float*>& overrides) {
     for (int i=0;i<m;++i) {
       auto* dst=a.wide+3*i*kDim;
@@ -57,61 +57,67 @@ class PromptPanel {
     GpuOps::Norm(dst,dst,w.Vector(norm),nullptr,m,kDim);
   }
   void Recurrent(const std::string& p, int layer) {
-    w.Apply(p+"wq",a.x,a.q,kDim,kQWidth,m);
-    w.Apply(p+"wk",a.x,a.k,kDim,kKWidth,m);
-    w.Apply(p+"wv",a.x,a.v,kDim,kVWidth,m);
-    w.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth,m);
-    w.Apply(p+"w_decay",a.x,a.decay,kDim,40,m);
-    w.Apply(p+"w_beta",a.x,a.beta,kDim,120,m);
-    auto* bank = state.Gdp(layer);
+    w.Apply(p+"wq",a.x,a.q,kDim,kQWidth,m,batch!=nullptr);
+    w.Apply(p+"wk",a.x,a.k,kDim,kKWidth,m,batch!=nullptr);
+    w.Apply(p+"wv",a.x,a.v,kDim,kVWidth,m,batch!=nullptr);
+    w.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth,m,batch!=nullptr);
+    w.Apply(p+"w_decay",a.x,a.decay,kDim,40,m,batch!=nullptr);
+    w.Apply(p+"w_beta",a.x,a.beta,kDim,120,m,batch!=nullptr);
     for (int i=0;i<m;++i) {
+      auto* bank = batch ? batch->windows[batch->rows[i].window].bank+layer*State::kGdpFloats : state.Gdp(layer);
       runtime.Gdp(a.heads+i*kGateWidth,a.q+i*kQWidth,a.k+i*kKWidth,a.v+i*kVWidth,a.gate+i*kGateWidth,
           a.decay+i*40,a.beta+i*120,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
           w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),bank);
-      runtime.Capture(i,layer,bank);
+      if (!batch) runtime.Capture(i,layer,bank);
+      else if (auto* dst=batch->rows[i].snapshot) {
+        runtime.Copy(dst+layer*State::kGdpFloats,bank,State::kGdpFloats);
+      }
     }
-    w.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim,m);
+    w.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }
   void Attention(const std::string& p, int layer) {
-    w.Apply(p+"wq",a.x,a.q,kDim,8192,m);
-    w.Apply(p+"wk",a.x,a.k,kDim,256,m);
-    w.Apply(p+"wv",a.x,a.v,kDim,256,m);
+    w.Apply(p+"wq",a.x,a.q,kDim,8192,m,batch!=nullptr);
+    w.Apply(p+"wk",a.x,a.k,kDim,256,m,batch!=nullptr);
+    w.Apply(p+"wv",a.x,a.v,kDim,256,m,batch!=nullptr);
     GpuOps::Round(a.q,m*8192);
     GpuOps::Round(a.k,m*256);
     GpuOps::Round(a.v,m*256);
     const auto idx = p+"indexer.";
-    w.Apply(idx+"wk",a.x,a.ik,kDim,128,m);
+    w.Apply(idx+"wk",a.x,a.ik,kDim,128,m,batch!=nullptr);
     GpuOps::Round(a.ik,m*128);
     GpuOps::Norm(a.ik,a.ik,w.Vector(idx+"k_norm.weight"),w.Vector(idx+"k_norm.bias"),m,128);
-    if (pos+m>dsa_detail::topk) {
+    bool indexed=!batch && pos+m>dsa_detail::topk;
+    if (batch) for (int i=0;i<m;i++) indexed |= batch->rows[i].pos>=dsa_detail::topk;
+    if (indexed) {
       GpuOps::Norm(a.temp,a.x,w.Vector(idx+"q_input_norm.weight"),w.Vector(idx+"q_input_norm.bias"),m,kDim);
-      w.Apply(idx+"wq_b",a.temp,a.iq,kDim,1024,m);
-      w.Apply(idx+"weights_proj",a.x,a.iw,kDim,8,m);
+      w.Apply(idx+"wq_b",a.temp,a.iq,kDim,1024,m,batch!=nullptr);
+      w.Apply(idx+"weights_proj",a.x,a.iw,kDim,8,m,batch!=nullptr);
       GpuOps::Round(a.iq,m*1024);
       GpuOps::Round(a.iw,m*8);
     }
     for (int i=0;i<m;++i)
       runtime.Dsa<false>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
-                         a.iw+i*8,state,layer,pos+i);
-    w.Apply(p+"wo",a.heads,a.update,8192,kDim,m);
+                         a.iw+i*8,state,layer,batch ? batch->rows[i].pos : pos+i,
+                         batch ? batch->windows[batch->rows[i].window].pages : 0);
+    w.Apply(p+"wo",a.heads,a.update,8192,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }
   void Dense(const std::string& p, int width) {
-    w.Apply(p+"w1",a.x,a.inner,kDim,width,m);
+    w.Apply(p+"w1",a.x,a.inner,kDim,width,m,batch!=nullptr);
     GpuOps::Activate(a.inner,m*width);
-    w.Apply(p+"w2",a.inner,a.update,width,kDim,m);
+    w.Apply(p+"w2",a.inner,a.update,width,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }
   void Mixture(const std::string& p) {
-    w.Apply(p+"gate",a.shortcut,a.logits,kDim,kExperts,m);
-    w.Apply(p+"routed_expert_down_proj",a.shortcut,a.down,kDim,kRank,m);
+    w.Apply(p+"gate",a.shortcut,a.logits,kDim,kExperts,m,batch!=nullptr);
+    w.Apply(p+"routed_expert_down_proj",a.shortcut,a.down,kDim,kRank,m,batch!=nullptr);
     RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
     HIP_OK(hipGetLastError());
-    w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,false);
+    w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
     GpuOps::Mix(a.mixture,a.experts,a.mix,kRank,m);
     GpuOps::Norm(a.mixture,a.mixture,w.Vector(p+"routed_expert_norm.weight"),nullptr,m,kRank,true);
-    w.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim,m);
+    w.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim,m,batch!=nullptr);
     GpuOps::Round(a.routed,m*kDim);
     Dense(p+"shared.",kExpert);
     GpuOps::Add(a.update,a.update,a.routed,m*kDim,false);
@@ -121,6 +127,7 @@ class PromptPanel {
   State& state;
   int m, pos;
   PanelBuffers& a;
+  const Batch* batch;
 };
 
 inline void Gpu::AllocatePanel() { panel_.Allocate(sizeof(PanelBuffers)); }
@@ -134,7 +141,7 @@ static __global__ void JoinTeacher(float* dst, const float* embeds, const float*
 }
 
 inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos, int capacity,
-                       const std::vector<const float*>& overrides) {
+                       const std::vector<const float*>& overrides, int first_hidden, int page) {
   CheckPass(tokens,pos,capacity,groups::kRows);
   const int first = pos ? 0 : 1;
   const int m = int(tokens.size())-first;
@@ -148,7 +155,7 @@ inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos,
     } else Embed(a.x+r*kDim,tokens[i]);
   }
   if (pos) exec.Copy(a.temp,exec.Work()->previous,kDim);
-  if (m>int(pos>0)) exec.Copy(a.temp+int(pos>0)*kDim,exec.Hidden(),(m-int(pos>0))*kDim);
+  if (m>int(pos>0)) exec.Copy(a.temp+int(pos>0)*kDim,exec.Hidden()+first_hidden*kDim,(m-int(pos>0))*kDim);
   GpuOps::Norm(a.x,a.x,Vector("mtp_norm_e"),nullptr,m,kDim,true);
   GpuOps::Norm(a.temp,a.temp,Vector("mtp_norm_h"),nullptr,m,kDim,true);
   JoinTeacher<<<dim3(kDim/256,m),256>>>(a.inner,a.x,a.temp);
@@ -163,12 +170,12 @@ inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos,
   GpuOps::Round(a.ik,m*128);
   GpuOps::Norm(a.ik,a.ik,Vector(p+"indexer.k_norm.weight"),Vector(p+"indexer.k_norm.bias"),m,128);
   auto** table = reinterpret_cast<void**>(exec.segments.Data()) + State::kDraftLayer*GpuExecution::kStride;
-  gpu_flash_teach(a.k,a.v,a.ik,table,reinterpret_cast<int32_t*>(exec.pages.Data()),pos+first-1,m);
+  gpu_flash_teach(a.k,a.v,a.ik,table,reinterpret_cast<int32_t*>(exec.pages.Data())+page,pos+first-1,m);
 }
 
 inline void Gpu::Panel(GpuExecution& exec, State& state, std::span<const int> tokens, int pos,
-                       const std::vector<const float*>& overrides) {
+                       const std::vector<const float*>& overrides, const Batch* batch) {
   auto& workspace=*reinterpret_cast<PanelBuffers*>(panel_.Data());
-  PromptPanel(*this,exec,state,int(tokens.size()),pos,workspace).Run(tokens,overrides);
+  PromptPanel(*this,exec,state,int(tokens.size()),pos,workspace,batch).Run(tokens,overrides);
 }
 }  // namespace crucible::nemochonk::flash

@@ -36,7 +36,7 @@ struct GpuExecution {
   static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v2" : "hip-panel-v2"; }
   static constexpr int kStride = State::kMaxSegments+1;
   explicit GpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)),
-      pages((size_t(capacity)/64+2)*sizeof(int32_t)) {}
+      pages((size_t(capacity)/64+2)*kMaxSlots*sizeof(int32_t)) {}
   static int PassRows() { return NumericsExact() ? kExactChunk : groups::kRows; }
   Scratch* Work() { return reinterpret_cast<Scratch*>(workspace.Data()); }
   float* Hidden() { return reinterpret_cast<float*>(hidden.Data()); }
@@ -53,6 +53,31 @@ struct GpuExecution {
     for (int l=0; l<=last; ++l) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
     Buffer::Upload(segments.Data(),table.data(),size_t(last+1)*kStride*sizeof(void*));
   }
+  void Bind(Batch& batch, State& state) {
+    std::vector<int32_t> ids;
+    for (size_t i=0;i<batch.inputs.size();i++) {
+      auto& w=batch.windows[i];
+      const auto& r=batch.inputs[i];
+      state.Select(r.slot);
+      const size_t n=(r.pos+w.size+63)/64;
+      Require(n<=state.BoundPageCount(),"Flash batch exceeds the bound page table");
+      w.bank=state.Gdp(0);
+      if (w.size>1) w.spare=state.ReservePrefix();
+      w.pages=int(ids.size());
+      ids.insert(ids.end(),state.PageIds(),state.PageIds()+n);
+    }
+    if (batch.extra && !extra_.Data()) extra_.Allocate(Batch::kExtra*State::kGdpBankBytes);
+    for (int i=0;i<batch.count;i++) {
+      auto& row=batch.rows[i];
+      if (row.capture==-2) row.snapshot=batch.windows[row.window].spare;
+      if (row.capture>=0) row.snapshot=reinterpret_cast<float*>(extra_.Data()+row.capture*State::kGdpBankBytes);
+    }
+    Buffer::Upload(pages.Data(),ids.data(),ids.size()*sizeof(int32_t));
+    const int layers=State::kDsaLayers+int(state.HasDraft());
+    for (int l=0;l<layers;l++) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
+    Buffer::Upload(segments.Data(),table.data(),size_t(layers)*kStride*sizeof(void*));
+  }
+  float* Scores() { return reinterpret_cast<float*>(scores_.Data()); }
   void CaptureRows(int n) {
     if (n && !saved_.Data()) saved_.Allocate(3*State::kGdpBankBytes);
     captured_ = n;
@@ -77,13 +102,14 @@ struct GpuExecution {
   }
   template<bool Draft>
   void Dsa(float* y, const float* q, const float* k, const float* v, const float* iq,
-           const float* ik, const float* iw, const State&, int layer, int pos) {
+           const float* ik, const float* iw, const State&, int layer, int pos, int page=0) {
     auto** ptr = reinterpret_cast<void**>(segments.Data()) + layer*kStride;
-    gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data()),dsa.Data(),pos,Draft);
+    gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data())+page,dsa.Data(),pos,Draft);
   }
   std::array<void*,(State::kDsaLayers+1)*kStride> table{};
   Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
   Buffer hidden{size_t(kDim)*groups::kRows*sizeof(float)}, saved_;
+  Buffer scores_{size_t(kPackedRows)*kVocab*sizeof(float)}, extra_;
   int captured_ = 0;
 };
 
@@ -134,8 +160,9 @@ class Gpu : public Host {
     groups::Run(plan,targets_.at(key),ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),output,decode);
   }
   void AllocatePanel();
-  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
-  void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&);
+  void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&, int first_hidden=0,
+             int page=0);
+  void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&, const Batch* = nullptr);
   void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1, bool decode = false) const {
     const auto& w = MatrixAt(key);
     Require(w.in == in && w.out == out, "invalid Flash GPU dimensions");
