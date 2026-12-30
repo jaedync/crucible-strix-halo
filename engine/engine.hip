@@ -67,6 +67,7 @@
 #include "exl3/ring_rows.h"
 #include "exl3/front6.h"
 #include "exl3/head_screen.h"
+#include "exl3/rabitq_index.h"
 #include "runtime/pass_rows.h"
 #include "runtime/verify_dispatch.h"
 
@@ -150,6 +151,7 @@ class Engine {
   friend struct EngineStateIO;  // long-context benchmark checkpoints, not a serving API
   friend struct ::ConversationStateIO;
  public:
+  rabitq::Request* rabitq_request = nullptr;
   // mtp_rows: positions of each slot's MTP cache (batch serve MtpSlotRows); 0 keeps the context.
   // paged_kv: skip static per-slot trunk QSA KV buffers and defer warmup until ConfigurePagedKvPool binds dynamic segments.
   Engine(const std::string& dir, int max_ctx, int prefill_rows = 0, int mtp_rows = 0, bool phase_routing = false,
@@ -1464,7 +1466,7 @@ class Engine {
     } else if (head_screen_ws_.active) {
       sws = &head_screen_ws_;
     }
-    if (sws && first + rows <= sws->active_rows && HeadScreenCanSelect(specs, rows)) {
+    if (sws && sws->active_top_b && first + rows <= sws->active_rows && HeadScreenCanSelect(specs, rows)) {
       const size_t offset = size_t(first) * sws->active_top_b;
       auto packets = shortlist_.SelectRescoredPackets(sws->rescored + offset * 128, sws->chosen + offset,
                                                       sws->active_top_b, rows, kVocab, specs);
@@ -3162,10 +3164,58 @@ class Engine {
     }
   }
 
+  rabitq::Exl3Head RabitqHead() const {
+    const auto& h = m_.head;
+    return {h.tiles, h.suh, h.svh, h.I, h.O, h.K};
+  }
+
+  bool ScoreRabitq(const Plans& P) {
+    if (!rabitq_request || !rabitq_request->plan.enabled || !rq_ || rabitq::UseBaseline()) return false;
+    const auto h = RabitqHead();
+    LaunchHeadScreenLinIn(x_, h.su, xh_, h.dim, 1);
+#ifdef RABITQ_BENCH
+    if (rabitq::bench::mode == rabitq::bench::Mode::Calibrate) rabitq::bench::Record(*rq_, h.dim, xh_);
+#endif
+    if (!rq_->ready || !rabitq::UseIndex()) return false;
+    lookahead_.Stop();
+    rabitq::ScoreExl3(*rq_, h, xh_, rabitq_request->plan, rabitq::Auditing());
+#ifdef RABITQ_BENCH
+    rabitq::bench::Observe(rq_->result);
+    if (rabitq::Auditing()) return false;
+#endif
+    if (rq_->Winner() < 0) return false;
+    HIP_OK(hipMemcpyAsync(head_screen_ws_.x_saved, x_, kHidden * sizeof(float), hipMemcpyDeviceToDevice));
+    head_screen_ws_.active_rows = 1;
+    head_screen_ws_.active_top_b = 0;
+    head_screen_ws_.active = true;
+    head_screen_plan_ = &P;
+    rabitq_request->packet = &rq_->result;
+    return true;
+  }
+
   void InitHeadScreen() {
-    if (!crucible::HeadScreenFromEnv() || (confidence_ && m_.head.I != kHeadScreenDimQwen4)) return;
+    const char* path = RabitqPathFromEnv();
+    if ((!crucible::HeadScreenFromEnv() && !path) || (confidence_ && m_.head.I != kHeadScreenDimQwen4)) return;
     if (m_.head.IsBf16() || !m_.head.tiles || !m_.head.suh || !m_.head.svh) return;
     if (!crucible::HeadScreenSupportsLinear(m_.head.I, m_.head.O, m_.head.K, m_.head.front_s)) return;
+    if (path) {
+      if (confidence_) return;
+      try {
+        rq_ = std::make_unique<rabitq::Index>();
+#ifdef RABITQ_BENCH
+        if (rabitq::bench::mode == rabitq::bench::Mode::Calibrate) { rq_->key = RabitqHead().Key(); return; }
+#endif
+        rabitq::BuildExl3(*rq_, RabitqHead(), path);
+        head_screen_ws_.Init(m_.head.I, m_.head.O);
+      } catch (const std::exception& e) {
+        rq_.reset();
+        std::fprintf(stderr, "RaBitQ: full head (%s)\n", e.what());
+        return;
+      }
+#ifndef RABITQ_BENCH
+      return;
+#endif
+    }
     const size_t need = crucible::HeadScreenTotalBytes(m_.head.I, m_.head.O, confidence_ != nullptr);
     size_t dev_free = 0, dev_total = 0;
     HIP_OK(hipMemGetInfo(&dev_free, &dev_total));
@@ -3215,7 +3265,8 @@ class Engine {
     Mark("hc_mix");
     auto* scores = confidence_ && !draft ? confidence_->Begin(R) : nullptr;
     const crucible::PeftLoraDev* const lm_lora = peft_lora_.Find(-1, crucible::PeftLoraTarget::kLmHead);
-    const bool use_screen = !draft && head_screen_ != nullptr && !m_.head.IsBf16() &&
+    const bool v2 = !draft && R == 1 && !lm_lora && !scores && ScoreRabitq(P);
+    const bool use_screen = !draft && head_screen_ != nullptr && (!rq_ || rabitq::UseBaseline()) && !m_.head.IsBf16() &&
                             !lm_lora && R >= 1 && R <= crucible::kHeadScreenMaxRows &&
                             head_screen_hint_ != crucible::HeadScreenHint::kExact;
     if (use_screen) {
@@ -3223,8 +3274,11 @@ class Engine {
       lookahead_.Stop();
       const int top_b = crucible::HeadScreenTopBForHint(head_screen_hint_);
       head_screen_->Score(x_, xh_, R, top_b, ids_, head_screen_ws_, nullptr, scores, logits_);
+#ifdef RABITQ_BENCH
+      if (rabitq_request && rabitq::UseBaseline()) ++rabitq::bench::baseline_calls;
+#endif
       head_screen_plan_ = &P;
-    } else {
+    } else if (!v2) {
 #ifdef QWEN4_MODEL_TARGET
       if (m_.head.IsBf16())
         qwen4::LaunchBf16LinearView(m_.head.bf16, m_.head.huff, kVocab, kHidden, x_, kHidden, logits_, kVocab, nullptr,
@@ -3243,7 +3297,12 @@ class Engine {
     Mark("head");
     if (!use_screen) lookahead_.Stop();
     Collect();
-    HIP_OK(hipMemcpyAsync(host_ids_.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost, 0));
+#ifdef RABITQ_BENCH
+    if (rabitq::Auditing() && !draft && R == 1 && rabitq_request && rabitq_request->plan.enabled && rq_ && rq_->view.audit)
+      rabitq::bench::Compare(*rq_, logits_);
+#endif
+    if (v2) host_ids_.data()[0] = rq_->Winner();
+    else HIP_OK(hipMemcpyAsync(host_ids_.data(), ids_, sizeof(int) * R, hipMemcpyDeviceToHost, 0));
     // This also completes input transfers before the next Forward or Mtp reuse.
     HIP_OK(hipStreamSynchronize(0));
     FinishPleGather();
@@ -4469,6 +4528,7 @@ class Engine {
   crucible::OverlapLogitsState overlap_logits_;
   DeepConfReadout* confidence_ = nullptr;
   DeepConfReadout* const configured_confidence_ = confidence_;
+  std::unique_ptr<rabitq::Index> rq_;
   std::unique_ptr<crucible::HeadScreenWeights> head_screen_;
   mutable crucible::HeadScreenWorkspace head_screen_ws_;
   mutable const Plans* head_screen_plan_ = nullptr;

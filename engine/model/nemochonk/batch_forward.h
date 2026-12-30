@@ -39,6 +39,44 @@ inline void Network::RunRecurrent(kernels::GdpRows io,kernels::GdpWeights weight
   else launch.template operator()<false>();
 }
 
+inline void Network::InitRabitq() {
+  const char* path = RabitqPathFromEnv();
+  use_v1_ = !path && HeadScreenFromEnv();
+  if (!path) return;
+  try {
+    rq_ = std::make_unique<rabitq::Index>();
+    kernels::screen::Init(*rq_, plan_.target_head, plan_.target_tail, path);
+  } catch (const std::exception& e) {
+    rq_.reset();
+    std::fprintf(stderr, "RaBitQ: full head (%s)\n", e.what());
+  }
+}
+
+// The draft needs a score in every band, even if the target sampler
+// excludes the entire band. Store coarse scores as the draft prior and
+// put only exact scores in the selection buffer. Never expose either
+// through Logits(). An ineligible row sends the whole batch to Readout.
+inline const float* Network::TargetScores(const float* h,float* prior,int rows) {
+  static_assert(sizeof(a_->x)>=kernels::screen::max_rows*kVocab*sizeof(float));
+  double margin=0;
+  screened_=(use_v1_ || rabitq::UseBaseline()) && rows<=kernels::screen::max_rows;
+  for (int i=0;i<rows && screened_;++i) {
+    const auto& race=pass_ ? pass_->races[i] : slot_->race;
+    screened_=race.screen && race.margin>=-6 && race.margin<=0;
+    margin=std::min(margin,race.margin);
+  }
+  if (!screened_) {
+    HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
+                                 reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+    return prior;
+  }
+  HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+#ifdef RABITQ_BENCH
+  if (rabitq_request && rabitq::UseBaseline()) ++rabitq::bench::baseline_calls;
+#endif
+  return a_->x;
+}
+
 inline void Network::BatchHead(const float* h, int m) {
   compacted_=false;
   logit_rows_=m;

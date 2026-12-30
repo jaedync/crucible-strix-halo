@@ -24,6 +24,13 @@ int main() {
     setenv("CRUCIBLE_EXACT", "1", 1);
     assert(!HeadScreenFromEnv(&forced) && !forced);
   }
+  setenv("CRUCIBLE_HEAD_SCREEN", "v2:head.pca", 1);
+  assert(!HeadScreenFromEnv() && !RabitqPathFromEnv());
+  unsetenv("CRUCIBLE_EXACT");
+  assert(!HeadScreenFromEnv());  // A legacy-only family must not select its Q2 approximation.
+  assert(std::strcmp(RabitqPathFromEnv(), "head.pca") == 0);
+  setenv("CRUCIBLE_HEAD_SCREEN", "v2:", 1);
+  Reject([] { ValidateNumericsSwitches(); });
   setenv("CRUCIBLE_HEAD_SCREEN", "invalid", 1);
   Reject([] { (void)HeadScreenFromEnv(); });
   unsetenv("CRUCIBLE_HEAD_SCREEN");

@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "../engine/exl3/rabitq_gpu.h"
+#include <cassert>
+#include <random>
+
+using namespace crucible::rabitq;
+
+// Scalar FP64 reference, independent of the lane shuffle and bit-plane dot.
+static std::vector<double> Reference(const std::vector<float>& in, int rank) {
+  const int d = int(in.size());
+  std::vector<double> x(in.begin(), in.end());
+  std::fill_n(x.begin(), rank, 0.);
+  for (int r = 0; r < 3; ++r) {
+    const auto old = x;
+    for (int j = 0; j < d; ++j) {
+      int source = (j % (d / 512)) * 512 + j / (d / 512);
+      x[j] = Sign(r, j) * old[source] / std::sqrt(512.);
+    }
+    for (int stride = 1; stride < 512; stride *= 2)
+      for (int j = 0; j < d; ++j) if (!(j & stride)) {
+        double a = x[j], b = x[j + stride];
+        x[j] = a + b;
+        x[j + stride] = a - b;
+      }
+  }
+  return x;
+}
+
+static void Test(int d) {
+  constexpr int rank = 64, n = 256;
+  std::mt19937 rng(d);
+  std::normal_distribution<float> normal;
+  std::vector<float> w(n * d), x(d), b(rank * d);
+  for (int i = 0; i < rank; ++i) b[i * d + i] = 1;
+  for (auto& v : w) v = normal(rng);
+  for (auto& v : x) v = normal(rng);
+  Index index;
+  auto put = [&](const std::vector<float>& h) {
+    float* device = index.Array<float>(h.size());
+    Check(hipMemcpy(device, h.data(), h.size() * sizeof(float), hipMemcpyHostToDevice));
+    return device;
+  };
+  View v{d,n,rank,put(b),index.Array<__half>(n*rank),index.Array<unsigned>(n*d/32),
+         index.Array<unsigned>(n*d/32),index.Array<Factors>(n),index.Array<Query>(1),index.Array<Packet>(1),
+         index.Array<float>(n),index.Array<float>(n),index.Array<float>(n),index.Array<int>(n),
+         index.Array<int>(n),index.Array<int>(n/128),index.Array<AuditRow>(n)};
+  Check(hipMemset(v.packet, 0, sizeof(Packet)));
+  Encode(v, put(w), index.Array<float>(n * rank), 0, n);
+  Start(v, put(x));
+  Check(hipMemsetAsync(&v.x->cutoff, 0, sizeof(double)));
+  Query q{};
+  Check(hipMemcpy(&q, v.x, sizeof(q), hipMemcpyDeviceToHost));
+  const auto ref = Reference(x, rank);
+  double norm = 0;
+  for (int j = 0; j < d; ++j) {
+    int code = 0;
+    for (int bit = 0; bit < 8; ++bit) code |= ((q.plane[bit][j / 32] >> (j % 32)) & 1) << bit;
+    assert(std::abs(int8_t(code) * q.quantum - ref[j]) <= .501 * q.quantum);
+    norm += ref[j] * ref[j];
+  }
+  assert(std::abs(std::sqrt(norm) - q.residual) < 1e-4);
+  std::vector<unsigned> signs(n*d/32), suffix(n*d/32);
+  Check(hipMemcpy(signs.data(), v.high, signs.size()*4, hipMemcpyDeviceToHost));
+  Check(hipMemcpy(suffix.data(), v.low, suffix.size()*4, hipMemcpyDeviceToHost));
+  std::vector<Factors> factors(n);
+  Check(hipMemcpy(factors.data(), v.factors, n*sizeof(Factors), hipMemcpyDeviceToHost));
+  Stage0<<<n / 4, 128>>>(v);
+  Stage2<<<n / 4, 128>>>(v);
+  std::vector<AuditRow> scores(n);
+  Check(hipMemcpy(scores.data(), v.audit, n * sizeof(AuditRow), hipMemcpyDeviceToHost));
+  for (int row = 0; row < n; ++row) {
+    auto wr = Reference({w.begin()+row*d, w.begin()+(row+1)*d}, rank);
+    double ww = 0, wc = 0, wc2 = 0, sub = 0, dot0 = 0, dot2 = 0, real = 0;
+    for (int j = 0; j < d; ++j) {
+      auto bit = [&](const auto& plane) { return 2*int(plane[(row*d+j)/32] >> (j%32) & 1u)-1; };
+      if (std::abs(wr[j]) > 1e-5) assert(bit(signs)*wr[j] > 0);
+      ww += wr[j]*wr[j];
+      wc += wr[j]*bit(signs);
+      wc2 += wr[j]*(2*bit(signs)+bit(suffix));
+      real += double(w[row*d+j]) * x[j];
+      if (j < rank) sub += double(_Float16(w[row*d+j])) * x[j];
+      int code = 0;
+      for (int b = 0; b < 8; ++b) code |= ((q.plane[b][j/32] >> (j%32)) & 1) << b;
+      dot0 += int8_t(code) * bit(signs);
+      dot2 += int8_t(code) * (2 * bit(signs) + bit(suffix));
+    }
+    assert(std::abs(ww/wc - factors[row].alpha0) < 1e-5);
+    assert(std::abs(ww/wc2 - factors[row].alpha2) < 1e-5);
+    assert(std::abs(sub + factors[row].alpha0 * dot0 * q.quantum - scores[row].estimate[0]) < .001);
+    assert(std::abs(sub + factors[row].alpha2 * dot2 * q.quantum - scores[row].estimate[1]) < .001);
+    for (int s : {0, 1}) assert(scores[row].cs_lo[s] <= real && real <= scores[row].cs_hi[s]);
+  }
+  // A negative omitted maximum must not be raised to zero by padding
+  // the last reduction. Otherwise a valid nucleus proof can fail.
+  std::vector<float> hi(n, -16.f);
+  hi[17] = -14.f;
+  Check(hipMemcpy(v.upper, hi.data(), n * sizeof(float), hipMemcpyHostToDevice));
+  Check(hipMemsetAsync(v.chosen, 0, n * sizeof(int)));
+  Check(hipMemsetAsync(v.packet, 0, sizeof(Packet)));
+  v.audit = nullptr;
+  Gather<true><<<1, 256>>>(v, 1.);
+  Finish<<<1, 1>>>(v);
+  Packet pkt{};
+  Check(hipMemcpy(&pkt, v.packet, sizeof(pkt), hipMemcpyDeviceToHost));
+  assert(pkt.omitted == -14.f);
+  const double mass = std::exp(-14.) + (n - 1) * std::exp(-16.);
+  assert(pkt.mass >= mass && pkt.mass < mass * 1.00001);
+  // With an axis basis this weight has a nonzero exact dot with e_rank,
+  // but an FP32 norm-squared calculation rounds to zero.
+  std::vector<float> tiny(d, 0);
+  tiny[rank] = 0x1p-80f;
+  Check(hipMemsetAsync(v.packet, 0, sizeof(Packet)));
+  Encode(v, put(tiny), index.Array<float>(rank), 0, 1);
+  Check(hipMemcpy(&pkt, v.packet, sizeof(pkt), hipMemcpyDeviceToHost));
+  assert(pkt.bad);
+  std::fill(x.begin(), x.end(), 0);
+  for (float bad : {0.f, NAN, INFINITY, 1e30f, 0x1p-80f}) {
+    x[rank] = bad;
+    Start(v, put(x));
+    int flag = 0;
+    Check(hipMemcpy(&flag, &v.packet->bad, sizeof(flag), hipMemcpyDeviceToHost));
+    assert(flag);
+  }
+}
+int main() {
+  for (int d : {2048, 2560, 3072}) Test(d);
+  std::puts("RaBitQ GPU transforms, codes and invalid-row fallback passed");
+}

@@ -139,13 +139,22 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
   crucible::ScopedHeadScreenHint step_hs(engine_, PassHeadHint(ids, HeadScreenHint::kGreedy));
   BindRoute(*active_.at(ids.front()));
   BindScores(ids, std::identity{});
+  const auto& single = *active_.at(ids.front());
+  rabitq::Scope screen(engine_, rabitq::MakePlan(single.ActiveSampling(), ids.size() != 1 ||
+      single.options.grammar || single.options.top_logprobs || check_));
   const auto greedy = engine_.ForwardBatch(tokens, slots);
   if (greedy.size() != ids.size()) throw std::runtime_error("engine returned the wrong batch width");
   std::vector<int> sampled;
   sampled.reserve(ids.size());
-  const auto packets = CollectBatchShortlistPackets(ids);
-  for (size_t row = 0; row < ids.size(); ++row)
-    sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets));
+  if (screen.request.packet) {
+    const auto id = rabitq::Draw(screen.request, kVocab, single.ActiveSampling(), single.penalties,
+                                 single.options.ids.size() + single.count);
+    sampled.push_back(id ? *id : Sample(*active_.at(ids.front()), greedy[0], 0, nullptr, {}));
+  } else {
+    const auto packets = CollectBatchShortlistPackets(ids);
+    for (size_t row = 0; row < ids.size(); ++row)
+      sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets));
+  }
   // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
   std::vector<uint64_t> spec_ids;
   std::vector<int> spec_rows, spec_tokens;
