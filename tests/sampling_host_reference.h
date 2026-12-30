@@ -116,9 +116,31 @@ inline NucleusMass GatherNucleus(std::span<const float> logits, const Options& o
   return mass;
 }
 
+// The race over every value within 48 * temperature of the peak. nullopt when the two best rates are too close.
+inline std::optional<int> SparseRace(std::span<const float> logits, const Options& o, uint64_t pos,
+                                     std::span<const int> mapping, double peak) {
+  int winner = -1;
+  double best = 0, second = 0;
+  for (size_t i = 0; i < logits.size(); ++i) {
+    if (logits[i] < peak - 48 * o.temperature) continue;
+    const double w = std::exp((logits[i] - peak) / o.temperature);
+    if (w < o.min_p) continue;
+    const int token = mapping.empty() ? int(i) : mapping[i];
+    const double rate = w / -std::log(KeyedUniform(o.seed, pos, token));
+    if (rate > best) {
+      second = best;
+      best = rate;
+      winner = token;
+    } else second = std::max(second, rate);
+  }
+  if (second >= best * (1 - 0x1p-40)) return std::nullopt;
+  return winner;
+}
+
 inline std::optional<int> ShortlistDraw(const Shortlist& list, const Options& o, uint64_t pos) {
   if (!list.count || list.count > kShortlistLimit) return std::nullopt;
   const double peak = *std::max_element(list.values, list.values + list.count);
+  if (o.top_p == 1) return reference::SparseRace({list.values, list.count}, o, pos, {list.ids, list.count}, peak);
   std::vector<Candidate> high;
   double sum = 0;
   for (unsigned i = 0; i < list.count; ++i) {

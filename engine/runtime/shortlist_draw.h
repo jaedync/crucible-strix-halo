@@ -1,6 +1,5 @@
 // The host side of the sampling shortlist: the certified draw from one packet. No HIP, so CPU tests can include it.
 #pragma once
-#include "../exl3/head_support.h"
 #include "../model/flashnext/geometry.h"
 #include "sampling_penalty.h"
 

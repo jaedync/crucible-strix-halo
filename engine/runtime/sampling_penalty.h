@@ -434,18 +434,21 @@ template <bool kSkip>
 // Preserve the full softmax sum in input order. Some weights cannot change a bit of that sum, so they need no exp:
 //   - below -kExpUnderflow the weight exp(z) is +0.0;
 //   - below log(sum) - 38 the weight is under exp(-38) < 0.57 * 2^-54 of the sum. That is less than half an ulp,
-//     and the addition rounds back to the sum. The sum only grows, so an earlier bound stays valid.
+//     and the addition rounds back to the sum. The sum only grows, so an earlier bound stays valid. This needs a sum
+//     from kSmallestSum up: weights at the bound are then normal doubles. A subnormal exp can round up to half an ulp
+//     of a tiny sum.
 // Such a weight is also far below the cutoff: the sum is at most 2^31. Both bounds leave room for the rounding of
 // the product with the temperature.
 inline NucleusMass GatherNucleus(const LogitRow& row, const Options& o, std::span<const int> mapping, double peak) {
   constexpr double kAbsorbed = 38;
+  constexpr double kSmallestSum = 0x1p-960;
   constexpr size_t kBlock = 1024;  // values between two updates of the bound
   constexpr size_t kProbe = 32;    // distance of the values that choose the loop
   NucleusMass mass;
   for (LogitRuns runs(row); runs.Next();) {
     for (size_t j = 0; j < runs.Values().size(); j += kBlock) {
       const auto values = runs.Values().subspan(j, std::min(kBlock, runs.Values().size() - j));
-      const double bound = mass.sum > 0 ? std::max(-kExpUnderflow, std::log(mass.sum) - kAbsorbed) : -kExpUnderflow;
+      const double bound = mass.sum >= kSmallestSum ? std::log(mass.sum) - kAbsorbed : -kExpUnderflow;
       const double lowest = bound * o.temperature;
       // The test costs a few percent where it skips almost nothing. The two loops give the same bits.
       size_t skips = 0;

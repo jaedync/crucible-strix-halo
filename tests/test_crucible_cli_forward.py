@@ -295,9 +295,16 @@ class StartupImportTest(unittest.TestCase):
 
     def test_an_update_loads_every_module_before_it_starts(self):
         # The update exchanges the package folder while it runs. A later import would read a file of the other release.
-        loaded = self._loaded("from crucible_cli import cli, update\nupdate.run_update = report\n"
-                              "import os\nos.geteuid = lambda: 1000\n"
-                              "cli.main(['update', '--yes'])\n")
+        # The profile hook stops at the call of run_update, so this test itself imports no module but cli.
+        loaded = self._loaded("import os\nos.geteuid = lambda: 1000\n"
+                              "from crucible_cli import cli\n"
+                              "def stop_at_update(frame, event, _arg):\n"
+                              "    if event == 'call' and frame.f_code.co_name == 'run_update':\n"
+                              "        sys.setprofile(None)\n"
+                              "        report()\n"
+                              "sys.setprofile(stop_at_update)\n"
+                              "cli.main(['update', '--yes'])\n"
+                              "raise SystemExit('run_update was not called')\n")
         package = {f"crucible_cli.{p.stem}" for p in (ROOT / "tools/crucible_cli").glob("*.py") if p.stem != "__init__"}
         self.assertEqual(package - loaded, set())
 
