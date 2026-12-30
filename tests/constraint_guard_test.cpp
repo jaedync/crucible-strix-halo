@@ -308,6 +308,40 @@ void RoundTrip(ConstraintVocab& vocab) {
   std::printf("PASS: loaded grammars give the masks of an in-process compile (%d masks, character vocabulary)\n", compared);
 }
 
+// A compiled reference keeps every repeat token in the original replay list. Exercise the
+// boundary at every byte, including tokens that leave the repeat and consume part of its caller.
+void RepeatMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"", "ab", "a\"", "b\"}", "ab\",", "aa_", "b\"aa", "\xe2", "\x82\xac", "\xff"});
+  for (int i = 2; i <= 160; ++i) tokens.emplace_back(i, 'a');
+  const int rows = int(tokens.size());
+  auto vocab = MakeConstraintVocab(tokens, kStop);
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  xgrammar::GrammarCompiler compiler(info, 1, false);
+  std::mt19937 rng(891);
+  for (const std::string pattern : {"^[ab]{159}$", "^[ab]{2,156}$", "^[ab]{145}ab$", "^(ab){150}$"}) {
+    const ConstraintSpec spec{"json_schema", R"({"type":"string","pattern":")" + pattern + R"("})"};
+    auto grammar = xgrammar::Grammar::FromJSONSchema(spec.spec, true, std::nullopt, std::nullopt, true,
+                                                     kConstraintMaxWhitespace);
+    xgrammar::GrammarMatcher original(compiler.CompileGrammar(grammar));
+    auto loaded = MakeConstraint(*vocab, spec);
+    std::vector<uint32_t> words;
+    for (int i = 0; i < 165; ++i) {
+      loaded->FillMask(words);
+      assert(words == MatcherMask(original, rows));
+      const int token = Id(i == 0 ? '"' : pattern[1] == '(' && i % 2 == 0 ? 'b' : 'a');
+      if (!MaskAllows(words, token)) break;
+      if (rng() % 3 == 0) {
+        const int candidate = int(rng() % tokens.size());
+        if (loaded->Accept(candidate)) loaded->Rollback(1);
+        loaded->FillMask(words);
+        assert(words == MatcherMask(original, rows));
+      }
+      assert(original.AcceptToken(token) && loaded->Accept(token));
+    }
+  }
+}
+
 std::string RealTokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_TOKENIZER_JSON")) return path;
   const char* home = std::getenv("HOME");
@@ -434,6 +468,7 @@ int main(int argc, char** argv) {
   Works(*vocab);
   Nested40000(*vocab);
   RoundTrip(*vocab);
+  RepeatMasks();
   RefusalCache();
   UnrelatedLoaderError();
   OutstandingFailures();

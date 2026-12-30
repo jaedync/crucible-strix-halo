@@ -217,6 +217,7 @@ fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<P
         "tools/vendor_patch.py",
         "engine/runtime/constraint.h",
         "engine/runtime/constraint_vocab.h",
+        "engine/runtime/constraint_repeat.h",
         "engine/runtime/constraint_helper.h",
         "engine/runtime/constraint_xgr.cc",
         "engine/runtime/constraint_helper_main.cc",
@@ -328,7 +329,8 @@ fn prepare_constraint_tasks(manifest: &Path, out: &Path, ctx: &CompileCtx<'_>) -
 
         let constraint_obj = dir.join("constraint_xgr.o");
         let constraint_deps =
-            ["constraint_xgr.cc", "constraint.h", "constraint_vocab.h", "constraint_helper.h"].map(|s| runtime.join(s));
+            ["constraint_xgr.cc", "constraint.h", "constraint_vocab.h", "constraint_repeat.h", "constraint_helper.h"]
+                .map(|s| runtime.join(s));
         let mut deps = common_deps.clone();
         deps.extend(constraint_deps.iter().map(PathBuf::as_path));
         if !is_newer(&constraint_obj, &deps) {

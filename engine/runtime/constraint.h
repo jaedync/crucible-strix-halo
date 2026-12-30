@@ -220,17 +220,17 @@ class Constraint {
       if (think_end_ >= 0 && think_end_ < vocab_) words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
       return;
     }
-    words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kInThink) {
-      if (start_ || think_min_token_ <= 0) {
-        for (int t = 0; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
-      } else {
-        if (think_end_ >= 0 && think_end_ < vocab_)
-          words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
-        for (int t = think_min_token_; t < vocab_; ++t) words[size_t(t) / 32] |= 1u << (t % 32);
-      }
+      const int first = start_ ? 0 : std::clamp(think_min_token_, 0, vocab_);
+      words.assign((size_t(vocab_) + 31) / 32, ~uint32_t{0});
+      std::fill_n(words.begin(), first / 32, 0);
+      if (first % 32) words[size_t(first) / 32] <<= first % 32;
+      if (think_end_ >= 0 && think_end_ < vocab_)
+        words[size_t(think_end_) / 32] |= 1u << (think_end_ % 32);
+      if (vocab_ % 32) words.back() &= (1u << (vocab_ % 32)) - 1;
       return;
     }
+    words.assign((size_t(vocab_) + 31) / 32, 0);
     if (phase_ == Phase::kThoughtCall) {
       if (!thought_calls_.back()->Terminated()) {
         thought_calls_.back()->FillMask(words);

@@ -18,13 +18,23 @@ struct ConstraintRow {
 inline ConstraintRow LegalRow(Constraint& c) {
   ConstraintRow row;
   c.FillMask(row.mask);
+  // Sparse rows often have thousands of empty words between legal IDs. Skip them in
+  // blocks, but keep the early count cutoff so dense rows allocate no ID vector.
+  constexpr size_t block = 8;
+  size_t first = row.mask.size(), last = 0;
   int count = 0;
-  for (uint32_t word : row.mask) {
-    count += __builtin_popcount(word);
+  for (size_t i = 0; i < row.mask.size(); i += block) {
+    const size_t end = std::min(i + block, row.mask.size());
+    uint32_t any = 0;
+    for (size_t j = i; j < end; ++j) any |= row.mask[j];
+    if (!any) continue;
+    first = std::min(first, i);
+    last = end;
+    for (size_t j = i; j < end; ++j) count += __builtin_popcount(row.mask[j]);
     if (count > kSparseLegalLimit) return row;
   }
   row.ids.reserve(size_t(count));
-  for (size_t i = 0; i < row.mask.size(); ++i)
+  for (size_t i = first; i < last; ++i)
     for (uint32_t bits = row.mask[i]; bits; bits &= bits - 1)
       row.ids.push_back(int(i * 32) + __builtin_ctz(bits));
   return row;
