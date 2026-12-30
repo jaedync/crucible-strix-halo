@@ -166,3 +166,94 @@ fn an_argument_name_does_not_complete_a_control_token_with_the_template() {
         }
     }
 }
+
+#[test]
+fn parallel_cache_breakpoints_match_serial_across_warm_cold_images_and_duplicates() {
+    let tools = vec![
+        Value::Dict(dict! {
+            "type" => "function",
+            "function" => dict! {
+                "name" => "read_file",
+                "description" => "Read source file contents from disk",
+                "parameters" => dict! {"type" => "object", "properties" => dict! {"path" => dict! {"type" => "string"}}}
+            }
+        }),
+        Value::Dict(dict! {
+            "type" => "function",
+            "function" => dict! {
+                "name" => "write_file",
+                "description" => "Write updated source file contents",
+                "parameters" => dict! {"type" => "object", "properties" => dict! {"path" => dict! {"type" => "string"}}}
+            }
+        }),
+    ];
+    let static_sys = "Static system prompt guidance. ".repeat(12);
+    let dyn_sys = "Dynamic turn metadata.".repeat(8);
+    let sys_full = format!("{static_sys}{dyn_sys}");
+    let call = Value::Dict(dict! {
+        "id" => "call_1",
+        "type" => "function",
+        "function" => dict! {"name" => "read_file", "arguments" => dict! {"path" => "src/lib.rs"}}
+    });
+    let png = image(64, 64, COLORS[0]);
+
+    let make_req = |with_image: bool| {
+        let user_content = if with_image {
+            Value::List(vec![
+                Value::Dict(dict! {"type" => "text", "text" => "Inspect this screenshot carefully. ".repeat(8)}),
+                Value::Dict(dict! {"type" => "image_url", "image_url" => png.get("image_url").unwrap().clone()}),
+            ])
+        } else {
+            Value::str("Inspect this module carefully. ".repeat(8))
+        };
+        let messages = vec![
+            Value::Dict(dict! {"role" => "system", "content" => sys_full.clone()}),
+            Value::Dict(dict! {"role" => "user", "content" => user_content}),
+            Value::Dict(dict! {"role" => "assistant", "content" => "Checking file now.", "tool_calls" => vec![call.clone()]}),
+            Value::Dict(dict! {"role" => "tool", "tool_call_id" => "call_1", "content" => "fn main() {}\n".repeat(16)}),
+            Value::Dict(dict! {"role" => "user", "content" => "Now summarize the findings."}),
+        ];
+        let body = Value::Dict(dict! {
+            "messages" => Value::List(messages),
+            "tools" => Value::List(tools.clone()),
+            "max_tokens" => 32
+        });
+        let mut req = request(&body, &settings("qwen"));
+        req.cache_breakpoints = vec![
+            CacheBreakpoint::Tool(0),
+            CacheBreakpoint::Tool(0), // duplicate
+            CacheBreakpoint::MessagePart { msg_idx: 0, part_idx: 0, text_byte_end: Some(static_sys.len()) },
+            CacheBreakpoint::Message(2), // tool_calls + later tool result
+            CacheBreakpoint::Message(3),
+            CacheBreakpoint::Message(4), // last message
+        ];
+        req
+    };
+
+    for (tag, tok) in [("flash", flash("bp-par-flash")), ("qwen4", qwen4("bp-par-qwen4"))] {
+        for with_image in [false, true] {
+            let req = make_req(with_image);
+            let ids = if with_image { tok.encode_images(&req).unwrap().0 } else { tok.encode(&req).unwrap() };
+
+            // Compare batched parallel resolution against resolving each breakpoint individually.
+            let batched = tok.cache_breakpoint_tokens(&req, &ids).unwrap();
+            let mut serial: Vec<i64> = Vec::new();
+            for bp in &req.cache_breakpoints {
+                let mut single = req.clone();
+                single.cache_breakpoints = vec![bp.clone()];
+                serial.extend(tok.cache_breakpoint_tokens(&single, &ids).unwrap());
+            }
+            serial.sort_unstable();
+            serial.dedup();
+            assert_eq!(batched, serial, "{tag} with_image={with_image}");
+            assert!(batched.len() >= 4, "{tag} with_image={with_image}: expected >=4 offsets, got {batched:?}");
+
+            // Cold path (cache_control=refresh disables global PieceCache) must yield identical offsets.
+            let mut cold_req = req.clone();
+            cold_req.cache_control = "refresh".into();
+            let cold = tok.cache_breakpoint_tokens(&cold_req, &ids).unwrap();
+            assert_eq!(cold, serial, "{tag} cold with_image={with_image}");
+        }
+    }
+}
+

@@ -1,8 +1,260 @@
-//! Cache-breakpoint sentinel splicing helpers for NativeTokenizer (ANTHROPIC-02).
+//! Cache-breakpoint sentinel splicing, request-local piece memoization, and parallel probe dispatch (ANTHROPIC-02).
 use crate::request::CacheBreakpoint;
+use crucible_chat::content::EncodingCache;
 use crucible_chat::Value;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const BREAKPOINT_SENTINEL: &str = "\u{2063}crucible-cache-bp-9f4e2a\u{2063}";
+
+const PROBE_MEMO_MIN_BYTES: usize = 64;
+const PROBE_MEMO_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROBE_WORKERS: usize = 16;
+const PARALLEL_SEG_MIN_BYTES: usize = 4096;
+
+/// Single-flight entry inside one cache_breakpoint_tokens call.
+/// claimed lets concurrent workers skip segments another thread is already tokenizing
+/// instead of waiting in lockstep on the first shared prefix segment.
+struct MemoEntry {
+    claimed: AtomicBool,
+    value: OnceLock<Result<Arc<[u32]>, String>>,
+}
+
+impl MemoEntry {
+    fn new() -> Self {
+        Self { claimed: AtomicBool::new(false), value: OnceLock::new() }
+    }
+
+    fn completed(&self) -> Option<Arc<[u32]>> {
+        self.value.get().and_then(|res| res.as_ref().ok().cloned())
+    }
+}
+
+/// Request-scoped deterministic piece memo that sits in front of the optional global PieceCache.
+/// Dropped as soon as cache_breakpoint_tokens returns, so multimodal or one-off requests never
+/// pollute the shared server FIFO while still avoiding redundant tokenization across probes.
+pub(super) struct ProbePieceMemo<'a> {
+    global: Option<&'a super::pieces::PieceCache>,
+    entries: Mutex<[HashMap<Arc<str>, Arc<MemoEntry>>; 2]>,
+    bytes: AtomicUsize,
+    helper_budget: AtomicUsize,
+}
+
+impl<'a> ProbePieceMemo<'a> {
+    pub(super) fn new(global: Option<&'a super::pieces::PieceCache>, outer_workers: usize) -> Self {
+        let hw = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+        let cap = hw.min(MAX_PROBE_WORKERS);
+        Self {
+            global,
+            entries: Mutex::new([HashMap::new(), HashMap::new()]),
+            bytes: AtomicUsize::new(0),
+            helper_budget: AtomicUsize::new(cap.saturating_sub(outer_workers.max(1))),
+        }
+    }
+
+    fn take_helpers(&self, want: usize) -> usize {
+        if want == 0 {
+            return 0;
+        }
+        let mut cur = self.helper_budget.load(Ordering::Relaxed);
+        while cur > 0 {
+            let grant = cur.min(want);
+            match self.helper_budget.compare_exchange_weak(
+                cur,
+                cur - grant,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return grant,
+                Err(next) => cur = next,
+            }
+        }
+        0
+    }
+
+    fn release_helpers(&self, count: usize) {
+        if count > 0 {
+            self.helper_budget.fetch_add(count, Ordering::Release);
+        }
+    }
+
+    fn entry_for(&self, text: &str, special: bool) -> Option<Arc<MemoEntry>> {
+        if text.len() < PROBE_MEMO_MIN_BYTES {
+            return None;
+        }
+        let mode = usize::from(special);
+        let mut maps = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = maps[mode].get(text) {
+            return Some(Arc::clone(existing));
+        }
+        let prev = self.bytes.load(Ordering::Relaxed);
+        if prev.saturating_add(text.len()) > PROBE_MEMO_MAX_BYTES {
+            return None;
+        }
+        let entry = Arc::new(MemoEntry::new());
+        self.bytes.fetch_add(text.len(), Ordering::Relaxed);
+        maps[mode].insert(Arc::from(text), Arc::clone(&entry));
+        Some(entry)
+    }
+
+    fn lookup_global_or_done(&self, text: &str, special: bool) -> Option<Arc<[u32]>> {
+        if let Some(hit) = self.global.and_then(|c| c.get(text, special)) {
+            return Some(hit);
+        }
+        if text.len() < PROBE_MEMO_MIN_BYTES {
+            return None;
+        }
+        let maps = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        maps[usize::from(special)].get(text).and_then(|e| e.completed())
+    }
+
+    /// Encode a sequence of (text, special) segments with two-pass work stealing:
+    /// Pass 1 tokenizes unclaimed segments so concurrent probe threads never stall in lockstep on
+    /// shared prefix segments; Pass 2 collects token IDs in exact original order.
+    pub(super) fn encode_segments<E>(
+        &self,
+        items: &[(&str, bool)],
+        encode_one: impl Fn(&str, bool) -> Result<Vec<u32>, E> + Sync,
+        map_err: impl Fn(String) -> E,
+    ) -> Result<Vec<i64>, E>
+    where
+        E: ToString,
+    {
+        let mut entries: Vec<Option<Arc<MemoEntry>>> = Vec::with_capacity(items.len());
+        let mut unclaimed: Vec<(&str, bool, Arc<MemoEntry>)> = Vec::new();
+        let mut unclaimed_bytes = 0usize;
+        for &(text, special) in items {
+            if self.lookup_global_or_done(text, special).is_some() {
+                entries.push(None);
+                continue;
+            }
+            let entry = self.entry_for(text, special);
+            if let Some(ref e) = entry {
+                if !e.claimed.swap(true, Ordering::AcqRel) {
+                    unclaimed_bytes = unclaimed_bytes.saturating_add(text.len());
+                    unclaimed.push((text, special, Arc::clone(e)));
+                }
+            }
+            entries.push(entry);
+        }
+
+        let fill_one = |idx: usize| {
+            let (text, special, ref e) = unclaimed[idx];
+            let _ = e.value.get_or_init(|| {
+                encode_one(text, special)
+                    .map(|ids| {
+                        if let Some(g) = self.global {
+                            g.insert(text, special, &ids);
+                        }
+                        Arc::<[u32]>::from(ids)
+                    })
+                    .map_err(|err| err.to_string())
+            });
+        };
+        if unclaimed.len() >= 2 && unclaimed_bytes >= PARALLEL_SEG_MIN_BYTES {
+            let helpers = self.take_helpers(unclaimed.len() - 1);
+            if helpers > 0 {
+                run_parallel_tasks_with_workers(unclaimed.len(), helpers + 1, &fill_one);
+                self.release_helpers(helpers);
+            } else {
+                for idx in 0..unclaimed.len() {
+                    fill_one(idx);
+                }
+            }
+        } else {
+            for idx in 0..unclaimed.len() {
+                fill_one(idx);
+            }
+        }
+
+        let mut out = Vec::new();
+        for (&(text, special), entry) in items.iter().zip(entries) {
+            if let Some(hit) = self.global.and_then(|c| c.get(text, special)) {
+                out.extend(hit.iter().copied().map(i64::from));
+                continue;
+            }
+            if let Some(e) = entry {
+                let res = e.value.get_or_init(|| {
+                    encode_one(text, special)
+                        .map(|ids| {
+                            if let Some(g) = self.global {
+                                g.insert(text, special, &ids);
+                            }
+                            Arc::<[u32]>::from(ids)
+                        })
+                        .map_err(|err| err.to_string())
+                });
+                match res {
+                    Ok(ids) => out.extend(ids.iter().copied().map(i64::from)),
+                    Err(msg) => return Err(map_err(msg.clone())),
+                }
+            } else {
+                let ids = encode_one(text, special)?;
+                if let Some(g) = self.global {
+                    g.insert(text, special, &ids);
+                }
+                out.extend(ids.into_iter().map(i64::from));
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl EncodingCache for ProbePieceMemo<'_> {
+    fn lookup(&self, text: &str, special: bool) -> Option<Arc<[u32]>> {
+        self.lookup_global_or_done(text, special)
+    }
+
+    fn remember(&self, text: &str, special: bool, ids: &[u32]) {
+        if let Some(g) = self.global {
+            g.insert(text, special, ids);
+        }
+        if let Some(entry) = self.entry_for(text, special) {
+            entry.claimed.store(true, Ordering::Release);
+            let _ = entry.value.set(Ok(Arc::from(ids)));
+        }
+    }
+}
+
+pub(super) fn probe_worker_count(task_count: usize) -> usize {
+    if task_count <= 1 {
+        return task_count;
+    }
+    let hw = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+    task_count.min(hw).min(MAX_PROBE_WORKERS)
+}
+
+fn run_parallel_tasks_with_workers(count: usize, workers: usize, run: &(impl Fn(usize) + Sync)) {
+    if count == 0 {
+        return;
+    }
+    if workers <= 1 || count == 1 {
+        for idx in 0..count {
+            run(idx);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let drain = || loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= count {
+            break;
+        }
+        run(idx);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(drain);
+        }
+        drain();
+    });
+}
+
+/// Run independent probe tasks across a bounded scoped thread pool (inline when count <= 1).
+pub(super) fn run_parallel_tasks(count: usize, run: &(impl Fn(usize) + Sync)) {
+    run_parallel_tasks_with_workers(count, probe_worker_count(count), run);
+}
 
 /// The result that renders first of those that the client sent after message msg_idx for the same calls.
 pub(super) fn first_later_result(messages: &[Value], msg_idx: usize) -> Option<usize> {
@@ -143,3 +395,69 @@ pub(super) fn splice_breakpoint_in_place(
         CacheBreakpoint::Tool(_) => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::native_tokenizer::pieces::PieceCache;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn probe_piece_memo_deduplicates_concurrent_work_and_restores_budget() {
+        let global = PieceCache::default();
+        let memo = ProbePieceMemo::new(Some(&global), 4);
+        let initial_budget = memo.helper_budget.load(Ordering::Relaxed);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let segs: Vec<String> = (0..12).map(|i| format!("segment_{i:02}_").repeat(32)).collect();
+        let results: Vec<OnceLock<Vec<i64>>> = (0..8).map(|_| OnceLock::new()).collect();
+
+        run_parallel_tasks(8, &|worker| {
+            let items: Vec<(&str, bool)> = segs.iter().map(|s| (s.as_str(), worker % 2 == 0)).collect();
+            let ids = memo
+                .encode_segments(
+                    &items,
+                    |text, special| -> Result<Vec<u32>, String> {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(vec![text.len() as u32, u32::from(special)])
+                    },
+                    |e| e,
+                )
+                .unwrap();
+            let _ = results[worker].set(ids);
+        });
+
+        // 12 segments x 2 special modes = 24 unique keys; single-flight encodes each at most once.
+        assert_eq!(calls.load(Ordering::Relaxed), 24);
+        assert_eq!(memo.helper_budget.load(Ordering::Relaxed), initial_budget);
+        for (w, cell) in results.iter().enumerate() {
+            let expected: Vec<i64> = segs.iter().flat_map(|s| [s.len() as i64, i64::from(w % 2 == 0)]).collect();
+            assert_eq!(cell.get().unwrap(), &expected);
+        }
+        // Global PieceCache was also populated for each unique segment.
+        for s in &segs {
+            assert_eq!(global.get(s, false).unwrap().as_ref(), &[s.len() as u32, 0]);
+            assert_eq!(global.get(s, true).unwrap().as_ref(), &[s.len() as u32, 1]);
+        }
+    }
+
+    #[test]
+    fn probe_piece_memo_propagates_errors_and_implements_encoding_cache() {
+        let memo = ProbePieceMemo::new(None, 1);
+        let big = "a".repeat(128);
+        let err = memo
+            .encode_segments(
+                &[(big.as_str(), false)],
+                |_, _| -> Result<Vec<u32>, String> { Err("encode failed".into()) },
+                |e| e,
+            )
+            .unwrap_err();
+        assert_eq!(err, "encode failed");
+
+        let key = "cached_piece_".repeat(10);
+        assert!(memo.lookup(&key, true).is_none());
+        memo.remember(&key, true, &[7, 8, 9]);
+        assert_eq!(memo.lookup(&key, true).unwrap().as_ref(), &[7, 8, 9]);
+        assert!(memo.lookup(&key, false).is_none());
+    }
+}
+
