@@ -11,6 +11,7 @@
 #include "dflash_accept.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -27,7 +28,7 @@ class PenaltyHistory {
   PenaltyHistory() = default;
   // ids: the request's IDs; the first `prompt` of them are the prompt, the rest are output of an earlier job.
   PenaltyHistory(std::span<const int> ids, size_t prompt, int vocabulary)
-      : count_(size_t(vocabulary), 0), flags_(size_t(vocabulary), 0) {
+      : count_(size_t(vocabulary), 0), flags_(size_t(vocabulary), 0), listed_bits_((size_t(vocabulary) + 63) / 64, 0) {
     if (prompt > ids.size()) throw std::invalid_argument("penalty prompt boundary is outside the IDs");
     for (size_t i = 0; i < ids.size(); ++i) {
       if (i < prompt) Mark(Checked(ids[i]), kPrompt);
@@ -118,6 +119,26 @@ class PenaltyHistory {
   // Penalizes a logits row in place. mapping: the row's token for each index (a draft head subset); empty is the
   // identity.
   void Apply(std::span<float> logits, const Options& o, std::span<const int> mapping = {}) const {
+    ForEachPenalized(logits, o, mapping, [&](size_t i, float value) { logits[i] = value; });
+  }
+  // The values that Apply would store, in index order, for a LogitRow over the unchanged row. The same errors as Apply.
+  std::vector<LogitPatch> Patches(std::span<const float> logits, const Options& o,
+                                  std::span<const int> mapping = {}) const {
+    std::vector<LogitPatch> patches;
+    if (mapping.empty()) patches.reserve(o.BasePenalized() ? listed_.size() : 0);
+    ForEachPenalized(logits, o, mapping, [&](size_t i, float value) { patches.push_back({uint32_t(i), value}); });
+    // Only an unmapped row with DRY alone comes in another order (few tokens).
+    const auto by_index = [](const LogitPatch& a, const LogitPatch& b) { return a.index < b.index; };
+    if (!std::is_sorted(patches.begin(), patches.end(), by_index)) std::sort(patches.begin(), patches.end(), by_index);
+    return patches;
+  }
+
+ private:
+  static constexpr uint8_t kPrompt = 1, kListed = 2;
+  // Calls store(index, penalized value) once for each index that a penalty can change.
+  template <class Store>
+  void ForEachPenalized(std::span<const float> logits, const Options& o, std::span<const int> mapping,
+                        Store&& store) const {
     if (!o.BasePenalized() && o.DryActive()) {
       EnsureDryCache(o);
       if (!mapping.empty() && mapping.size() != logits.size())
@@ -126,11 +147,11 @@ class PenaltyHistory {
       if (mapping.empty()) {
         for (const auto& [token, pen] : dry_penalties_) {
           if (size_t(token) >= logits.size()) throw std::invalid_argument("penalty token is outside the logits row");
-          float& x = logits[size_t(token)];
+          const float x = logits[size_t(token)];
           if (!std::isfinite(x)) continue;
           constexpr float kMax = std::numeric_limits<float>::max();
           const float v = x - pen;
-          x = std::isnan(v) ? x : std::clamp(v, -kMax, kMax);
+          store(size_t(token), std::isnan(v) ? x : std::clamp(v, -kMax, kMax));
         }
         return;
       }
@@ -139,24 +160,24 @@ class PenaltyHistory {
         if (pen == 0.f || !std::isfinite(logits[i])) continue;
         constexpr float kMax = std::numeric_limits<float>::max();
         const float v = logits[i] - pen;
-        logits[i] = std::isnan(v) ? logits[i] : std::clamp(v, -kMax, kMax);
+        store(i, std::isnan(v) ? logits[i] : std::clamp(v, -kMax, kMax));
       }
       return;
     }
     if (mapping.empty()) {
-      for (const int token : listed_) {
-        if (size_t(token) >= logits.size()) throw std::invalid_argument("penalty token is outside the logits row");
-        logits[size_t(token)] = Penalize(logits[size_t(token)], token, o);
-      }
+      // The bitmap gives the listed tokens in index order without a sort.
+      for (size_t word = 0; word < listed_bits_.size(); ++word)
+        for (uint64_t bits = listed_bits_[word]; bits; bits &= bits - 1) {
+          const size_t token = word * 64 + size_t(std::countr_zero(bits));
+          if (token >= logits.size()) throw std::invalid_argument("penalty token is outside the logits row");
+          store(token, Penalize(logits[token], int(token), o));
+        }
       return;
     }
     if (mapping.size() != logits.size()) throw std::invalid_argument("empty logits or mismatched token mapping");
     for (size_t i = 0; i < logits.size(); ++i)
-      if (Listed(mapping[i])) logits[i] = Penalize(logits[i], mapping[i], o);
+      if (Listed(mapping[i])) store(i, Penalize(logits[i], mapping[i], o));
   }
-
- private:
-  static constexpr uint8_t kPrompt = 1, kListed = 2;
   static float ComputeDryValue(int match_len, const Options& o) {
     if (match_len < o.dry_allowed_length || !o.DryActive() || o.dry_penalty_cap <= 0) return 0.f;
     const double raw = o.dry_multiplier * std::pow(o.dry_base, double(match_len - o.dry_allowed_length));
@@ -246,12 +267,14 @@ class PenaltyHistory {
   void Mark(int token, uint8_t flag) {
     if (!(flags_[size_t(token)] & kListed)) {
       flags_[size_t(token)] |= kListed;
+      listed_bits_[size_t(token) / 64] |= uint64_t(1) << (token % 64);
       listed_.push_back(token);
     }
     flags_[size_t(token)] |= flag;
   }
   std::vector<int32_t> count_;
   std::vector<uint8_t> flags_;
+  std::vector<uint64_t> listed_bits_;  // the kListed flags as a bitmap
   std::vector<int> listed_;  // the listed tokens, in first-seen order
   std::vector<int> seq_;     // generated output sequence for exact DRY suffix matching & LIFO rollback
   mutable std::vector<std::pair<int, float>> dry_penalties_;
@@ -319,33 +342,44 @@ inline bool SparseMapping(std::span<const int> mapping, size_t n) {
 
 // Every draw includes the maximum logit. Its unnormalized rate is at least 1/37
 // because -log(2^-53) < 37. A smaller logit can win only with sufficiently small
-// exponential noise. The strict bounds use -log(U) >= 1-U and leave rounding slack.
-inline std::optional<int> SparseRace(std::span<const float> logits, const Options& o, uint64_t pos,
+// exponential noise. If the noise hash starts with b ones, -log(U) >= 1-U >= 2^(-b-1).
+// A gap above (5+b)*T then gives a rate below exp(-5-b) * 2^(b+1) < 1/74, half of
+// that minimum. The token cannot win, and it cannot come close to the winner.
+inline std::optional<int> SparseRace(const LogitRow& row, const Options& o, uint64_t pos,
                                      std::span<const int> mapping, double peak) {
   const double cold = peak - 48 * o.temperature;  // 37 exp(-48) < 2^-53
-  const double warm = peak - 8 * o.temperature;   // 37 exp(-8) < 0.02
+  const RowNoise noise(o.seed, pos);
   int winner = -1;
   double best = 0, second = 0;
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const double x = logits[i];
-    if (x < cold) continue;
-    const int token = mapping.empty() ? int(i) : mapping[i];
-    const double u = KeyedUniform(o.seed, pos, token);
-    if (x < warm && u < .98) continue;
-    const double w = std::exp((x - peak) / o.temperature);
-    if (w < o.min_p) continue;
-    const double rate = w / -std::log(u);
-    if (rate > best) {
-      second = best;
-      best = rate;
-      winner = token;
-    } else second = std::max(second, rate);
+  for (LogitRuns runs(row); runs.Next();) {
+    const size_t first = runs.First();
+    const std::span<const float> values = runs.Values();
+    for (size_t j = 0; j < values.size(); ++j) {
+      const double x = values[j];
+      if (x < cold) continue;
+      const int token = mapping.empty() ? int(first + j) : mapping[first + j];
+      const uint64_t hash = noise.Hash(token);
+      if (peak - x > (5 + std::countl_zero(~hash | 0x800)) * o.temperature) continue;
+      const double u = RowNoise::Uniform(hash);
+      const double w = std::exp((x - peak) / o.temperature);
+      if (w < o.min_p) continue;
+      const double rate = w / -std::log(u);
+      if (rate > best) {
+        second = best;
+        best = rate;
+        winner = token;
+      } else second = std::max(second, rate);
+    }
   }
   // The reference divides by a common sum in [1,n] before dividing by the noise.
   // Only normal doubles can contend (w >= 2^-53/37). Replay close races including
   // ties to retain both rounded divisions and the reference's lower-ID tie rule.
   if (second >= best * (1 - 0x1p-40)) return std::nullopt;
   return winner;
+}
+inline std::optional<int> SparseRace(std::span<const float> logits, const Options& o, uint64_t pos,
+                                     std::span<const int> mapping, double peak) {
+  return SparseRace(LogitRow(logits), o, pos, mapping, peak);
 }
 
 // The same prefix must cross both mass bounds. Within that prefix all weights
@@ -377,38 +411,91 @@ inline std::optional<int> CertifiedNucleus(std::vector<Candidate> high, double l
   return std::nullopt;
 }
 
-// Preserve the full softmax sum in input order. Below the cutoff a token cannot
-// enter the prefix if the retained weights already cross top_p. Otherwise replay.
-inline std::optional<int> SparseNucleus(std::span<const float> logits, const Options& o, uint64_t pos,
-                                       std::span<const int> mapping, double peak) {
-  constexpr double kCutoff = 1e-5;
+// The full softmax sum of a row, and its weights from kNucleusCutoff up.
+struct NucleusMass { std::vector<Candidate> high; double sum = 0; };
+inline constexpr double kNucleusCutoff = 1e-5;
+
+// Preserve the full softmax sum in input order. Some weights cannot change a bit of that sum, so they need no exp:
+//   - below -kExpUnderflow the weight exp(z) is +0.0;
+//   - below log(sum) - 38 the weight is under exp(-38) < 0.57 * 2^-54 of the sum. That is less than half an ulp,
+//     and the addition rounds back to the sum. The sum only grows, so an earlier bound stays valid.
+// Such a weight is also far below the cutoff: the sum is at most 2^31.
+inline NucleusMass GatherNucleus(const LogitRow& row, const Options& o, std::span<const int> mapping, double peak) {
+  constexpr double kAbsorbed = 38;
+  constexpr size_t kBlock = 256;  // values between two updates of the bound
   std::vector<Candidate> high;
-  double sum = 0;
-  for (size_t i = 0; i < logits.size(); ++i) {
-    const double w = std::exp((double(logits[i]) - peak) / o.temperature);
-    sum += w;
-    if (w >= kCutoff) high.push_back({mapping.empty() ? int(i) : mapping[i], w});
+  double sum = 0, bound = -kExpUnderflow;
+  double z[kBlock];
+  for (LogitRuns runs(row); runs.Next();) {
+    const size_t first = runs.First();
+    const std::span<const float> values = runs.Values();
+    for (size_t j = 0; j < values.size(); j += kBlock) {
+      const size_t n = std::min(kBlock, values.size() - j);
+      for (size_t k = 0; k < n; ++k) z[k] = (double(values[j + k]) - peak) / o.temperature;
+      if (sum > 0) bound = std::max(bound, std::log(sum) - kAbsorbed);
+      for (size_t k = 0; k < n; ++k) {
+        if (z[k] < bound) continue;
+        const double w = std::exp(z[k]);
+        sum += w;
+        if (w >= kNucleusCutoff) high.push_back({mapping.empty() ? int(first + j + k) : mapping[first + j + k], w});
+      }
+    }
   }
-  return CertifiedNucleus(std::move(high), sum, sum, o, pos, kCutoff);
+  return {std::move(high), sum};
 }
 
-inline std::optional<int> TrySparseDraw(std::span<const float> logits, const Options& o, uint64_t pos,
-                                       std::span<const int> mapping) {
+// Below the cutoff a token cannot enter the prefix if the retained weights already cross top_p. Otherwise replay.
+inline std::optional<int> SparseNucleus(const LogitRow& row, const Options& o, uint64_t pos,
+                                        std::span<const int> mapping, double peak) {
+  NucleusMass mass = GatherNucleus(row, o, mapping, peak);
+  return CertifiedNucleus(std::move(mass.high), mass.sum, mass.sum, o, pos, kNucleusCutoff);
+}
+
+// Raises peak to the largest value. False when a value is NaN or +Inf. The lanes let compilers vectorize the scan.
+inline bool RaisePeak(std::span<const float> values, float& peak) {
+  constexpr size_t kLanes = 16;
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+  float high[kLanes];
+  std::fill(high, high + kLanes, peak);
+  unsigned invalid = 0;
+  size_t i = 0;
+  for (; i + kLanes <= values.size(); i += kLanes)
+    for (size_t lane = 0; lane < kLanes; ++lane) {
+      const float x = values[i + lane];
+      invalid |= !(x < kInfinity);
+      high[lane] = high[lane] < x ? x : high[lane];
+    }
+  for (; i < values.size(); ++i) {
+    invalid |= !(values[i] < kInfinity);
+    high[0] = std::max(high[0], values[i]);
+  }
+  peak = *std::max_element(high, high + kLanes);
+  return !invalid;
+}
+
+inline std::optional<int> TrySparseDraw(const LogitRow& logits, const Options& o, uint64_t pos,
+                                        std::span<const int> mapping) {
   if (o.temperature <= 0 || o.top_k != 0 || logits.size() < 1024 || logits.size() > size_t(INT32_MAX) ||
       !o.Error(std::numeric_limits<int>::max()).empty() || !SparseMapping(mapping, logits.size()))
     return std::nullopt;
   float peak = -std::numeric_limits<float>::infinity();
-  for (float x : logits) {
-    if (!(x < std::numeric_limits<float>::infinity())) return std::nullopt;
-    peak = std::max(peak, x);
-  }
+  for (LogitRuns runs(logits); runs.Next();)
+    if (!RaisePeak(runs.Values(), peak)) return std::nullopt;
   if (!std::isfinite(peak)) return std::nullopt;
   return o.top_p == 1 ? SparseRace(logits, o, pos, mapping, peak) : SparseNucleus(logits, o, pos, mapping, peak);
 }
 
-inline int KeyedDraw(std::span<const float> logits, const Options& o, uint64_t pos, std::span<const int> mapping) {
+inline std::optional<int> TrySparseDraw(std::span<const float> logits, const Options& o, uint64_t pos,
+                                        std::span<const int> mapping) {
+  return TrySparseDraw(LogitRow(logits), o, pos, mapping);
+}
+
+inline int KeyedDraw(const LogitRow& logits, const Options& o, uint64_t pos, std::span<const int> mapping) {
   if (auto token = TrySparseDraw(logits, o, pos, mapping)) return *token;
   return FromLogits(logits, o, mapping).KeyedSample(o.seed, pos);
+}
+inline int KeyedDraw(std::span<const float> logits, const Options& o, uint64_t pos, std::span<const int> mapping) {
+  return KeyedDraw(LogitRow(logits), o, pos, mapping);
 }
 
 // Penalties apply before filtering for the target and the draft.
@@ -417,9 +504,8 @@ inline int Draw(std::span<const float> logits, const Options& o, const PenaltyHi
   if (!o.Penalized()) return KeyedDraw(logits, o, position, mapping);
   if (!history.Active()) throw std::logic_error("penalized request without a penalty history");
   if (o.temperature == 0) return PenalizedArgmax(logits, o, history, mapping);
-  std::vector<float> copy(logits.begin(), logits.end());
-  history.Apply(copy, o, mapping);
-  return KeyedDraw(copy, o, position, mapping);
+  const std::vector<LogitPatch> patches = history.Patches(logits, o, mapping);
+  return KeyedDraw(LogitRow(logits, patches), o, position, mapping);
 }
 
 // A screened head can legitimately pick zero even if a different block holds the full maximum.
@@ -431,14 +517,13 @@ inline int DrawAfterScreen(std::span<const float> logits, const Options& o, cons
   return token;
 }
 
-// The filtered distribution of a penalized row (FromLogits on a penalized copy); neutral options take FromLogits as is.
+// The filtered distribution of a penalized row (FromLogits on the penalized values); neutral options take FromLogits as is.
 inline Distribution PenalizedDistribution(std::span<const float> logits, const Options& o, const PenaltyHistory& history,
                                           std::span<const int> mapping = {}) {
   if (!o.Penalized()) return FromLogits(logits, o, mapping);
   if (!history.Active()) throw std::logic_error("penalized request without a penalty history");
-  std::vector<float> copy(logits.begin(), logits.end());
-  history.Apply(copy, o, mapping);
-  return FromLogits(copy, o, mapping);
+  const std::vector<LogitPatch> patches = history.Patches(logits, o, mapping);
+  return FromLogits(LogitRow(logits, patches), o, mapping);
 }
 
 // Draft tokens that a draft chain counts while it proposes the next ones (a draft at depth k sees the drafts before
