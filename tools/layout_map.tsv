@@ -588,6 +588,7 @@ engine/model/nemochonk/flash_attention.h	engine/model/nemochonk/flash_attention.
 engine/model/nemochonk/flash_scan.h	engine/model/nemochonk/flash_scan.h	model/nemochonk	Register-resident Flash GDP recurrence.	Tests: tests/nemochonk/test_flash_mixers.hip.
 engine/model/nemochonk/flash_bundle.h	engine/model/nemochonk/flash_bundle.h	model/nemochonk	Concurrent GDP projections with independent input scales.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_half.h	engine/model/nemochonk/flash_half.h	model/nemochonk	FP16 Flash router and index projections.	Tests: tests/nemochonk/test_flash_mixers.hip.
+engine/model/nemochonk/flash_packed.h	engine/model/nemochonk/flash_packed.h	model/nemochonk	Interleaved Flash activations for eight-row decode.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_gpu.h	engine/model/nemochonk/flash_gpu.h	model/nemochonk	Flash device weights, vision workspace and kernel dispatch.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/router_bias.h	engine/model/nemochonk/router_bias.h	model/nemochonk	Opt-in thinking-phase MoE router bias sidecar parsing, validation and load-time combination.	Tests: tests/nemochonk/test_router_bias.cc.

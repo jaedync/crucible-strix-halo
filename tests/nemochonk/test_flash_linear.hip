@@ -4,6 +4,7 @@
 
 #include "../../engine/model/nemochonk/flash_groups.h"
 #include "../../engine/model/nemochonk/flash_bundle.h"
+#include "../../engine/model/nemochonk/flash_packed.h"
 #include <memory>
 #include <numeric>
 #include <algorithm>
@@ -281,6 +282,32 @@ void Combined() {
   }
 }
 
+// The packed schedule must handle partial final groups without reading or
+// writing beyond the rows. Random scales detect indexing errors after WHT.
+void PackedProjection() {
+  std::mt19937 rng(739);
+  for (int in : {5632,7168,8192,22528}) for (int k : {35,5,6}) {
+    constexpr int out=1536;
+    const Matrix m(in,out,k,rng);
+    const DeviceMatrix w(m);
+    for (int rows : {1,3,4,5,6,7,8,9,11,13,15,16,21,32}) {
+      std::vector<float> values(rows*in);
+      for (float& v:values) v=std::uniform_real_distribution<float>(-1,1)(rng);
+      Device<float> x(values);
+      const auto ref=Run(m,w,x,0,rows);
+      std::vector<float> got(rows*out+2*kGuard,-99.f);
+      Device<float> result(got);
+      Device<uint32_t> buffer(std::vector<uint32_t>(size_t((rows+7)/8)*in*4));
+      flash::packed::Linear(result.p+kGuard,x.p,w.tiles.p,w.suh.p,w.svh.p,rows,in,out,k,buffer.p);
+      Check(hipMemcpy(got.data(),result.p,got.size()*sizeof(float),hipMemcpyDeviceToHost));
+      if (std::memcmp(got.data()+kGuard,ref.data(),ref.size()*sizeof(float)))
+        throw std::runtime_error("packed Flash projection differs from GEMV");
+      for (int i=0;i<kGuard;i++) if (got[i]!=-99.f || got[got.size()-i-1]!=-99.f)
+        throw std::runtime_error("packed Flash projection crossed a row boundary");
+    }
+  }
+}
+
 void TestContract() {
   using flash::GpuLinearScratchBytes;
   Rejects("rows", [] { GpuLinearScratchBytes(-1, 128, 128, 2); });
@@ -302,6 +329,7 @@ int main() try {
   RoutedPair();
   GroupedPair();
   Combined();
+  PackedProjection();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {
     TestShape(128, 128, k, {1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 65});

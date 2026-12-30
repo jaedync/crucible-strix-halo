@@ -3,6 +3,7 @@
 #include "flash_groups.h"
 #include "flash_bundle.h"
 #include "flash_half.h"
+#include "flash_packed.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
@@ -150,9 +151,17 @@ class Gpu : public Host {
   void ProposeHead(float* y,const float* x,int rows) const {
     const auto& w=MatrixAt("output");
     const auto& p=projections_.at(&w);
-    GpuLinear(y,x,reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,rows,kDim,kProposalRows,w.k,nullptr);
+    packed::Linear(y,x,reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,rows,kDim,kProposalRows,w.k,
+                   reinterpret_cast<uint32_t*>(xh_.Data()));
   }
   void RecurrentInputs(const std::string& p,const float* x,float* q,float* k,float* v,float* gate,int rows) const {
+    if (packed::Use(rows,kDim,kGateWidth)) {
+      Apply(p+"wq",x,q,kDim,kQWidth,rows,true);
+      Apply(p+"wk",x,k,kDim,kKWidth,rows,true);
+      Apply(p+"wv",x,v,kDim,kVWidth,rows,true);
+      Apply(p+"wo_gate",x,gate,kDim,kGateWidth,rows,true);
+      return;
+    }
     linear_gpu::Bundle bundle{{},{q,k,v,gate}};
     int i=0;
     for (const char* suffix : {"wq","wk","wv","wo_gate"}) {
@@ -180,6 +189,12 @@ class Gpu : public Host {
     const auto& p = projections_.at(&w);
     if (w.k>0) {
       const auto* tiles = reinterpret_cast<const uint32_t*>(p.data);
+      if (decode && packed::Use(rows,in,out)) {
+        // The existing route workspace holds even the full dense FFN panel.
+        static_assert(kPackedRows%8==0 && kPackedRows*linear_gpu::kMaxInputs<=groups::kRoutes*kExpert);
+        Require(rows<=kPackedRows,"invalid packed Flash row count");
+        return packed::Linear(y,x,tiles,p.su,p.sv,rows,in,out,w.k,reinterpret_cast<uint32_t*>(xh_.Data()));
+      }
       const int tail=rows%kExactChunk;
       const int panel=decode ? 0 : rows-(tail<16 ? tail : 0);
       if (panel) GpuPanel(y,x,tiles,p.su,p.sv,panel,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()),groups::kRows);
