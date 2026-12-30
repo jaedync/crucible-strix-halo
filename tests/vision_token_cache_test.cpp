@@ -61,6 +61,70 @@ void TestKeys() {
   assert(!cache.Lookup(Key(9)));
 }
 
+void TestOversizedRefresh() {
+  VisionTokenCache cache(4);
+  auto small = [] { return std::vector<uint16_t>{1}; };
+  const auto old = cache.GetOrEncode(Key(1), 1, small);
+  const auto keep = cache.GetOrEncode(Key(2), 1, small);
+  // The shape is unchanged, but this encoder reserves more backing storage than the budget.
+  const auto fresh = cache.GetOrEncode(Key(1), 1, [] {
+    std::vector<uint16_t> rows{2};
+    rows.reserve(3);
+    return rows;
+  }, "refresh");
+  assert(old->Bf16()[0] == 1 && fresh->Bf16()[0] == 2);
+  assert(!cache.Lookup(Key(1)) && cache.Lookup(Key(2)) == keep);
+  assert(cache.Bytes() == 2 && cache.Entries() == 1);
+}
+
+void TestInvalidControls() {
+  VisionTokenCache cache(8);
+  FlashVisionCache flash("pack");
+  ImageInput image;
+  image.width = image.height = 32;
+  std::vector<uint8_t> rgb(image.Bytes(), 42);
+  image.digest = ImageDigest(32, 32, rgb.data(), rgb.size());
+  auto images = BindVisionInputs({image, image}, {}, "auto");
+  images[1].offset = 2;
+  std::vector<VisionTokenSpan> spans(2);
+  int calls = 0;
+  auto encode = [&] { return std::vector<uint16_t>{uint16_t(++calls)}; };
+  BindVisionSpan(cache, Key(0), "auto", images, spans, 0, 1, 1, encode);
+  for (const std::string control : {"", "off", "Auto"}) {
+    Reject([&] { cache.GetOrEncode(Key(0), 1, encode, control); });
+    Reject([&] { BindVisionInputs({image}, {}, control); });
+    Reject([&] { BindVisionSpan(cache, Key(0), control, images, spans, 1, 3, 1, encode); });
+    assert(spans[1].pending.reservation && !spans[1].rows);
+    BoundVisionImage slot(images[0]);
+    slot.vision_policy->control = control;
+    Reject([&] { flash.Encode(slot, rgb.data(), 1, encode); });
+    float x = 0;
+    Reject([&] {
+      flash.Step(slot, rgb.data(), &x, 0, 1, 1, [&] { ++calls; }, [](float*, const float*) {},
+                 encode, [](std::span<const uint16_t>) {});
+    });
+    assert(!slot.flight && calls == 1);
+  }
+}
+
+void TestAliasCase() {
+  struct Image { int offset, height, width; std::string digest; };
+  std::vector<Image> images{{0, 1, 2, "Aa9"}, {2, 1, 2, "aA9"}};
+  VisionTokenCache cache(2);
+  std::vector<VisionTokenSpan> spans(2);
+  auto bind = [&] {
+    BindVisionSpan(cache, Key(0), "bypass", images, spans, 0, 1, 1, [] { return std::vector<uint16_t>{1}; });
+  };
+  bind();
+  assert(spans[1].pending.reservation);
+  spans.assign(2, {});
+  // Only ASCII letters have case. Punctuation separated by 32 must not consume a reservation.
+  images[0].digest = "[";
+  images[1].digest = "{";
+  bind();
+  assert(!spans[1].pending.reservation);
+}
+
 void TestLosslessStorage() {
   std::vector<float> values;
   for (uint32_t bits = 0; bits < 65536; ++bits) values.push_back(std::bit_cast<float>(bits << 16));
@@ -202,7 +266,104 @@ void TestPendingBudget() {
   assert(held.back().expired());
 }
 
+struct SliceSlot {
+  BoundVisionImage image;
+  float residual = 0;
+  uint16_t result = 0;
+};
+
+struct SliceFixture {
+  FlashVisionCache cache{"pack", 32};
+  ImageInput image;
+  std::vector<uint8_t> rgb;
+  enum class Fault { None, Copy, Download, Shape };
+
+  SliceFixture() {
+    image.width = image.height = 32;
+    rgb.assign(image.Bytes(), 17);
+    image.digest = ImageDigest(32, 32, rgb.data(), rgb.size());
+  }
+
+  void Step(SliceSlot& slot, int slice, Fault fault = Fault::None, int count = 3) {
+    int copies = 0;
+    cache.Step(slot.image, slice ? nullptr : rgb.data(), &slot.residual, slice, count, 1,
+               [&] {
+                 if (slice < 2) ++slot.residual;
+                 else slot.result = uint16_t(100 + slot.residual);
+               },
+               [&](float* to, const float* from) {
+                 if (fault == Fault::Copy && ++copies == 2) throw std::runtime_error("copy failed");
+                 *to = *from;
+               },
+               [&] {
+                 if (fault == Fault::Download) throw std::runtime_error("download failed");
+                 if (fault == Fault::Shape) return std::vector<uint16_t>{};
+                 return std::vector<uint16_t>{slot.result};
+               },
+               [&](std::span<const uint16_t> rows) { slot.result = rows.front(); });
+  }
+};
+
+void TestSliceFailure(SliceFixture::Fault fault, bool copied_first) {
+  SliceFixture f;
+  SliceSlot a{f.image}, b{f.image}, c{f.image};
+  for (auto* slot : {&a, &b, &c}) f.Step(*slot, 0);
+  const int failed = fault == SliceFixture::Fault::Copy ? 1 : 2;
+  if (failed == 2) f.Step(a, 1);
+  try {
+    f.Step(a, failed, fault);
+    assert(false);
+  } catch (const std::logic_error&) {
+    assert(fault == SliceFixture::Fault::Shape);
+  } catch (const std::runtime_error&) {
+    assert(fault != SliceFixture::Fault::Shape);
+  }
+  assert(b.image.flight->next == failed && !b.image.flight->ready);
+  // Simulate the failing slot closing. Either follower can be the first to advance after a partial copy.
+  a.image = BoundVisionImage(f.image);
+  for (auto* slot : {copied_first ? &b : &c, copied_first ? &c : &b}) {
+    f.Step(*slot, 1);
+    f.Step(*slot, 2);
+    assert(slot->result == 102);
+  }
+}
+
+void TestInvalidSlices() {
+  SliceFixture f;
+  auto images = BindVisionInputs({f.image, f.image}, {}, "bypass");
+  SliceSlot first{images[0]}, next{images[1]};
+  for (int slice = 0; slice < 3; ++slice) f.Step(first, slice);
+  auto& pin = next.image.vision_policy->pin;
+  assert(pin.reservation);
+  try {
+    f.Step(next, 0, SliceFixture::Fault::None, 0);
+    assert(false);
+  } catch (const std::logic_error&) {
+    assert(pin.reservation && !next.image.flight && !next.image.residual);
+  }
+  for (int slice = 0; slice < 3; ++slice) f.Step(next, slice);
+  assert(next.result == 102 && next.residual == 0);
+}
+
+void TestSkippedMerger() {
+  SliceFixture f;
+  SliceSlot slot{f.image};
+  f.Step(slot, 0);
+  try {
+    f.Step(slot, 2);
+    assert(false);
+  } catch (const std::logic_error&) {
+    assert(slot.image.flight && !slot.image.flight->ready);
+  }
+}
+
 void TestInterleavedSlices() {
+  TestSliceFailure(SliceFixture::Fault::Download, false);
+  TestSliceFailure(SliceFixture::Fault::Shape, false);
+  TestSliceFailure(SliceFixture::Fault::Copy, false);
+  TestSliceFailure(SliceFixture::Fault::Copy, true);
+  TestInvalidSlices();
+  TestSkippedMerger();
   FlashVisionCache cache("pack", 128);
   ImageInput image;
   image.height = image.width = 32;
@@ -287,6 +448,9 @@ void TestInterleavedSlices() {
 
 int main() {
   TestKeys();
+  TestOversizedRefresh();
+  TestAliasCase();
+  TestInvalidControls();
   TestLosslessStorage();
   TestLru();
   TestFlight(false);

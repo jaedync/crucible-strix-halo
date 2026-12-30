@@ -106,6 +106,11 @@ struct VisionTokenPin {
   }
 };
 
+inline void ValidateVisionCacheControl(std::string_view control) {
+  if (control != "auto" && control != "bypass" && control != "refresh")
+    throw std::invalid_argument("cache_control must be auto, bypass, or refresh");
+}
+
 class VisionTokenCache {
  public:
   // Allocate on demand. Bound tiny-image metadata separately. Active spans can outlive LRU membership.
@@ -144,6 +149,7 @@ class VisionTokenCache {
   template <class Encode>
   VisionTokenHandle GetOrEncode(const VisionTokenKey& key, size_t elements, Encode&& encode,
                                 std::string_view control = "auto") {
+    ValidateVisionCacheControl(control);
     auto produce = [&] { return Checked(std::make_shared<const VisionTokenRows>(encode()), elements); };
     if (control == "bypass") return produce();
     std::shared_future<VisionTokenHandle> wait;
@@ -193,12 +199,13 @@ class VisionTokenCache {
   }
   void Admit(const VisionTokenKey& key, const VisionTokenHandle& rows) {
     const size_t charge = rows->Bytes();
-    if (charge > budget_) return;
     if (auto it = entries_.find(key); it != entries_.end()) {
       bytes_ -= it->second.rows->Bytes();
       order_.erase(it->second.position);
       entries_.erase(it);
     }
+    // Even an oversized refresh invalidates the earlier result. Keep unrelated entries in that case.
+    if (charge > budget_) return;
     while (bytes_ > budget_ - charge || entries_.size() >= kMaxEntries) {
       auto victim = entries_.find(order_.back());
       bytes_ -= victim->second.rows->Bytes();
@@ -242,6 +249,7 @@ template <class Images, class Encode>
 void BindVisionSpan(VisionTokenCache& cache, const VisionTokenKey& key, std::string_view control,
                     const Images& images, std::vector<VisionTokenSpan>& spans, size_t i, int end, int hidden,
                     Encode&& encode) {
+  ValidateVisionCacheControl(control);
   if (spans.size() != images.size() || i >= images.size() || hidden <= 0 || images[i].offset < 0 || end <= images[i].offset)
     throw std::invalid_argument("invalid vision token span");
   auto& current = spans[i];
@@ -253,11 +261,11 @@ void BindVisionSpan(VisionTokenCache& cache, const VisionTokenKey& key, std::str
   current.key = key;
   current.offset = img.offset;
   current.end = end;
+  const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : int(c); };
   for (size_t j = i + 1; j < images.size(); ++j) {
     const auto& next = images[j];
-    const auto same_hex = [](char a, char b) { return (a | 32) == (b | 32); };
     if (next.height == img.height && next.width == img.width &&
-        std::equal(next.digest.begin(), next.digest.end(), img.digest.begin(), img.digest.end(), same_hex)) {
+        std::ranges::equal(next.digest, img.digest, {}, lower, lower)) {
       spans[j].pending = cache.Pin(current.rows);
       spans[j].key = key;
       break;

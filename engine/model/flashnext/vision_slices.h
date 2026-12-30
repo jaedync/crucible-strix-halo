@@ -16,6 +16,7 @@ struct FlashVisionPolicy {
 
 inline std::vector<ImageInput> BindVisionInputs(std::vector<ImageInput> images, const VisionTokenKey::Digest& tenant,
                                                 std::string_view control, size_t cached = 0) {
+  ValidateVisionCacheControl(control);
   std::map<std::string, std::shared_ptr<FlashVisionPolicy>> groups;
   for (auto& image : images) {
     if (size_t(image.End()) <= cached) continue;
@@ -36,7 +37,7 @@ struct FlashVisionFlight {
   int next = 0;
   VisionTokenHandle ready;
   // Each slot owns its residual. A weak reference expires when ClearImages drops a cancelled binding.
-  struct Residual { float* data; };
+  struct Residual { float* data; int next = 0; };
   std::vector<std::weak_ptr<Residual>> participants;
 };
 
@@ -55,8 +56,10 @@ class FlashVisionCache {
   template <class Run, class Copy, class Download, class Upload>
   void Step(BoundVisionImage& image, const uint8_t* rgb, float* x, int slice, int count, size_t elements,
             Run run, Copy copy, Download download, Upload upload) {
-    if (slice == 0) Join(image, rgb, x, copy);
-    if (!image.flight || slice < 0 || slice >= count) throw std::logic_error("invalid vision slice");
+    if (slice < 0 || slice >= count) throw std::logic_error("invalid vision slice");
+    if (image.vision_policy) ValidateVisionCacheControl(image.vision_policy->control);
+    if (slice == 0 && !image.flight) Join(image, rgb, x, copy);
+    if (!image.flight) throw std::logic_error("missing vision flight");
     auto& flight = *image.flight;
     const bool last = slice + 1 == count;
     if (flight.ready) {
@@ -65,19 +68,18 @@ class FlashVisionCache {
         upload(flight.ready->Bf16());
       }
     } else if (slice == flight.next) {
-      run();
-      ++flight.next;
       if (last) {
-        flight.ready = std::make_shared<const VisionTokenRows>(download());
-        if (flight.ready->Bf16().size() != elements) throw std::logic_error("invalid encoded vision shape");
-        if (!image.vision_policy || image.vision_policy->control != "bypass") cache_.Insert(flight.key, flight.ready);
+        run();
+        auto rows = std::make_shared<const VisionTokenRows>(download());
+        if (rows->Bf16().size() != elements) throw std::logic_error("invalid encoded vision shape");
+        if (!image.vision_policy || image.vision_policy->control != "bypass") cache_.Insert(flight.key, rows);
+        flight.ready = std::move(rows);
       } else {
-        // A follower can overtake or cancel the current leader. Mirror only between simultaneous cold slots.
-        for (auto& weak : flight.participants) {
-          if (auto other = weak.lock(); other && other->data != x) copy(other->data, x);
-        }
+        AdvanceResiduals(image, run, copy);
       }
+      ++flight.next;
     }
+    if (last && !flight.ready) throw std::logic_error("unfinished vision merger");
     if (last) Finish(image);
   }
 
@@ -93,6 +95,29 @@ class FlashVisionCache {
     return VisionTokenKey::FromRgb(pack_, "flashnext:patch16-merge2-rgb-v1", image.height, image.width,
                                    {rgb, image.Bytes()}, image.vision_policy ? image.vision_policy->tenant
                                                                           : VisionTokenKey::Digest{});
+  }
+
+  // The kernels update a residual in place. After a partial copy failure, reuse any completed copy instead
+  // of applying the same layer twice. If its owner closed, a remaining slot can still run the missing slice.
+  static void AdvanceResiduals(BoundVisionImage& image, auto& run, auto& copy) {
+    auto& flight = *image.flight;
+    auto source = image.residual;
+    for (const auto& weak : flight.participants) {
+      if (auto slot = weak.lock(); slot && slot->next > flight.next) {
+        source = slot;
+        break;
+      }
+    }
+    if (source->next == flight.next) {
+      run();
+      ++source->next;
+    }
+    for (const auto& weak : flight.participants) {
+      if (auto slot = weak.lock(); slot && slot->next == flight.next) {
+        copy(slot->data, source->data);
+        ++slot->next;
+      }
+    }
   }
 
   template <class Copy>
@@ -115,8 +140,12 @@ class FlashVisionCache {
     }
     if (!flight->ready) {
       std::erase_if(flight->participants, [](const auto& weak) { return weak.expired(); });
-      if (!flight->participants.empty()) copy(x, flight->participants.front().lock()->data);
       image.residual = std::make_shared<FlashVisionFlight::Residual>(x);
+      if (!flight->participants.empty()) {
+        const auto source = flight->participants.front().lock();
+        copy(x, source->data);
+        image.residual->next = source->next;
+      }
       flight->participants.push_back(image.residual);
     }
     image.flight = std::move(flight);
