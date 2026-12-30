@@ -154,6 +154,74 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class SwarmSoakUnitTest(unittest.TestCase):
+    def replay_summary(self, **workers):
+        cfg = soak.SwarmConfig(output=Path("soak.json"), scale=0.01)
+        stats = soak._SwarmStats()
+        for kind, usage in workers.items():
+            stop = threading.Event()
+            replies = list(reversed(usage))
+
+            def respond(*args, **kwargs):
+                reply = replies.pop()
+                if not replies:
+                    stop.set()
+                if reply in ("error", "eviction"):
+                    if reply == "eviction":
+                        stats.begin_eviction()
+                        stats.end_eviction()
+                    return dict(status=400, error=reply)
+                prompt, cached = reply
+                return dict(status=200, error=None, content="ok", ttft_s=None, itls_ms=[],
+                            prompt_tokens=prompt, cached_tokens=cached)
+
+            with mock.patch.object(soak, "post_chat_stream", side_effect=respond):
+                soak._worker_loop(f"{kind}-0", kind, cfg, "model", stop, stats, None)
+        return soak._build_report(cfg, time.monotonic(), stats, [], None, "model", cfg.url, None)["summary"]
+
+    def test_replay_counts_only_the_unreused_part_of_each_previous_prompt(self):
+        summary = self.replay_summary(long=[(105350, 0), (109006, 105344), (112724, 109153)],
+                                      short=[(48420, 0), (52103, 0)])
+        self.assertEqual((summary["replay_hits"], summary["replay_misses"]), (1, 2))
+        self.assertEqual((summary["cache_hits"], summary["zero_cache_failures"]), (2, 1))
+        self.assertEqual(summary["replay_previous_prompt_tokens"], 105350 + 109006 + 48420)
+        self.assertEqual(summary["replay_shortfall_tokens"], 6 + 48420)
+        self.assertEqual(summary["replay_by_kind"]["long"], dict(
+            hits=1, misses=1, previous_prompt_tokens=105350 + 109006, shortfall_tokens=6))
+        self.assertEqual(summary["replay_by_kind"]["short"], dict(
+            hits=0, misses=1, previous_prompt_tokens=48420, shortfall_tokens=48420))
+
+    def test_replay_distinguishes_full_reuse_from_no_checks(self):
+        summary = self.replay_summary(short=[(100, 0), (110, 100)], vision=[(30, 0), (40, 0)])
+        self.assertEqual(summary["replay_shortfall_tokens"], 0)
+        self.assertEqual(summary["replay_previous_prompt_tokens"], 100)
+        empty = self.replay_summary(short=[(100, 0), (110, None)])
+        self.assertIsNone(empty["replay_previous_prompt_tokens"])
+        self.assertIsNone(empty["replay_shortfall_tokens"])
+        self.assertEqual(empty["replay_by_kind"], {})
+
+    def test_replay_does_not_span_missing_usage_or_an_eviction_during_an_error(self):
+        for gap in ((None, None), "eviction"):
+            with self.subTest(gap=gap):
+                summary = self.replay_summary(short=[(100, 0), gap, (120, 0)])
+                self.assertEqual(summary["healthy_errors"], int(gap == "eviction"))
+                self.assertEqual(summary["replay_misses"], 0)
+                self.assertIsNone(summary["replay_shortfall_tokens"])
+
+    def test_replay_uses_the_last_accepted_prompt_even_if_its_cache_count_is_missing(self):
+        for gap, expected in (("error", 100), ((110, -1), 100), ((110, None), 110)):
+            with self.subTest(gap=gap):
+                summary = self.replay_summary(short=[(100, 0), gap, (120, 90)])
+                self.assertEqual(summary["replay_previous_prompt_tokens"], expected)
+                self.assertEqual(summary["replay_shortfall_tokens"], expected - 90)
+
+    def test_replay_rejects_invalid_counts_without_scoring_them(self):
+        for usage in ((True, 0), (110, False), (110, -1), (110, 111)):
+            with self.subTest(usage=usage):
+                summary = self.replay_summary(short=[(100, 0), usage])
+                self.assertEqual(summary["healthy_errors"], 1)
+                self.assertIsNone(summary["replay_hit_rate"])
+                self.assertIsNone(summary["replay_shortfall_tokens"])
+
     def test_canary_requires_visible_text_or_a_valid_tool_action(self):
         cfg = soak.SwarmConfig(output=Path("canary.json"))
         call = dict(id="c1", type="function", function=dict(name="read", arguments="{}"))

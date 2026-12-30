@@ -11,6 +11,12 @@ Runs against an existing server (--url) or manages a Crucible server on an isola
 When launching under `gpu-run ... | tee <log>`, enable `set -o pipefail` so preemption exit
 code 79 is not masked as 0.
 
+For turns scored by replay_hit_rate, replay_previous_prompt_tokens sums the prior
+prompt lengths. replay_shortfall_tokens sums the part of each prior prompt outside
+the reported cached prefix. Both are null without checks. replay_by_kind breaks
+these totals down by worker type. A missing prompt count, deliberate eviction or
+restart breaks the comparison. Invalid token counts are worker errors.
+
 Exit codes: 0 PASS, 1 FAIL, 2 ERROR.
 """
 import argparse
@@ -605,8 +611,10 @@ class _SwarmStats:
         self.http_counts = {"200": 0, "400": 0, "500": 0, "other": 0}
         self.healthy_turns = self.healthy_errors = self.chaos_events = self.chaos_failures = 0
         self.cache_hits = self.cache_misses = self.zero_cache_failures = 0
-        self.replay_hits = self.replay_misses = 0
-        self.replay_by_kind = {"long": {"hits": 0, "misses": 0}, "short": {"hits": 0, "misses": 0}}
+        self.replay_by_kind = {
+            kind: dict(hits=0, misses=0, previous_prompt_tokens=0, shortfall_tokens=0)
+            for kind in ("long", "short")
+        }
         self.non_cacheable_replies = 0
         self.non_cacheable_by_kind = {"long": 0, "short": 0}
         self.turns_by_kind = {"long": 0, "short": 0}
@@ -1238,13 +1246,21 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
         end_epoch, end_evicting = stats.cache_state()
         evicted = start_evicting > 0 or end_evicting > 0 or end_epoch != seen_epoch
         seen_epoch = end_epoch
-        if (res["status"] != 200 or res["error"]) and (restart_overlapped() or (manager is not None and manager.preempt_ev.is_set())):
+        if evicted:
+            prev_prompt_tokens = 0
+        failed = res["status"] != 200 or bool(res["error"])
+        if failed and (restart_overlapped() or (manager is not None and manager.preempt_ev.is_set())):
             prev_prompt_tokens = 0
             time.sleep(0.05)
             continue
+        pt, ct = res.get("prompt_tokens"), res.get("cached_tokens")
+        if kind != "vision" and not failed:
+            invalid_prompt = pt is not None and (type(pt) is not int or pt <= 0)
+            invalid_cached = ct is not None and (type(ct) is not int or ct < 0)
+            failed = invalid_prompt or invalid_cached or (pt is not None and ct is not None and ct > pt)
         stats.record_status(res["status"])
         with stats.lock:
-            if res["status"] != 200 or res["error"]:
+            if failed:
                 stats.healthy_errors += 1
             else:
                 stats.healthy_turns += 1
@@ -1253,26 +1269,20 @@ def _worker_loop(name, kind, cfg: SwarmConfig, model: str, stop_ev: threading.Ev
                 if res["ttft_s"] is not None:
                     stats.ttfts_s.append(res["ttft_s"])
                 stats.itls_ms.extend(res["itls_ms"])
-                pt, ct = res["prompt_tokens"], res["cached_tokens"]
-                if prev_prompt_tokens > 0 and not evicted and kind != "vision" and isinstance(pt, int) and isinstance(ct, int):
-                    if pt > prev_prompt_tokens:
-                        bucket = stats.replay_by_kind.setdefault(kind, {"hits": 0, "misses": 0})
+                if kind != "vision":
+                    if pt is not None and ct is not None and 0 < prev_prompt_tokens < pt:
+                        bucket = stats.replay_by_kind[kind]
+                        shortfall = max(0, prev_prompt_tokens - ct)
+                        bucket["previous_prompt_tokens"] += prev_prompt_tokens
+                        bucket["shortfall_tokens"] += shortfall
+                        bucket["misses" if shortfall else "hits"] += 1
                         if ct > 0:
                             stats.cache_hits += 1
-                            if ct >= prev_prompt_tokens:
-                                stats.replay_hits += 1
-                                bucket["hits"] += 1
-                            else:
-                                stats.replay_misses += 1
-                                bucket["misses"] += 1
                         else:
                             stats.cache_misses += 1
                             stats.zero_cache_failures += 1
-                            stats.replay_misses += 1
-                            bucket["misses"] += 1
-                if isinstance(pt, int):
-                    prev_prompt_tokens = 0 if evicted else pt
-        if res["status"] == 200 and not res["error"]:
+                    prev_prompt_tokens = pt if pt is not None and not evicted else 0
+        if not failed:
             messages, cacheable = _append_assistant_reply(turn_messages, res)
             if not cacheable:
                 prev_prompt_tokens = 0
@@ -1336,9 +1346,11 @@ def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_p
                   stopped_by_day_window=False, stopped_by_signal=False, signal_num=None):
     elapsed_s = round(time.monotonic() - started, 2)
     mem_vals = [s["mem_available_mib"] for s in samples if s.get("mem_available_mib") is not None]
-    replay_total = stats.replay_hits + stats.replay_misses
-    replay_rate = round(stats.replay_hits / replay_total, 4) if replay_total > 0 else None
     replay_by_kind = {k: dict(v) for k, v in stats.replay_by_kind.items() if v["hits"] + v["misses"] > 0}
+    totals = {key: sum(v[key] for v in replay_by_kind.values())
+              for key in ("hits", "misses", "previous_prompt_tokens", "shortfall_tokens")}
+    replay_total = totals["hits"] + totals["misses"]
+    replay_rate = round(totals["hits"] / replay_total, 4) if replay_total else None
     nv_turns_by_kind = {k: v for k, v in stats.turns_by_kind.items() if v > 0}
     nc_by_kind = {k: v for k, v in stats.non_cacheable_by_kind.items()
                   if stats.turns_by_kind.get(k, 0) > 0 or v > 0}
@@ -1356,8 +1368,10 @@ def _build_report(cfg, started, stats, samples, manager, model, url, telemetry_p
         chaos_events=stats.chaos_events, chaos_failures=stats.chaos_failures,
         cache_hits=stats.cache_hits, cache_misses=stats.cache_misses,
         zero_cache_failures=stats.zero_cache_failures,
-        replay_hits=stats.replay_hits, replay_misses=stats.replay_misses,
+        replay_hits=totals["hits"], replay_misses=totals["misses"],
         replay_hit_rate=replay_rate, replay_by_kind=replay_by_kind,
+        replay_previous_prompt_tokens=totals["previous_prompt_tokens"] if replay_total else None,
+        replay_shortfall_tokens=totals["shortfall_tokens"] if replay_total else None,
         non_cacheable_replies=stats.non_cacheable_replies,
         non_cacheable_by_kind=nc_by_kind,
         non_vision_turns_by_kind=nv_turns_by_kind,
