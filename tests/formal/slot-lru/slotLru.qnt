@@ -223,7 +223,7 @@ module slotLru {
     val span = lo(p.left - 1, p.right - 1)
     if (not(compatible)) 0 else aligned(lo(limit, lo(p.common, span)), grid(p))
   }
-  // family_policy.rs:61-78; prefix_admission.rs:82-133; batch/admit.rs:219-270,613-662;
+  // family_policy.rs:59-77; prefix_admission.rs:82-133; batch/admit.rs:219-270,613-662;
   // batch/events.rs:448-474. An open pins a tracker entry, not a device index.
   // batch/dispatch.rs:306-374. A positive cut excludes a cold pair from a packed prefill.
   action plan(p: Pair): bool = all {

@@ -76,6 +76,7 @@ int main() {
       return cache.Find(k) == nullptr;
     };
     assert(changed([](ForwardGraphKey& k) { k.kv_base += 4; }));
+    assert(changed([](ForwardGraphKey& k) { k.page_table = 0x2500; }));
     assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenGreedy); }));
     assert(changed([](ForwardGraphKey& k) { k.logits_mode = int(ForwardLogitsMode::kScreenSampled); }));
     assert(changed([](ForwardGraphKey& k) { k.kv_splits = 64; }));
@@ -86,6 +87,7 @@ int main() {
       assert(changed([i](ForwardGraphKey& k) { k.slot_ctx[i] = 128; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_splits[i] = 2; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_kv[i] = 0x3000; }));
+      assert(changed([i](ForwardGraphKey& k) { k.slot_page_table[i] = 0x3500; }));
       assert(changed([i](ForwardGraphKey& k) { k.slot_conv[i] = 0x4000; }));
     }
     assert(changed([](ForwardGraphKey& k) { k.conv_base += 4; }));

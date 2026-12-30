@@ -278,6 +278,8 @@ fn build_response_dict(service: &Service, load_seconds: Option<f64>, mut runtime
         }
         model.insert("prefill_rows".into(), ei.prefill_rows.map(Value::Int).unwrap_or(Value::Null));
         model.insert("engine_id".into(), ei.engine_id.map(Value::Str).unwrap_or(Value::Null));
+        // Match batch-v1 ready while retaining the original field for existing clients.
+        model.insert("kv_pool".into(), Value::Bool(ei.kv_pool_op));
         model.insert("kv_pool_op".into(), Value::Bool(ei.kv_pool_op));
         model.insert("append_op".into(), Value::Bool(ei.append_op));
         model.insert("constraint_ready".into(), Value::Bool(ei.constraint_ready));

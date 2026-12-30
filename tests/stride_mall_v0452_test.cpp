@@ -40,7 +40,14 @@ void TestLpddr5xStridePadding() {
     EXPECT(!IsLpddr5xBankCliffStride(static_cast<size_t>(padded) * 4u), "padded stride is off cliff");
   }
 
-  // Non-power-of-2 strides >= 4 KiB: MUST stay unchanged.
+  // The 5 KiB issue applies to row-major FP16 PLE input, not to FP32 scores or packed tiles.
+  for (int rows : {1, 511, 512, 513, 2048, 4096, 8192}) {
+    EXPECT(PrefillPleHalfStride(2560, rows) == (rows >= 512 ? 2688 : 2560), "5 KiB PLE pitch");
+    for (int width : {2048, 2432, 2688, 3072, 5120})
+      EXPECT(PrefillPleHalfStride(width, rows) == width, "unmeasured PLE widths stay dense");
+  }
+
+  // Non-power-of-2 FP32 score strides stay unchanged.
   for (int floats : {2560, 3072, 6144, 10240, 12288, 24576}) {
     const size_t bytes = static_cast<size_t>(floats) * 4u;
     EXPECT(!IsLpddr5xBankCliffStride(bytes), "non-pow2 is not cliff");

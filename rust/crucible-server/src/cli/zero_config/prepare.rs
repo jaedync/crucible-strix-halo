@@ -325,6 +325,7 @@ fn evaluate_auto_fit_attempt(
     let opts = uma_fit::RecommendRunOpts {
         ple_host: ple_host_active, run, moe, reserve_override_mib: flags.explicit_uma_reserve_mib,
         full_cache_mib: full_cache, paged_qsa,
+        require_host_cache: !fp.family.caps().has_cache_at_zero && super::uma_policy::requires_cache(parsed),
     };
     let Some(mut rec) = uma_fit::recommend_with_checkpoint(ckpt, host, &fp, opts) else {
         return Ok(AttemptOutcome::NoRecommendation);
@@ -391,6 +392,7 @@ fn resolve_auto_fit_layout(
     let mut moe_base = MoeFit::resolve(parsed.int("moe_top_k"), parsed.int("prefill"), flags.has_dflash)
         .with_tree(parsed.flag("dflash_tree"));
     moe_base.lora = pf.lora;
+    moe_base.kv_min_segments = pf.kv_min_segments;
     if caps.id.startup_policy().setup == StartupSetup::Dfly {
         moe_base.hy4flash = Some(formats::hy4flash_arena(ckpt, parsed, pf.window)?);
     }

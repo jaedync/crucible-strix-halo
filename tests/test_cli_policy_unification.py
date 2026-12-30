@@ -26,9 +26,7 @@ GIB_KB = 1024 * 1024
 MEM_128 = 125 * GIB_KB
 GTT_128 = 133_000_000_000
 
-PAGED_FAMILIES = ("nemochonk", "qwen4", "flash-next", "glm5", "deepseek", "hy4flash")
-STATIC_TWO = ("inkling2", "muse-glimmer")
-ALL_FAMILIES = PAGED_FAMILIES + STATIC_TWO
+ALL_FAMILIES = ("nemochonk", "qwen4", "flash-next", "glm5", "deepseek", "hy4flash", "inkling2", "muse-glimmer")
 AUTO_FIT_FLAGS = ("--streams", "--ctx", "--prefill", "--conversation-cache-mib", "--host-reserve-mib")
 
 
@@ -108,13 +106,12 @@ class UnifiedLaunchBuilderTest(Case):
 class UnifiedStateDirPolicyTest(Case):
     def test_catalog_paged_kv_and_nvme_engram_flags(self):
         for m in packs.CATALOG:
-            expected_paged = m.family in ("nemochonk", "qwen4", "flashnext", "glm5next", "deepseekv41", "hy4flash")
             expected_engram = m.family in ("deepseekv41", "hy4flash")
-            self.assertIs(m.paged_kv, expected_paged, m.alias)
+            self.assertTrue(m.paged_kv, m.alias)
             self.assertIs(m.nvme_engram, expected_engram, m.alias)
 
-    def test_all_paged_families_default_to_ssd_state_dir_and_static_two_do_not(self):
-        for alias in PAGED_FAMILIES:
+    def test_all_families_default_to_ssd_state_dir(self):
+        for alias in ALL_FAMILIES:
             with self.subTest(alias=alias):
                 host = self.host()
                 s = self.build(host, model=alias)
@@ -139,13 +136,6 @@ class UnifiedStateDirPolicyTest(Case):
                 self.assertEqual(c_argv[c_argv.index("--state-disk-gib") + 1], "80")
                 self.assertEqual(c_argv[c_argv.index("--state-disk-write-gib-per-day") + 1], "120")
 
-        for alias in STATIC_TWO:
-            with self.subTest(alias=alias):
-                s = self.build(model=alias)
-                self.assertIsNone(s.state_dir)
-                _, argv = launch.server_command(s)
-                self.assertNotIn("--state-dir", argv)
-
     def test_interactive_setup_asks_state_dir_for_all_paged_families_only(self):
         add_engine(self.repo, *(packs.CATALOG_BY_ALIAS[a].family for a in ALL_FAMILIES))
         question = "Folder for the conversation cache on the disk (type none to keep it in memory)"
@@ -156,10 +146,7 @@ class UnifiedStateDirPolicyTest(Case):
                 host.is_tty = True
                 code = cli.main(["setup", "--dry-run", "--model", alias, "--service", "no"], host=host, repo=self.repo)
                 self.assertEqual(code, 0, "\n".join(host.lines))
-                if alias in PAGED_FAMILIES:
-                    self.assertIn(question, prompt.asked)
-                else:
-                    self.assertNotIn(question, prompt.asked)
+                self.assertIn(question, prompt.asked)
 
     def test_ledger_today_reads_paged_kv_pages_v1_compact_day_and_sums_legacy(self):
         sd = self.t / "states"
@@ -328,7 +315,7 @@ class UnifiedStorageAndLegacyCompatTest(Case):
 
 class UnifiedDoctorDiskSpeedAndWordingTest(Case):
     def test_disk_speed_runs_for_all_paged_families_and_deepseek_without_state_dir(self):
-        for alias in PAGED_FAMILIES:
+        for alias in ALL_FAMILIES:
             with self.subTest(alias=alias):
                 (self.repo / ".crucible/disk-measure.json").unlink(missing_ok=True)
                 measured_paths = []
@@ -359,12 +346,15 @@ class UnifiedDoctorDiskSpeedAndWordingTest(Case):
         self.assertEqual(checks2["disk-speed"].status, "pass", checks2["disk-speed"])
         self.assertEqual(len(measured_paths), 1, "cache key must stay s.model_folder after pull")
 
-        # Static-slot families without --state-dir skip disk-speed entirely
-        for alias in STATIC_TWO:
-            with self.subTest(static=alias):
+        # Only Engram needs the disk when the user disables spill.
+        for alias in ALL_FAMILIES:
+            if packs.CATALOG_BY_ALIAS[alias].nvme_engram:
+                continue
+            with self.subTest(memory_only=alias):
                 host = self.host()
-                host.disk_measure = lambda *_: self.fail(f"must not measure disk for static-slot {alias}")
-                checks = {r.id: r for r in doctor.run_checks(host, self.build(host, model=alias), measure=True)}
+                host.disk_measure = lambda *_: self.fail(f"must not measure disk for {alias} with --no-state-dir")
+                settings = self.build(host, model=alias, no_state_dir=True)
+                checks = {r.id: r for r in doctor.run_checks(host, settings, measure=True)}
                 self.assertNotIn("disk-speed", checks)
 
     def test_unified_model_wording_in_doctor_and_steps(self):
@@ -501,16 +491,11 @@ class UnifiedSourceBuildTest(Case):
     def test_m4_install_sh_checks_conversation_cache_disk_for_all_paged_kv_families(self):
         import test_install_sh as ish
         env = ish.Env(self)
-        for alias in PAGED_FAMILIES:
+        for alias in ALL_FAMILIES:
             with self.subTest(paged=alias):
                 r = env.install("--dry-run", "--model", alias, "--yes")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn("disk for the conversation cache", r.stdout)
-        for alias in STATIC_TWO:
-            with self.subTest(static=alias):
-                r = env.install("--dry-run", "--model", alias, "--yes")
-                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertNotIn("disk for the conversation cache", r.stdout)
 
     def _write_minimal_hf_tokenizer(self, ck, added):
         vocab = {chr(0x010A): 0, chr(0x0120): 1}

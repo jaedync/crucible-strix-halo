@@ -365,7 +365,7 @@ inline void EnqueueForwardBody(
           n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
           kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
           (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.k) : nullptr,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch, rows);
+          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch, rows, kv_slot.pages);
       if (!verify && n_tokens > 1 && hist_len > 0) {
         update_conv(ws.k_lin, conv_slot.k, kv_dim);
         update_conv(ws.v_lin, conv_slot.v, kv_dim);
@@ -395,24 +395,25 @@ inline void EnqueueForwardBody(
             stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
             ws.bias_table, ws.sinks, ws.gate_lin,
             n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, g.head_dim, rel_ext,
-            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, rows);
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, rows, kv_slot.pages);
       };
       if (splits) {
         LaunchSplitFlash(ws.q_lin, kv_k, kv_v, ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin,
                          n_tokens, pos0, pos_dev, g.q_heads, g.kv_heads, rel_ext, kv_slot.capacity, splits,
-                         bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream);
+                         bf16_act_rounding, ws.expert_gu, ws.attn_gated, stream, kv_slot.pages);
       } else if (flash) {
         LaunchInklingAttnFlashT<kFlashRounded>(
             ws.q_lin, kv_k, kv_v, stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
             ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream, pitch);
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, stream, pitch,
+            kv_slot.pages);
       } else if (tiled) {
         InklingAttnPrefillWmmaKernel<Kv><<<dim3(g.q_heads, (n_tokens + 15) / 16), 128, 0, stream>>>(
             ws.q_lin, kv_k, kv_v,
             stage_swa ? chunk_k : nullptr, stage_swa ? chunk_v : nullptr,
             ws.bias_table, ws.sinks, ws.gate_lin,
             n_tokens, pos0, g.q_heads, g.kv_heads, rel_ext,
-            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, pitch);
+            g.sliding_window, kv_slot.capacity, lw.is_full, bf16_act_rounding, ws.attn_gated, pitch, kv_slot.pages);
       } else if (g.head_dim == 128) attend.template operator()<true>();
       else attend.template operator()<false>();
       if (stage_swa && !verify) {

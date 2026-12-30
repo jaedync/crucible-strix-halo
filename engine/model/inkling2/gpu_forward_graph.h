@@ -16,6 +16,7 @@
 #pragma once
 
 #include "forward_graph_cache.h"
+#include "../../gfx1151/graph.h"
 #include "gpu_forward.h"
 
 #include <algorithm>
@@ -148,6 +149,7 @@ class Inkling2ForwardGraphs {
     k.kv_splits = k.numerics_exact ? 0 : SplitCount(ws, n_tokens, st.pos, verify != nullptr);
     k.weights = addr(dw_);
     k.kv_base = addr(st.kv_arena.base);
+    k.page_table = addr(st.page_table);
     k.conv_base = addr(st.conv_arena.base);
     k.max_ctx = st.max_ctx;
     k.ws_base = addr(ws.pool_arena.base);
@@ -194,7 +196,7 @@ class Inkling2ForwardGraphs {
     ws.h_next = start_next;
     HIP_OK(hipStreamEndCapture(stream, &graph));
     hipGraphExec_t exec = nullptr;
-    const hipError_t inst = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+    const hipError_t inst = crucible::InstantiateGraph(&exec, graph);
     HIP_OK_CLEANUP(hipGraphDestroy(graph));
     HIP_OK(inst);
     return cache_.Insert(key, exec, end);

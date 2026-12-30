@@ -407,7 +407,7 @@ def build(repo, host, **kw):
     values.pop("no_state_dir", None)
     native_ctx = entry.native_ctx if entry is not None else measured.PLAIN_CTX
     if not paged_kv and not explicit_state and state_dir is UNSET:
-        state_dir = None  # static-slot families and "none" get a state folder only when the user names one
+        state_dir = None  # Do not select a folder until the user chooses a model.
     if (paged_kv and state_dir is None and not explicit_state and not no_state
             and int(saved.get("ctx") or 0) > native_ctx):
         state_dir = UNSET  # the saved "no folder" came from a YaRN layout: a plain layout gets the default folder back

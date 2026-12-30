@@ -72,7 +72,7 @@ __device__ __forceinline__ B16 Expand(const uint32_t* p, int half) {
     int mine = static_cast<int>(p[i]);
     // Do not retain the four expanded pairs between the two state products in the split schedule.
     asm volatile("" : "+v"(mine));
-    const int peer = __builtin_amdgcn_permlanex16(mine, mine, 0x76543210u, 0xfedcba98u, false, false);
+    const int peer = __builtin_amdgcn_permlanex16(0u, mine, 0x76543210u, 0xfedcba98u, true, true);
     w[2 * i] = __builtin_amdgcn_perm(peer, mine, lo);
     w[2 * i + 1] = __builtin_amdgcn_perm(peer, mine, hi);
   }

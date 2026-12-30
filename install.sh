@@ -98,7 +98,7 @@ deepseek 128 328 -
 deepseek-1017 128 333 -
 "
 # Paged-KV models have a default conversation cache state folder (synced with packs.CATALOG paged_kv in tests/test_install_sh.py).
-PAGED_KV_MODELS="qwen4 qwen4-4.5 qwen4-5.05 flash-next flash-next-96g flash-next-4.18 nemochonk glm5 glm5-91g hy4flash hy4flash-xylo deepseek deepseek-1017"
+PAGED_KV_MODELS="qwen4 qwen4-4.5 qwen4-5.05 flash-next flash-next-96g flash-next-4.18 nemochonk inkling2 inkling2-5.10 muse-glimmer glm5 glm5-91g hy4flash hy4flash-xylo deepseek deepseek-1017"
 MEM_MIN_KB=125829120
 GTT_MIN_BYTES=130000000000
 # The 96 GB class from 88 GiB and the 64 GB class from 56 GiB (tools/crucible_cli/machine.py): the GTT limit within 3 GiB

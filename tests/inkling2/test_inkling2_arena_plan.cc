@@ -226,6 +226,60 @@ static void TestKvFormatBytes() {
   }
 }
 
+static void TestPagedStorage() {
+  const auto& g = kInkling2Mini;
+  for (auto format : {KvFormat::kBf16, KvFormat::kF32}) {
+    for (int ctx : {1, 63, 64, 65, 1024, 65536, 65537}) {
+      const auto dense = PlanInkling2StateBytes(g, ctx, format);
+      const auto paged = PlanInkling2StateBytes(g, ctx, format, true);
+      const size_t row = 1024 * KvElemBytes(format);
+      assert(paged.kv_pool_bytes == 80 * row * std::min(ctx, g.sliding_window));
+      assert(dense.kv_pool_bytes - paged.kv_pool_bytes == 16 * row * ctx);
+      assert(dense.conv_pool_bytes == paged.conv_pool_bytes);
+      assert(dense.page_table_bytes == 0);
+      assert(paged.page_table_bytes == ((ctx + 63) / 64 + 1) * sizeof(uint8_t*));
+    }
+  }
+}
+
+template <class Kv>
+static void TestPagedRows() {
+  constexpr int width = 7, visits = 8;
+  constexpr int plane = 64 * width, page = visits * 2 * plane;
+  std::vector<Kv> storage(4 * page);
+  uint8_t* table[4];
+  for (int i = 0; i < 4; ++i) table[i] = reinterpret_cast<uint8_t*>(storage.data() + i * page);
+  for (int visit = 0; visit < visits; ++visit) {
+    const KvPages pages{table, visit};
+    // Keep the same captured view through each remap, including a speculative overflow page.
+    for (int pass = 0; pass < 4; ++pass) {
+      std::rotate(table, table + 1, table + 4);
+      for (int pos = 0; pos < 256; ++pos) {
+        auto row = pages.Row<Kv>(nullptr, nullptr, pos, width);
+        const int physical = (pos / 64 + pass + 1) % 4;
+        Kv* expected = storage.data() + physical * page + visit * 2 * plane + (pos % 64) * width;
+        assert(row.k == expected && row.v == expected + plane);
+        row.k[width - 1] = Kv(pos);
+        row.v[0] = Kv(255 - pos);
+      }
+      for (int wave = 0; wave < 8; ++wave) {
+        for (int pk = wave; pk < 239;) {
+          const auto run = AttentionSpan(pk, 0, 239, 0, true, false, true);
+          assert(run.offset == pk && !run.staged && run.keys > 0);
+          const auto first = pages.Row<const Kv>(nullptr, nullptr, run.offset, width);
+          for (int i = 0; i < run.keys; ++i, pk += 8) {
+            assert(pk < 239 && pk / 64 == run.offset / 64);
+            assert(first.k[i * 8 * width + width - 1] == Kv(pk));
+            assert(first.v[i * 8 * width] == Kv(255 - pk));
+          }
+        }
+      }
+    }
+  }
+  const auto flat = KvPages{}.Row(storage.data(), storage.data() + page, 65, width);
+  assert(flat.k == storage.data() + 65 * width && flat.v == flat.k + page);
+}
+
 static void TestExl3ChunkRows() {
   assert(Exl3ChunkRows(2304, 8, 8) == 8);
   assert(Exl3ChunkRows(9216, 8, 8) == 2);
@@ -472,6 +526,9 @@ int main() {
   static_assert(SwaChunkPitch(1 << 20, 1, 1 << 21) == 1 << 20);
   TestAttentionSpans();
   TestAttentionStorage();
+  TestPagedStorage();
+  TestPagedRows<uint16_t>();
+  TestPagedRows<float>();
   TestExpertGroupBounds();
   TestSplitVerifyShape();
   TestVerifySlotSplits();

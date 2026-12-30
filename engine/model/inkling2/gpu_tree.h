@@ -31,7 +31,7 @@ inline void EnqueueTreeGpu(const Inkling2DeviceWeights& dw, const dflash::Tree& 
 template<class Kv>
 __global__ void InklingCompactTreeKernel(float* conv, Kv* swa, Kv* full,
                                          int apps, int sliding, int kv, int d, int stride,
-                                         int context, int pos, int dst, int src) {
+                                         int context, int pos, int dst, int src, uint8_t* const* table) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int matrix = blockIdx.y;
   if (matrix < 4 * apps) {
@@ -43,9 +43,20 @@ __global__ void InklingCompactTreeKernel(float* conv, Kv* swa, Kv* full,
     channel[dst * width] = channel[src * width];
   } else if (c < kv) {
     const int i = matrix - 4 * apps;
-    Kv* channel = i < sliding ? swa + size_t(i) * kv * stride + c
-                              : full + (size_t(i - sliding) * context + pos) * kv + c;
-    channel[dst * kv] = channel[src * kv];
+    if (i < sliding) {
+      Kv* channel = swa + size_t(i) * kv * stride + c;
+      channel[dst * kv] = channel[src * kv];
+    } else {
+      // A lateral branch can move from an overflow page into the previous page.
+      const int plane = i - sliding;
+      const KvPages pages{table, plane / 2};
+      Kv* k = table ? nullptr : full + size_t(plane / 2) * 2 * context * kv;
+      Kv* v = table ? nullptr : k + size_t(context) * kv;
+      const auto from = pages.Row(k, v, pos + src, kv);
+      const auto to = pages.Row(k, v, pos + dst, kv);
+      if (plane % 2) to.v[c] = from.v[c];
+      else to.k[c] = from.k[c];
+    }
   }
 }
 
@@ -60,10 +71,10 @@ inline void CompactTreeGpu(Inkling2DeviceState& st, Inkling2VerifyStaging& stage
   const dim3 grid((std::max(kv, g.hidden) + 255) / 256, 6 * g.LogicalApps());
   paths.Compact(last, [&](int dst, int src) {
     WithKvElement(st.kv_format, [&]<class Kv>() {
-      auto* full = reinterpret_cast<Kv*>(st.kv_arena.base) + size_t(sliding) * kv * cap;
+      auto* full = st.page_table ? nullptr : reinterpret_cast<Kv*>(st.kv_arena.base) + size_t(sliding) * kv * cap;
       InklingCompactTreeKernel<Kv><<<grid, 256, 0, stream>>>(
           reinterpret_cast<float*>(stage.conv.base), reinterpret_cast<Kv*>(stage.swa.base), full,
-          g.LogicalApps(), sliding, kv, g.hidden, stage.max_rows, st.max_ctx, st.pos, dst, src);
+          g.LogicalApps(), sliding, kv, g.hidden, stage.max_rows, st.max_ctx, st.pos, dst, src, st.page_table);
     });
     HIP_OK(hipGetLastError());
     if (taps.rows) {

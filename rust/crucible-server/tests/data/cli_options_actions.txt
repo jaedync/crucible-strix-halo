@@ -193,7 +193,7 @@
   default: None, default_is_str: false
   metavar: Some("MiB"), choices: None
   convert: ["7" => Int(7), "-7" => Int(-7), "-0" => Int(0), "1_000" => Int(1000), "65537" => Int(65537), "1.5" => invalid int, "nan" => invalid int, "unlimited" => invalid int, "a//b/./" => invalid int, "::1" => invalid int, "fe80::1%lo" => invalid int, "" => invalid int]
-  help: Some("Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B, and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, and Hy4.1-flash use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.")
+  help: Some("Host memory for conversation snapshots in MiB. Qwen4-27B, Qwen4-35B-A3B, and Flash-Next use 0 with the shared KV pool and 2048 with serial or fixed slots. NemoChonk, DeepSeek-V4.1, GLM-5.3-Flash, Inkling 2 Mini, Muse-Glimmer-1.5-30B, and Hy4.1-flash use a unified paged KV pool in batch mode. Set 0 to disable host snapshots. The memory fit can start a smaller cache.")
 [28] prefill
   options: ["--prefill"]
   kind: Store, required: false

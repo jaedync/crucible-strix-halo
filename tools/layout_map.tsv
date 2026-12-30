@@ -57,6 +57,7 @@ engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, w
 engine/gfx1151/cache_hints.h	engine/gfx1151/cache_hints.h	gfx1151	Raw buffer descriptors and load hints.	tests/gfx1151_primitives_test.hip.
 engine/gfx1151/channel_stagger.h	engine/gfx1151/channel_stagger.h	gfx1151	Channel offsets and cyclic tile order.	tests/channel_stagger_test.cpp.
 engine/gfx1151/dual_dot.h	engine/gfx1151/dual_dot.h	gfx1151	Ordered pairs of FP16 dot products.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/graph.h	engine/gfx1151/graph.h	gfx1151	HIP graph instantiation and null stream query.	tests/paged_slabs_raii_host_test.hip.
 engine/gfx1151/exl3_k4_ring_gemm.cuh	engine/gfx1151/exl3_k4_ring_gemm.cuh	gfx1151	Wave-specialized 1:7 LdsStreamRing EXL3 K=4 prefill GEMM kernel (zero spills, 4 KiB LDS).	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
 engine/gfx1151/huffman_bf16_codec.h	engine/gfx1151/huffman_bf16_codec.h	gfx1151	Shared 0-ULP Wave32 BF16 exponent-Huffman codec, F16 exactness gate, and single-blob packer.	New file (v0.45.2); tests/huffman_bf16_codec_test.cpp.
 engine/gfx1151/huffman_bf16_gemv.cuh	engine/gfx1151/huffman_bf16_gemv.cuh	gfx1151	Zero-spill Wave32 gfx1151 BF16 Huffman-in-LDS GEMV, superblock, unpack, and draft kernels.	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
@@ -191,6 +192,9 @@ engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SV
 engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
 engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
 engine/sampling_generation.h	engine/runtime/sampling_generation.h	runtime	Sampled decode and rejection.	
+engine/exl3/head_support_gpu.h	engine/exl3/head_support_gpu.h	exl3	Native logit reduction and support transfer on the caller stream.	tests/head_support_gpu_test.hip
+engine/exl3/head_support.h	engine/exl3/head_support.h	exl3	Native head support packet and error bound.	Tests: tests/head_support_test.cpp.
+engine/runtime/head_support.h	engine/runtime/head_support.h	runtime	Exact support checks for filtered sampling.	Tests: tests/head_support_test.cpp.
 engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
 engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
 engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
@@ -424,6 +428,10 @@ engine/model/inkling2/gpu_expert_groups.h	engine/model/inkling2/gpu_expert_group
 engine/model/inkling2/gpu_message_gate.h	engine/model/inkling2/gpu_message_gate.h	model/inkling2	40-CU parallel AttnRes message gate and native BF16/FP16 router helpers for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
 engine/model/inkling2/gpu_prefill_wmma.h	engine/model/inkling2/gpu_prefill_wmma.h	model/inkling2	Wave32 FP16 WMMA prefill attention and 32-row fused-WHT128 EXL3 kernels for inkling2_loop.	New file (perf/neon-ultra-v04412-inkling2); live parity verified.
 engine/model/inkling2/gpu_projections.h	engine/model/inkling2/gpu_projections.h	model/inkling2	5-way fused EXL3 projection batcher and parallel row-tile launchers for inkling2_loop.	New file (feat/inkling2-exl3-quant); tests/inkling2/test_inkling2_gpu_parity.hip.
+engine/ffi/full_kv_storage.h	engine/ffi/full_kv_storage.h	ffi	Physical pages, table bindings and transfers for full attention.	Tests: tests/full_attention_paged_test.cpp.
+engine/ffi/full_kv_gpu_memory.h	engine/ffi/full_kv_gpu_memory.h	ffi	HIP memory and stream transfers for the shared pool.	Tests: tests/full_attention_paged_test.cpp.
+engine/ffi/full_kv_pool.h	engine/ffi/full_kv_pool.h	ffi	Prefix matching, spill and sliding ring checkpoints.	Tests: tests/full_attention_paged_test.cpp.
+engine/ffi/full_kv_session.h	engine/ffi/full_kv_session.h	ffi	Shared host and HIP execution leases for Inkling 2 and Muse.	Tests: tests/full_attention_paged_test.cpp.
 engine/ffi/inkling2_backend.h	engine/ffi/inkling2_backend.h	ffi	Pure-host Inkling 2 Mini backend for the Crucible C ABI (crucible_plugin_v1).	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_plugin_abi.cc.
 engine/ffi/inkling2_backend.cc	engine/ffi/inkling2_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_inkling2_host.so.	New file (feat/inkling2-phase3); tests/inkling2/test_inkling2_plugin_abi.cc.
 engine/ffi/inkling2_ffi.hip	engine/ffi/inkling2_ffi.hip	ffi	Real gfx1151 HIP plugin backend for libcrucible_inkling2.so (independent of engine.hip).	New file (feat/inkling2-phase3); CMake target crucible_plugin_inkling2.
@@ -517,10 +525,13 @@ engine/model/deepseekv41/indexer_iu4.h	engine/model/deepseekv41/indexer_iu4.h	mo
 engine/model/deepseekv41/router_wmma.h	engine/model/deepseekv41/router_wmma.h	model/deepseekv41	Split-FP16 WMMA prefill router logits kernel with adaptive per-row scaling.	New file (perf/dsv41-prefill-v0452); tests/deepseekv41/test_deepseekv41_router_wmma_host.cc.
 engine/model/deepseekv41/split_attention.h	engine/model/deepseekv41/split_attention.h	model/deepseekv41	Split-key sparse decode attention with ordered online normalization.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/tiled_index.h	engine/model/deepseekv41/tiled_index.h	model/deepseekv41	FP32 sparse index scores for groups of eight keys.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
+engine/model/deepseekv41/phase_profiler.h	engine/model/deepseekv41/phase_profiler.h	model/deepseekv41	Optional DeepSeek phase timers.	CRUCIBLE_PROFILE
+engine/model/deepseekv41/markov_prefix.h	engine/model/deepseekv41/markov_prefix.h	model/deepseekv41	DSpark prefix-only Markov projection and argmax.	tests/deepseekv41/test_dsv41_markov_prefix.hip
 engine/model/deepseekv41/head_screen.h	engine/model/deepseekv41/head_screen.h	model/deepseekv41	Front-ordered group-64 Q2 screen and K=6 EXL3 block rescore.	tests/deepseekv41/test_deepseekv41_head_screen.hip.
 engine/model/deepseekv41/decode_graph.h	engine/model/deepseekv41/decode_graph.h	model/deepseekv41	Segmented decode and DSpark graph cache.	tests/deepseekv41/test_deepseekv41_gpu_parity.hip.
 engine/model/deepseekv41/gpu_model.h	engine/model/deepseekv41/gpu_model.h	model/deepseekv41	Full 40-layer GPU forward, chunked prefill, overlapped Engram, channel-staggered MoE, grouped WMMA, and DSpark orchestrator.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip.
 engine/model/deepseekv41/deepseekv41_kernels_tu.hip	engine/model/deepseekv41/deepseekv41_kernels_tu.hip	model/deepseekv41	Standalone gfx1151 translation unit for deepseek_v41 Wave32 kernels (zero -fgpu-rdc).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.
+engine/ffi/deepseekv41_sampling.h	engine/ffi/deepseekv41_sampling.h	ffi	DeepSeek phase cursor, penalty history and exact support checks.	tests/deepseekv41/test_deepseekv41_dspark.cc.
 engine/ffi/deepseekv41_backend.h	engine/ffi/deepseekv41_backend.h	ffi	Pure-host DeepSeek-V4.1-Flash backend and batch-v1 serve loop for crucible_plugin_v1.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
 engine/ffi/deepseekv41_backend.cc	engine/ffi/deepseekv41_backend.cc	ffi	Host plugin LoadEngineBackend and StartServeBackend entry points for libcrucible_deepseekv41_host.so.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
 engine/ffi/deepseekv41_ffi.hip	engine/ffi/deepseekv41_ffi.hip	ffi	Standalone gfx1151 HIP plugin backend for libcrucible_deepseekv41.so (independent of engine.hip).	New file (feat/deepseek-v41-plugin); CMake target crucible_plugin_deepseekv41.

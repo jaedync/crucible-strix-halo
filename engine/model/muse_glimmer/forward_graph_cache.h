@@ -52,6 +52,7 @@ struct MuseForwardGraphKey {
 
   // Per-slot device arenas and capacities baked into kernel arguments.
   std::array<uintptr_t, kMaxGraphSlots> slot_kv = {};
+  std::array<uintptr_t, kMaxGraphSlots> slot_page_table = {};
   std::array<uintptr_t, kMaxGraphSlots> slot_stage = {};
   std::array<int, kMaxGraphSlots> slot_max_ctx = {};
   std::array<int, kMaxGraphSlots> slot_swa_cap = {};

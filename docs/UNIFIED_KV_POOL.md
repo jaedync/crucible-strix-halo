@@ -2,7 +2,8 @@
 
 This document specifies Crucible's unified dynamic paged KV pool.
 The shared core lives in [kv_page_pool.h](../engine/runtime/kv_page_pool.h), [kv_spill_budget.h](../engine/runtime/kv_spill_budget.h), [kv_page_pool_admission.h](../engine/runtime/kv_page_pool_admission.h), and [kv_segment_controller.h](../engine/runtime/kv_segment_controller.h).
-The six paged families are Mistral 5 Nano (`nemochonk`), Qwen4 (`qwen4`), Flash-Next (`flashnext`), GLM-5.3-Flash (`glm5next`), DeepSeek-V4.1-Flash (`deepseekv41`), and Hy4.1-flash (`hy4flash`).
+The eight paged families include Mistral 5 Nano (`nemochonk`), Qwen4 (`qwen4`), Flash-Next (`flashnext`), and GLM-5.3-Flash (`glm5next`).
+They also include DeepSeek-V4.1-Flash (`deepseekv41`), Hy4.1-flash (`hy4flash`), Inkling 2 (`inkling2`), and Muse-Glimmer (`muse_glimmer`).
 
 ## Problem and design principle
 
@@ -75,17 +76,18 @@ With `--state-dir`, the disk can hold a checkpoint for them, so they keep their 
 
 ## Disk layout and restart
 
-In paged mode, NemoChonk, Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Hy4.1-flash write to `kv_pages_v1/<identity>/` under `--state-dir`.
-Each `.kvp` file holds 64 tokens (for example, `411,904` payload bytes on NemoChonk).
+In paged mode, all eight paged families write to `kv_pages_v1/<identity>/` under `--state-dir`.
+Each `.kvp` file holds 64 tokens (for example, `411,904` payload bytes on NemoChonk, `2,097,152` on Inkling 2 Mini, or `851,968` on Muse-Glimmer-1.5-30B).
 Each `.gdp` file holds a turn checkpoint: GDP for NemoChonk, KDA for GLM-5.3, or GDN and PLE for Qwen4 and Flash-Next.
-DeepSeek-V4.1 stores its fixed sliding-window and Engram state, and Hy4.1-flash stores SWA rings, indexer tails, and Engram history.
-See [Conversation cache](CONVERSATION_CACHE.md) for non-paged families and static-slot fallback paths (`CRUCIBLE_EXACT=1` keeps paged families on the unified paged KV pool).
+DeepSeek-V4.1 stores sliding-window and Engram state, and Hy4.1-flash stores SWA rings, indexer tails, and Engram history.
+Inkling 2 stores sliding-window rings and FP32 short-convolution history, and Muse-Glimmer stores sliding-window rings.
+See [Conversation cache](CONVERSATION_CACHE.md) for host-cache requirements and static-slot fallback paths (`CRUCIBLE_EXACT=1` keeps paged families on the unified paged KV pool).
 
 `--state-disk-gib` covers this folder, the `kv_pages_v1/` folders of other identities, and legacy state folders.
 The store removes unused folders of other identities before its own pages, at startup and before each write ([state_siblings.h](../engine/runtime/state_siblings.h)).
 See [The disk limit covers the whole state folder](CONVERSATION_CACHE.md#the-disk-limit-covers-the-whole-state-folder).
 
-NemoChonk, GLM-5.3, DeepSeek-V4.1, and Hy4.1-flash save checkpoints at full 64-token page boundaries and keep exact partial states in RAM.
+NemoChonk, GLM-5.3, DeepSeek-V4.1, Hy4.1-flash, Inkling 2, and Muse-Glimmer save checkpoints at full 64-token page boundaries and keep exact partial states in RAM.
 Before a disk read, controllers check the in-memory file index.
 They load only contiguous pages through the last usable checkpoint, or through a matching partial state in RAM.
 If pages exist without a checkpoint, the server logs `restore_miss reason=no_checkpoint` and reads zero pages.
@@ -140,12 +142,16 @@ Urgent allocation (`AllocateUrgentPages`) evicts only the exact deficit directly
 
 ### Chunked dynamic GPU segments
 
-All six paged families manage KV memory in power-of-2 GPU segments (up to `256` segments, with slot `256` reserved for fixed per-slot speculative overflow pages):
+All eight paged families manage KV memory in GPU segments (up to `256` segments).
+Six families use power-of-2 segments, encoded `int32_t` page IDs, and a shared 257-slot segment table.
+Those families are Mistral 5 Nano, Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Hy4.1-flash; slot `256` holds their overflow pages.
+Inkling 2 and Muse-Glimmer use per-request `uint8_t**` pointer tables instead of encoded IDs.
+See [Direct pointer tables vs encoded page IDs](#direct-pointer-tables-vs-encoded-page-ids).
 
 - **On-demand expansion**: the engine expands when allocatable free and evictable pages fall below demand and host headroom (`MemAvailable - CmaFree`) stays above the reserve.
-  It allocates a new segment with `hipMalloc`, updates device pointer tables in place, and registers its pages.
+  It allocates a new segment with `hipMalloc`, updates device tables in place, and registers its pages.
 - **Segment floor**: `--kv-min-segments N` (range `0` to `256`) sets the minimum resident segments at startup and during contraction.
-  `0` selects the model default: `1` segment on Mistral 5 Nano and `2` segments on Qwen4, Flash-Next, GLM-5.3, DeepSeek-V4.1, and Hy4.1-flash.
+  `0` selects the model default: `1` segment on Mistral 5 Nano and `2` segments on the other seven paged families.
 - **Idle contraction**: `--kv-idle-shrink-seconds` sets the delay (default `45`, `0` disables it).
   Throughout the delay, active unique pages plus usable cold pages (`active_unique_pages + cold_cached_pages - expired_cold_pages_`) must occupy at most half the remaining segments.
   The pool moves active and usable cold pages of the last segment to earlier segments, then releases the segment.
@@ -467,6 +473,32 @@ It keeps 30 sliding-window attention (SWA) rings, 12 indexer group tails, and En
 - **Pool capacity**: startup counts the larger of one context and the segment floor once. The pool can grow up to 256 segments subject to a fresh memory check. An explicit `--kv-pool-tokens` sets a separate budget rounded up to whole segments.
 - **Spill identity**: `--state-dir` scopes `kv_pages_v1/<identity>/` by checkpoint, Engram map digest, KV tier, compact-index flag, draft flag, and exact mode.
 
+## Inkling 2 and Muse-Glimmer
+
+Both families page only full-attention target KV rows (`64` tokens per page, BF16 on GPU and FP32 in host CPU tests).
+Sliding-window rings, FP32 short-convolution histories on Inkling 2, private overflow pages, pointer tables, and optional draft states stay private to each lane.
+
+### Page, segment, and private state sizes (BF16 GPU)
+
+| Model | Full visits or layers | KV planes x row bytes | Bytes per token | Bytes per 64-token page | Default segment | Startup floor (`2` segments) | Max (`256` segments) | Full-window checkpoint |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| Inkling 2 Mini | `8` visits (`48` logical apps) | `16 * 2,048` | `32,768` (`32 KiB`) | `2,097,152` (`2.00 MiB`) | `128` pages (`8,192` tok, `256.00 MiB`) | `536,870,912` (`512.00 MiB`) | `68,719,476,736` (`64.00 GiB`, `2,097,152` tok) | `171,606,016` (`163.66 MiB`) |
+| Muse-Glimmer-1.5-30B | `13` layers (`52` layers) | `26 * 512` | `13,312` (`13 KiB`) | `851,968` (`832 KiB`) | `256` pages (`16,384` tok, `208.00 MiB`) | `436,207,616` (`416.00 MiB`) | `55,834,574,848` (`52.00 GiB`, `4,194,304` tok) | `81,788,928` (`78.00 MiB`) |
+
+- **Startup memory sizing**: in batched mode, [bf16.rs](../rust/crucible-server/src/cli/memory_fit/bf16.rs) prices the shared target pool once (`max(ceil(ctx / segment_tokens), min_segments)` segments, up to `256`).
+- **Per-lane table and overflow**: each active lane owns one private overflow page (`2,097,152` bytes on Inkling 2 Mini; `851,968` bytes on Muse-Glimmer-1.5-30B).
+  Its device pointer table takes `(ceil(ctx / 64) + 1) * 8` bytes.
+
+### Direct pointer tables vs encoded page IDs
+
+- **Contiguous physical pages**: each physical page inside a segment stores `[full visit][K then V][64 rows][kv_dim elements]` in one contiguous block.
+- **HIP graph stability**: captured forward graphs store the fixed address of `page_table`, never physical page addresses.
+  Captured graphs stay valid across relocation without re-capture.
+
+Grid checkpoints (`n % 64 == 0`) attach to tree nodes and can spill to disk.
+Off-grid partial tails (`n % 64 != 0`) stay in host RAM with live full-attention tail rows.
+Disk checkpoints store target state only; after a disk restore, the draft warms from remaining input.
+
 ## Verification
 
 CPU, sanitizer (ASan+UBSan), formal, and gfx1151 GPU test suites cover every paged family:
@@ -479,8 +511,9 @@ CPU, sanitizer (ASan+UBSan), formal, and gfx1151 GPU test suites cover every pag
 | GLM-5.3-Flash | [test_glm5next_unified_kv.cc](../tests/glm5next/test_glm5next_unified_kv.cc), [test_glm5next_plugin_abi.cc](../tests/glm5next/test_glm5next_plugin_abi.cc) |
 | DeepSeek-V4.1-Flash | [test_deepseekv41_unified_kv.cc](../tests/deepseekv41/test_deepseekv41_unified_kv.cc), [test_deepseekv41_paged_kernels_gpu.hip](../tests/deepseekv41/test_deepseekv41_paged_kernels_gpu.hip), [test_deepseekv41_unified_kv_gpu.hip](../tests/deepseekv41/test_deepseekv41_unified_kv_gpu.hip), [test_deepseekv41_e2e_synthetic.hip](../tests/deepseekv41/test_deepseekv41_e2e_synthetic.hip) |
 | Hy4.1-flash | [test_hy4flash_paged_kv.cc](../tests/hy4flash/test_hy4flash_paged_kv.cc), [test_hy4flash_unified_kv_gpu.hip](../tests/hy4flash/test_hy4flash_unified_kv_gpu.hip) |
+| Inkling 2 and Muse-Glimmer | [full_attention_paged_test.cpp](../tests/full_attention_paged_test.cpp), [full_attention_page_cases.h](../tests/full_attention_page_cases.h), [test_inkling2_plugin_abi.cc](../tests/inkling2/test_inkling2_plugin_abi.cc), [test_inkling2_gpu_parity.hip](../tests/inkling2/test_inkling2_gpu_parity.hip), [test_muse_glimmer_cpu.cc](../tests/muse_glimmer/test_muse_glimmer_cpu.cc), [test_muse_glimmer_plugin_abi.cc](../tests/muse_glimmer/test_muse_glimmer_plugin_abi.cc), [test_muse_glimmer_gpu_parity.hip](../tests/muse_glimmer/test_muse_glimmer_gpu_parity.hip) |
 | Formal models | [admission](../tests/formal/admission/README.md), [psi-contraction](../tests/formal/psi-contraction/README.md), [state-spill](../tests/formal/state-spill/README.md), [qsa-kv-slab](../tests/formal/qsa-kv-slab/README.md), [hy41-paged-kv](../tests/formal/hy41-paged-kv/README.md) |
-| Server HTTP and UMA fit | Rust `cargo test --manifest-path rust/Cargo.toml` ([handler/tests.rs](../rust/crucible-server/src/handler/tests.rs), [uma_fit.rs](../rust/crucible-server/src/cli/uma_fit.rs)) |
+| Server HTTP and UMA fit | Rust `cargo test --manifest-path rust/Cargo.toml` ([handler/tests.rs](../rust/crucible-server/src/handler/tests.rs), [uma_fit.rs](../rust/crucible-server/src/cli/uma_fit.rs), [inkling2_plugin.rs](../rust/crucible-server/tests/inkling2_plugin.rs), [muse_glimmer_plugin.rs](../rust/crucible-server/tests/muse_glimmer_plugin.rs)) |
 
 ## See also
 

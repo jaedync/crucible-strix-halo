@@ -218,8 +218,8 @@ struct Inkling2RollbackLog {
       for (int r = n_commit; r < verify_rows; ++r) {
         const int pos = pos0 + r;
         if (pos >= 0 && pos < kv.capacity) {
-          std::fill_n(kv.k.data() + size_t(pos) * size_t(kv.kv_dim), size_t(kv.kv_dim), 0.0f);
-          std::fill_n(kv.v.data() + size_t(pos) * size_t(kv.kv_dim), size_t(kv.kv_dim), 0.0f);
+          std::fill_n(kv.Row(pos, false), size_t(kv.kv_dim), 0.0f);
+          std::fill_n(kv.Row(pos, true), size_t(kv.kv_dim), 0.0f);
         }
       }
     }

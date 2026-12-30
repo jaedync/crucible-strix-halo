@@ -506,7 +506,8 @@ struct PlainSession final : MockSession<ffi::SessionBackend> {
 };
 
 struct MuseSession final : MockSession<ffi::muse_glimmer::MuseSessionBase> {
-  ffi::Events PrefillChunk(uint64_t id, size_t& cursor) override {
+  ffi::Events PrefillChunk(uint64_t id, size_t& cursor, size_t* restored = nullptr) override {
+    if (restored) *restored = 0;
     cursor = g_mock.opened.ids.size();
     return {TokenOf(id)};
   }

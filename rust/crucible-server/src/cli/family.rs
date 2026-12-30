@@ -185,7 +185,7 @@ pub enum PrefixAdmissionKind {
     GlmGrid,
     /// NemoChonk: share only explicit system/tools boundaries when host cache > 0.
     HostBoundaryOnly,
-    /// Paged QSA (Qwen4 MoE, Qwen4 dense, Flash-Next): 64-token grid, 256-token floor, disabled under exact mode.
+    /// Paged 64-token grid, 256-token floor, disabled under exact mode.
     PagedQsa,
 }
 
@@ -513,14 +513,13 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         engine_binary: formats::INKLING2_ENGINE_NAME,
         default_model_name: Some(formats::INKLING2_MODEL_NAME),
         catalog_alias: Some("inkling2"),
-        kv_pool: KvPoolKind::None,
-        // Snapshots of whole turns (engine/model/inkling2/prefix_cache.h).
+        kv_pool: KvPoolKind::AlwaysPaged,
         supports_conversation_cache: true,
         has_cache_at_zero: false,
-        host_reserve_without_cache: false,
+        host_reserve_without_cache: true,
         accepts_admission_reserve_mib: false,
         budget_reclaim_gib: 4,
-        step_down: StepDownOrder::None,
+        step_down: StepDownOrder::CacheFirst,
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 1,
@@ -532,11 +531,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_logprobs: false,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
-        supports_state_dir: false,
+        supports_state_dir: true,
         has_ple_table: false,
         auto_ple_host: false,
         prefix_vision_fault_with_family: false,
-        always_inject_host_reserve_with_cache: false,
+        always_inject_host_reserve_with_cache: true,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -560,13 +559,13 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         engine_binary: formats::MUSE_GLIMMER_ENGINE_NAME,
         default_model_name: Some(formats::MUSE_GLIMMER_MODEL_NAME),
         catalog_alias: Some("muse-glimmer"),
-        kv_pool: KvPoolKind::None,
+        kv_pool: KvPoolKind::AlwaysPaged,
         supports_conversation_cache: true,
         has_cache_at_zero: false,
-        host_reserve_without_cache: false,
+        host_reserve_without_cache: true,
         accepts_admission_reserve_mib: true,
         budget_reclaim_gib: 4,
-        step_down: StepDownOrder::None,
+        step_down: StepDownOrder::CacheFirst,
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 8,
@@ -578,11 +577,11 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_logprobs: false,
         supports_serial: true,
         serial_sends_mtp_prefix: false,
-        supports_state_dir: false,
+        supports_state_dir: true,
         has_ple_table: false,
         auto_ple_host: false,
         prefix_vision_fault_with_family: false,
-        always_inject_host_reserve_with_cache: false,
+        always_inject_host_reserve_with_cache: true,
         auto_mtp_patch: false,
         inject_mtp_window: false,
         default_mtp_window: 4096,
@@ -961,8 +960,9 @@ impl FamilyId {
             _ => {}
         }
         Some(match self {
+            Self::NemoChonk | Self::Inkling | Self::MuseGlimmer if tree => self.caps().dflash_tree_max_streams,
+            Self::Inkling | Self::MuseGlimmer => super::memory_fit::MAX_BF16_LANES,
             Self::DeepseekV41 | Self::Glm => 8,
-            Self::NemoChonk if tree => self.caps().dflash_tree_max_streams,
             Self::NemoChonk => super::nemochonk::MAX_STREAMS,
             Self::Hy4Flash => super::memory_fit::hy4flash::MAX_SLOTS as i64,
             _ => 16, // QSA: kMaxStreams in engine/gfx1151/limits.h
@@ -1082,11 +1082,13 @@ impl FamilyId {
             },
             Self::Inkling => SchedFamilyPolicy {
                 supports_think_moe_override: true,
+                prefix_admission: PrefixAdmissionKind::PagedQsa,
                 default_prefill: DefaultPrefill::RoutedFastOrExact,
                 ..base
             },
             Self::MuseGlimmer => SchedFamilyPolicy {
                 forwards_zero_conversation_cache: true,
+                prefix_admission: PrefixAdmissionKind::PagedQsa,
                 default_prefill: DefaultPrefill::ReportedFastOrExact,
                 ..base
             },
@@ -1139,8 +1141,8 @@ impl FamilyId {
             Self::NemoChonk => UmaPolicy { checks_startup_layout: false, ..base },
             Self::DeepseekV41 => UmaPolicy { sizing: UmaSizing::DeepseekV41, ..base },
             Self::Glm => UmaPolicy { sizing: UmaSizing::Glm, ..base },
-            Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, has_kv_segment_floor: false, ..base },
-            Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, has_kv_segment_floor: false, ..base },
+            Self::Inkling => UmaPolicy { sizing: UmaSizing::Inkling, ..base },
+            Self::MuseGlimmer => UmaPolicy { sizing: UmaSizing::MuseGlimmer, ..base },
             Self::Hy4Flash => UmaPolicy { sizing: UmaSizing::Hy4Flash, ..base },
             Self::Hy4 => UmaPolicy {
                 recommends_layout: false,
@@ -1418,7 +1420,7 @@ mod tests {
             assert_eq!(policy.sizing == UmaSizing::MuseGlimmer, id == MuseGlimmer, "{id:?}");
             assert_eq!(policy.recommends_layout, id != Hy4, "{id:?}");
             assert_eq!(policy.checks_startup_layout, !matches!(id, Hy4 | NemoChonk), "{id:?}");
-            assert_eq!(policy.has_kv_segment_floor, !matches!(id, Inkling | MuseGlimmer | Hy4), "{id:?}");
+            assert_eq!(policy.has_kv_segment_floor, id != Hy4, "{id:?}");
             let screened = id.caps().kv_pool == KvPoolKind::QsaPaged && id != Qwen4Dense;
             let hidden = screened.then_some(if id.is_qwen4() { 2048 } else { 2560 });
             assert_eq!(policy.qsa_head_screen_hidden, hidden, "{id:?}");

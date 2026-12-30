@@ -195,6 +195,16 @@ std::vector<float> RunDsv41ForwardTu(DeepseekV41GpuModel& model, const std::vect
                        compute_logits, hint, prompt_tokens, moe_route, vision_ws, override_rows, override_embeds);
 }
 
+Dsv41VerifyReadout RunDsv41VerifyTu(DeepseekV41GpuModel& model, const std::vector<int>& ids, Dsv41DeviceState& st,
+                                     bool exact, hipStream_t stream, Dsv41VerifyRollback& rollback, HeadScreenHint hint,
+                                     Dsv41MoeRoute route, double temperature) {
+  Dsv41VerifyReadout readout;
+  readout.temperature = temperature;
+  readout.host = model.Forward(ids, st, true, exact, stream, nullptr, true, &rollback, true, hint, 0, route,
+                               nullptr, nullptr, nullptr, &readout);
+  return readout;
+}
+
 void RunDsv41RestoreVerifyStepTu(const DeepseekV41GpuModel& model, Dsv41DeviceState& st, const Dsv41VerifyRollback& rb,
                                  int keep_steps, hipStream_t stream) {
   model.RestoreVerifyStep(st, rb, keep_steps, stream);

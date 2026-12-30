@@ -13,6 +13,7 @@ fn paged_stream_hints_keep_the_same_pool_and_never_limit_sessions() {
     for (family, max_width) in [
         (FamilyId::Qwen4Moe, 16), (FamilyId::Qwen4Dense, 16), (FamilyId::FlashNext, 16),
         (FamilyId::Glm, 8), (FamilyId::DeepseekV41, 8), (FamilyId::Hy4Flash, 16),
+        (FamilyId::Inkling, 8), (FamilyId::MuseGlimmer, 8),
     ] {
         let dir = TestDir::checkpoint("paged-hint", family);
         if family == FamilyId::Hy4Flash {
@@ -55,6 +56,52 @@ fn paged_stream_hints_keep_the_same_pool_and_never_limit_sessions() {
 }
 
 #[test]
+fn bf16_paged_controls_reach_the_batch_backend_and_replay_needs_checkpoint_space() {
+    for family in [FamilyId::Inkling, FamilyId::MuseGlimmer] {
+        let dir = TestDir::checkpoint("bf16-paged", family);
+        let argv = [
+            "crucible", dir.0.to_str().unwrap(), "--no-update-check", "--conversation-cache-mib=1024",
+            "--host-reserve-mib=8192", "--state-dir=states", "--kv-min-segments=3",
+            "--kv-idle-shrink-seconds=15", "--kv-cold-max-idle-seconds=120", "--streams=9",
+        ];
+        let mut zero = argv;
+        zero[3] = "--conversation-cache-mib=0";
+        let mut disabled = SpyStartup::new(zero.map(String::from).to_vec());
+        assert_eq!(main(&mut disabled), Flow::Exit(2), "{family:?}: {}", disabled.stderr);
+        assert!(disabled.stderr.contains("--state-dir"));
+        let mut spy = SpyStartup::new(argv.map(String::from).to_vec());
+        assert_eq!(main(&mut spy), Flow::Return(0), "{family:?}: {}", spy.stderr);
+        assert_eq!(spy.backend_paged_kv_pool, Some(true));
+        assert_eq!(spy.backend_session_replay, Some(true));
+        assert_eq!(spy.backend_step_width, Some(1));
+        for pair in [
+            ["--kv-min-segments", "3"], ["--kv-idle-shrink-seconds", "15"], ["--kv-cold-max-idle-seconds", "120"],
+        ] {
+            assert!(spy.engine_options.windows(2).any(|w| w == pair), "{:?}", spy.engine_options);
+        }
+    }
+}
+
+#[test]
+fn bf16_paged_auto_fit_keeps_a_checkpoint_when_disk_state_is_requested() {
+    let dir = TestDir::checkpoint("bf16-replay", FamilyId::Inkling);
+    dir.write("model.safetensors.index.json", r#"{"metadata":{"total_size":15032385536}}"#);
+    let host = HostMemory {
+        mem_total_kb: Some(128 << 20), mem_available_kb: None, hard_cap_kb: Some(25 << 20),
+        kfd_gfx: vec![], class: MemoryClass::Full128G,
+    };
+    let argv = ["crucible", "--offline", dir.0.to_str().unwrap(), "--memory-reserve-gib=1",
+        "--state-dir=states", "--prefill=128"].map(String::from);
+    let prepared = super::super::super::zero_config::prepare_serve_with(
+        &argv, None, &host, &Default::default(), &Default::default(),
+    ).unwrap();
+    let mut spy = SpyStartup::new(prepared.argv).with_host_memory(host);
+    assert_eq!(main(&mut spy), Flow::Return(0), "{}", spy.stderr);
+    assert!(spy.cache_mib.is_some_and(|mib| mib > 0));
+    assert_eq!(spy.backend_session_replay, Some(true));
+}
+
+#[test]
 fn nano_tree_hint_respects_engine_width_without_limiting_request_count() {
     let parser = super::super::super::options::parser("crucible", "test", 80);
     for (tree, hint, expected) in [(false, 16, Some(16)), (false, 17, None), (true, 8, Some(8)), (true, 9, None)] {
@@ -71,7 +118,6 @@ fn static_stream_counts_stay_bounded() {
     let short = ["--short-streams", "1", "--short-ctx", "32768"];
     for (family, extra, adapter) in [
         (FamilyId::Qwen4Moe, &short[..], false), (FamilyId::FlashNext, &[][..], true),
-        (FamilyId::Inkling, &[], false), (FamilyId::MuseGlimmer, &[], false),
     ] {
         let dir = TestDir::checkpoint("static-count", family);
         let mut argv = ["crucible", dir.0.to_str().unwrap(), "--streams=17"].map(String::from).to_vec();
@@ -222,8 +268,8 @@ const GOLDEN: &[(&str, &str)] = &[
     ("NemoChonk", "a370775ed754347e"),
     ("DeepseekV41", "ca633fc6dceedfaf"),
     ("Glm", "2fb320e2ce7ee94a"),
-    ("Inkling", "a845cdab197bd7c9"),
-    ("MuseGlimmer", "56fa254edf289e18"),
+    ("Inkling", "805e585507456ffd"),
+    ("MuseGlimmer", "4c9a4c1fa056d90a"),
     ("Hy4Flash", "4b07a6821c39ca41"),
     ("Hy4", "ca3f5fbab8c5c196"),
     ("Qwen4Dense", "0eea6a222747ff13"),

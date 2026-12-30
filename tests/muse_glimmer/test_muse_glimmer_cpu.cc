@@ -18,6 +18,7 @@
 #include "../../engine/model/muse_glimmer/pack_reader.h"
 #include "../../engine/model/muse_glimmer/state.h"
 #include "../../engine/model/muse_glimmer/verify_plan.h"
+#include "../../engine/runtime/kv_page_pool_types.h"
 
 #include "vision_fixture.h"
 
@@ -1035,6 +1036,46 @@ void TestVerifyDispatch() {
   assert(!UseMuseSpecGqa4(g, 8, 33, false));
 }
 
+template <class Kv>
+void TestKvRemap() {
+  static_assert(kMuseKvPageTokens == crucible::kKvPageTokens);
+  static_assert(MuseKvTableEntries(64) == 2 && MuseKvTableEntries(65) == 3);
+  constexpr int dim = kMuseGlimmer15_30B.KvDim();
+  constexpr int visits = kMuseGlimmer15_30B.TotalFullLayers();
+  constexpr int rows = 64;
+  constexpr int page_size = visits * 2 * rows * dim;
+  std::vector<Kv> pool(3 * page_size);
+  uint8_t* pages[3]{};
+  const MuseKvView<Kv> captured{nullptr, nullptr, pages, visits - 1};
+  std::array<int, 3> physical{0, 1, 2};
+  std::mt19937 rng(731);
+  for (int turn = 0; turn < 32; ++turn) {
+    std::shuffle(physical.begin(), physical.end(), rng);
+    for (int p = 0; p < 3; ++p) pages[p] = reinterpret_cast<uint8_t*>(pool.data() + physical[p] * page_size);
+    for (int pos = 0; pos < 3 * rows; ++pos) {
+      const auto row = captured.At(pos, dim);
+      const int base = physical[pos / rows] * page_size + (visits - 1) * 2 * rows * dim;
+      assert(row.k == pool.data() + base + (pos % rows) * dim);
+      assert(row.v == pool.data() + base + (rows + pos % rows) * dim);
+    }
+    // A tree path can copy the last speculative row across a page boundary.
+    const int channel = int(rng() % dim);
+    const auto src = captured.At(93, dim);
+    src.k[channel] = Kv(10 + turn);
+    src.v[channel] = Kv(50 + turn);
+    captured.CopyChannel(63, 93, dim, channel);
+    const auto dst = captured.At(63, dim);
+    assert(dst.k[channel] == Kv(10 + turn) && dst.v[channel] == Kv(50 + turn));
+  }
+  const MuseKvView<Kv> flat{pool.data(), pool.data() + page_size};
+  assert(flat.At(64, dim).k == pool.data() + 64 * dim);
+  assert(flat.At(64, dim).v == pool.data() + page_size + 64 * dim);
+  assert(flat.Current(63, 3, 8, dim, false, {}).k == flat.At(2, dim).k);
+  const MuseKvView<Kv> stage{pool.data() + 2 * page_size, pool.data() + 2 * page_size + 8 * dim};
+  assert(flat.Current(63, 3, 8, dim, false, stage).v == stage.At(3, dim).v);
+  assert(captured.Current(63, 3, 8, dim, true, stage).v == captured.At(66, dim).v);
+}
+
 void TestFrontSplitsAndGraphCache() {
   // Verify deterministic FrontTile split selection across 30B target, DFlash2 drafter, and Tiny.
   assert(SelectMuseFrontSplits(6656, 4096 + 256 + 256 + 4096, 4) == 4);   // Q+K+V+Gate
@@ -1076,6 +1117,9 @@ void TestFrontSplitsAndGraphCache() {
   k4 = k1;
   k4.slot_stage_max_rows[0] = 32;
   assert(!(k4 == k1));
+  auto paged = k1;
+  paged.slot_page_table[0] = 0x4000;
+  assert(!(paged == k1));
 
   assert(cache.Find(k1) == nullptr);
   cache.Insert(k1, 101);
@@ -1117,6 +1161,7 @@ void TestWarmLongPrefill(const fs::path& root) {
   st::Checkpoint ck(dir.string());
   const auto weights = LoadHostModelWeights(ck, g);
   constexpr int rows = 2048, prefix = 148, length = 117290;
+  assert(g.TotalFullLayers() == 0);
   crucible::ffi::muse_glimmer::MuseGlimmerHostSession session(weights, 1, g.max_context, rows, 64, nullptr);
   crucible::ffi::OpenRequest request;
   request.ids.assign(prefix + 1, 7);
@@ -1484,6 +1529,8 @@ int main(int argc, char** argv) {
   TestSecurityPr9(root);
   TestDraftWidth();
   TestVerifyDispatch();
+  TestKvRemap<uint16_t>();
+  TestKvRemap<float>();
   TestFrontSplitsAndGraphCache();
   TestTargetMathAndPrefillVsDecode(root);
   TestDFlash2AndSpecVerify(root);
