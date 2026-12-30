@@ -5,6 +5,7 @@
 // pool_limit length ceiling, and exact schema_version: 1 KvPoolStatusJson telemetry.
 #pragma once
 
+#include "../gfx1151/limits.h"
 #include "kv_page_pool.h"
 #include "kv_pool_release.h"
 #include "kv_spill_policy.h"
@@ -198,6 +199,14 @@ class QsaUnifiedKvController {
     pcfg.spill.max_nvme_temp_c = opts_.state_disk_max_temp_c;
 
     kv_pool_ = std::make_unique<KvPagePool>(pcfg);
+    kv_pool_->SetCheckpointRetention([this](uint64_t id) {
+      using Retention = KvPagePool::CheckpointRetention;
+      const auto it = ckpt_store_.find(id);
+      if (it == ckpt_store_.end()) return Retention::Missing;
+      // The admission hint is the same image-safe shared start as the host checkpoint reserve.
+      const auto use = it->second.shared_use;
+      return use && shared_uses_ - use < slots_.size() ? Retention::Shared : Retention::Resident;
+    });
     admission_ = std::make_unique<FifoAdmissionController>(*kv_pool_);
     NotePoolBytes();
     // GPU counters refresh on a background thread, never on the decode thread.
@@ -331,6 +340,12 @@ class QsaUnifiedKvController {
       return res;
     }
 
+    // A peer may have published a deeper cut than this image prompt can use. Keep the final
+    // launch on bulk kernels for both RAM and disk hits, just as PagedPrefillCut does on a miss.
+    if (!images.empty()) {
+      const size_t reserve = size_t(kMaxRows) + 1;
+      max_safe_match_tokens = std::min(max_safe_match_tokens, prompt_tokens.size() - std::min(prompt_tokens.size(), reserve));
+    }
     size_t matched_tokens = 0;
     uint64_t best_ckpt_id = 0;
     const auto plan_open = [&] {

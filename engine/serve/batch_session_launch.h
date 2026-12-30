@@ -218,14 +218,25 @@ template <class E>
 void BatchSession<E>::LimitPhaseRows(const Request& state, LaunchPlan& launch) const {
   const int width = state.Route(state.PromptPhase(state.cursor)).first;
   const int end = state.options.think_moe_end;
-  int limit = width && width != kTopK ? PhaseRows(width) : launch.rows;
+  const bool capped = width && width != kTopK;
+  const int cap = capped ? PhaseRows(width) : launch.rows;
+  int limit = cap;
   const auto start = state.options.think_moe_start;
+  // Rejoin the cold grid after an image cut or restore. A new grid at the cut can switch
+  // the last 1..8 rows between bulk and small-row kernels. Each phase has its own grid.
+  if (kv_pool_ && launch.bulk && !state.options.images.empty() && state.options.cache_control == "auto" && !NumericsExact()) {
+    const int step = capped ? std::min(cap, launch.step) : launch.step;
+    size_t origin = start > 0 && start <= int64_t(state.cursor) ? size_t(start) : 0;
+    if (end > int64_t(origin) && end <= int64_t(state.cursor)) origin = size_t(end);
+    const int offset = int((state.cursor - origin) % size_t(step));
+    if (offset && step % kKvPageTokens == 0 && offset % kKvPageTokens == 0) limit = std::min(limit, step - offset);
+  }
   if (start > int64_t(state.cursor)) limit = std::min(limit, int(start) - int(state.cursor));
   if ((width != kTopK || start >= 0) && end > int64_t(state.cursor)) limit = std::min(limit, end - int(state.cursor));
   launch.Limit(limit);
   // The launches of a route with its own cap never reach the merged size, so the read hint stays at two grid chunks.
   // A phase boundary alone makes only this launch short.
-  if (width && width != kTopK && PhaseRows(width) < EngineLaunchRows(engine_)) launch.merged = false;
+  if (capped && cap < EngineLaunchRows(engine_)) launch.merged = false;
 }
 
 // Fix B: the Pre point of a prompt, or 0. It is the existing core cut of the final chunk (`core_rows_` past the
