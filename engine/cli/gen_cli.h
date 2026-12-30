@@ -787,7 +787,9 @@ inline int EngineStartDefaults() {
     std::perror("cannot set HIP host allocation policy");
     return 1;
   }
-  std::fprintf(stderr, "HSA_USERPTR_FOR_PAGED_MEM=%s HSA_USE_SVM=%s GPU_PINNED_MIN_XFER_SIZE=%s\n",
+  std::fprintf(stderr, "HSA_SVM_FOR_PAGED_MEM=%s HSA_USERPTR_FOR_PAGED_MEM=%s HSA_USE_SVM=%s "
+                       "GPU_PINNED_MIN_XFER_SIZE=%s\n",
+               crucible::SwitchText("HSA_SVM_FOR_PAGED_MEM"),
                crucible::SwitchText("HSA_USERPTR_FOR_PAGED_MEM"), crucible::SwitchText("HSA_USE_SVM"),
                crucible::SwitchText("GPU_PINNED_MIN_XFER_SIZE"));
   return 0;

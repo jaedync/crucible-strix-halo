@@ -55,7 +55,7 @@ ORACLE_LOCK = Path('/tmp/crucible-oracle.lock')
 # Do not publish arbitrary environment values. Future prefixes can contain credentials.
 # The CRUCIBLE_* names are the kRecord switches of engine/switches.h (tests/test_switch_lists.py).
 RUNTIME_KNOBS = (
-    'HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
+    'HSA_SVM_FOR_PAGED_MEM','HSA_USERPTR_FOR_PAGED_MEM','HSA_USE_SVM','GPU_PINNED_MIN_XFER_SIZE',
     'HIP_VISIBLE_DEVICES','ROCR_VISIBLE_DEVICES',
     'CRUCIBLE_WARMUP','CRUCIBLE_PROFILE','CRUCIBLE_TUNE_ROWS',
     'CRUCIBLE_FUSE','CRUCIBLE_LOOKAHEAD','CRUCIBLE_LOOKAHEAD_MIB',

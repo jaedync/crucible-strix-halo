@@ -14,6 +14,7 @@ Parent: [engine/README.md](../README.md).
 - WMMA primitives with high/low expansion (`prefill_wmma.h`).
 - Shared gfx1151 format primitives: wave-specialized EXL3 K=4 producer-consumer ring GEMM (`exl3_k4_ring_gemm.cuh`), and 0-ULP BF16 exponent-Huffman codec and GEMV (`huffman_bf16_codec.h`, `huffman_bf16_gemv.cuh`).
 - Synchronization and coherent rings: compute-only barriers (`persistent_sync.h`), LDS stream handoff (`lds_stream_ring.h`), and UMA zero-copy CPU/GPU ring (`uma_ring.h`).
+- SSD staging: aligned memory locks (`uma_arena.h`), HIP registration (`registered_arena.h`), and fixed reads (`fixed_read.h`).
 - Host memory and queues: pinned buffers and allocator, page-migration warm-up, sleep waits, and SVM policy (`pinned_*.h`, `warmup.h`, `migration_wait.h`, `sleep_wait.h`, `runtime_memory_policy.h`). The engine never calls `hipSetDeviceFlags`, because changing scheduling mode at runtime drops CLR completion handlers.
 
 ## Invariants

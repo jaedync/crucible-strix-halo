@@ -103,6 +103,7 @@ engine/runtime/kv_segment_controller.h	engine/runtime/kv_segment_controller.h	ru
 engine/runtime/host_checkpoint_store.h	engine/runtime/host_checkpoint_store.h	runtime	Host budget, prefix links and eviction order of the recurrent checkpoints of NemoChonk, GLM-5.3, DeepSeek-V4.1 and Hy4.1.	New file: moved out of kv_segment_controller.h; tests/paged_kv_coordinator_test.cpp.
 engine/runtime/paged_kv_coordinator.h	engine/runtime/paged_kv_coordinator.h	runtime	Slot-mapped paged KV admission, decode growth, LIFO pause and release for GLM-5.3 and DeepSeek-V4.1.	Tests: tests/paged_kv_coordinator_test.cpp.
 engine/runtime/prefill_checkpoints.h	engine/runtime/prefill_checkpoints.h	runtime	Shared pure-host prefill checkpoint alignment, periodic/breakpoint planning, parser, and budget warnings.	New file (feat/prefill-checkpoints-347); tests/prefill_checkpoints_test.cpp.
+engine/runtime/kv_reload_buffer.h	engine/runtime/kv_reload_buffer.h	runtime	Bounded registered buffer for verified KV restores.	Tests: tests/kv_spill_store_test.cpp.
 engine/runtime/kv_spill_io.h	engine/runtime/kv_spill_io.h	runtime	Bounded async SSD spill writer, SHA-256 verified page reload, and NVMe Sensor 2 thermal reader.	Tests: tests/nemochonk/test_session.cc.
 engine/runtime/kv_spill_storage.h	engine/runtime/kv_spill_storage.h	runtime	Resolve --state-dir mount, dm/md/Btrfs/ZFS/NVMe multipath topology to backing NVMe controllers.	Tests: tests/kv_spill_thermal_test.cpp.
 engine/runtime/kv_spill_zfs.h	engine/runtime/kv_spill_zfs.h	runtime	Bounded posix_spawn OpenZFS pool member enumeration for KV-spill thermal scoping.	Tests: tests/kv_spill_thermal_test.cpp.
@@ -187,6 +188,9 @@ engine/retained_prefix.h	engine/runtime/retained_prefix.h	runtime	Recurrent-stat
 engine/ring_rows.h	engine/exl3/ring_rows.h	exl3	R > 1 dense EXL3 ring.	
 engine/row_policy.h	engine/exl3/row_policy.h	exl3	Row-dependent EXL3 launch selection.	
 engine/runtime/layer_loop.h	engine/runtime/layer_loop.h	runtime	The one trunk layer loop, RunTrunk.	New in train 20 (s-loop86); tests/test_layer_loops.py allows one trunk loop, here.
+engine/gfx1151/uma_arena.h	engine/gfx1151/uma_arena.h	gfx1151	Aligned host mappings with on-fault memory locks.	Tests: tests/fixed_read_test.cpp.
+engine/gfx1151/registered_arena.h	engine/gfx1151/registered_arena.h	gfx1151	HIP host registration and device alias lifetime.	Tests: tests/deepseekv41/test_deepseekv41_expert_store.cc.
+engine/gfx1151/fixed_read.h	engine/gfx1151/fixed_read.h	gfx1151	Registered fixed-buffer reads and aligned windows for SSD records.	Tests: tests/fixed_read_test.cpp.
 engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SVM migration policy.	
 engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
 engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
@@ -491,7 +495,7 @@ engine/model/deepseekv41/engram_prefetch.h	engine/model/deepseekv41/engram_prefe
 engine/model/deepseekv41/fp8_checkpoint.h	engine/model/deepseekv41/fp8_checkpoint.h	model/deepseekv41	Bounded header reads for model shards with FP8 block scales.	tests/deepseekv41/test_deepseekv41_stream_loader.cc.
 engine/model/deepseekv41/engram_reader.h	engine/model/deepseekv41/engram_reader.h	model/deepseekv41	Streaming NVMe SSD Engram n-gram reader (F8_E4M3 + F8_E8M0), PCG64 hash multipliers, and FP8/FP4 helpers.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_math_engram.cc.
 engine/model/deepseekv41/device_layout.h	engine/model/deepseekv41/device_layout.h	model/deepseekv41	Shared device-copyable DeepSeek-V4.1 linear and expert weight descriptors.	New file (runtime routed-expert streaming); tests/deepseekv41/test_deepseekv41_plugin_abi.cc.
-engine/model/deepseekv41/expert_store.h	engine/model/deepseekv41/expert_store.h	model/deepseekv41	Opt-in O_DIRECT LRU routed-expert streaming cache over a validated NVMe sidecar.	New file (runtime routed-expert streaming); docs/DSV41_EXPERT_STREAMING.md.
+engine/model/deepseekv41/expert_store.h	engine/model/deepseekv41/expert_store.h	model/deepseekv41	Opt-in O_DIRECT layered LRU routed-expert streaming cache over a validated NVMe sidecar.	New file (runtime routed-expert streaming); docs/DSV41_EXPERT_STREAMING.md.
 engine/model/deepseekv41/pack_reader.h	engine/model/deepseekv41/pack_reader.h	model/deepseekv41	Fail-closed safetensors index/shard loader for dense and EXL3 mul1 K=1.5..8 deepseek_v41 checkpoints.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_math_engram.cc.
 engine/model/deepseekv41/cpu_ref.h	engine/model/deepseekv41/cpu_ref.h	model/deepseekv41	Pure-host reference forward engine for deepseek_v41 prefill and autoregressive decode.	New file (feat/deepseek-v41-plugin); tests/deepseekv41/test_deepseekv41_reference_parity.py.
 engine/model/deepseekv41/vision_ref.h	engine/model/deepseekv41/vision_ref.h	model/deepseekv41	Pure-host vision tower, 3x3 aligner, image protocol validator, and image-aware cache key helpers for deepseek_v41.	New file (feat/dsv41-vision); tests/deepseekv41/vision_test.cpp.

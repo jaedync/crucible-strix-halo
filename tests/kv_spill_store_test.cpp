@@ -16,6 +16,7 @@
 #include <string_view>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -211,6 +212,43 @@ size_t FilesIn(const fs::path& folder) {
 
 // F3: the cap evicts the file between the lookup and the open of a reload, and the worker writes it again before the reload
 // ends. The reload misses. The new file and its entry stay.
+void LowMemlockReload() {
+  auto cfg = Config(NewRoot("low-memlock"), "engine", 1024);
+  cfg.page_payload_bytes = 16384;
+  KvPageSpillStore store(cfg);
+  std::vector<uint8_t> payload(cfg.page_payload_bytes, 7), dst(payload.size());
+  store.EnqueueSpill(1, Key(1), payload);
+  store.Flush();
+  rlimit saved{};
+  assert(::getrlimit(RLIMIT_MEMLOCK, &saved) == 0);
+  const rlimit small{0, saved.rlim_max};
+  assert(::setrlimit(RLIMIT_MEMLOCK, &small) == 0);
+  assert(store.TryReloadPage(Key(1), dst.data(), dst.size()) && dst == payload);
+  assert(::setrlimit(RLIMIT_MEMLOCK, &saved) == 0);
+  assert(store.FixedReads() == 0 && store.BufferedReads() == 1);
+}
+
+void LargeReloadRejectsCorruption() {
+  auto cfg = Config(NewRoot("fixed"), "engine", 1024);
+  cfg.page_payload_bytes = 411904;
+  KvPageSpillStore store(cfg);
+  std::vector<uint8_t> source(cfg.page_payload_bytes), dst(source.size());
+  for (size_t i = 0; i < source.size(); ++i) source[i] = uint8_t(17 * i + (i >> 10));
+  store.EnqueueSpill(1, Key(1), source);
+  store.Flush();
+  assert(store.TryReloadPage(Key(1), dst.data(), dst.size()) && dst == source);
+  assert(store.FixedReads() + store.BufferedReads() == 1);
+  std::printf("KV: fixed=%llu buffered=%llu\n", static_cast<unsigned long long>(store.FixedReads()),
+              static_cast<unsigned long long>(store.BufferedReads()));
+  const int fd = ::open(kPage.Path(store, 1).c_str(), O_WRONLY | O_CLOEXEC);
+  assert(fd >= 0 && ::pwrite(fd, "x", 1, 144) == 1);
+  assert(::close(fd) == 0);
+  std::fill(dst.begin(), dst.end(), 0x55);
+  assert(!store.TryReloadPage(Key(1), dst.data(), dst.size()));
+  assert(dst == std::vector<uint8_t>(source.size(), 0x55));
+  assert(!store.HasPage(Key(1)));
+}
+
 void FailedReloadKeepsNewFile() {
   for (const FileType type : {kPage, kCheckpoint}) {
     KvPageSpillStore store(Config(NewRoot("new-file"), "engine", 1));
@@ -1007,7 +1045,7 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
 int main(int argc, char** argv) {
 #define TEST(name) {#name, name}
   const std::pair<const char*, std::function<void()>> tests[] = {
-      TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
+      TEST(LargeReloadRejectsCorruption), TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),

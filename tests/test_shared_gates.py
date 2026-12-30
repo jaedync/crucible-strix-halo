@@ -533,6 +533,7 @@ class GatesTest(unittest.TestCase):
     def test_runtime_environment_records_only_audited_knobs(self):
         args=self.arguments('env-provenance')
         with patch.dict(g.os.environ,{'CRUCIBLE_PF_PAD_H':'1','CRUCIBLE_PF_GDN_MICRO':'1',
+                                       'HSA_SVM_FOR_PAGED_MEM':'1',
                                        'HSA_USE_SVM':'0','GPU_PINNED_MIN_XFER_SIZE':'4096',
                                        'CRUCIBLE_STATE_CACHE':'1',
                                        'CRUCIBLE_PF_TILES':'1','CRUCIBLE_FUSE':'1',
@@ -545,6 +546,7 @@ class GatesTest(unittest.TestCase):
         for record in report['captures'].values():
             self.assertEqual(record['environment']['CRUCIBLE_PF_PAD_H'],'1')
             self.assertEqual(record['environment']['CRUCIBLE_PF_GDN_MICRO'],'1')
+            self.assertEqual(record['environment']['HSA_SVM_FOR_PAGED_MEM'],'1')
             self.assertEqual(record['environment']['HSA_USE_SVM'],'0')
             self.assertEqual(record['environment']['GPU_PINNED_MIN_XFER_SIZE'],'4096')
             self.assertEqual(record['environment']['CRUCIBLE_STATE_CACHE'],'1')

@@ -24,7 +24,7 @@ Guides: [Run DeepSeek V4.1 Flash](../../../docs/models/deepseek.md) · [Design](
 | Checkpoints and Engram | `stream_loader.h` | Bounded-staging (`<= 64 MiB`) single-shard streaming validator and uploader |
 | Checkpoints and Engram | `device_layout.h` | Device-copyable weight descriptors shared by resident loader and expert store |
 | Checkpoints and Engram | `expert_stripe.h` | Unpadded eight-tile packet stripe layout for coalesced MoE weight storage |
-| Checkpoints and Engram | `expert_store.h` | Runtime NVMe routed-expert LRU cache, SHA-256 check, compaction, and dirty layer tables |
+| Checkpoints and Engram | `expert_store.h` | Runtime NVMe routed-expert layered LRU cache, SHA-256 check, compaction, and dirty layer tables |
 | CPU reference | `cpu_ref.h` | Pure-host reference forward engine covering all 40 layers, Engram, HC, MoE, and rollback |
 | CPU reference | `dspark.h` | Pure-host DSpark 3-layer drafter (`mtp.0..2`, `markov_head`, `confidence_head`) |
 | CPU reference | `vision_ref.h` | Pure-host ViT, 3x3 aligner, image validation, and `BuildDsv41CacheKey` |

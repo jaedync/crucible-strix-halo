@@ -124,7 +124,7 @@ using switch_table::kSwitches;
 // Variables that the engine reads but does not own (the ROCm runtime and the
 // state disk root). Sorted by name.
 inline constexpr const char* kExternalVariables[] = {
-    "GPU_PINNED_MIN_XFER_SIZE", "HOME", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM",
+    "GPU_PINNED_MIN_XFER_SIZE", "HOME", "HSA_SVM_FOR_PAGED_MEM", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM",
 };
 
 namespace switch_detail {
