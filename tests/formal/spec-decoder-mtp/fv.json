@@ -444,7 +444,7 @@
     },
     {
       "name": "mutant-grammar-no-cut",
-      "mirrors": "engine/serve/batch_spec_propose.h:52 omits CutConstrained before verification.",
+      "mirrors": "engine/serve/batch_spec_propose.h omits PlanTargets before verification.",
       "replace": [
         {
           "from": "if (badAt >= 0) safeSlice(drafts, 0, badAt) else drafts",

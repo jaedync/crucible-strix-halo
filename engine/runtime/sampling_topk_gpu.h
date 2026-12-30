@@ -7,15 +7,6 @@
 
 namespace crucible::sampling {
 
-// Confidence uses the raw logit, not the penalized value or normalized weight.
-// The same packet layout covers full and sparsely rescored target heads.
-inline std::optional<float> ChosenLogit(const ShortlistPacket& packet, int chosen) {
-  if (packet.invalid || packet.count > kShortlistCapacity) return std::nullopt;
-  for (int i = 0; i < packet.count; ++i)
-    if (packet.items[i].token == chosen) return packet.items[i].value;
-  return std::nullopt;
-}
-
 namespace shortlist {
 
 constexpr int kShards = 256, kThreads = 256, kBlocks = 64;
@@ -27,15 +18,21 @@ struct Bounds { float partial[kBlocks][kShards], floor; };
 // subwords) land in 256 distinct shards with zero collisions while every wave reads contiguous
 // 128-byte cache lines. Each shard's maximum witnesses at least one token at that score, so the
 // k-th shard maximum cannot exceed the true k-th raw logit.
+template <bool Masked>
 __global__ void __launch_bounds__(kThreads) Maxima(const float* __restrict__ logits, int stride, int vocab,
-                                                   ShortlistRowSpecs specs, Bounds* __restrict__ bounds) {
+                                                   ShortlistRowSpecs specs, Bounds* __restrict__ bounds,
+                                                   const uint32_t* __restrict__ masks) {
   const int row = blockIdx.y;
   if (specs.k[row] == 0) return;
   const int t = threadIdx.x, blk = blockIdx.x;
   const float* row_logits = logits + size_t(row) * stride;
   float best = -INFINITY;
-  for (int i = blk * kThreads + t; i < vocab; i += kBlocks * kThreads)
+  for (int i = blk * kThreads + t; i < vocab; i += kBlocks * kThreads) {
+    if constexpr (Masked) {
+      if (!(masks[row * ((vocab + 31) / 32) + i / 32] & (1u << (i % 32)))) continue;
+    }
     best = fmaxf(best, row_logits[i]);
+  }
   bounds[row].partial[blk][t] = best;
 }
 
@@ -69,10 +66,12 @@ __global__ void __launch_bounds__(kThreads) Threshold(Bounds* __restrict__ bound
 
 // Keep *all* ties at or above the cutoff. A concentrated row can exceed kShortlistCapacity;
 // report its full count so the host falls back to the complete 1-row copy instead of truncating.
+template <bool Masked>
 __global__ void __launch_bounds__(kThreads) Collect(const float* __restrict__ logits, int stride, int vocab,
                                                     const int* __restrict__ mapping, bool individual,
                                                     ShortlistRowSpecs specs, const Bounds* __restrict__ bounds,
-                                                    ShortlistPacket* __restrict__ out) {
+                                                    ShortlistPacket* __restrict__ out, const uint32_t* __restrict__ masks,
+                                                    const uint32_t* __restrict__ required) {
   const int row = blockIdx.y;
   if (specs.k[row] == 0) return;
   const int t = threadIdx.x, lane = t & 31;
@@ -82,7 +81,14 @@ __global__ void __launch_bounds__(kThreads) Collect(const float* __restrict__ lo
     const int i = base + t;
     const float v = i < vocab ? row_logits[i] : -INFINITY;
     if (isnan(v) || v == INFINITY) atomicExch(&out[row].invalid, 1);
-    const unsigned mask = __ballot(v >= floor && isfinite(v));
+    // A disallowed nonfinite still invalidates the model row. Only legal scores enter the certificate.
+    bool selected = v >= floor;
+    if constexpr (Masked) {
+      const uint32_t bit = 1u << lane;
+      const bool legal = i < vocab && (masks[row * ((vocab + 31) / 32) + i / 32] & bit);
+      selected = legal && (selected || (required && (required[i / 32] & bit)));
+    }
+    const unsigned mask = __ballot(selected && isfinite(v));
     if (!mask) continue;
     const int start = lane == 0 ? atomicAdd(&out[row].count, __popc(mask)) : 0;
     const int pos = __shfl(start, 0) + __popc(mask & ((1u << lane) - 1));
@@ -185,7 +191,10 @@ class GpuShortlist {
   GpuShortlist() = default;
   GpuShortlist(const GpuShortlist&) = delete;
   GpuShortlist& operator=(const GpuShortlist&) = delete;
-  ~GpuShortlist() { if (device_) HIP_OK_CLEANUP(hipFree(device_)); }
+  ~GpuShortlist() {
+    if (device_) HIP_OK_CLEANUP(hipFree(device_));
+    if (masks_) HIP_OK_CLEANUP(hipFree(masks_));
+  }
 
   uint64_t Rows() const { return rows_; }
   uint64_t Fallbacks() const { return fallbacks_; }
@@ -195,7 +204,39 @@ class GpuShortlist {
   ShortlistPackets SelectPackets(const float* logits, int rows, int stride, int vocab,
                                  const ShortlistRowSpecs& specs,
                                  const int* mapping = nullptr, bool individual = false) {
+    return SelectImpl<false>(logits, rows, stride, vocab, specs, mapping, individual, {}, {});
+  }
+
+  // Masks are in target vocabulary order, one complete bitset for each row, including skipped rows.
+  ShortlistPackets SelectMaskedPackets(const float* logits, int rows, int stride, int vocab,
+                                       const ShortlistRowSpecs& specs, std::span<const uint32_t> masks,
+                                       std::span<const uint32_t> required = {}) {
+    mask_rows_ = 0;
+    if (!logits || rows < 1 || rows > kPackedRows || vocab < 2 || vocab > kMaskVocab ||
+        stride < vocab || masks.size() != size_t(rows) * ((vocab + 31) / 32) ||
+        (!required.empty() && required.size() != (size_t(vocab) + 31) / 32)) return {};
+    return SelectImpl<true>(logits, rows, stride, vocab, specs, nullptr, false, masks, required);
+  }
+
+  // The packet and the bitset have the same lifetime. An unrestricted race needs the legal peak first.
+  const uint32_t* RequiredMask() const { return mask_rows_ ? required_ : nullptr; }
+  const uint32_t* MaskRow(int row, int vocab) const {
+    if (row < 0 || row >= mask_rows_ || vocab != mask_vocab_) throw std::invalid_argument("invalid shortlist mask");
+    return masks_ + row * ((vocab + 31) / 32);
+  }
+
+ private:
+  static constexpr int kMaskVocab = 262144;
+  uint32_t* masks_ = nullptr;
+  const uint32_t* required_ = nullptr;
+  int mask_rows_ = 0, mask_vocab_ = 0;
+
+  template <bool Masked>
+  ShortlistPackets SelectImpl(const float* logits, int rows, int stride, int vocab, const ShortlistRowSpecs& specs,
+                              const int* mapping, bool individual, std::span<const uint32_t> masks,
+                              std::span<const uint32_t> required) {
     using namespace shortlist;
+    mask_rows_ = 0;
     if (!logits || rows < 1 || rows > kPackedRows || vocab < 2 || stride < vocab) return {};
     int active_rows = 0;
     for (int r = 0; r < rows; ++r) {
@@ -207,10 +248,23 @@ class GpuShortlist {
     }
     if (active_rows == 0) return {};
     if (!device_) HIP_OK(hipMalloc(&device_, sizeof(Storage)));
+    uint32_t* include = nullptr;
+    if constexpr (Masked) {
+      if (!masks_) HIP_OK(hipMalloc(&masks_, sizeof(uint32_t) * (kPackedRows + 1) * (kMaskVocab / 32)));
+      HIP_OK(hipMemcpyAsync(masks_, masks.data(), masks.size_bytes(), hipMemcpyHostToDevice, 0));
+      if (!required.empty()) {
+        include = masks_ + masks.size();
+        HIP_OK(hipMemcpyAsync(include, required.data(), required.size_bytes(), hipMemcpyHostToDevice, 0));
+      }
+      required_ = include;
+      mask_rows_ = rows;
+      mask_vocab_ = vocab;
+    }
     const dim3 grid(kBlocks, rows);
-    Maxima<<<grid, kThreads>>>(logits, stride, vocab, specs, device_->bounds);
+    Maxima<Masked><<<grid, kThreads>>>(logits, stride, vocab, specs, device_->bounds, masks_);
     Threshold<<<rows, kThreads>>>(device_->bounds, device_->out, specs);
-    Collect<<<grid, kThreads>>>(logits, stride, vocab, mapping, individual, specs, device_->bounds, device_->out);
+    Collect<Masked><<<grid, kThreads>>>(logits, stride, vocab, mapping, individual, specs, device_->bounds,
+                                          device_->out, masks_, include);
     HIP_OK(hipGetLastError());
     HIP_OK(hipMemcpy(host_.data(), device_->out, size_t(rows) * sizeof(ShortlistPacket), hipMemcpyDeviceToHost));
     for (int r = 0; r < rows; ++r) {
@@ -222,6 +276,7 @@ class GpuShortlist {
     return {host_.data(), size_t(rows)};
   }
 
+ public:
   // Select per-row shortlist packets directly from sparse rescored 128-token EXL3 blocks (CRUCIBLE_HEAD_SCREEN).
   ShortlistPackets SelectRescoredPackets(const float* rescored, const int* chosen, int top_b, int rows, int vocab,
                                          const ShortlistRowSpecs& specs) {

@@ -166,13 +166,7 @@ MUTANTS = {
     ),
     'grammar-no-cut': (
         PROPOSE,
-        (
-            'if (s.grammar) CutConstrained(s, drafts);\n'
-            '      p.input.insert(p.input.end(), drafts.begin(), drafts.end());\n'
-            '      p.consumed = true;',
-            'p.input.insert(p.input.end(), drafts.begin(), drafts.end());\n'
-            '      p.consumed = true;',
-        ),
+        ('PlanTargets(s, p, p.consumed || s.mtp_off ? cap : 0, remaining, std::move(first));', '(void)first;'),
     ),
     'skip-drafts-off': (
         PROPOSE,
@@ -183,9 +177,9 @@ MUTANTS = {
         (
             'engine_.Mtp(stk_[s.slot], s.ctoks.data(), rows, s.mpos, false);\n'
             '        s.mpos += rows;\n'
-            '        p.lookup = true;',
+            '        p.lookup = !drafts.empty();',
             'engine_.Mtp(stk_[s.slot], s.ctoks.data(), rows, s.mpos, false);\n'
-            '        p.lookup = true;',
+            '        p.lookup = !drafts.empty();',
         ),
     ),
     'lead-disabled': (
