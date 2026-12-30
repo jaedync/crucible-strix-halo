@@ -13,7 +13,11 @@
     },
     {
       "path": "rust/crucible-server/src/sched/prefix_admission.rs",
-      "what": "10-155: text, common rows, plan and peer wait"
+      "what": "Shared tokens, grid alignment, admission and peer wait"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/prefix_admission/images.rs",
+      "what": "Full image identities, grid boundaries and the small-row reserve on both prompts"
     },
     {
       "path": "rust/crucible-server/src/sched/family_policy.rs",
@@ -83,7 +87,7 @@
   "checks": [
     {
       "name": "code",
-      "why": "Check leases, cache boundaries and admission at 8e4a411.",
+      "why": "Check leases, cache boundaries and admission, including same-image and in-image cuts.",
       "expect": "pass"
     },
     {
@@ -463,6 +467,9 @@
       "witnessEqual",
       "witnessPromote",
       "witnessImage",
+      "witnessImageSame",
+      "witnessImageSplit",
+      "witnessImageShort",
       "witnessRefresh",
       "witnessUneven"
     ]

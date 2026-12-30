@@ -383,6 +383,28 @@ fn prompt(input: &Value, peer: bool) -> Arc<SchedJob> {
         ("refresh", true) => {
             fields.insert("cache_control".into(), Value::str("refresh"));
         }
+        ("imageSame" | "imageSplit" | "imageShort", _) => {
+            let (offset, rows) = match kind {
+                "imageSame" => (224, 32),
+                "imageShort" => (240, 32),
+                _ => (288, 40),
+            };
+            ids[offset..offset + rows].fill(248056);
+            fields.insert("ids".into(), ints(&ids));
+            let image = dict! {"offset" => offset as i64, "height" => 32_i64, "width" => (rows * 32) as i64,
+            "digest" => "a".repeat(64), "path" => if peer { "peer.rgb" } else { "producer.rgb" }};
+            let mut images = vec![Value::Dict(image)];
+            if kind == "imageSplit" {
+                ids[128..160].fill(248056);
+                fields.insert("ids".into(), ints(&ids));
+                images.insert(
+                    0,
+                    Value::Dict(dict! {"offset" => 128_i64, "height" => 128_i64,
+                    "width" => 256_i64, "digest" => "c".repeat(64), "path" => "first.rgb"}),
+                );
+            }
+            fields.insert("images".into(), Value::List(images));
+        }
         ("image", true) => {
             // ScriptLink consumes metadata only. It never reads pixels from the path.
             let image = dict! {"offset" => 0_i64, "height" => 32_i64, "width" => 32_i64,

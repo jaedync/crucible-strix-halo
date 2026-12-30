@@ -234,6 +234,17 @@ pub fn build_native_backend_with_mode(
         opts.log_prefix_cache = v;
     }
     let ckpt_path = std::path::PathBuf::from(&opts.checkpoint);
+    // Read the server's mode before the plugin filters the environment. A profile can only reorder exact rows.
+    let exact = std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1");
+    let configure = |backend: Arc<BatchedEngineBackend>| -> R<Arc<dyn ServeBackend>> {
+        if exact && backend.streams > 1 {
+            if let Err(error) = backend.with_state(|batch| batch.load_expert_profile(&ckpt_path)) {
+                backend.close().map_err(map_sched_error)?;
+                return Err(map_sched_error(error));
+            }
+        }
+        Ok(backend)
+    };
     let detected_family = super::family::detect_family(&ckpt_path);
     let plugin_env = std::env::var("CRUCIBLE_PLUGIN_DIR").ok();
     let exe_path = std::env::current_exe().ok();
@@ -265,13 +276,13 @@ pub fn build_native_backend_with_mode(
             Ok(link)
         })
         .map_err(map_sched_error)?;
-        return Ok(backend);
+        return configure(backend);
     }
     if detected_family == super::family::FamilyId::NemoChonk {
         return Err(Raised::native("FileNotFoundError", "NemoChonk requires libcrucible_nemochonk.so."));
     }
     let backend = BatchedEngineBackend::start(opts).map_err(map_sched_error)?;
-    Ok(backend)
+    configure(backend)
 }
 
 #[cfg(test)]

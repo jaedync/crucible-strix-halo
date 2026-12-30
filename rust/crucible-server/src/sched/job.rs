@@ -91,6 +91,7 @@ pub struct SchedJob {
     pub native_think_prefill: bool,
     pub tool_match: Mutex<usize>,
     session_key: AtomicU64,
+    pub(super) expert_signature: std::sync::OnceLock<Box<super::batch::locality::Signature>>,
     /// Nonzero only for a warm estimate that can be corrected once at open.
     pub(super) pd_threshold: AtomicUsize,
     pub(super) pd_lease: Mutex<Option<Box<super::pd::Lease>>>,
@@ -180,6 +181,7 @@ impl SchedJob {
             native_think_prefill: parts.native_think_prefill,
             tool_match: Mutex::new(tool_match),
             session_key: AtomicU64::new(0),
+            expert_signature: Default::default(),
             pd_threshold: AtomicUsize::new(0),
             pd_lease: Mutex::new(None),
             request_id: parts.request_id,
