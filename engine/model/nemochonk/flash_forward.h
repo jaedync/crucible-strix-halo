@@ -222,12 +222,15 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
         exec_.Copy(exec_.Hidden()+feedback[i]*kDim,a_->feedback,kDim);
       }
       if (!count) break;
-      PackedHead(count);
+      constexpr int vocab=Projections::kProposalRows;
+      scores_.resize(size_t(count)*vocab);
+      w_.ProposeHead(exec_.Scores(),exec_.Hidden(),count);
+      exec_.Fetch(scores_.data(),exec_.Scores(),count*vocab);
       for (int i=0;i<n;i++) if (batch.Wants(i,step)) {
-        const auto* p=scores_.data()+size_t(feedback[i])*kVocab;
+        const auto* p=scores_.data()+size_t(feedback[i])*vocab;
         int top=0;
         float second=-INFINITY;
-        for (int t=1;t<kVocab;t++) {
+        for (int t=1;t<vocab;t++) {
           if (p[t]>p[top]) { second=p[top]; top=t; }
           else second=std::max(second,p[t]);
         }
@@ -310,10 +313,12 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void Recurrent(const std::string& p, int layer) {
     auto& a = *a_;
-    w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
-    w_.Apply(p+"wk",a.x,a.k,kDim,kKWidth);
-    w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
-    w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
+    if constexpr (std::is_same_v<Exec,CpuExecution>) {
+      w_.Apply(p+"wq",a.x,a.q,kDim,kQWidth);
+      w_.Apply(p+"wk",a.x,a.k,kDim,kKWidth);
+      w_.Apply(p+"wv",a.x,a.v,kDim,kVWidth);
+      w_.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth);
+    } else w_.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,1);
     w_.Apply(p+"w_decay",a.x,a.decay,kDim,40);
     w_.Apply(p+"w_beta",a.x,a.beta,kDim,120);
     exec_.Gdp(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w_.Vector(p+"qc"),

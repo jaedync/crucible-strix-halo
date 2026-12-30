@@ -54,8 +54,8 @@ inline void CheckShape(int rows, int in, int out, int k) {
 
 template <int K, int R>
 __device__ __forceinline__ void ProjectBlock(float* y, const float* x, const uint32_t* tiles,
-                                                          const __half* suh, const __half* svh, int in, int out, uint32_t* lds) {
-  const int col = blockIdx.x * kBlock;
+                                             const __half* suh, const __half* svh, int in, int out,
+                                             uint32_t* lds, int col) {
   // Describe this block as its own matrix. Then the shared EXL3 code reduces into LDS.
   LinJob job{};
   job.tiles = tiles + size_t(col / 16) * (in / 16) * TileDwords(K);
@@ -83,7 +83,7 @@ static __global__ void __launch_bounds__(kThreads) Project(float* y, const float
                                                           const __half* suh, const __half* svh, int in, int out) {
   extern __shared__ __attribute__((aligned(16))) uint32_t lds[];
   const size_t row = size_t(blockIdx.y) * R;
-  ProjectBlock<K,R>(y+row*out,x+row*in,tiles,suh,svh,in,out,lds);
+  ProjectBlock<K,R>(y+row*out,x+row*in,tiles,suh,svh,in,out,lds,blockIdx.x*kBlock);
 }
 
 struct FlashProjectionArgs {
@@ -158,7 +158,7 @@ static __global__ void __launch_bounds__(256) ExpertProduct(float* y, const floa
   if (int(blockIdx.x)*128 >= a.out) return;
   auto run = [&]<int K>() {
     linear_gpu::ProjectBlock<K,1>(y+r*dst_stride,x+r*src_stride,a.tiles,reinterpret_cast<const __half*>(a.su),
-                                 reinterpret_cast<const __half*>(a.sv),a.in,a.out,lds);
+                                 reinterpret_cast<const __half*>(a.sv),a.in,a.out,lds,blockIdx.x*linear_gpu::kBlock);
   };
   switch (a.k) {
     case 1: run.template operator()<1>(); break;

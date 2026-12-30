@@ -581,6 +581,12 @@ engine/model/nemochonk/flash_state.h	engine/model/nemochonk/flash_state.h	model/
 engine/model/nemochonk/flash_forward.h	engine/model/nemochonk/flash_forward.h	model/nemochonk	Shared Flash target and MTP schedule.	Tests: tests/nemochonk/test_flash_forward.cc.
 engine/model/nemochonk/flash_linear_gpu.h	engine/model/nemochonk/flash_linear_gpu.h	model/nemochonk	Wave32 Flash mixed-width trellis projection.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_prefill.h	engine/model/nemochonk/flash_prefill.h	model/nemochonk	Flash layer-major WMMA prompts and variable expert groups.	Tests: tests/nemochonk/test_flash_linear.hip.
+engine/model/nemochonk/flash_groups.h	engine/model/nemochonk/flash_groups.h	model/nemochonk	Device dispatch for variable-width experts and ordered routing.	Tests: tests/nemochonk/test_flash_linear.hip.
+engine/model/nemochonk/flash_vision.h	engine/model/nemochonk/flash_vision.h	model/nemochonk	Per-session Pixtral rows with tenant and cache controls.	Tests: tests/nemochonk/test_flash_forward.cc.
+engine/model/nemochonk/flash_batch.h	engine/model/nemochonk/flash_batch.h	model/nemochonk	Packed verify positions and GDP prefix allocation.	Tests: tests/nemochonk/test_flash_state.cc.
+engine/model/nemochonk/flash_attention.h	engine/model/nemochonk/flash_attention.h	model/nemochonk	Causal Flash attention panels with stable radix selection.	Tests: tests/nemochonk/test_flash_mixers.hip.
+engine/model/nemochonk/flash_scan.h	engine/model/nemochonk/flash_scan.h	model/nemochonk	Register-resident Flash GDP recurrence.	Tests: tests/nemochonk/test_flash_mixers.hip.
+engine/model/nemochonk/flash_bundle.h	engine/model/nemochonk/flash_bundle.h	model/nemochonk	Concurrent GDP projections with independent input scales.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_gpu.h	engine/model/nemochonk/flash_gpu.h	model/nemochonk	Flash device weights, vision workspace and kernel dispatch.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/ablation.h	engine/model/nemochonk/ablation.h	model/nemochonk	Opt-in runtime abliteration sidecar parsing, pinning and reference projection.	Tests: tests/nemochonk/.
 engine/model/nemochonk/router_bias.h	engine/model/nemochonk/router_bias.h	model/nemochonk	Opt-in thinking-phase MoE router bias sidecar parsing, validation and load-time combination.	Tests: tests/nemochonk/test_router_bias.cc.

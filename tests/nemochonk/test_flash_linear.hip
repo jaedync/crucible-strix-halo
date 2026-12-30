@@ -3,6 +3,7 @@
 #include "../../engine/model/nemochonk/flash_linear_gpu.h"
 
 #include "../../engine/model/nemochonk/flash_groups.h"
+#include "../../engine/model/nemochonk/flash_bundle.h"
 #include <memory>
 #include <numeric>
 #include <algorithm>
@@ -246,6 +247,40 @@ void GroupedPair() {
   }
 }
 
+// Each projection must retain its own input scale, tiles and output stride.
+void Combined() {
+  std::mt19937 rng(786);
+  constexpr int in=5632;
+  std::vector<float> values(5*in);
+  for (float& x : values) x=std::uniform_real_distribution<float>(-1,1)(rng);
+  Device<float> inputs(values);
+  for (int k : {35,5}) {
+    std::array<int,4> widths={5120,15360,7680,2560};
+    std::vector<std::unique_ptr<DeviceMatrix>> matrices;
+    std::vector<std::unique_ptr<Device<float>>> outputs;
+    flash::linear_gpu::Bundle bundle{};
+    for (int i=0;i<4;i++) {
+      Matrix m(in,widths[i],k,rng);
+      auto& w=*matrices.emplace_back(std::make_unique<DeviceMatrix>(m));
+      auto& out=*outputs.emplace_back(std::make_unique<Device<float>>(std::vector<float>(5*widths[i])));
+      bundle.views[i]={w.tiles.p,w.suh.p,w.svh.p,in,widths[i],k};
+      bundle.outputs[i]=out.p;
+    }
+    for (int n : {1,2,3,4,5}) {
+      flash::linear_gpu::RunBundle(bundle,inputs.p,n);
+      for (int i=0;i<4;i++) {
+        const auto& m=bundle.views[i];
+        std::vector<float> expected(n*m.out),got(n*m.out);
+        Device<float> ref(expected);
+        flash::GpuLinear(ref.p,inputs.p,m.tiles,m.su,m.sv,n,m.in,m.out,m.k,nullptr);
+        Check(hipMemcpy(expected.data(),ref.p,n*m.out*4,hipMemcpyDeviceToHost));
+        Check(hipMemcpy(got.data(),bundle.outputs[i],n*m.out*4,hipMemcpyDeviceToHost));
+        if (std::memcmp(got.data(),expected.data(),got.size()*4)) throw std::runtime_error("combined Flash QKVG mismatch");
+      }
+    }
+  }
+}
+
 void TestContract() {
   using flash::GpuLinearScratchBytes;
   Rejects("rows", [] { GpuLinearScratchBytes(-1, 128, 128, 2); });
@@ -266,6 +301,7 @@ int main() try {
   NormalizationMidpoint();
   RoutedPair();
   GroupedPair();
+  Combined();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {
     TestShape(128, 128, k, {1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 65});

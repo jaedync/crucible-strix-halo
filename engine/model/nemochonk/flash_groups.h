@@ -140,7 +140,7 @@ inline void Run(Plan* plan,const ExpertView* table,const int* ids,int rows,int t
   auto product=[&](bool down) {
     const int in=down?kExpert:kRank,out=down?kRank:kExpert;
     const auto* w=table+(down?kExperts:0);
-    const int lds=std::min(rows,kShort)*in*2;
+    const int lds=std::min(slots,kShort)*in*2;
     Product<false><<<dim3(out/128,std::min(slots,128)),256,lds>>>(plan,w,xh,middle,down);
     HIP_OK(hipGetLastError());
     if (rows>=16 && !decode) {

@@ -1,8 +1,9 @@
 #pragma once
 
-// Layer-major prompt execution. The target uses WMMA panels. GDP and DSA
-// must still visit each sequence position in order. Short verification panels
-// use the batched GEMV path. Exact mode uses only the row schedule.
+#include "flash_attention.h"
+#include "flash_scan.h"
+
+// Layer-major prompt execution. Exact mode retains the single-row schedule.
 namespace crucible::nemochonk::flash {
 struct PanelBuffers {
   static constexpr int rows = groups::kRows;
@@ -10,7 +11,12 @@ struct PanelBuffers {
   float q[rows*8192], k[rows*kKWidth], v[rows*kVWidth], gate[rows*kGateWidth];
   float beta[rows*120], decay[rows*40], heads[rows*8192];
   float iq[rows*1024], ik[rows*128], iw[rows*8], temp[rows*kDim];
-  float logits[rows*kExperts], down[rows*kRank], inner[groups::kRoutes*kExpert], experts[rows*kTop*kRank];
+  float logits[rows*kExperts], down[rows*kRank], experts[rows*kTop*kRank];
+  // The attention and FFN sublayers never overlap on the default stream.
+  union {
+    float inner[groups::kRoutes*kExpert];
+    attention::Query queries[attention::kBlock];
+  };
   float mixture[rows*kRank], routed[rows*kDim], mix[rows*kTop];
   int ids[groups::kRoutes];
   groups::Plan plan;
@@ -57,13 +63,19 @@ class PromptPanel {
     GpuOps::Norm(dst,dst,w.Vector(norm),nullptr,m,kDim);
   }
   void Recurrent(const std::string& p, int layer) {
-    w.Apply(p+"wq",a.x,a.q,kDim,kQWidth,m,batch!=nullptr);
-    w.Apply(p+"wk",a.x,a.k,kDim,kKWidth,m,batch!=nullptr);
-    w.Apply(p+"wv",a.x,a.v,kDim,kVWidth,m,batch!=nullptr);
-    w.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth,m,batch!=nullptr);
+    if (batch || m<16) w.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,m);
+    else {
+      w.Apply(p+"wq",a.x,a.q,kDim,kQWidth,m);
+      w.Apply(p+"wk",a.x,a.k,kDim,kKWidth,m);
+      w.Apply(p+"wv",a.x,a.v,kDim,kVWidth,m);
+      w.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth,m);
+    }
     w.Apply(p+"w_decay",a.x,a.decay,kDim,40,m,batch!=nullptr);
     w.Apply(p+"w_beta",a.x,a.beta,kDim,120,m,batch!=nullptr);
-    for (int i=0;i<m;++i) {
+    if (!batch && m>=16) {
+      scan::Run(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
+                w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),state.Gdp(layer),m);
+    } else for (int i=0;i<m;++i) {
       auto* bank = batch ? batch->windows[batch->rows[i].window].bank+layer*State::kGdpFloats : state.Gdp(layer);
       runtime.Gdp(a.heads+i*kGateWidth,a.q+i*kQWidth,a.k+i*kKWidth,a.v+i*kVWidth,a.gate+i*kGateWidth,
           a.decay+i*40,a.beta+i*120,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
@@ -96,10 +108,16 @@ class PromptPanel {
       GpuOps::Round(a.iq,m*1024);
       GpuOps::Round(a.iw,m*8);
     }
-    for (int i=0;i<m;++i)
-      runtime.Dsa<false>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
-                         a.iw+i*8,state,layer,batch ? batch->rows[i].pos : pos+i,
-                         batch ? batch->windows[batch->rows[i].window].pages : 0);
+    if (!batch && m>=16 && pos+m<=attention::kLimit) {
+      auto** table=reinterpret_cast<void**>(runtime.segments.Data())+layer*GpuExecution::kStride;
+      attention::Panel(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,table,reinterpret_cast<int32_t*>(runtime.pages.Data()),
+                       a.queries,pos,m);
+    } else {
+      for (int i=0;i<m;++i)
+        runtime.Dsa<false>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
+                           a.iw+i*8,state,layer,batch ? batch->rows[i].pos : pos+i,
+                           batch ? batch->windows[batch->rows[i].window].pages : 0);
+    }
     w.Apply(p+"wo",a.heads,a.update,8192,kDim,m,batch!=nullptr);
     GpuOps::Round(a.update,m*kDim);
   }

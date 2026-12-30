@@ -1,6 +1,7 @@
 #pragma once
 #include "flash_forward.h"
 #include "flash_groups.h"
+#include "flash_bundle.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
@@ -158,6 +159,25 @@ class Gpu : public Host {
   void Grouped(const std::string& key, groups::Plan* plan, const int* ids, int rows,
                const float* x, float* middle, float* output, bool decode) const {
     groups::Run(plan,targets_.at(key),ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),output,decode);
+  }
+  // Proposal IDs only. Whole 128-channel output transforms are independent;
+  // the verifier still scores the full vocabulary before any acceptance.
+  static constexpr int kProposalRows=kVocab/4;
+  static_assert(kProposalRows%linear_gpu::kBlock==0);
+  void ProposeHead(float* y,const float* x,int rows) const {
+    const auto& w=MatrixAt("output");
+    const auto& p=projections_.at(&w);
+    GpuLinear(y,x,reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,rows,kDim,kProposalRows,w.k,nullptr);
+  }
+  void RecurrentInputs(const std::string& p,const float* x,float* q,float* k,float* v,float* gate,int rows) const {
+    linear_gpu::Bundle bundle{{},{q,k,v,gate}};
+    int i=0;
+    for (const char* suffix : {"wq","wk","wv","wo_gate"}) {
+      const auto& w=MatrixAt(p+suffix);
+      const auto& a=projections_.at(&w);
+      bundle.views[i++]={reinterpret_cast<const uint32_t*>(a.data),a.su,a.sv,w.in,w.out,w.k};
+    }
+    linear_gpu::RunBundle(bundle,x,rows);
   }
   void AllocatePanel();
   void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&, int first_hidden=0,
