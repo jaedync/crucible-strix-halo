@@ -32,16 +32,22 @@ pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a,
     // Rewriting removes branch arrays. Merging objects can also replace an unconstrained property with a
     // narrower one at the same path. A reference to that property still means the original schema.
     let targets: HashSet<_> = schema_nodes(&out).map(std::ptr::from_ref).collect();
+    let missing = || {
+        ApiError::param("A $ref does not name a schema after rewriting allOf or oneOf.", field)
+            .with_code("constraint_keyword")
+    };
     for reference in schema_nodes(&out).filter_map(|node| node.get("$ref")?.as_str()) {
-        let path = ref_path(reference);
-        rewrite.charge(path.len())?;
-        let pair = path
-            .iter()
-            .try_fold((schema, &out), |(old, new), key| Some((pointer_child(old, key)?, pointer_child(new, key)?)));
-        let Some((old, new)) = pair.filter(|(_, new)| targets.contains(&std::ptr::from_ref(*new))) else {
-            return Err(ApiError::param("A $ref does not name a schema after rewriting allOf or oneOf.", field)
-                .with_code("constraint_keyword"));
-        };
+        let path = reference.strip_prefix("#/").ok_or_else(missing)?;
+        let (mut old, mut new) = (schema, &out);
+        for part in path.split('/') {
+            rewrite.charge(1)?;
+            let key = part.replace("~1", "/").replace("~0", "~");
+            old = pointer_child(old, &key).ok_or_else(missing)?;
+            new = pointer_child(new, &key).ok_or_else(missing)?;
+        }
+        if !targets.contains(&std::ptr::from_ref(new)) {
+            return Err(missing());
+        }
         if takes_every_value(old) && !takes_every_value(new) {
             return Err(
                 ApiError::param("Merging allOf narrows the target of a $ref.", field).with_code("constraint_keyword")
@@ -51,23 +57,30 @@ pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a,
     Ok(Cow::Owned(out))
 }
 
-/// Visit schema locations, including boolean schemas. A literal inside a const or an enum is not a schema.
+/// Visit all schema locations that a finite value check can reach, even under keywords
+/// the grammar later refuses. A literal inside a const or an enum is not a schema.
 fn schema_nodes(schema: &Value) -> impl Iterator<Item = &Value> {
     let mut pending = vec![schema];
     std::iter::from_fn(move || {
         let node = pending.pop()?;
         if let Value::Dict(d) = node {
             for (key, value) in d {
+                let name = key.as_str();
                 match value {
-                    Value::Dict(children) if SCHEMA_MAPS.contains(&key.as_str()) => pending.extend(children.values()),
-                    Value::List(children) if SCHEMA_LISTS.contains(&key.as_str()) => pending.extend(children),
-                    _ if SCHEMA_ONE.contains(&key.as_str()) => pending.push(value),
+                    Value::Dict(children) if SCHEMA_MAPS.contains(&name) => pending.extend(children.values()),
+                    Value::List(children)
+                        if SCHEMA_LISTS.contains(&name) || matches!(name, "items" | "allOf" | "oneOf") =>
+                    {
+                        pending.extend(children)
+                    }
+                    _ if SCHEMA_ONE.contains(&name) || matches!(name, "not" | "additionalItems") => pending.push(value),
                     _ => {}
                 }
             }
         }
         Some(node)
     })
+    .filter(|node| matches!(node, Value::Dict(_) | Value::Bool(_)))
 }
 
 /// The number of JSON values and estimated byte footprint of `value`.
@@ -125,7 +138,7 @@ fn same(a: &Value, b: &Value) -> bool {
 
 /// The same schema without regard to the annotations of its top level.
 fn same_schema(a: &Value, b: &Value) -> bool {
-    let limits = |key: &str| VALUE.contains(&key) || REFUSED.contains(&key);
+    let limits = |key: &str| VALUE.contains(&key) || REFUSED.contains(&key) || SCOPE.contains(&key);
     match (a, b) {
         (Value::Dict(x), Value::Dict(y)) => {
             let x_count = x.keys().filter(|k| limits(k)).count();
@@ -620,6 +633,78 @@ mod tests {
                 assert!(error.message.contains(text), "{schema:?}: {text}: {}", error.message);
             }
         }
+    }
+
+    #[test]
+    fn finite_values_check_references_in_not_and_tuple_items() {
+        let template = r##"{"$defs":{"A":{"oneOf":[{"type":"string"},{"type":"integer"}]},"B":true},
+            "type":"object","properties":{"x":RULE},"const":{"x":EXAMPLE}}"##;
+        let reference = r##"{"$ref":"#/$defs/A/oneOf/0"}"##;
+        for (rule, example) in [
+            (r#"{"not":REF}"#, r#""hello""#),
+            (r#"{"type":"array","items":[REF]}"#, r#"["hello"]"#),
+            (r#"{"type":"array","items":[],"additionalItems":REF}"#, r#"["hello"]"#),
+        ] {
+            let schema = template.replace("RULE", &rule.replace("REF", reference)).replace("EXAMPLE", example);
+            refused(&schema, "constraint_keyword", &["$ref"]);
+            let preserved = v(&schema.replace("#/$defs/A/oneOf/0", "#/$defs/B"));
+            assert!(super::canonicalize(&preserved, "tools").is_ok());
+        }
+    }
+
+    #[test]
+    fn merging_properties_preserves_nested_definitions() {
+        let schema = r##"{"$defs":{"A":{
+            "allOf":[{"properties":{"x":{"type":"string","$defs":{"sub":{"type":"integer"}}}}}],
+            "properties":{"x":{"type":"string","$defs":{"sub":{"type":"string"}}}}}},
+            "type":"object","properties":{"y":{"$ref":"#/$defs/A/properties/x/$defs/sub"}},
+            "required":["y"],"additionalProperties":false}"##;
+        for name in ["$defs", "definitions"] {
+            let differing = schema.replace("$defs", name);
+            refused(&differing, "constraint_keyword", &["allOf", "property x"]);
+            let identical = v(&differing.replace("integer", "string"));
+            assert!(answer_request(&identical).is_ok());
+        }
+    }
+
+    #[test]
+    fn rewritten_references_require_a_local_pointer() {
+        let template = r##"{"allOf":[{"type":"object"}],"$defs":{"a/b~":true},
+            "properties":{"x":{"$ref":"PREFIX$defs/a~1b~0"}}}"##;
+        let local = v(&template.replace("PREFIX", "#/"));
+        assert!(super::canonicalize(&local, "tools").is_ok());
+        let schema = v(&template.replace("PREFIX", "xx"));
+        let error = super::canonicalize(&schema, "tools").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("constraint_keyword"));
+        assert!(error.message.contains("$ref"));
+    }
+
+    #[test]
+    fn each_pointer_segment_counts_toward_the_rewrite_limit() {
+        let schema = |depth| {
+            let target = (0..depth).fold("true".to_string(), |inner, _| format!(r#"{{"items":{inner}}}"#));
+            let path = "/items".repeat(depth);
+            let properties = (0..512)
+                .map(|i| format!(r##""p{i}":{{"$ref":"#/$defs/A{path}"}}"##))
+                .collect::<Vec<_>>()
+                .join(",");
+            v(&format!(r#"{{"$defs":{{"A":{target}}},"allOf":[{{"type":"object"}}],"properties":{{{properties}}}}}"#))
+        };
+        assert!(super::canonicalize(&schema(14), "tools").is_ok());
+        let error = super::canonicalize(&schema(30), "tools").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("constraint_limit"));
+        assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_WORK"));
+    }
+
+    #[test]
+    fn tuple_elements_are_schemas_but_the_list_is_not() {
+        let template = r##"{"type":"object","properties":{"x":{"$ref":"#/$defs/A/itemsINDEX"}},
+            "$defs":{"A":{"items":[true]},"B":{"allOf":[{"type":"integer"}]}}}"##;
+        let element = v(&template.replace("INDEX", "/0"));
+        assert!(super::canonicalize(&element, "tools").is_ok());
+        let list = v(&template.replace("INDEX", ""));
+        let error = super::canonicalize(&list, "tools").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("constraint_keyword"));
     }
 
     #[test]
