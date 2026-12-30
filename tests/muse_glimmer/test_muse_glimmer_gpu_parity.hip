@@ -1508,6 +1508,38 @@ static bool SawDoneFor(const std::vector<std::string>& lines, size_t from, int r
   return false;
 }
 
+// Rotation can end a lease before done. Token events carry cumulative progress,
+// but the length-adjusted proposal budget applies only to the final totals.
+static void CheckDraftTotals(const std::vector<std::string>& lines, size_t start, int id, int fixed, bool adaptive) {
+  int steps = 0, proposed = 0, accepted = 0, verified = 0;
+  for (size_t i = start; i < lines.size(); ++i) {
+    const auto& line = lines[i];
+    int request = 0;
+    if (!ParseJsonIntField(line, "\"request_id\":", request) || request != id) continue;
+    const bool done = line.find("\"event\":\"done\"") != std::string::npos;
+    const bool token = line.find("\"event\":\"token\"") != std::string::npos;
+    if (!done && !token) continue;
+    int n = 0, p = 0, a = 0;
+    if (!ParseJsonIntField(line, "\"spec_steps\":", n)) {
+      CHECK(!done && !steps);
+      continue;
+    }
+    CHECK(ParseJsonIntField(line, "\"draft_proposed\":", p));
+    CHECK(ParseJsonIntField(line, "\"draft_accepted\":", a));
+    CHECK(n > 0 && n >= steps && p >= proposed && p <= fixed && a >= accepted && a <= p);
+    if (done) {
+      CHECK(steps > 0 && n == steps && p == proposed && a == accepted);
+      // One cold 3-wide probe saves at most four proposals. Require a replay after graph capture.
+      CHECK(adaptive ? fixed - p >= 8 : p == fixed);
+      ++verified;
+    }
+    steps = n;
+    proposed = p;
+    accepted = a;
+  }
+  CHECK(verified == 1);
+}
+
 static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::string& tdir,
                                  const std::string& ddir, bool use_dflash, bool use_tree, bool exact,
                                  bool adaptive = false) {
@@ -1810,18 +1842,7 @@ static void RunPluginTurnEndMode(const crucible_plugin_v1_t& vt, const std::stri
       }
       CHECK(SawDoneFor(lines, start, ids.front()));
       CHECK(CollectEventTokensFor(lines, start, ids.front()).size() == 20);
-      int verified = 0;
-      for (size_t i = start; i < lines.size(); ++i) {
-        int steps = 0, proposed = 0;
-        if (!ParseJsonIntField(lines[i], "\"spec_steps\":", steps)) continue;
-        CHECK(steps > 0);
-        CHECK(ParseJsonIntField(lines[i], "\"draft_proposed\":", proposed));
-        // The tiny drafter has only 7 and 3. One cold 3-wide probe saves
-        // at most four proposals. Require a replay after graph capture.
-        CHECK(adaptive && !exact ? fixed - proposed >= 8 : proposed == fixed);
-        ++verified;
-      }
-      CHECK(verified == int(ids.size()));
+      for (int id : ids) CheckDraftTotals(lines, start, id, fixed, adaptive && !exact);
     }
   }
 
