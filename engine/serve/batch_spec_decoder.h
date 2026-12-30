@@ -484,6 +484,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     return drafts;
   }
   void PlanTargets(State& s, Proposal& p, int cap, size_t remaining, crucible::ConstraintRow first = {});
+  void PlanTargetsWithContext(State& s, Proposal& p, int cap, size_t remaining, int context_limit,
+                              crucible::ConstraintRow first = {});
   std::vector<int> AcceptConstrained(State& s, int first, std::span<const int> greedy);
   sampling::ShortlistPackets ConstraintPackets(State& s, int first, std::span<const int> greedy);
   std::optional<int> DrawConstraintPacket(State& s, int first, int r, const sampling::Options& active,
@@ -523,7 +525,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
 
   // batch_spec_propose.h: the drafts of a step, for one request or for a group
   void Lead(State& s);
-  std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap);
+  std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap,
+                           crucible::ConstraintRow prefilled_first = {});
   std::vector<crucible::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
                                                const std::vector<size_t>& remaining,
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap);

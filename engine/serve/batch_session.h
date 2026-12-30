@@ -745,8 +745,9 @@ class BatchSession {
                                                            const std::vector<int>& firsts,
                                                            const std::vector<VerifySpan>& spans, int rows);
   int Sample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved = nullptr,
-             sampling::ShortlistPackets packets = {});
-  int ConstrainedSample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved);
+             sampling::ShortlistPackets packets = {}, std::span<const uint32_t> prefilled_mask = {});
+  int ConstrainedSample(Request& state, int greedy, int row, const std::shared_ptr<const std::vector<float>>& saved,
+                        std::span<const uint32_t> prefilled_mask = {});
 
   // batch_session_publish.h: token publication and the end of a request
   void PublishOutputs(const std::vector<StepOutput>& outputs, std::vector<BatchEvent>& events);

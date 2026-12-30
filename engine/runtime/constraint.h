@@ -104,6 +104,8 @@ class Constraint {
   bool Free() const { return phase_ == Phase::kInThink && (start_ || think_min_token_ <= 0) && !text_mask_; }
   int Vocab() const { return vocab_; }
   int StopToken() const { return stop_; }
+  double LastFillUs() const { return last_fill_us_; }
+  void SetLastFillUs(double us) { last_fill_us_ = us; }
   // A model can list a second end-of-turn ID as ordinary vocabulary. Only the grammar stop can
   // finish a mandatory answer. Usually all other stops are already absent from the shared mask.
   bool ExcludeOtherStops(std::span<const int> ids) {
@@ -291,6 +293,7 @@ class Constraint {
   std::shared_ptr<const std::vector<uint32_t>> text_mask_;
   Phase phase_;
   bool dead_end_ = false;
+  double last_fill_us_ = -1.0;
   std::vector<uint8_t> history_;
 };
 
@@ -505,7 +508,7 @@ inline int MaskedKeyedDraw(std::span<const float> logits, const sampling::Option
 // candidate is legal (with at least one extra legal finite token), the unmasked top-k set equals the masked top-k set
 // bit-for-bit without building a full vocabulary bitmask.
 inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampling::Options& options,
-                       uint64_t seed, uint64_t position) {
+                       uint64_t seed, uint64_t position, std::span<const uint32_t> prefilled_mask = {}) {
   const bool filtered = options.top_k > 0 || options.top_p < 1 || options.min_p > 0;
   if (c.Free() || !filtered) {
     const int drawn = sampling::FromLogits(logits, options).KeyedSample(seed, position);
@@ -519,8 +522,8 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
     c.counts.fallback_us += constraint_detail::Since(start);
     return target;
   }
-  if (options.temperature > 0 && options.top_k > 0 && options.top_k <= constraint_detail::kFastTopKMax &&
-      size_t(options.top_k) < logits.size()) {
+  if (prefilled_mask.empty() && options.temperature > 0 && options.top_k > 0 &&
+      options.top_k <= constraint_detail::kFastTopKMax && size_t(options.top_k) < logits.size()) {
     if (const std::string error = options.Error(std::numeric_limits<int>::max()); !error.empty())
       throw std::invalid_argument(error);
     auto top = sampling::TopCandidates(logits, {}, size_t(options.top_k));
@@ -538,8 +541,12 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
   }
   const auto start = std::chrono::steady_clock::now();
   std::vector<uint32_t> mask;
-  c.FillMask(mask);
-  const int target = MaskedKeyedDraw(logits, options, mask, seed, position);
+  std::span<const uint32_t> active_mask = prefilled_mask;
+  if (active_mask.empty()) {
+    c.FillMask(mask);
+    active_mask = mask;
+  }
+  const int target = MaskedKeyedDraw(logits, options, active_mask, seed, position);
   if (target < 0 || !c.Accept(target)) return constraint_detail::DeadEndToken(c);
   c.counts.fallback_us += constraint_detail::Since(start);
   return target;
@@ -550,7 +557,8 @@ inline int ChooseKeyed(Constraint& c, std::span<const float> logits, const sampl
 // reads legal IDs only, so a penalty can change which legal ID wins but never makes a refused ID possible. A neutral
 // request never calls this: it keeps ChooseGreedy (the device ID) or ChooseKeyed on the raw row. Commits the token.
 inline int ChoosePenalized(Constraint& c, std::span<const float> logits, const sampling::Options& options,
-                           const sampling::PenaltyHistory& history, uint64_t position) {
+                           const sampling::PenaltyHistory& history, uint64_t position,
+                           std::span<const uint32_t> prefilled_mask = {}) {
   if (!options.Penalized() || !history.Active()) throw std::logic_error("ChoosePenalized needs an active penalty");
   if (options.temperature == 0) {
     // The penalized argmax of the full row stands in for the device ID: legal, it is the masked argmax too.
@@ -563,7 +571,7 @@ inline int ChoosePenalized(Constraint& c, std::span<const float> logits, const s
   }
   std::vector<float> row(logits.begin(), logits.end());
   history.Apply(row, options);
-  return ChooseKeyed(c, row, options, options.seed, position);
+  return ChooseKeyed(c, row, options, options.seed, position, prefilled_mask);
 }
 
 // Cuts a draft chain at its first draft that the grammar refuses: that draft never equals a masked target, so the
