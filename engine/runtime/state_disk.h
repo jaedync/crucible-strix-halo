@@ -5,6 +5,7 @@
 // The device worker never waits for the disk: a spill only queues, and a read runs before the request opens.
 // Files hold state derived from prompts: directory 0700, files 0600, and logs carry counts and sizes only.
 #pragma once
+#include "charge_group.h"
 #include "state_disk_types.h"
 
 namespace crucible {
@@ -726,9 +727,9 @@ class StateDisk {
   }
   uint64_t LedgerAdd(uint64_t bytes) { return LedgerUpdate(bytes).total; }
   // Charges `bytes` that this process wrote: the shared ledger at once (a crash later does not lose them,
-  // a review L2) and today's count.
+  // a review L2) and today's count. Writer threads that charge at the same time share one ledger update.
   void Charge(uint64_t bytes) {
-    const auto res = LedgerUpdate(bytes);
+    const auto res = charges_.Run(bytes, [this](uint64_t sum) { return LedgerUpdate(sum); });
     if (options_.after_ledger) options_.after_ledger();
     std::lock_guard lock(mutex_);
     RollDay();
@@ -1077,6 +1078,7 @@ class StateDisk {
   bool stop_ = false, writing_ = false;
   std::atomic<bool> stopping_ = false;
   std::atomic<uint64_t> ledger_tmp_seq_{0};
+  ChargeGroup<LedgerResult> charges_;
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;

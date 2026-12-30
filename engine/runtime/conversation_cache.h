@@ -98,8 +98,7 @@ class PrefixCache {
     std::list<Entry> incoming;
     incoming.push_front({std::vector<int>(ids.begin(), ids.end()), policy, bytes, std::move(snapshot)});
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-      if (it->policy == policy && it->ids.size() == ids.size() &&
-          std::equal(it->ids.begin(), it->ids.end(), ids.begin())) {
+      if (it->policy == policy && it->ids.size() == ids.size() && IsTokenPrefix(it->ids, ids)) {
         bytes_ -= it->bytes;
         Links::UnlinkNode(Each(entries_), *it);
         entries_.erase(it);

@@ -869,6 +869,61 @@ void Rsc06FifoDoesNotHangSpillStore() {
   assert(nemochonk::NvmeThermalReader::ProbeSysfs(hwmon) == 40.0);
 }
 
+// Threads read the files of a large store at start. The index is the one of a serial walk: the unprotected files leave
+// first, in the order of the walk, and each file keeps its own flags and size.
+void StartScanKeepsTheWalkOrder() {
+  const fs::path root = NewRoot("scan-order");
+  constexpr uint32_t kFiles = 300, kLeave = 50;
+  fs::path folder;
+  {
+    KvPageSpillStore store(Config(root, "scan", 1000));
+    for (uint32_t tag = 1; tag <= kFiles; ++tag) (tag % 10 ? kPage : kCheckpoint).Enqueue(store, tag);
+    store.Flush();
+    assert(store.DiskFileCount() == kFiles);
+    folder = store.PageDirectory();
+  }
+  std::mt19937 rng(11);
+  std::set<std::string> kept_first;
+  uint64_t bytes = 0, page_bytes = 0, pages = 0, protected_bytes = 0;
+  for (const auto& item : fs::directory_iterator(folder)) {
+    const std::string name = item.path().filename();
+    if (name == ".lock") continue;
+    if (rng() % 3 == 0) {  // the protected flag of the header
+      std::fstream file(item.path(), std::ios::in | std::ios::out | std::ios::binary);
+      file.seekp(12);
+      file.put(1);
+      kept_first.insert(name);
+    }
+    if (rng() % 7 == 0) std::ofstream(item.path(), std::ios::app | std::ios::binary) << "tail";
+  }
+  std::ofstream(folder / "x.kvp.tmp.3") << "partial";
+  std::ofstream(folder / "notes.txt") << "not a page";
+  std::vector<std::pair<std::string, uint64_t>> probation;
+  for (const auto& item : fs::directory_iterator(folder)) {
+    const std::string name = item.path().filename();
+    if (!name.ends_with(".kvp") && !name.ends_with(".gdp")) continue;
+    const uint64_t size = fs::file_size(item.path());
+    bytes += size;
+    if (name.ends_with(".kvp")) page_bytes += size, ++pages;
+    if (kept_first.contains(name)) protected_bytes += size;
+    else probation.push_back({name, size});
+  }
+  {
+    KvPageSpillStore store(Config(root, "scan", 1000));
+    assert(store.DiskFileCount() == kFiles && store.DiskUsedBytes() == bytes && store.SpilledPagesOnDisk() == pages);
+    assert(store.SpilledBytesOnDisk() == page_bytes && store.ProtectedBytesOnDisk() == protected_bytes);
+    assert(!fs::exists(folder / "x.kvp.tmp.3") && fs::exists(folder / "notes.txt"));
+  }
+  uint64_t cap = bytes;
+  for (uint32_t i = 0; i < kLeave; ++i) cap -= probation[i].second;
+  auto config = Config(root, "scan", 1);
+  config.max_disk_bytes = cap;
+  KvPageSpillStore store(config);
+  assert(store.DiskFileCount() == kFiles - kLeave && store.DiskUsedBytes() == cap);
+  for (uint32_t i = 0; i < probation.size(); ++i) assert(fs::exists(folder / probation[i].first) == (i >= kLeave));
+  for (const auto& name : kept_first) assert(fs::exists(folder / name));
+}
+
 // RSC-08: GpuMemHasRoomForSegment saturates capacity, used, and pool growth delta without wraparound.
 void Rsc08GpuMemHasRoomSaturatesOverflow() {
   using nemochonk::GpuMemCounters;
@@ -1091,6 +1146,7 @@ int main(int argc, char** argv) {
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
+      TEST(StartScanKeepsTheWalkOrder),
       TEST(Rsc08GpuMemHasRoomSaturatesOverflow), TEST(TouchAndDemoteSurviveOomWithoutUaf),
       TEST(WriteVerifiedFilePreallocatesBeforeRename)};
 #undef TEST

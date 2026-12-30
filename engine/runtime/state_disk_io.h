@@ -88,8 +88,9 @@ uint64_t StateDisk<Snapshot>::BlockFileBytes(const StateTenant& tenant, const St
   return BuildBlockHeader(header).size() + StateRoundUp(bytes);
 }
 
-// Writes one new block file (write path step 6). The SHA-256 of the bytes that go to the file, in order, must be the
-// digest of the hash step. The ledger counts the file at its rename.
+// Writes one new block file (write path step 6). Each chunk that goes to the file must have the checksum that the hash step
+// took with the digest, so bytes that changed in between never get the name of the old ones. The ledger counts the file at
+// its rename.
 template<class Snapshot>
 std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const StateTenant& tenant,
                                             const StateBlockEntry& entry, const std::string& name, StateBounce& bounce,
@@ -102,7 +103,6 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
   const uint64_t header_bytes = header.header_bytes = BuildBlockHeader(header).size();
   StateTempFile file(dir_fd_.Get(), name + ".tmp." + std::to_string(::getpid()));
   if (file.Error()) return StateIoReason(file.Error());
-  Sha256 hash;
   std::string failed;
   for (size_t index = 0; index < header.sums.size() && failed.empty(); ++index) {
     if (options_.before_chunk) options_.before_chunk();
@@ -111,14 +111,13 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
     uint8_t* source = bounce.Get();
     GatherRanges(snapshot.bytes, ranges, index * kChunk, length, source);
     std::memset(source + length, 0, padded - length);
-    hash.Update(source, length);
     header.sums[index] = StateChecksum(source, length);
     int error = options_.io_fault ? options_.io_fault(source) : 0;
     if (!error) error = StateWriteAll(file.Get(), source, padded, header_bytes + index * kChunk);
     if (error) failed = StateIoReason(error);
   }
   if (!failed.empty()) return failed;
-  if (hash.Digest() != entry.digest) return "digest";
+  if (header.sums != entry.sums) return "digest";
   if (const int error = WriteAligned(file.Get(), BuildBlockHeader(header))) return StateIoReason(error);
   // Reserve tracking slot before rename so marking it published cannot throw after the file has its name.
   const size_t slot = written.Prepare(name);
@@ -231,10 +230,12 @@ std::string StateDisk<Snapshot>::PrepareWriteBlocks(const Job& job, double start
   const Snapshot& snapshot = *job.snapshot;
   const BlockPlan& plan = job.plan;
   std::vector<StateDigest> digests(plan.blocks.size());
+  std::vector<std::vector<uint64_t>> sums(plan.blocks.size());
   derived.assign(plan.blocks.size(), false);
   if (!job.derive.base.empty() && !DeriveDigests(job, digests, derived)) return "result=refused reason=base";
   const std::string unhashed = StateParallel(plan.blocks.size(), options_.io_threads, [&](size_t index, StateBounce&) -> std::string {
-    if (!derived[index]) digests[index] = DigestRanges(snapshot.bytes, plan.blocks[index].ranges);
+    if (!derived[index])
+      digests[index] = DigestAndChecksumRanges(snapshot.bytes, plan.blocks[index].ranges, SnapshotChunkPool::kChunkBytes, sums[index]);
     return "";
   });
   if (!unhashed.empty()) return "result=refused reason=" + unhashed;  // memory, or lost
@@ -244,7 +245,7 @@ std::string StateDisk<Snapshot>::PrepareWriteBlocks(const Job& job, double start
   meta.blocks.reserve(plan.blocks.size());
   meta.digests = digests;
   for (size_t i = 0; i < plan.blocks.size(); ++i) {
-    entries.push_back({digests[i], RangeBytes(plan.blocks[i].ranges), plan.blocks[i].ranges});
+    entries.push_back({digests[i], RangeBytes(plan.blocks[i].ranges), plan.blocks[i].ranges, std::move(sums[i])});
     meta.blocks.push_back(BlockName(meta.policy.tenant, digests[i], entries.back().bytes));
   }
   meta.file_bytes = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, plan.rest,

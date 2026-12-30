@@ -237,12 +237,14 @@ class StateSiblings {
   // choice does not depend on the directory order). The lock is only tested here, not kept: Remove takes it again. A
   // folder that cannot be read is left out: its bytes are not known, so it neither counts nor leaves. It gives one
   // `walk_error` line.
-  std::vector<Folder> Scan(bool kv_pages = true) {
+  // `reuse`: a folder whose directory did not change since an earlier walk gives the count of that walk. A choice of what to
+  // remove never comes from such a count (Trim).
+  std::vector<Folder> Scan(bool kv_pages = true, bool reuse = false) {
     std::vector<Folder> folders;
-    ScanParent(root_.Get(), StateFolderKind::Slots, folders);
+    ScanParent(root_.Get(), StateFolderKind::Slots, folders, reuse);
     if (kv_pages) {
       const StateFd parent = Parent(StateFolderKind::KvPages);
-      if (parent.Valid()) ScanParent(parent.Get(), StateFolderKind::KvPages, folders);
+      if (parent.Valid()) ScanParent(parent.Get(), StateFolderKind::KvPages, folders, reuse);
       else if (!Absent(errno)) WalkFailed(kKvPagesFolder, errno);
     }
     std::sort(folders.begin(), folders.end(), [](const Folder& x, const Folder& y) {
@@ -280,6 +282,7 @@ class StateSiblings {
       if (::unlinkat(at.Get(), kStateLockName, 0) != 0 && errno != ENOENT && !first) first = errno;
       // A foreign file keeps the folder: that is not a failure. `lock` closes after this (review state-cap L1).
       folder.gone = ::unlinkat(parent.Get(), base.c_str(), AT_REMOVEDIR) == 0;
+      if (folder.gone) walks_.erase(folder.name);
     }
     if (folder.cut && first && !DiskFull(first) && first != EWOULDBLOCK) remove_after_[folder.name] = Now() + kRetrySeconds;
     log_("state_disk remove_dir dir=" + folder.name + " reason=" + reason + " bytes=" +
@@ -297,9 +300,20 @@ class StateSiblings {
   // `force`, or a count older than scan_seconds, scans again.
   TrimCounts Trim(uint64_t own, uint64_t need, uint64_t budget, bool force) {
     if (!force && !StateBytesOver(budget, own, Bytes(), need) && Now() - scanned_ < scan_seconds_) return {};
-    auto folders = Scan();
-    uint64_t total = 0;
-    for (const auto& folder : folders) total += folder.bytes;
+    const auto sum = [](const std::vector<Folder>& folders) {
+      uint64_t bytes = 0;
+      for (const auto& folder : folders) bytes += folder.bytes;
+      return bytes;
+    };
+    auto folders = Scan(/*kv_pages=*/true, /*reuse=*/!force);
+    uint64_t total = sum(folders);
+    // Folders leave only on the counts of a full walk.
+    if (!force && StateBytesOver(budget, own, total, need) &&
+        std::any_of(folders.begin(), folders.end(),
+                    [&](const Folder& folder) { return !folder.Empty() && !Waiting(remove_after_, folder.name); })) {
+      folders = Scan();
+      total = sum(folders);
+    }
     TrimCounts counts;
     for (auto& folder : folders) {
       if (!StateBytesOver(budget, own, total, need)) break;
@@ -421,7 +435,7 @@ class StateSiblings {
     log_after_[name] = Now() + kRetrySeconds;
     log_("state_disk walk_error dir=" + name + " errno=" + std::to_string(error));
   }
-  void ScanParent(int parent, StateFolderKind kind, std::vector<Folder>& folders) {
+  void ScanParent(int parent, StateFolderKind kind, std::vector<Folder>& folders, bool reuse) {
     const bool kv = kind == StateFolderKind::KvPages;
     std::vector<std::string> names;
     if (const int error = StateFolderNames(parent, names)) WalkFailed(kv ? kKvPagesFolder : "root", error);
@@ -434,13 +448,13 @@ class StateSiblings {
       const StateFd at = OpenOwnedFolderAt(parent, base);
       if (!at.Valid()) {
         if (!Absent(errno)) WalkFailed(folder.name, errno);
-      } else if (ScanFolder(at.Get(), folder)) {
+      } else if (ScanFolder(at.Get(), folder, reuse)) {
         folders.push_back(std::move(folder));
       }
     }
   }
   // false: a live engine holds the folder, or it cannot be read.
-  bool ScanFolder(int at, Folder& folder) {
+  bool ScanFolder(int at, Folder& folder, bool reuse) {
     struct stat info{};
     const StateFd lock = OpenStateLock(at, /*make=*/false);
     if (lock.Valid()) {
@@ -453,6 +467,17 @@ class StateSiblings {
       WalkFailed(folder.name, errno);  // a link, or a file that is not ours: the folder may be in use
       return false;
     }
+    // Read before the walk: a change during the walk gives another time than the one that stays with the count.
+    struct stat directory{};
+    const bool known = ::fstat(at, &directory) == 0;
+    const auto walked = walks_.find(folder.name);
+    if (reuse && known && walked != walks_.end() && walked->second.Same(directory)) {
+      folder.bytes = walked->second.bytes;
+      folder.files = walked->second.files;
+      folder.used_ns = std::max(folder.used_ns, walked->second.used_ns);
+      return true;
+    }
+    if (walked != walks_.end()) walks_.erase(walked);
     std::vector<std::string> names;
     if (const int error = StateFolderNames(at, names)) {
       const bool gone = ::fstat(at, &info) == 0 && info.st_nlink == 0;  // another engine removed it meanwhile
@@ -466,8 +491,35 @@ class StateSiblings {
       folder.used_ns = std::max(folder.used_ns, ModifiedNs(info));
     }
     if (folder.Empty() && ::fstat(at, &info) == 0) folder.used_ns = ModifiedNs(info);
+    // A store gives a file its name with a rename and never writes to it again, so each change of the tier files changes
+    // the directory. The clock of a file system can have steps of some milliseconds: a change just before the walk could
+    // have the time of a change just after it, so the count of a folder that changed lately does not stay.
+    if (known && !folder.Empty() && Walk::Settled(directory))
+      walks_[folder.name] = {directory.st_dev, directory.st_ino, ModifiedNs(directory), ChangedNs(directory),
+                             folder.bytes, folder.files, folder.used_ns};
     return true;
   }
+  static int64_t ChangedNs(const struct stat& info) {
+    return int64_t(info.st_ctim.tv_sec) * kSecondNs + info.st_ctim.tv_nsec;
+  }
+  // The count of a full walk of a folder, and the directory as it was then.
+  struct Walk {
+    dev_t device;
+    ino_t inode;
+    int64_t modified_ns, changed_ns;
+    uint64_t bytes, files;
+    int64_t used_ns;
+    bool Same(const struct stat& now) const {
+      return device == now.st_dev && inode == now.st_ino && modified_ns == ModifiedNs(now) && changed_ns == ChangedNs(now);
+    }
+    static bool Settled(const struct stat& directory) {
+      constexpr int64_t kSettleNs = 2 * kSecondNs;
+      struct timespec now{};
+      if (::clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
+      const int64_t newest = std::max(ModifiedNs(directory), ChangedNs(directory));
+      return int64_t(now.tv_sec) * kSecondNs + now.tv_nsec - newest > kSettleNs;
+    }
+  };
 
   StateFd root_;
   StateFd own_folder_;  // keeps the flock on the own folder (Hold)
@@ -479,6 +531,7 @@ class StateSiblings {
   // By folder name: the time of the next removal try, and of the next walk_error line. A walk error does not delay a
   // removal: a folder that can be read again counts and leaves as the others do.
   std::map<std::string, double> remove_after_, log_after_;
+  std::map<std::string, Walk> walks_;  // by folder name: the last full walk of a folder that had settled
 };
 
 }  // namespace crucible
