@@ -140,7 +140,8 @@ impl Tokenizer for Script {
         Ok(self.pieces[token as usize] == EOS)
     }
     fn has(&self, name: &str) -> bool {
-        self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id")
+        (self.family == "breakpoints" && name == "cache_breakpoint_tokens")
+            || (self.family.starts_with("phase_") && matches!(name, "think_end_id" | "tool_start_id" | "tool_end_id"))
     }
     fn think_end_id(&self) -> Value {
         if self.family.starts_with("phase_") {

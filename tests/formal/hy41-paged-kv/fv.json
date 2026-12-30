@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "bffa6d5922d4c1af67216d4640ccb1cfb7886661",
+  "syncCommit": "a9c7c59605a794f08e9e99bef6cce7792a0b1ada",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -25,6 +25,10 @@
     "lifoPauseOrderValid"
   ],
   "covers": [
+    {
+      "path": "engine/runtime/kv_page_pool_eviction.h",
+      "what": "Demand eviction by replay rows per byte of exclusive KV, grid state and dependent tail payloads. Contraction uses LRU."
+    },
     {
       "path": "engine/ffi/hy4flash_paged_kv.h",
       "what": "Hy4FlashPagedStorage (AttachSlot, BindSlotPages, SetSegment, TransferPartialTail, ExtractTurnCheckpoint, RestoreTurnCheckpoint), Hy4FlashPagedKvPolicy, Hy4FlashPagedKvManager (OpenSequence, MakeTailPrivate, CaptureCheckpoint, CaptureTail, MaybeCaptureDecodeCheckpoint, Reload, Find, Restore)"

@@ -2024,7 +2024,66 @@ static void TestParkedPromptDoesNotProveReuse(size_t match_limit, bool prefill =
   pool.CheckInvariants();
 }
 
+// A replacement saves only the rows since the last surviving recurrent checkpoint.
+static void TestJointCheckpointPrice() {
+  std::mt19937 rng(0x4155);
+  for (int trial = 0; trial < 200; ++trial) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 32;
+    cfg.page_bytes = 1 + rng() % 256;
+    KvPagePool pool(cfg);
+    int32_t expected = -1;
+    uint64_t best_rows = 0, best_bytes = 0;
+    for (int id = 1; id <= 4; ++id) {
+      const size_t length = 2 + rng() % 7;
+      const size_t base = rng() % length;
+      const uint64_t state = 1 + rng() % 2048;
+      CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(id * 1000, length * kKvPageTokens), {}, {}, id));
+      if (base) CHECK(pool.AttachGdpCheckpoint(id, base - 1, id + 100, 512));
+      CHECK(pool.AttachGdpCheckpoint(id, length - 1, id, state));
+      const uint64_t rows = (length - base) * kKvPageTokens;
+      const uint64_t bytes = state + (length - base) * cfg.page_bytes;
+      if (expected < 0 || rows * best_bytes < best_rows * bytes) {
+        expected = pool.GetPageTableView(id).page_ids[length - 1];
+        best_rows = rows;
+        best_bytes = bytes;
+      }
+      CHECK(pool.ReleaseSequence(id));
+    }
+    auto evicted = pool.EvictOneColdLeaf({}, false);
+    CHECK(evicted.evicted && evicted.page_id == expected);
+    CHECK(evicted.evicted_gdp_checkpoint && pool.DrainEvictedGdpCheckpoints().size() == 1);
+    pool.CheckInvariants();
+  }
+}
+
+// The page can outlive its state. A pending shared boundary keeps the whole chain, not only the last image page.
+static void TestSharedAncestorHint() {
+  using Retention = KvPagePool::CheckpointRetention;
+  for (const auto mode : {Retention::Missing, Retention::Shared, Retention::Resident}) {
+    KvPagePoolConfig cfg;
+    cfg.total_pages = 6;
+    KvPagePool pool(cfg);
+    pool.SetCheckpointRetention([mode](uint64_t id) {
+      return id == (mode == Retention::Shared ? 1u : 2u) ? mode : Retention::Resident;
+    });
+    for (int id : {1, 2}) {
+      CHECK(pool.OpenSequence(id, MakeTenant(id), MakeTokens(10, 128), {}, {}, id));
+      CHECK(pool.AttachGdpCheckpoint(id, 1, id, 4096));
+      CHECK(pool.ReleaseSequence(id));
+    }
+    const auto evicted = pool.EvictOneColdLeaf({}, false);
+    const int victim = mode == Retention::Resident ? 1 : 2;
+    CHECK(evicted.evicted_gdp_checkpoint && evicted.evicted_gdp_checkpoint->checkpoint_id == uint64_t(victim));
+    CHECK(pool.PlanPrefix(MakeTenant(3 - victim), MakeTokens(10, 128), {}).matched_nodes.size() == 2);
+    CHECK(pool.OpenSequence(3, kLocalTenant, MakeTokens(20, 384), {}, {}, 3));  // progress even for a shared leaf
+    pool.CheckInvariants();
+  }
+}
+
 int main() {
+  TestSharedAncestorHint();
+  TestJointCheckpointPrice();
   TestParkedPromptDoesNotProveReuse(200000);
   TestParkedPromptDoesNotProveReuse(200000 - kKvPageTokens);
   TestParkedPromptDoesNotProveReuse(200000, /*prefill=*/true);

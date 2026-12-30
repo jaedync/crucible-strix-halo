@@ -46,6 +46,33 @@ struct State {
     bytes: usize,
 }
 
+/// Tekken v15 applies BPE separately to each regex match. A punctuation match can continue
+/// through LF and '/', and a whitespace match can cross blank lines. Split only where both
+/// must end so breakpoint prefixes can reuse whole pieces of the prompt.
+fn nano_pieces(mut text: &str) -> impl Iterator<Item = &str> {
+    const TARGET: usize = 16 * 1024;
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        // Bound scans on cache hits for both long lines and runs of blank lines.
+        let start = text.ceil_char_boundary(TARGET);
+        let window = &text[start..text.floor_char_boundary(2 * TARGET)];
+        let end = window
+            .match_indices('\n')
+            .take(32)
+            .map(|(i, _)| i + 1)
+            .find(|&at| {
+                let line = &window[at..];
+                !line.starts_with('/') && line.trim_start_matches([' ', '\t']).starts_with(|c: char| !c.is_whitespace())
+            })
+            .map_or(text.len(), |at| start + at);
+        let (piece, rest) = text.split_at(end);
+        text = rest;
+        Some(piece)
+    })
+}
+
 impl PieceCache {
     pub(crate) fn get(&self, text: &str, special: bool) -> Option<Arc<[u32]>> {
         if !(MIN_BYTES..=self.limits.bytes).contains(&text.len()) {
@@ -98,12 +125,14 @@ impl PieceCache {
                     if has_surrogate(text) {
                         return Err(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
                     }
-                    if let Some(hit) = cache.get(text, false) {
-                        ids.extend(hit.iter().copied().map(i64::from));
-                    } else {
-                        let piece = tokenizer.encode(text)?;
-                        cache.insert(text, false, &piece);
-                        ids.extend(piece.into_iter().map(i64::from));
+                    for text in nano_pieces(text) {
+                        if let Some(hit) = cache.get(text, false) {
+                            ids.extend(hit.iter().copied().map(i64::from));
+                        } else {
+                            let piece = tokenizer.encode(text)?;
+                            cache.insert(text, false, &piece);
+                            ids.extend(piece.into_iter().map(i64::from));
+                        }
                     }
                 }
             }
@@ -115,6 +144,51 @@ impl PieceCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crucible_chat::surrogates::has_surrogate;
+    use std::path::Path;
+
+    #[test]
+    fn nano_pieces_keep_newline_runs_and_numeric_groups_intact() {
+        let line = format!("{}\r\n/\n/\n  \n", "雪".repeat(6000));
+        let digits = "1234567890".repeat(2000);
+        let text = format!("{line}{digits}\n    End");
+        let pieces = nano_pieces(&text).collect::<Vec<_>>();
+        assert_eq!(pieces, [line.as_str(), &format!("{digits}\n"), "    End"]);
+        for tail in ["雪", "   // comment", "\t9", "!", "a"] {
+            assert_eq!(nano_pieces(&format!("{line}{tail}")).next(), Some(line.as_str()));
+        }
+        for tail in ["", "/", "  \t", "\r\n", "\u{0085}\n", "\u{00a0}"] {
+            let text = format!("{line}{tail}");
+            assert_eq!(nano_pieces(&text).collect::<Vec<_>>(), [text.as_str()]);
+        }
+        assert_eq!(nano_pieces(&digits).collect::<Vec<_>>(), [digits.as_str()]);
+        assert_eq!(nano_pieces("a\nb").collect::<Vec<_>>(), ["a\nb"]);
+    }
+
+    #[test]
+    fn nano_pieces_fall_back_to_the_whole_segment_without_a_nearby_cut() {
+        let no_line = format!("{}\nNext", "a".repeat(40000));
+        let blank = format!("{}{}Next", "a".repeat(18000), "\n".repeat(33));
+        for text in [&no_line, &blank] {
+            assert_eq!(nano_pieces(text).collect::<Vec<_>>(), [text.as_str()]);
+        }
+    }
+
+    #[test]
+    #[ignore = "set NEMOCHONK_CHECKPOINT to a Nano Preview directory with tekken.json"]
+    fn nano_cache_shares_complete_lines_and_matches_whole_segment_ids() {
+        let root = std::env::var_os("NEMOCHONK_CHECKPOINT").expect("NEMOCHONK_CHECKPOINT");
+        let tokenizer = nemochonk::Tekken::load(Path::new(&root)).unwrap();
+        let cache = PieceCache::default();
+        let prefix = format!("{}1234567.\r\n/\n/\n", "aé 42 ".repeat(3000));
+        for tail in ["Chapter two", "9876543210", "雪", "[THINK]", "!", "\t  indented", "  // comment"] {
+            let segs = [nemochonk::Segment::Text(format!("{prefix}{tail}{prefix}{tail}"))];
+            let cached = PieceCache::encode_nemochonk(Some(&cache), &tokenizer, &segs, has_surrogate).unwrap();
+            let whole = tokenizer.encode_chat(&segs).unwrap();
+            assert!(cached.iter().copied().eq(whole.into_iter().map(i64::from)));
+            assert!(cache.get(&prefix, false).is_some());
+        }
+    }
 
     #[test]
     fn repeated_piece_skips_encoding_only_for_identical_mode_and_bytes() {

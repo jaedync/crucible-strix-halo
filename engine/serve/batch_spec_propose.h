@@ -60,7 +60,7 @@ std::vector<int> BatchSpecDecoderT<E>::Propose(State& s, int last, size_t remain
       const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
       if (s.lookup && (s.history.Empty() || s.history.Back() != last))
         throw std::logic_error("lookup history does not match the emitted tokens");
-      auto drafts = first.Forced() ? std::vector<int>{} : s.history.StackedDraft(std::min(s.lookup, copy_depth));
+      auto drafts = first.Forced() ? std::vector<int>{} : Lookup(s, copy_depth);
       if (first.Forced() || !drafts.empty()) {
         // A lead already in flight uses the same stream. The KV-only write supersedes it.
         s.lead = 0;
@@ -278,7 +278,7 @@ template <class E>
 void BatchSpecDecoderT<E>::FirstDraft(Chain& c, bool wide_batch) {
   State& s = *c.s;
   Proposal& p = s.proposal;
-  auto copied = s.history.Continue(std::min(s.lookup, c.copy_depth), c.drafts.front());
+  auto copied = Lookup(s, c.copy_depth, c.drafts.front());
   if (copied.size() > 1 && copied.front() == c.drafts.front()) {
     p.lookup = true;
     c.drafts = copied;
@@ -367,7 +367,7 @@ std::vector<int> BatchSpecDecoderT<E>::GreedyDrafts(State& s, int depth, int cop
   std::vector<int> drafts{led ? Timed(s, [&] { return engine_.MtpLeadWait(epoch).token; })
                               : Timed(s, [&] { return engine_.Mtp(stk, s.ctoks.data(), rc, s.mpos, true, false); })[rc - 1]};
   s.mpos += rc;
-  auto copied = s.history.Continue(std::min(s.lookup, copy_depth), drafts.front());
+  auto copied = Lookup(s, copy_depth, drafts.front());
   if (copied.size() > 1) {
     lookup = true;
     crucible::TrimDrafts(copied, s.stops, copy_depth);
@@ -424,7 +424,7 @@ std::vector<int> BatchSpecDecoderT<E>::SampledDrafts(State& s, int depth, int co
   });
   s.mpos += rows;
   std::vector<int> drafts{first};
-  auto copied = s.history.Continue(std::min(s.lookup, copy_depth), first);
+  auto copied = Lookup(s, copy_depth, first);
   if (copied.size() > 1) {
     lookup = true;
     crucible::TrimDrafts(copied, s.stops, copy_depth);

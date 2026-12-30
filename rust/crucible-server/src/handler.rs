@@ -17,6 +17,7 @@ use crucible_chat::{Dict, Value};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
+mod breakpoints;
 mod choices;
 mod pro;
 mod query;
@@ -995,20 +996,15 @@ impl<'s> Handler<'s> {
                 }
             }
         }
-        if !request.cache_breakpoints.is_empty()
-            && request.cache_control != "bypass"
-            && service.tokenizer.has("cache_breakpoint_tokens")
-        {
-            let bps = service.tokenizer.cache_breakpoint_tokens(&request, &prompt_ids)?;
-            if !bps.is_empty() {
-                options.insert("cache_breakpoints".into(), ints(&bps));
-            }
-        }
+        let cache_breakpoint_s = breakpoints::resolve(service, &request, &prompt_ids, &mut options)?;
         if service.opt.extend_tool_tails && crate::tool_tail::running(service.tail_extensions.as_ref(), &prompt_ids)? {
             let tails = service.tail_extensions.clone();
             crate::tool_tail::wait(tails.as_ref(), &prompt_ids, service.log.as_ref(), &mut || self.idle())?;
         }
         let mut first_options = options.clone();
+        if let Some(seconds) = cache_breakpoint_s {
+            first_options.insert("cache_breakpoint_s".into(), Value::Float(seconds));
+        }
         self.tracked.start(&mut first_options)?;
         if let Some(c) = &cap {
             first_options.insert("think_cap".into(), Value::Int(c.tokens));

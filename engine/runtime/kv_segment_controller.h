@@ -129,6 +129,22 @@ class KvSegmentController {
         pool_(PoolConfig(config_)),
         admission_(pool_),
         checkpoints_(pool_, grid_checkpoint_bytes, cache_budget_bytes) {
+    pool_.SetCheckpointRetention([this](uint64_t id) {
+      using Retention = KvPagePool::CheckpointRetention;
+      return checkpoints_.FindGrid(id) ? Retention::Resident : Retention::Missing;
+    });
+    // A tail can acquire its page key after insertion. Read its current key and charge rather than
+    // keeping a second index that can go stale on replacement, pruning, or a disk reload.
+    pool_.SetTailCharge([this](const PageKey& key) {
+      KvPagePool::TailCharge cost;
+      for (const auto& entry : checkpoints_.OffGrid()) {
+        if (entry.last_full_key != key) continue;
+        ++cost.count;
+        cost.suffix_rows += entry.TokenCount() % kKvPageTokens;
+        cost.bytes += double(entry.charge);
+      }
+      return cost;
+    });
     NotePoolBytes();
     // GPU counters refresh on a background thread, never on the decode thread (#168).
     pressure_.StartGpuSampler();

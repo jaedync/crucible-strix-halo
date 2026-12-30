@@ -536,7 +536,7 @@ __device__ __forceinline__ float DecodeRow(const float (&sums)[Rows], unsigned l
   for (int r = 0; r < Rows; ++r) {
     float x = sums[r];
     const int bits = __float_as_int(x);
-    x += __int_as_float(__builtin_amdgcn_permlanex16(bits, bits, 0x76543210u, 0xfedcba98u, false, false));
+    x += __int_as_float(__builtin_amdgcn_permlanex16(0u, bits, 0x76543210u, 0xfedcba98u, true, true));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x168, 15, 15, true));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x164, 15, 15, true));
     x += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x162, 15, 15, true));

@@ -164,4 +164,12 @@ inline std::optional<uint64_t> StartHostMemoryFromMeminfoCapped(
   return drm_room ? std::min(avail, *drm_room) : avail;
 }
 
+// Both initial admission and optional indexes need the same UMA limit.
+inline std::optional<uint64_t> AvailableHostMemoryForStart() {
+  std::ifstream file("/proc/meminfo");
+  std::ostringstream text;
+  text << file.rdbuf();
+  return StartHostMemoryFromMeminfoCapped(text.str(), ProbeDrmRoomBytes());
+}
+
 }  // namespace crucible

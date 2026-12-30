@@ -2,6 +2,7 @@
 #pragma once
 #include <hip/hip_fp16.h>
 #include "../model/flashnext/geometry.h"
+#include "../gfx1151/stride_pad.h"
 #if !defined(MODULAR_BUILD) || defined(MODULAR_HC_TU)
 #include "ops.h"
 #include "../gfx1151/prefill_wmma.h"
@@ -22,6 +23,9 @@ constexpr int kBigStep=32, kBigPad=kBigStep+8;
 
 #if defined(MODULAR_BUILD) && !defined(MODULAR_HC_TU)
 void LaunchPrefillPack(const float* x, __half* hi, __half* lo, int N);
+#ifndef QWEN4_MODEL_TARGET
+void LaunchPaddedPle(const __half* W, const float* x, __half* packed, float* y, int ldy, int R);
+#endif
 void LaunchHcFragFn(const __half* fn, int M, __half* ff);
 void LaunchHcFragUp(const __half* up, __half* uf);
 void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, const __half* fnf, int M,
@@ -650,7 +654,7 @@ __global__ void __launch_bounds__(256) PrefillDenseTileKernel(const __half* W,in
 // - RB = 64: 4 waves own 64 rows by 128 columns (more blocks for small O).
 // Same per-output k order: bitwise equal (bench/dense_next.hip: R8192 router
 // 1,930 -> 826 us, a/b 1,150 -> 561 us, PLE kv 28.1 -> 17.1 ms, cold caches).
-template<int DEPTH=4,int RB=64>
+template<int DEPTH=4,int RB=64,int XStride=kHidden>
 __global__ void __launch_bounds__(RB*2) PrefillDenseSwKernel(const __half* W,int O,
     const __half* x,float* y,int ldy,int R,int G) {
   constexpr int kSteps=kHidden/kBigStep, NT=RB*2, PA=RB*4/NT, PB=512/NT;
@@ -664,7 +668,7 @@ __global__ void __launch_bounds__(RB*2) PrefillDenseSwKernel(const __half* W,int
 #pragma unroll
   for (int q=0;q<PA;++q) {
     const int idx=t+q*NT,row=idx>>2,part=(idx&3)*8;
-    ap[q]=x+(size_t)min(r0+row,R-1)*kHidden+part;
+    ap[q]=x+(size_t)min(r0+row,R-1)*XStride+part;
   }
 #pragma unroll
   for (int q=0;q<PB;++q) {
@@ -763,6 +767,25 @@ __global__ void __launch_bounds__(RB*2) PrefillDenseSwKernel(const __half* W,int
       }
     }
 }
+
+#ifndef QWEN4_MODEL_TARGET
+constexpr int kPlePitch = PrefillPleHalfStride(kHidden, kPlePadMinRows);
+// The existing transform scratch holds at least kWide halves per input row.
+static_assert(kPlePitch <= kWide && kHidden % 256 == 0);
+__global__ void __launch_bounds__(256) PackPleKernel(const float* x, __half* packed) {
+  const int d = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+  packed[r * kPlePitch + d] = __float2half(x[r * kHidden + d]);
+}
+
+#ifndef MODULAR_BUILD
+inline
+#endif
+void LaunchPaddedPle(const __half* W, const float* x, __half* packed, float* y, int ldy, int R) {
+  PackPleKernel<<<dim3(kHidden / 256, R), 256>>>(x, packed);
+  const int blocks = ((R + 127) / 128) * ((kPleKvWidth + 127) / 128);
+  PrefillDenseSwKernel<4, 128, kPlePitch><<<blocks, 256>>>(W, kPleKvWidth, packed, y, ldy, R, 16);
+}
+#endif
 
 #ifndef MODULAR_BUILD
 inline

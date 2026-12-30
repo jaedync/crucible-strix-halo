@@ -121,7 +121,7 @@ __device__ __forceinline__ float ExpertFold(const float (&src)[Size]) {
       const float x=src[2*i], y=src[Size==1 ? 0 : 2*i+1];
       const int peer=__float_as_int((threadIdx.x&D) ? x : y);
       int other;
-      if constexpr (D==16) other=__builtin_amdgcn_permlanex16(peer,peer,0x76543210u,0xfedcba98u,false,false);
+      if constexpr (D==16) other=__builtin_amdgcn_permlanex16(0u,peer,0x76543210u,0xfedcba98u,true,true);
       else other=__builtin_amdgcn_mov_dpp(peer,0x160|D,15,15,true);
       dst[i]=(threadIdx.x&D) ? __int_as_float(other)+y : x+__int_as_float(other);
     }

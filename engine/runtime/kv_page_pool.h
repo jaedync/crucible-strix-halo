@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <list>
 #include <stdexcept>
 #include <unordered_map>
@@ -905,81 +906,24 @@ class KvPagePool {
   // are, so the first order would take the last turn of each conversation in turn.
   enum class EvictOrder : uint8_t { UnprovenFirst, LeastRecentlyUsed };
 
-  // Evicts one cold leaf in O(1).
-  // When allow_spill is true, reserve space through SpillBudget before queuing the victim.
-  EvictResult EvictOneColdLeaf(PoolClock clock, bool allow_spill = true, EvictOrder order = EvictOrder::UnprovenFirst) {
-    EvictResult out;
-    if (ColdLeafCount() == 0) return out;
-    out.from_probation = NextVictimIsUnproven(order);
-    auto& leaves = out.from_probation ? probation_leaves_ : protected_leaves_;
-    auto victim = leaves.begin();
-    // Prefer a small helper within the same tier. Limit the search cost per page.
-    // Contraction still takes the oldest conversation, and expired leaves always leave first.
-    const TreeNode& first = nodes_[*victim];
-    if (order == EvictOrder::UnprovenFirst && first.hot_large && !pages_[first.page_id].expired) {
-      constexpr int kLookahead = 32;
-      auto next = victim;
-      for (int i = 0; i < kLookahead && ++next != leaves.end(); ++i) {
-        if (!nodes_[*next].hot_large) {
-          victim = next;
-          break;
-        }
-      }
-    }
-    const uint32_t node_id = *victim;
-    if (allow_spill) {
-      const auto& checkpoint = nodes_[node_id].gdp_checkpoint;
-      // Background eviction can wait for checkpoint space. Urgent allocation remains nonblocking.
-      if (checkpoint && spill_budget_.CheckpointQueueBusy(checkpoint->bytes)) {
-        QueueWriteThrough(node_id);
-        return EvictResult{};
-      }
-    }
-    leaves.erase(victim);
-    ++(out.from_probation ? stats_.probation_evictions : stats_.protected_evictions);
-
-    TreeNode& node = nodes_[node_id];
-    node.in_eviction_list = EvictionTier::None;
-    const int32_t page_id = node.page_id;
-    const PageKey key = node.key;
-    out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id);
-
-    PageDesc& page = pages_[static_cast<size_t>(page_id)];
-    page.tree_node = kInvalidTreeNode;
-    page.partial_len = 0;
-
-    out.evicted = true;
-    out.page_id = page_id;
-    ++stats_.cold_evictions;
-
-    if (!allow_spill) {
-      TransitionColdToFree(page_id);
-      out.bypassed_spill = true;
-      ++stats_.urgent_spill_bypasses;
-      return out;
-    }
-
-    SpillTicket ticket;
-    const SpillDecision decision =
-        spill_budget_.TryEnqueue(config_.page_bytes, clock.now_s, clock.day_id, clock.nvme_temp_c, ticket);
-    out.spill_decision = decision;
-
-    if (decision == SpillDecision::Enqueue) {
-      ClearColdAge(page_id);
-      page.state = PageState::Spilling;
-      --counts_.cold_cached_pages;
-      ++counts_.spilling_pages;
-      SegmentDesc& seg = SegmentForPage(page_id);
-      --seg.pages_cold;
-      ++seg.pages_spilling;
-      spilling_.emplace(page_id, SpillingEntry{key, ticket});
-      enqueued_spills_.push_back(EnqueuedSpillDesc{page_id, key, out.evicted_gdp_checkpoint, !out.from_probation});
-      ++stats_.spills_enqueued;
-    } else {
-      TransitionColdToFree(page_id);
-    }
-    return out;
+  // The host can evict a payload while its page still carries the checkpoint ID. Each controller
+  // owns its pool and installs a read-only probe of the live store before the first open.
+  enum class CheckpointRetention { Missing, Resident, Shared };
+  void SetCheckpointRetention(std::function<CheckpointRetention(uint64_t)> probe) {
+    checkpoint_retention_ = std::move(probe);
   }
+
+  struct TailCharge {
+    size_t count = 0;
+    size_t suffix_rows = 0;
+    double bytes = 0;
+  };
+  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe) { tail_charge_ = std::move(probe); }
+
+  // A fixed window of leaves bounds the number of checkpoint probes.
+  // When allow_spill is true, reserve space through SpillBudget before queuing the victim.
+  inline EvictResult EvictOneColdLeaf(PoolClock clock, bool allow_spill = true,
+                                     EvictOrder order = EvictOrder::UnprovenFirst);
 
   SpillDecision TryReservePageWriteThrough(PoolClock clock, SpillTicket& ticket_out) {
     return spill_budget_.TryReserveWriteThrough(config_.page_bytes, clock.now_s, clock.day_id,
@@ -1107,6 +1051,10 @@ class KvPagePool {
     std::vector<BlockDigest> block_hashes;
     uint32_t partial_tokens = 0;
   };
+
+  inline CheckpointRetention Retention(const TreeNode& node) const;
+  inline std::pair<bool, double> RecoveryPrice(const TreeNode& leaf) const;
+  inline std::list<uint32_t>::iterator AllocationVictim(std::list<uint32_t>& leaves) const;
 
   bool NextVictimIsUnproven(EvictOrder order) const {
     if (probation_leaves_.empty() || protected_leaves_.empty()) return !probation_leaves_.empty();
@@ -1454,6 +1402,8 @@ class KvPagePool {
     return out;
   }
 
+  std::function<CheckpointRetention(uint64_t)> checkpoint_retention_;
+  std::function<TailCharge(const PageKey&)> tail_charge_;
   KvPagePoolConfig config_{};
   SpillBudget spill_budget_;
   PoolCounts counts_{};
@@ -1491,6 +1441,7 @@ class KvPagePool {
 }  // namespace crucible
 
 // Member definitions and FIFO admission controller, one header for each concern.
+#include "kv_page_pool_eviction.h"
 #include "kv_page_pool_segments.h"
 #include "kv_page_pool_invariants.h"
 #include "kv_page_pool_admission.h"

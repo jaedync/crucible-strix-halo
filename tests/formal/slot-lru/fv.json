@@ -1,8 +1,12 @@
 {
   "spec": "slotLru.qnt",
   "quint": "0.33.1",
-  "syncCommit": "5f0931398afe34ca8399c4fb1ee948307e338223",
+  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
   "covers": [
+    {
+      "path": "rust/crucible-server/src/sched/batch/locality.rs",
+      "what": "The cohort can change the next candidate. Lease rotation, prefix waiting and pending token accounting follow the same transitions."
+    },
     {
       "path": "rust/crucible-server/src/sched/slot_lru.rs",
       "what": "44-80,152-224,238-372,387-441,457-571: slot selection, lease, heat and late outcomes"
@@ -13,7 +17,11 @@
     },
     {
       "path": "rust/crucible-server/src/sched/prefix_admission.rs",
-      "what": "10-155: text, common rows, plan and peer wait"
+      "what": "Shared tokens, grid alignment, admission and peer wait"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/prefix_admission/images.rs",
+      "what": "Full image identities, grid boundaries and the small-row reserve on both prompts"
     },
     {
       "path": "rust/crucible-server/src/sched/family_policy.rs",
@@ -83,7 +91,7 @@
   "checks": [
     {
       "name": "code",
-      "why": "Check leases, cache boundaries and admission at 8e4a411.",
+      "why": "Check leases, cache boundaries and admission, including same-image and in-image cuts.",
       "expect": "pass"
     },
     {
@@ -463,6 +471,9 @@
       "witnessEqual",
       "witnessPromote",
       "witnessImage",
+      "witnessImageSame",
+      "witnessImageSplit",
+      "witnessImageShort",
       "witnessRefresh",
       "witnessUneven"
     ]

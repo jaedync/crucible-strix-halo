@@ -222,7 +222,7 @@ impl Batch {
         Ok(CandidateOutcome::Open { slot_context: Some(slot), prepared: None })
     }
 
-    /// server/batch_backend.py: _admit. FIFO among turns that fit a free slot.
+    /// FIFO by arrival cohort. Within a cohort, prefer a ready image cluster or expert overlap.
     /// Stock turns (0 loop banks) bypass a bank-blocked looped head; looped turns stay FIFO behind the head looped
     /// turn so wide requests (such as T=4) never starve behind smaller T=2 turns.
     pub fn admit(&mut self) -> SchedResult<bool> {
@@ -256,7 +256,8 @@ impl Batch {
         self.kv_pool_blocked = false;
         let mut looped_blocked = false;
         let mut held_slots = 0;
-        let snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
+        let mut snapshot: Vec<Arc<SchedJob>> = self.waiting.iter().cloned().collect();
+        self.prefer_locality(&mut snapshot);
         for (idx, job) in snapshot.iter().enumerate() {
             match self.evaluate_waiting_candidate(idx, job, &snapshot, &mut looped_blocked, &mut held_slots)? {
                 CandidateOutcome::Skip => continue,
