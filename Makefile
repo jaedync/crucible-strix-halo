@@ -135,14 +135,17 @@ DEPFILES_CONSTRAINT := $(addsuffix .d,$(CONSTRAINT_OBJECTS))
 # third_party/patches/ that tools/vendor_patch.py applies to a copy under build/patched/ (exact context, no fuzz). The
 # copy compiles with the include dir of its upstream folder and the upstream path in __FILE__, so its object is the object
 # of the patched file in place.
-XGR_PATCHED := $(XGR_DIR)/cpp/json_schema_converter.cc
+XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc)
+XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
-build/$(XGR_DIR)/cpp/json_schema_converter.o: build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc Makefile
+build/patched/$(XGR_DIR)/cpp/grammar_matcher.cc: $(XGR_DIR)/cpp/grammar_matcher.cc $(XGR_PATCH_grammar_matcher) tools/vendor_patch.py
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_matcher) $@ --path $<
+$(patsubst %.cc,build/%.o,$(XGR_PATCHED)): build/%.o: build/patched/%.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 # -isystem: the codec reads the mask cache of a compiled grammar (third_party/xgrammar/cpp/compiled_grammar_impl.h).

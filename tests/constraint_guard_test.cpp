@@ -342,6 +342,38 @@ void RepeatMasks() {
   }
 }
 
+// Force a fresh replay in the reference. Equal string bytes can have different legal
+// continuations in an object key, an object value, or a nested collection.
+void ReplayMasks() {
+  auto tokens = CharTokens();
+  tokens.insert(tokens.end(), {"\":", "\",", "\"}", "\"]", "\"],", "\"}}", "\"],\"", "\xe2", "\x82", "\xac"});
+  const int rows = int(tokens.size());
+  xgrammar::TokenizerInfo info(tokens, xgrammar::VocabType::RAW, rows, std::vector<int32_t>{kStop}, false);
+  auto grammar = xgrammar::Grammar::FromJSONSchema(R"({"type":"object"})", true, std::nullopt, std::nullopt, true,
+                                                   kConstraintMaxWhitespace);
+  auto compiled = xgrammar::GrammarCompiler(info, 1, false).CompileGrammar(grammar);
+  xgrammar::GrammarMatcher live(compiled), fresh(compiled);
+  std::mt19937 rng(937);
+  for (const std::string text : {R"({"a":["same","bb"],"nested":{"key":"same"}})", R"({"a":{"same":"same"}})"}) {
+    live.Reset();
+    fresh.Reset();
+    for (size_t i = 0; i < text.size();) {
+      fresh.Rollback(0);
+      assert(MatcherMask(live, rows) == MatcherMask(fresh, rows));
+      if (i && rng() % 6 == 0) {
+        int n = 1 + int(rng() % std::min<size_t>(i, 4));
+        live.Rollback(n);
+        fresh.Rollback(n);
+        i -= size_t(n);
+      } else {
+        const int id = Id(text[i++]);
+        assert(live.AcceptToken(id) && fresh.AcceptToken(id));
+      }
+    }
+    assert(live.AcceptToken(kStop) && fresh.AcceptToken(kStop));
+  }
+}
+
 std::string RealTokenizer() {
   if (const char* path = std::getenv("CRUCIBLE_TOKENIZER_JSON")) return path;
   const char* home = std::getenv("HOME");
@@ -469,6 +501,7 @@ int main(int argc, char** argv) {
   Nested40000(*vocab);
   RoundTrip(*vocab);
   RepeatMasks();
+  ReplayMasks();
   RefusalCache();
   UnrelatedLoaderError();
   OutstandingFailures();

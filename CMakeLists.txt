@@ -393,27 +393,35 @@ target_compile_options(deepseekv41_parity_driver PRIVATE -O2 -UNDEBUG)
 # 2. Pure host C++20 static library: crucible_constraint (vendored xgrammar)
 # ---------------------------------------------------------------------------
 set(XGR_DIR "${CMAKE_SOURCE_DIR}/third_party/xgrammar")
-set(XGR_PATCH_SRC "${XGR_DIR}/cpp/json_schema_converter.cc")
-set(XGR_PATCH_FILE "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/0001-bounded-string-control-characters.patch")
-set(XGR_PATCHED_OUT "${CMAKE_BINARY_DIR}/patched/third_party/xgrammar/cpp/json_schema_converter.cc")
-
-add_custom_command(
-  OUTPUT "${XGR_PATCHED_OUT}"
-  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-          "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${XGR_PATCHED_OUT}"
-          --path "third_party/xgrammar/cpp/json_schema_converter.cc"
-  DEPENDS "${XGR_PATCH_SRC}" "${XGR_PATCH_FILE}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-  COMMENT "Patching vendored xgrammar json_schema_converter.cc"
-)
-
 file(GLOB XGR_ALL_SRCS CONFIGURE_DEPENDS
   "${XGR_DIR}/cpp/*.cc"
   "${XGR_DIR}/cpp/support/*.cc"
   "${XGR_DIR}/cpp/converter_ext/*.cc"
 )
-list(REMOVE_ITEM XGR_ALL_SRCS "${XGR_PATCH_SRC}")
+function(patch_xgrammar source patch)
+  set(rel "third_party/xgrammar/cpp/${source}")
+  set(input "${CMAKE_SOURCE_DIR}/${rel}")
+  set(diff "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/${patch}")
+  set(output "${CMAKE_BINARY_DIR}/patched/${rel}")
+  add_custom_command(
+    OUTPUT "${output}"
+    COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+            "${input}" "${diff}" "${output}" --path "${rel}"
+    DEPENDS "${input}" "${diff}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+    COMMENT "Patching vendored xgrammar ${source}"
+    VERBATIM
+  )
+  set_source_files_properties("${output}" PROPERTIES
+    COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
+  )
+  list(REMOVE_ITEM XGR_ALL_SRCS "${input}")
+  list(APPEND XGR_ALL_SRCS "${output}")
+  set(XGR_ALL_SRCS "${XGR_ALL_SRCS}" PARENT_SCOPE)
+endfunction()
+patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch)
+patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch)
 
-add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS} "${XGR_PATCHED_OUT}")
+add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS})
 set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_compile_definitions(crucible_xgr_core PRIVATE
   XGRAMMAR_ENABLE_CPPTRACE=0
@@ -427,9 +435,6 @@ target_include_directories(crucible_xgr_core PRIVATE
 target_include_directories(crucible_xgr_core SYSTEM PRIVATE
   "${XGR_DIR}/3rdparty/picojson"
   "${XGR_DIR}/3rdparty/dlpack/include"
-)
-set_source_files_properties("${XGR_PATCHED_OUT}" PROPERTIES
-  COMPILE_OPTIONS "-fmacro-prefix-map=${CMAKE_BINARY_DIR}/patched/="
 )
 
 add_library(crucible_constraint_xgr OBJECT engine/runtime/constraint_xgr.cc)

@@ -16,7 +16,7 @@ This repository vendors one third-party C++ library under `third_party/` (see [t
 | DLPack (bundled in XGrammar) | `third_party/xgrammar/3rdparty/dlpack/` | Tensor header definitions for XGrammar | Apache-2.0 (`third_party/xgrammar/3rdparty/dlpack/LICENSE`) |
 
 All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
-The build applies one local patch (`third_party/patches/xgrammar/0001-bounded-string-control-characters.patch`) to a build copy of `cpp/json_schema_converter.cc`.
+The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc` and `cpp/grammar_matcher.cc`.
 
 ## Reference implementation
 

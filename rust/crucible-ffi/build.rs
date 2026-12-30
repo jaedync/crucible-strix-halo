@@ -24,6 +24,11 @@ const FFI_FILES: [&str; 15] = [
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
+const XGR_PATCHES: [(&str, &str); 2] = [
+    ("json_schema_converter.cc", "0001-bounded-string-control-characters.patch"),
+    ("grammar_matcher.cc", "0002-single-leaf-replay.patch"),
+];
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ffi = manifest.join("../../engine/ffi");
@@ -50,10 +55,12 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
-    println!(
-        "cargo:rerun-if-changed={}",
-        manifest.join("../../third_party/patches/xgrammar/0001-bounded-string-control-characters.patch").display()
-    );
+    for (_, patch) in XGR_PATCHES {
+        println!(
+            "cargo:rerun-if-changed={}",
+            manifest.join("../../third_party/patches/xgrammar").join(patch).display()
+        );
+    }
     println!("cargo:rerun-if-changed={}", manifest.join("../../tools/vendor_patch.py").display());
     for var in [
         "CRUCIBLE_ENGINE_BUILD_DIR",
@@ -213,7 +220,6 @@ fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<P
     for rel in [
         "third_party/xgrammar/cpp",
         "third_party/xgrammar/include",
-        "third_party/patches/xgrammar/0001-bounded-string-control-characters.patch",
         "tools/vendor_patch.py",
         "engine/runtime/constraint.h",
         "engine/runtime/constraint_vocab.h",
@@ -227,22 +233,25 @@ fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<P
         println!("cargo:rerun-if-changed={}", root.join(rel).display());
     }
 
-    let patch_src = xgr.join("cpp/json_schema_converter.cc");
-    let patch_file = root.join("third_party/patches/xgrammar/0001-bounded-string-control-characters.patch");
     let patch_tool = root.join("tools/vendor_patch.py");
-    let patched_out = out.join("patched/third_party/xgrammar/cpp/json_schema_converter.cc");
-    if let Some(parent) = patched_out.parent() {
-        std::fs::create_dir_all(parent).expect("create patched xgrammar dir");
-    }
-    if !is_newer(&patched_out, &[&patch_src, &patch_file, &patch_tool, build_rs]) {
-        run(Command::new("python3")
-            .arg("-I")
-            .arg(&patch_tool)
-            .arg(&patch_src)
-            .arg(&patch_file)
-            .arg(&patched_out)
-            .arg("--path")
-            .arg("third_party/xgrammar/cpp/json_schema_converter.cc"));
+    let patched = out.join("patched");
+    let mut replacements = Vec::new();
+    for (source, patch) in XGR_PATCHES {
+        let rel = format!("third_party/xgrammar/cpp/{source}");
+        let src = root.join(&rel);
+        let diff = root.join("third_party/patches/xgrammar").join(patch);
+        let dest = patched.join(&rel);
+        if !is_newer(&dest, &[&src, &diff, &patch_tool, build_rs]) {
+            run(Command::new("python3")
+                .arg("-I")
+                .arg(&patch_tool)
+                .arg(&src)
+                .arg(diff)
+                .arg(&dest)
+                .arg("--path")
+                .arg(rel));
+        }
+        replacements.push((src, dest));
     }
 
     let mut xgr_srcs = Vec::new();
@@ -256,14 +265,16 @@ fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<P
         entries.sort();
         for p in entries {
             match p.extension().and_then(|e| e.to_str()) {
-                Some("cc") if rel != "include/xgrammar" && p != patch_src => xgr_srcs.push(p),
+                Some("cc") if rel != "include/xgrammar" => {
+                    let dest = replacements.iter().find(|(src, _)| *src == p);
+                    xgr_srcs.push(dest.map_or(p, |(_, path)| path.clone()));
+                }
                 Some("h" | "hpp") => xgr_hdrs.push(p),
                 _ => {}
             }
         }
     }
-    xgr_srcs.push(patched_out.clone());
-    (xgr_srcs, xgr_hdrs, patched_out)
+    (xgr_srcs, xgr_hdrs, patched)
 }
 
 const SANITIZE_FLAGS: [&str; 3] =
@@ -303,10 +314,10 @@ fn prepare_constraint_tasks(manifest: &Path, out: &Path, ctx: &CompileCtx<'_>) -
     let root = ctx.root;
     let runtime = root.join("engine/runtime");
     let build_rs = manifest.join("build.rs");
-    let (xgr_srcs, xgr_hdrs, patched_out) = xgr_sources(root, out, &build_rs);
+    let (xgr_srcs, xgr_hdrs, patched) = xgr_sources(root, out, &build_rs);
     let mut common_deps: Vec<&Path> = vec![&build_rs];
     common_deps.extend(xgr_hdrs.iter().map(PathBuf::as_path));
-    let patched_root = rel_to_root(root, &out.join("patched"));
+    let patched_root = rel_to_root(root, &patched);
     let mut compile_tasks = Vec::new();
     let mut prepare_archive = |dir: &Path, sanitize: bool| {
         let obj_dir = dir.join("xgr_objs");
@@ -319,7 +330,7 @@ fn prepare_constraint_tasks(manifest: &Path, out: &Path, ctx: &CompileCtx<'_>) -
             deps.push(src);
             if !is_newer(&obj, &deps) {
                 let mut cmd = xgr_compile_cmd(ctx, sanitize, false);
-                if *src == patched_out {
+                if src.starts_with(&patched) {
                     cmd.arg(format!("-fmacro-prefix-map={}/=", patched_root.display()));
                 }
                 compile_tasks.push(CompileTask::new(cmd, &rel_to_root(root, src), &obj));
