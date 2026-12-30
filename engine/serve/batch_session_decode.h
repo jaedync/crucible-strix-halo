@@ -1,6 +1,7 @@
 // BatchSession: decode steps, packed verification and the token choice.
 #pragma once
 #include "batch_session.h"
+#include "../runtime/head_support.h"
 
 namespace crucible {
 template <class E>
@@ -443,8 +444,19 @@ int BatchSession<E>::Sample(Request& state, int greedy, int row, const std::shar
     if (state.options.crucible_confidence && !(state.forked && !state.count))
       state.tok_conf = engine_.TokenConfidence(row);
   }
-  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   const sampling::Options& active = state.ActiveSampling();
+  if constexpr (requires { engine_.TargetHeadSupport(1, row, active.temperature); }) {
+    if (!saved && !state.options.top_logprobs && (!active.top_k || state.options.grammar) &&
+        sampling::CanScreenSupport(active) && HeadScreenFromEnv()) {
+      const auto support = engine_.TargetHeadSupport(1, row, active.temperature);
+      if (!support.empty()) {
+        if (auto token = sampling::TryHeadDraw(support.front(), engine_.Vocabulary(), active, state.penalties,
+                                               state.options.ids.size() + state.count, state.options.grammar.get()))
+          return *token;
+      }
+    }
+  }
+  if (state.options.grammar) return ConstrainedSample(state, greedy, row, saved);
   if (!active.HostDraw() || state.penalties.DryKeepsGreedy(active, greedy)) {
     CheckToken(greedy);
     if (state.options.top_logprobs) {
