@@ -40,7 +40,12 @@ class FullKvMemory {
   virtual Allocation Allocate(size_t bytes) {
     return Allocation(new (std::nothrow) uint8_t[bytes], std::default_delete<uint8_t[]>());
   }
-  virtual bool HasRoom(size_t, uint64_t) const { return true; }
+  virtual std::optional<uint64_t> AvailableHostBytes() const { return std::nullopt; }
+  virtual bool HasRoom(size_t bytes, uint64_t reserve) const {
+    if (!reserve) return true;
+    const auto available = AvailableHostBytes();
+    return !available || (*available >= reserve && bytes <= *available - reserve);
+  }
   virtual void Synchronize() {}
   virtual void Copy(void* dst, const void* src, size_t bytes) { std::memcpy(dst, src, bytes); }
   virtual void Transfer(KvPlanes block, uint8_t* host, bool restore) {
@@ -97,6 +102,7 @@ class FullKvStorage {
     return bool(ptr);
   }
   void FreeSegment(uint32_t segment) { segments_.at(segment).reset(); }
+  std::optional<uint64_t> AvailableHostBytes() const { return memory_->AvailableHostBytes(); }
   bool HasRoom(size_t bytes, uint64_t reserve) const { return memory_->HasRoom(bytes, reserve); }
   void Synchronize() { memory_->Synchronize(); }
   void Connect(int slot, uint8_t** table, int context) {

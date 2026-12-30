@@ -21,11 +21,7 @@ class FullKvGpuMemory final : public FullKvMemory {
     HIP_OK(status);
     return Allocation(ptr, [](uint8_t* p) { HIP_OK_CLEANUP(hipFree(p)); });
   }
-  bool HasRoom(size_t bytes, uint64_t reserve) const override {
-    if (!reserve) return true;
-    const auto available = AvailableHostMemory().value_or(0);
-    return available >= reserve && bytes <= available - reserve;
-  }
+  std::optional<uint64_t> AvailableHostBytes() const override { return AvailableHostMemory().value_or(0); }
   void Synchronize() override { HIP_OK(hipStreamSynchronize(stream_)); }
   void Copy(void* dst, const void* src, size_t bytes) override {
     HIP_OK(hipMemcpyWithStream(dst, src, bytes, hipMemcpyDefault, stream_));
