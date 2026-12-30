@@ -65,6 +65,11 @@ module torchspecPromoteWatchdog {
   // need not have changed the initial invocation. A timeout is a separate cut.
   action failActivation = all { Set("prepared", "swapped").contains(s.pc),
     s' = { ...s, pc: "undo", cause: "activation failed" } }
+  // watchdog.py:25-27,139-145. A cancelled Kiln switch fails immediately
+  // (dash/app.py:1565-1573). It never enters the invocation wait.
+  action cancel = all { s.pc == "swapped",
+    s' = { ...s, pc: "undo", input: "cancelled", cause: "activation failed",
+           served: "", stoppedUnit: true, stopped: not(AT_SYNC) } }
   action request = all { s.pc == "swapped", s' = { ...s, pc: "requested" } }
   // watchdog.py:140-145. The ID has changed, but publishing watching fails.
   // The updated dict is still in memory when _restore journals rolling_back.
@@ -128,18 +133,18 @@ module torchspecPromoteWatchdog {
   val drop = if (s.prior) w.hits * 100 < -5 * w.rounds else w.hits * 100 < 15 * w.rounds
   // watchdog.py:186-195. A service change can precede even a partial or
   // pending verdict, independently of the SQL snapshot.
-  action restartEarly = all { s.pc == "sample", not(enough and settled), not(s.changedId),
-    s' = { ...s, changedId: true } }
+  action restartEarly(phase: str): bool = all { s.pc == "sample", not(enough and settled), not(s.changedId),
+    s' = { ...s, changedId: true, input: phase, served: if (phase == "restart") s.served else "" } }
   val checkId = (not(enough) and w.count > 0) or (enough and not(settled))
   val reason = if (Set("invalid", "unavailable").contains(w.sample)) "telemetry or unit unavailable"
-    else if (s.changedId and checkId) "service restart"
+    else if (s.changedId and checkId) (if (s.input == "inactive") "service stopped" else "service restart")
     else if (w.sample == "stop") "service stopped"
     else if (Set("restart", "failed").contains(w.sample)) "service restart"
     else if (enough and not(settled) and w.age >= DEADLINE) "unsettled telemetry"
     else if (enough and settled and drop) "acceptance drop"
     else ""
   action poll = all { s.pc == "sample",
-    s' = if (reason != "") { ...s, pc: "undo", cause: reason, stopped: w.sample == "stop",
+    s' = if (reason != "") { ...s, pc: "undo", cause: reason, stopped: reason == "service stopped",
       served: if (Set("failed", "stop").contains(w.sample)) "" else s.served }
          else if (not(enough)) { ...s, pc: "shortPoll" }
          else if (not(settled)) { ...s, pc: "settling", turns: TURNS,
@@ -161,7 +166,7 @@ module torchspecPromoteWatchdog {
   val why = if (s.cause == "") "interrupted activation" else s.cause
   val readError = s.cause == "telemetry or unit unavailable"
   action mark = all { recovering, needRestore,
-    s' = { ...s, pc: "rolling", status: "rolling_back", cause: why, input: "",
+    s' = { ...s, pc: "rolling", status: "rolling_back", cause: why, input: if (s.stoppedUnit) s.input else "",
            id: if (s.input == "publish") "new" else s.id,
            turns: if (readError) s.turns else w.count } }
   // watchdog.py:163-166. ExecStart reads the pointer before the rename.
@@ -200,7 +205,7 @@ module torchspecPromoteWatchdog {
   // return, time advances, and enough completions eventually reach SQLite.
   action work = any {
     screen("ok"), all { s.pc == "start", nondet f = faults.oneOf() screen(f) },
-    backup, prepare, swap, failActivation, request, failArm,
+    backup, prepare, swap, failActivation, cancel, request, failArm,
     observe("new", RELOAD_WAIT),
     all { Set("requested", "delay").contains(s.pc),
       nondet unit = Set("old", "activating", "failed", "inactive").oneOf()
@@ -212,7 +217,8 @@ module torchspecPromoteWatchdog {
       nondet kind = complete.oneOf() commitRows(kind) },
     all { s.pc == "settling", nondet joined = Bool.oneOf()
       nondet age = Set(DEADLINE - 1, DEADLINE).oneOf() advance(joined, age) },
-    restartEarly, poll, crash, mark, startAgain, restore, loseReply, park, returnToService,
+    all { s.pc == "sample", nondet phase = Set("restart", "failed", "inactive").oneOf() restartEarly(phase) },
+    poll, crash, mark, startAgain, restore, loseReply, park, returnToService,
     all { s.pc == "restored", nondet tries = 1.to(ATTEMPTS).oneOf() reload(tries) },
     exhausted, finish, repeatPoll,
   }
@@ -245,7 +251,7 @@ module torchspecPromoteWatchdog {
   val baselineOwner = not(accepted and s.prior and 20 * w.hits < 3 * w.rounds)
   val lostOnce = not(s.lost) or s.acks <= 1
   val stopProgress = s.pc != "parked"
-  val checkEarly = not(s.changedId) or s.pc == "sample" or s.cause == "service restart"
+  val checkEarly = not(s.changedId) or s.pc == "sample" or Set("service restart", "service stopped").contains(s.cause)
   val protectArm = s.input != "publish" or s.pc == "undo"
   val finalStable = not(s.notified) or (s.pc == "done" and ((s.status == "accepted" and s.active == B) or
     (s.status == "rolled_back" and s.active == A)))
@@ -253,10 +259,13 @@ module torchspecPromoteWatchdog {
   val noCrossRun = not(accepted and s.prior)
   val noStartRace = not(s.notified and s.started and s.served == B)
   val noLostReply = not(s.notified and s.lost and s.acks == 2)
-  val noRefusal = s.pc != "parked"
+  val noRefusal = not(s.pc == "parked" and s.input == "inactive")
+  val noCancel = not(s.pc == "parked" and s.input == "cancelled")
+  val noEarlyStop = not(s.changedId and s.pc == "undo" and s.input == "inactive")
+  val noEarlyFailure = not(s.changedId and s.pc == "undo" and s.input == "failed")
   val noArmFailure = not(s.notified and s.cause == "activation failed" and s.id == "new")
-  val noEarlyRestart = not(s.changedId and s.pc == "undo" and not(enough))
-  val noPendingRestart = not(s.changedId and s.pc == "undo" and pending)
+  val noEarlyRestart = not(s.changedId and s.pc == "undo" and s.input == "restart" and not(enough))
+  val noPendingRestart = not(s.changedId and s.pc == "undo" and s.input == "restart" and pending)
   val noBadCounters = w.sample != "invalid" or s.cause == ""
   val noBusyRead = not(s.notified and w.sample == "unavailable")
   val noTransient = not(accepted and w.sample == "retryRead")
@@ -267,7 +276,7 @@ module torchspecPromoteWatchdog {
   val noDamage = not(s.pc == "protected" and s.input == "damaged")
   val noForeign = not(s.pc == "protected" and s.input == "foreign")
   val noShort = s.pc != "shortPoll"
-  val noStopped = not(s.notified and s.cause == "service stopped" and not(s.started))
+  val noStopped = not(s.notified and w.sample == "stop" and not(s.started))
   val noRestart = not(s.notified and w.sample == "restart")
   val noLow = not(s.notified and w.sample == "drop" and not(s.lost))
   val noEngine = not(s.pc == "settling" and w.sample == "engine")

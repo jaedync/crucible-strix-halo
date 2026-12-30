@@ -125,6 +125,13 @@
       }
     },
     {
+      "name": "sync-stop-timeout",
+      "why": "Unlike a cancelled switch, a successful command can reach the inactive observation at the reload deadline.",
+      "expect": {
+        "violates": "noRefusal"
+      }
+    },
+    {
       "name": "fixed",
       "why": "Require numeric temperature, settled baseline turns from the current draft, a durable restore receipt and a coordinated check of the stopped unit after rename.",
       "replace": [
@@ -516,7 +523,7 @@
     {
       "name": "mutant-early",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if count == TURNS and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):",
       "replace": [
         {
           "from": "(not(enough) and w.count > 0) or ",
@@ -530,7 +537,7 @@
     {
       "name": "mutant-unsettled",
       "base": "at-sync",
-      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if live is not None and (current.phase != 'active' or current.identifier != state['invocation']):",
+      "mirrors": "tools/spec_train/watchdog.py:191 if current.phase != 'active' or current.identifier != state['invocation']: -> if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):",
       "replace": [
         {
           "from": " or (enough and not(settled))",
@@ -567,6 +574,9 @@
       "noStartRace",
       "noLostReply",
       "noRefusal",
+      "noCancel",
+      "noEarlyStop",
+      "noEarlyFailure",
       "noArmFailure",
       "noEarlyRestart",
       "noPendingRestart",

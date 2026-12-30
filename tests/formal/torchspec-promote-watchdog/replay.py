@@ -158,7 +158,7 @@ class Replay:
             self.emit(event)
 
     def restoring(self, store, state, reason, **options):
-        if self.action in ('failActivation', 'failArm', 'observe', 'poll'):
+        if self.action in ('failActivation', 'cancel', 'failArm', 'observe', 'poll'):
             self.equal('rollback cause', reason, self.steps[self.pos]['s']['cause'])
             self.emit(self.action, 'undo')
         self.activation = False
@@ -166,6 +166,9 @@ class Replay:
 
     def switching(self):
         if self.activation:
+            if self.action == 'cancel':
+                self.phase, self.served = 'inactive', ''
+                raise subprocess.CalledProcessError(1, 'kiln')
             if self.action == 'failActivation':
                 raise OSError('reload failed')
             self.emit('request')
@@ -322,7 +325,11 @@ class Replay:
                     self.data.commit(self.pick('kind', 'prior' if self.fault == 'priorRun' else 'partial'))
                     self.emit('commitRows')
                 elif self.action == 'restartEarly':
-                    self.identifier = '9' * 32
+                    phase = self.pick('phase')
+                    if phase == 'restart':
+                        self.identifier = '9' * 32
+                    else:
+                        self.phase, self.served = phase, ''
                     self.emit('restartEarly')
                 elif self.action == 'returnToService':
                     self.start_service()

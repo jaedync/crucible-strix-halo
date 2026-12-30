@@ -39,8 +39,8 @@ CHANGES = {
     'restore': ('noRetry', 'watchdog', "if active == candidate or state['status'] == 'rolling_back':", 'if active == candidate:'),
     'wake': ('noStopped', 'watchdog', "if not state['stopped']:", 'if True:'),
     'final': ('noBoundary', 'watchdog', "if state['status'] in FINAL:", 'if False:'),
-    'early': ('noEarlyRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if count == TURNS and (current.phase != 'active' or current.identifier != state['invocation']):"),
-    'unsettled': ('noPendingRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if live is not None and (current.phase != 'active' or current.identifier != state['invocation']):"),
+    'early': ('noEarlyRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):"),
+    'unsettled': ('noPendingRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):"),
     'arm': ('noArmFailure', 'watchdog', "        _restore(store, state, 'activation failed')", "        if state['status'] != 'watching':\n            _restore(store, state, 'activation failed')"),
 }
 

@@ -20,19 +20,20 @@ The `fixed` variant changes assumptions in the model only. A is the original dra
 
 | One-worker TLC check | Distinct states | Depth | Result |
 | --- | ---: | ---: | --- |
-| `at-sync` | 3,186 | 22 | The 12 common invariants hold |
-| `fixed` | 1,219 | 21 | All 19 invariants hold |
+| `at-sync` | 3,780 | 22 | The 12 common invariants hold |
+| `fixed` | 1,804 | 21 | All 19 invariants hold |
 | `sync-temperature` | 8 | 2 | Non-numeric temperature passes |
-| `sync-baseline` | 199 | 9 | A late join changes the baseline |
-| `sync-prior-run` | 226 | 9 | A rejected draft supplies the baseline |
-| `sync-restart-race` | 776 | 13 | The pointer and running draft differ |
-| `sync-duplicate`, `sync-lost-reply` | 355 each | 11 | A successful switch repeats after a lost confirmation |
-| `sync-crash` | 669 | 13 | A successful switch repeats after a process exit |
-| `sync-stopped` | 269 | 10 | A refused switch leaves recovery pending |
+| `sync-baseline` | 220 | 9 | A late join changes the baseline |
+| `sync-prior-run` | 254 | 9 | A rejected draft supplies the baseline |
+| `sync-restart-race` | 954 | 13 | The pointer and running draft differ |
+| `sync-duplicate`, `sync-lost-reply` | 402 each | 11 | A successful switch repeats after a lost confirmation |
+| `sync-crash` | 807 | 13 | A successful switch repeats after a process exit |
+| `sync-stopped` | 173 | 9 | An immediate cancellation leaves recovery pending |
+| `sync-stop-timeout` | 306 | 10 | A refused switch leaves recovery pending |
 
-TLC stops at the first counterexample for each negative check. The eight checks above expose seven failures.
+TLC stops at the first counterexample for each negative check. The nine negative checks expose seven failures.
 The general `noThrash` check and the specific `lostOnce` check reach the same short path.
-The separate `noDuplicate` check isolates the crash path.
+The separate `noDuplicate` check isolates the crash path. Two checks cover a stopped profile.
 
 [The temporal checks](temporal.py) use weak fairness of `work`.
 Both models satisfy `completes`: the caller reaches a refusal, a pre-journal exit, or a final verdict and repeat poll.
@@ -84,17 +85,19 @@ All line numbers below refer to `tools/spec_train/`.
    The retry repeats the switch: B, A, A. For both duplicate paths, the proposed provider records the effect by run ID before returning.
    A local receipt written after the command still leaves a crash interval.
 7. **Stopped activation** (`stopProgress`, `watchdog.py:139-145,166-167`). Stop the service during activation. Refuse reload while it stays off.
-   After the timeout and two more polls, nine refused calls leave `rolling_back` on disk.
+   A cancelled command fails immediately. A successful command can instead reach the 600-second deadline with the unit inactive.
+   In both cases, activation and two more polls make nine refused calls. The journal still shows `rolling_back`.
    Confirm the operator stop and restore the pointer without waking the service. Distinguish a clean stop from a failed service.
 
 ## Scope and bounds
 
 - `drafts.py:51-121` and `files.py:12-70`: one initialized profile and one writer. Each file replacement is atomic, not the three files together.
-  The model permits one process exit or one exhausted retry sequence. Each rollback attempt group allows three calls. One confirmation can fail after the switch.
+  The model permits one process exit or one exhausted retry sequence. Each rollback permits three calls per poll. One confirmation can fail after the switch.
 - `gate.py:27-71`, `offline.py:161-190` and `serving.py:46-177`: one failed predicate at a time under the profile lock.
   Gate 1 needs a gain of 0.05 and 55 to 100 distinct prompts. Gate 2 checks runner identity, greedy hashes, activity and zero KL.
   Gate 3 checks paired ABBA waves, gain, positive lower confidence limit, throughput and p95. The model uses representative values, not a numerical proof.
 - `watchdog.py:36-110,118-209`: unchanged observations collapse to deadline cases at 600 seconds. Systemd must report a fresh active ID.
+  A restart, stop or failure can occur with partial or pending counters.
   The samples cover 49 and 50 completions, ages 9 and 10 seconds, and waits of 299 and 300 seconds.
   Acceptance length is `1 + sum(accepted) / sum(rounds)`. An early 100-round turn can replace the last 20-round turn.
 - [Fixtures](fixtures.py) supply exports, partitions, scores, clock readings and subprocess responses.
@@ -130,10 +133,10 @@ python3 -I "$suite/code_mutants.py"
 python3 -I "$suite/check_platform.py"
 ```
 
-[The ITF archive](traces.itf.jsonl.gz) contains 256 random traces and 32 witnesses with seed `0x5eed`.
+[The ITF archive](traces.itf.jsonl.gz) contains 256 random traces and 35 witnesses with seed `0x5eed`.
 The 24-step limit applies only to trace generation. Two runs produced identical bytes.
-The SHA-256 digest is `491bf361385bc6eb37591f697802f6c0b0761e21ccc037e6dbebba01a6aa93ab`.
-The [conformance test](../../test_torchspec_promote_watchdog_conformance.py) replays 6,790 states.
+The SHA-256 digest is `185b074ba2a3e66ed48a4cb63a3b60b61fcee3b75c89e8a8ac316414947ff3fe`.
+The [conformance test](../../test_torchspec_promote_watchdog_conformance.py) replays 6,811 states, including 5,209 idle steps.
 Replay detects all 30 safety mutants and the missing resume transition from the temporal check.
 The 31 original controls and one equivalent edit pass. Each mutant must cause an observable difference, not a load error.
 
@@ -146,5 +149,6 @@ python3 -I "$suite/repro.py" prior
 python3 -I "$suite/repro.py" restart
 python3 -I "$suite/repro.py" duplicate
 python3 -I "$suite/repro.py" lost
+python3 -I "$suite/repro.py" cancelled
 python3 -I "$suite/repro.py" stopped
 ```

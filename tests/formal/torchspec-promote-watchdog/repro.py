@@ -155,14 +155,19 @@ class Profile:
             state = watchdog.poll(self.store)
         assert self.switches == ['b', 'a'], f"{state['status']}, reload commands {self.switches}"
 
-    def stopped(self):
+    def cancelled(self):
+        self.stopped(cancelled=True)
+
+    def stopped(self, cancelled=False):
         def operator_stop(profile):
             self.switch(profile)
             self.served = ''
             self.refuse = True
+            if cancelled:
+                raise subprocess.CalledProcessError(1, 'kiln')
 
         with (patch.object(watchdog, 'reload_draft', operator_stop),
-              patch.object(watchdog.time, 'monotonic', side_effect=[0, 600])):
+              patch.object(watchdog.time, 'monotonic', side_effect=[] if cancelled else [0, 600])):
             for action in (lambda: self.activate(self.b), lambda: watchdog.poll(self.store),
                            lambda: watchdog.poll(self.store)):
                 try:
@@ -180,7 +185,7 @@ class Profile:
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case', choices=['temperature', 'baseline', 'duplicate', 'prior', 'restart', 'lost', 'stopped'])
+    parser.add_argument('case', choices=['temperature', 'baseline', 'duplicate', 'prior', 'restart', 'lost', 'stopped', 'cancelled'])
     name = parser.parse_args().case
     if name == 'temperature':
         temperature()
