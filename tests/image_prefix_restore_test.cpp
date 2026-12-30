@@ -58,7 +58,58 @@ static void CheckLaunchGrid(const std::string& path, size_t length, bool routed 
   }
 }
 
+// An arbitrary number of hits on one shared start must not consume the other slot's reserve.
+static void CheckDistinctSharedStarts() {
+  QsaKvPoolOptions opts;
+  opts.max_slots = 2;
+  opts.pages_per_segment = 16;
+  opts.min_segments = opts.max_segments = 1;
+  opts.page_payload_bytes = opts.page_budget_bytes = 64;
+  opts.recurrent_checkpoint_bytes = 32;
+  opts.cache_budget_bytes = 8 * opts.recurrent_checkpoint_bytes;
+  MockQsaKvSlab slab(64, 32, 2);
+  QsaUnifiedKvController ctrl(slab, opts);
+  uint64_t id = 0;
+  const auto visit = [&](int token, bool shared, bool cached) {
+    const std::vector<int32_t> prompt(65, token);
+    ++id;
+    const auto result = ctrl.OpenRequest(id, 0, id, kLocalTenant, prompt, {}, "auto", 64, shared ? 64 : 0);
+    CHECK(result.ok && result.matched_tokens == (cached ? 64u : 0u));
+    if (!cached) {
+      ctrl.CanonicalizeCompleted(0, 64);
+      ctrl.SaveRecurrentCheckpointAt(0, 64);
+    }
+    ctrl.ReleaseSlot(0, 64, true);
+  };
+  // Prove all three leaves, so eviction chooses within one tier.
+  for (int token : {1, 2, 3}) {
+    visit(token, token != 3, false);
+    visit(token, token != 3, true);
+  }
+  for (int i = 0; i < 8; ++i) visit(2, true, true);
+  const auto evicted = ctrl.Pool().EvictOneColdLeaf({}, false);
+  CHECK(evicted.evicted && evicted.evicted_gdp_checkpoint);
+  CHECK(ctrl.Pool().PlanPrefix(kLocalTenant, std::vector<int32_t>(65, 3), {}).matched_nodes.empty());
+  visit(1, true, true);
+  visit(2, true, true);
+
+  // Exercise floor invalidation. Make the least recently shared key the most recently read.
+  int missing = 3;
+  for (int oldest : {1, 3, 2, 1, 2, 3, 1}) {
+    visit(missing, true, false);
+    visit(missing, true, true);
+    visit(6 - missing - oldest, true, true);
+    visit(oldest, false, true);
+    const auto next = ctrl.Pool().EvictOneColdLeaf({}, false);
+    CHECK(next.evicted && next.evicted_gdp_checkpoint);
+    CHECK(ctrl.Pool().PlanPrefix(kLocalTenant, std::vector<int32_t>(65, oldest), {}).matched_nodes.empty());
+    missing = oldest;
+    ctrl.Pool().CheckInvariants();
+  }
+}
+
 int main() {
+  CheckDistinctSharedStarts();
   auto path = (std::filesystem::temp_directory_path() / "crucible-image-XXXXXX").string();
   const int fd = mkstemp(path.data());
   CHECK(fd >= 0 && ftruncate(fd, 128 * 256 * 3) == 0 && close(fd) == 0);
