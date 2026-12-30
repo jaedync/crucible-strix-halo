@@ -158,4 +158,8 @@ Values matching `^[A-Za-z0-9_.:-]{1,64}$` appear as `client_request_id` on `cruc
 | `crucible_prefix_cache` | Prefix cache lookup/restore (with `--log-prefix-cache`) | `request_id`, `prompt_tokens`, `cached_tokens`, `hit_pct`, `prefill_tokens`, `cache_control`, optional `restore_ms` |
 | `crucible_adapted` | When `-prime` or Responses adaptation rewrites request controls | `rules` (comma-separated active rule names), optional `client_request_id` |
 
+On a `crucible_turn` line, `cache_breakpoint_s` is the time in seconds that the tokenizer spent mapping cache markers to token offsets.
+This work runs before job submission, so `queue_s` and `ttft_s` exclude it.
+The field is present even if no offset qualifies. It is absent when the server skips the lookup.
+
 Related guides: [SERVER.md](SERVER.md), [ARCHITECTURE.md](ARCHITECTURE.md), [UNIFIED_KV_POOL.md](UNIFIED_KV_POOL.md), [THINKING_GUARDS.md](THINKING_GUARDS.md).
