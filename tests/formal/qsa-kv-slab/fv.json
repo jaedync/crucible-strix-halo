@@ -36,7 +36,7 @@
     },
     {
       "path": "engine/runtime/kv_page_pool.h",
-      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation"
+      "what": "KvPagePool: leases, reference counts, prefix tree, probation and protected eviction, relocation. Ordinary prompt opens only. Scheduler replay pins pages without promotion. These bounds stay below the 100,000-token allocation preference."
     },
     {
       "path": "engine/runtime/kv_page_pool_admission.h",
@@ -81,6 +81,18 @@
     {
       "path": "engine/serve/prefill_batch_plan.h",
       "what": "PagedPrefillCut"
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "Open a paged lease and restore a checkpoint before prefill"
+    },
+    {
+      "path": "engine/serve/batch_session_prefill.h",
+      "what": "Save the recurrent state at a prefill boundary"
+    },
+    {
+      "path": "engine/runtime/batch_forward.h",
+      "what": "Reset and select the GDN side rows of a lease"
     },
     {
       "path": "engine/serve/batch_session_launch.h",

@@ -62,6 +62,17 @@ fn gib(value: i64) -> String {
 /// fit_line: one line: the requested layout and why it does not fit, the started layout, the holders and the
 /// choices. \`holders\` is None when the scan is not available.
 pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
+    fit_line_for(fit, holders, false)
+}
+
+pub(super) fn fit_line_for(fit: &MemoryFit, holders: Option<&[Holder]>, paged: bool) -> String {
+    let describe = |streams, context, cache_mib| {
+        if paged {
+            format!("a shared KV pool with a {}-token context and a {} MiB cache", commas(context), commas(cache_mib))
+        } else {
+            layout(streams, context, cache_mib)
+        }
+    };
     let names = match holders {
         None => "not known (the holder scan of tools/crucible_cli is not available)".to_string(),
         Some(list) => list
@@ -70,16 +81,16 @@ pub fn fit_line(fit: &MemoryFit, holders: Option<&[Holder]>) -> String {
             .collect::<Vec<_>>()
             .join("; "),
     };
-    let verb = if fit.requested_streams == 1 { "needs" } else { "need" };
+    let verb = if paged || fit.requested_streams == 1 { "needs" } else { "need" };
     let names = if names.is_empty() { "no readable process memory values".to_string() } else { names };
     format!(
         "Memory fit: {} {verb} {} free (with the start-time reserve), but only {} is free. Crucible starts {}. Programs \
          that hold the most memory: {names}. Crucible does not stop other programs. For the requested layout, free \
          memory and start again, or use a smaller model (for Flash-Next, the 3.05 pack). Use --fit off to refuse a layout that does not fit.",
-        layout(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
+        describe(fit.requested_streams, fit.requested_context, fit.requested_cache_mib),
         gib(fit.need_bytes),
         gib(fit.free_bytes),
-        layout(fit.streams, fit.context, fit.cache_mib),
+        describe(fit.streams, fit.context, fit.cache_mib),
     )
 }
 
@@ -1326,6 +1337,9 @@ mod tests {
         assert!(line.contains("PID 4120 ollama: 0.4 GB host, 31.2 GB GPU; PID 2210 firefox: 6.1 GB host, 0.0 GB GPU"));
         assert!(line.contains("Crucible does not stop other programs"));
         assert!(line.contains("a smaller model (for Flash-Next, the 3.05 pack)") && line.contains("--fit off"));
+        let paged = fit_line_for(&f, None, true);
+        assert!(paged.contains("shared KV pool") && paged.contains("262,144-token context"), "{paged}");
+        assert!(!paged.contains("session") && !paged.contains("slot"), "{paged}");
         let one = fit_line(&fit("context", [1, 262144, 0, 1, 131072, 0, 8 * GIB, 16 * GIB]), Some(&[]));
         assert!(
             one.contains("1 session of 262,144 tokens needs")

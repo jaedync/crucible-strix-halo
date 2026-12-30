@@ -158,7 +158,7 @@ impl StartupLayout<'_> {
         };
         format!(
             "{family} UMA memory fit refused: {layout} needs {:.1} GiB, exceeding {:.1} GiB {} budget. \
-             {action} --prefill, --streams, --ctx or --conversation-cache-mib.",
+             {action} --prefill, --ctx or --conversation-cache-mib.",
             gib(need),
             gib(budget),
             self.req.host.class.label()
@@ -213,7 +213,7 @@ impl StartupLayout<'_> {
         use memory_fit::hy4flash::{Arena, RESERVE_MIB};
         let req = self.req;
         if self.short != 0 {
-            return VisionUmaOutcome::Refuse("Hy4.1-flash requires equal slot contexts".into());
+            return VisionUmaOutcome::Refuse("Hy4.1-flash does not support --short-streams".into());
         }
         let mut arena = match self.moe.hy4flash {
             Some(arena) => arena,

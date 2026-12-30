@@ -37,7 +37,8 @@ static void Flags() {
   Refused({"--mtp", "override.safetensors", "--mtp-window", "0"});
   Refused({"--mtp-window", "0", "--mtp", "override.safetensors"});
   Refused({"--engram-dir", ""});
-  Refused({"--ctx", "64", "--kv-pool-tokens", "65"});
+  assert(hf::ParseFlags({"model", {"--ctx", "64", "--kv-pool-tokens", "65"}}).pool_tokens == 65);
+  Refused({"--kv-pool-tokens", "0"});
   Refused({"--short-streams", "1"});
   Refused({"--bad-option"});
   setenv("CRUCIBLE_EXACT", "1", 1);

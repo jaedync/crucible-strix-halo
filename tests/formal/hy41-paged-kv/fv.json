@@ -66,6 +66,14 @@
       "what": "FifoAdmissionController (Submit, TryAdmitFront, CompleteSpill)"
     },
     {
+      "path": "engine/ffi/hy4flash_backend.h",
+      "what": "RuntimeSession prefill and turn checkpoint after writing the prompt"
+    },
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "TryReloadPage and TryReloadGdpCheckpoint during a restore"
+    },
+    {
       "path": "engine/runtime/kv_spill_policy.h",
       "what": "PruneOrphanedOffGridCheckpoints, KvSpillWriter, WaitForAdmissionSpills, PlanSpilledPrefix, CompleteSpills"
     }
@@ -73,7 +81,7 @@
   "checks": [
     {
       "name": "core",
-      "why": "Joint Hy4.1 paged KV lifecycle: 2 slots, 1..2 segments, 2 tenants, 2 policies, bypass/refresh/auto, images straddling block 0/1, exact mode, grid and tail checkpoints, fork, decode, spill, shrink, and restore-failure rollback.",
+      "why": "Hy4.1 paged KV lifecycle: 2 slots on one 3-page segment, 2 tenants, 2 policies, bypass/auto, grid and tail checkpoints, fork and decode.",
       "expect": "pass"
     },
     {

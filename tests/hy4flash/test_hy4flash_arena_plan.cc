@@ -79,23 +79,27 @@ int main() {
   setenv("CRUCIBLE_EXACT", "0", 1);
   setenv("CRUCIBLE_HEAD_SCREEN", "1", 1);
   const auto p = Plan({"--streams", "16", "--ctx", "65536", "--prefill", "1", "--vision", "1"});
-  assert(p.fits() && p.segments == 64 && p.slab_bytes == (15ull << 30));
+  assert(p.fits() && p.segments == 4 && p.slab_bytes == 4 * p.segment_bytes);
   assert(p.slot_bytes == 17860352 && p.rollback_bytes == 442368);
   assert(p.workspace.rows == 128 && p.workspace.vision_embeddings.bytes > 0 && p.screen_bytes > 0);
   assert(p.staging_bytes == 4 * 128 * 1536 * 4 && !p.engram_gpu_bytes);
   assert(p.workspace.linear_partial.bytes < p.workspace.head_partial.bytes);
-  assert(!Plan({"--streams", "16", "--ctx", "262144"}).fits());
+  const auto wide = Plan({"--streams", "16", "--ctx", "262144"});
+  assert(wide.fits() && wide.slab_bytes == Plan({"--ctx", "262144"}).slab_bytes);
+  assert(wide.max_segments == h::kHy4FlashKvMaxSegments);
+  assert(Plan({"--ctx", "64", "--kv-pool-tokens", "1048576"}).segments == 64);
   const auto shared = Plan({"--streams", "16", "--ctx", "262144", "--kv-pool-tokens", "1048576"});
-  assert(shared.fits() && shared.segments == 64);
+  assert(shared.fits() && shared.segments == 64 && shared.max_segments == 64);
   const auto spill = Plan({"--streams", "16", "--ctx", "1048576", "--state-dir", "state"});
   assert(spill.fits() && spill.segments == 64);
   const auto read_only = Plan({"--streams", "16", "--ctx", "1048576", "--state-dir", "state",
                                "--state-disk-write-gib-per-day", "0"});
-  assert(!read_only.fits());
+  assert(read_only.fits() && read_only.slab_bytes == spill.slab_bytes);
   const auto small = Plan({"--ctx", "64", "--kv-pages-per-segment", "1", "--mtp-window", "0", "--kv-tier", "q8"});
   assert(small.fits() && small.geometry.page_payload_bytes == 529152 && small.slab_bytes == 531456 && !small.rollback_bytes);
   assert(small.geometry.tier == h::Hy4KvTier::kQ8Latent && small.geometry.compact_index);
-  assert(!Plan({"--ctx", "64", "--kv-min-segments", "3"}).fits());
+  assert(Plan({"--ctx", "64", "--kv-min-segments", "3"}).segments == 3);
+  assert(!Plan({"--ctx", "64", "--kv-pool-tokens", "128", "--kv-min-segments", "3"}).fits());
   assert(!Plan({"--ctx", "1048576", "--kv-pages-per-segment", "1"}).fits());
   assert(!Plan({"--conversation-cache-mib", "65536"}).fits());
   // Four stored turn checkpoints and the one in capture. A larger cache budget replaces the four, not the one.

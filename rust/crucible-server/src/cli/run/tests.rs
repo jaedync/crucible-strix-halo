@@ -461,6 +461,8 @@ struct SpyStartup {
     write_budget: Option<i64>,
     backend_log_prefix_cache: Option<bool>,
     backend_paged_kv_pool: Option<bool>,
+    backend_step_width: Option<i64>,
+    backend_context: Option<i64>,
     tokenizer_reuses_pieces: Option<bool>,
     tokenizer_system_prompt: Option<String>,
     backend_session_replay: Option<bool>,
@@ -501,6 +503,8 @@ impl SpyStartup {
             write_budget: None,
             backend_log_prefix_cache: None,
             backend_paged_kv_pool: None,
+            backend_step_width: None,
+            backend_context: None,
             tokenizer_reuses_pieces: None,
             tokenizer_system_prompt: None,
             backend_session_replay: None,
@@ -590,6 +594,8 @@ impl Startup for SpyStartup {
     fn serial_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> { self.batched_backend(call) }
     fn batched_backend(&mut self, call: Call<Self::Obj>) -> R<Self::Obj> {
         let int = |v: Option<&A<Self::Obj>>| match v { Some(A::V(Value::Int(n))) => Some(*n), _ => None };
+        self.backend_step_width = int(call.get("streams"));
+        self.backend_context = int(call.args.get(2));
         self.cache_mib = int(call.get("conversation_cache_mib").or_else(|| call.args.get(3)));
         self.max_temp = int(call.get("state_disk_max_temp_c"));
         self.write_budget = int(call.get("state_write_gib_per_day"));
@@ -677,7 +683,9 @@ impl Startup for SpyStartup {
     fn bind_server(&mut self, _host: Ip, _port: i64, _handler: &Self::Obj) -> R<Self::Obj> { Ok("server") }
     fn backend_fit(&mut self, _backend: &Self::Obj) -> R<Option<memory_fit::MemoryFit>> { Ok(None) }
     fn memory_holders_now(&mut self, _backend: &Self::Obj) -> R<Option<Vec<memory_fit::Holder>>> { Ok(None) }
-    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> { Ok((None, None)) }
+    fn session_facts(&mut self, _backend: &Self::Obj) -> R<(Option<i64>, Option<i64>)> {
+        Ok((self.backend_step_width, self.backend_context))
+    }
     fn update_check(&mut self, _version: &str, _label: &str, disabled: bool) -> R<()> {
         self.updates_disabled = Some(disabled);
         Ok(())
@@ -1329,7 +1337,8 @@ proptest::proptest! {
     #[test]
     fn qsa_replay_admitted_layouts_across_host_and_device_limits(
         flash: bool, weights in 16u64..=92, total in 88u64..=128, free in 20u64..=128,
-        cap in proptest::option::of(20u64..=128), vision: bool, streams in 1..=16i64,
+        cap in proptest::option::of(20u64..=128), vision: bool,
+        streams in proptest::prop_oneof![1i64..=16, 17i64..=65536],
         ctx in 4096..=262_144i64, reserve in 1..=20i64, floor in 0..=32u64,
     ) {
         use super::super::uma_fit::{classify_mem_kb, HostMemory};
@@ -1481,7 +1490,13 @@ fn qsa_replay_hard_caps_limit_cache_and_reject_oversized_text() {
         std::fs::write(dev.join("mem_info_gtt_total"), (gtt << 30).to_string()).unwrap();
         std::fs::write(dev.join("mem_info_gtt_used"), (10u64 << 30).to_string()).unwrap();
         let host = uma_fit::probe_host(root, root);
-        replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap();
+        // At 50 GiB, the joined prefill copy can force a narrower step. Keep the context.
+        replay_qsa(root, &host, &["--streams=65536", "--ctx=262144"]).unwrap();
+        replay_qsa(root, &host, &["--streams=2", "--ctx=262144", "--mtp-window=4096"]).unwrap();
+        if crate::cli::stage_fit::uses_paged_cut(None) {
+            let err = replay_qsa(root, &host, &["--streams=2", "--ctx=262144"]).unwrap_err();
+            assert!(err.contains("50.0 GiB budget"), "{err}");
+        }
         let err = replay_qsa(root, &host, &["--no-vision", "--conversation-cache-mib=16384"]).unwrap_err();
         assert!(err.contains("50.0 GiB budget"), "{err}");
         assert_eq!(uma_fit::effective_budget_bytes(&host), Some(50 << 30));
@@ -1516,7 +1531,8 @@ fn qsa_pool_admits_colocated_vision_but_static_slots_exceed_budget() {
     let (paged_need, static_need) = if std::env::var("CRUCIBLE_EXACT").as_deref() == Ok("1") {
         (if narrow { "needs 54.6 GiB" } else { "needs 54.7 GiB" }, "needs 75.9 GiB")
     } else {
-        (if narrow { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
+        let cut = crate::cli::stage_fit::uses_paged_cut(None);
+        (if narrow && !cut { "needs 54.4 GiB" } else { "needs 54.5 GiB" }, "needs 75.0 GiB")
     };
     for fit in ["off", "auto"] {
         let mut spy = serve(fit, 64);

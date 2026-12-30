@@ -902,7 +902,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       st.Reset(nullptr);
       auto open_res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, eff_tenant, cache_key, images,
                                             static_cast<uint32_t>(std::max(0, request.max_tokens)),
-                                            request.cache_control, /*allow_hit=*/true);
+                                            request.cache_control, /*allow_hit=*/true,
+                                            ClassifyPrefix(request.penalty_prompt, request.ids.size()));
       if (!open_res.admitted) {
         throw Failure(CRUCIBLE_E_REFUSED, open_res.error);
       }

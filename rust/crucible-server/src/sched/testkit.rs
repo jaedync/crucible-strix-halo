@@ -113,9 +113,13 @@ pub fn submit_pair(b: &Started, first: (i64, &Request), peer: (i64, &Request)) -
 
 /// The collect loop: token IDs until done (an error event fails the test); returns the IDs and the done event.
 pub fn collect_done(job: &SchedJob) -> (Vec<i64>, Value) {
+    collect_done_with_timeout(job, 5.0)
+}
+
+pub fn collect_done_with_timeout(job: &SchedJob, seconds: f64) -> (Vec<i64>, Value) {
     let mut ids = vec![];
     loop {
-        let Some(event) = job.events.get_timeout(5.0) else { panic!("no event within 5 s after {ids:?}") };
+        let Some(event) = job.events.get_timeout(seconds) else { panic!("no event within {seconds} s after {ids:?}") };
         match event.get("event").and_then(Value::as_str) {
             Some("error") => panic!("error event: {event:?}"),
             Some("done") => {

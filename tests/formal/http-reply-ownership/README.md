@@ -5,7 +5,9 @@ This folder holds a checked model of one HTTP request in `crucible-server`, from
 model on the real `Handler`.
 Parent: [tests/formal/README.md](../README.md).
 
-**State:** all three findings below are fixed in `crucible-server`. All 17 properties pass in TLC (`code`: 5,022,428 distinct states) and replay. Synced to commit `e4dc421`.
+**State:** The server fixes all three findings below. TLC checked all 17 properties over 5,804,340 states in `code`.
+The model now includes cancellation before headers, choice thread creation and frame writes.
+The replay exercises both sides of the header check: a JSON 499 before the write and a stream error after HTTP 200.
 
 ## Promise
 
@@ -136,14 +138,14 @@ The design depends on two rules:
 
 ## Bounds and results
 
-Quint 0.33.1 and TLC, 2026-12-28.
+Quint 0.33.1 and TLC. The four `code` checks include the cancellation changes of 2026-12-29. The design checks date from 2026-12-28.
 
 | Check | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
-| `code` | two requests, fixed code, all 17 properties | 5,022,428 | 34 |
-| `code-one` | one request, fixed code, all 17 properties | 127,916 | 22 |
-| `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 132,830 | 22 |
-| `code-choices` | one request with two choices, fixed code | 4,118,272 | 36 |
+| `code` | two requests, fixed code, all 17 properties | 5,804,340 | 34 |
+| `code-one` | one request, fixed code, all 17 properties | 146,876 | 22 |
+| `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 151,790 | 22 |
+| `code-choices` | one request with two choices, fixed code | 4,658,064 | 36 |
 | `today-silent` | one request, the fact `silentUntilEvent` | 127,916 | 22 |
 | `design-early-200` | one request, the early-200 design | 140,262 | 22 |
 | `design-early-200-choices` | two choices, the early-200 design | 5,055,770 | 36 |
@@ -168,8 +170,8 @@ backend, the job, the log and the connection. The trace says when the thread goe
 - the counter of `client_requests()`.
 
 Before each event of a request with no head, the test also does one idle poll and checks that the handler writes nothing. It does this
-while the client is there and the entry is in the list. The test fails if the traces do not have each of the 18 handler,
-client, API and shutdown actions in its list. The action `poll` is the 19th: a cancel or a lost client ends a silent wait. The simulator
+while the client is there and the entry is in the list. The test fails if the traces do not have each of the 19 handler,
+client, API and shutdown actions in its list. The action `poll` is the 20th: a cancel or a lost client ends a silent wait. The simulator
 does not select it. The test `a_silent_wait_ends_after_a_cancel_or_a_lost_client` runs it on the real `Handler` in six cases, and TLC has
 all its orders.
 

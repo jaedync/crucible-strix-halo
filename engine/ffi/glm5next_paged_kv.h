@@ -229,7 +229,8 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
   Glm5NextPagedOpenResult OpenSequence(int slot_idx, uint64_t req_id, uint64_t seq_id, const StateTenant& base_tenant,
                                        std::span<const int> prompt_ids, const std::vector<Image>& imgs,
-                                       uint32_t /*max_new_tokens*/, std::string_view cache_control, bool allow_hit) {
+                                       uint32_t /*max_new_tokens*/, std::string_view cache_control, bool allow_hit,
+                                    PrefixUse use = PrefixUse::Prompt) {
     Glm5NextPagedOpenResult out;
     if (!BeginOpen(slot_idx, seq_id, out.error)) return out;
     out.effective_tenant = cache_control == "bypass" ? BypassTenant() : base_tenant;
@@ -248,7 +249,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
     }
     out.matched_tokens = match.tokens;
     out.admitted = AdmitAndBind(slot_idx, req_id, seq_id, out.effective_tenant, prompt_ids, out.image_spans,
-                                out.matched_tokens, out.error, [&] { return RestoreCheckpoint(slot_idx, match); });
+                                out.matched_tokens, out.error, [&] { return RestoreCheckpoint(slot_idx, match); }, use);
     if (!out.admitted) out.matched_tokens = 0;
     return out;
   }

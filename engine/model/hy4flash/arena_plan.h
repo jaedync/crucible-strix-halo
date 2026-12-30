@@ -168,11 +168,13 @@ constexpr Hy4WorkspaceLayout Workspace(int rows, int slots, bool draft, bool vis
 }
 }  // namespace arena_detail
 
+inline constexpr int kMaxPoolTokens = kHy4FlashKvMaxSegments * kHy4FlashKvMaxPagesPerSeg * kHy4FlashKvPageTokens;
+
 struct Hy4ArenaRequest {
   int slots = 1, context_tokens = kMaxContext, prefill_rows = kMaxPrefillRows;
-  // Zero reserves independent contexts. A shared or spilled pool must state
-  // its actual resident capacity explicitly. Never shrink to fit implicitly.
+  // Price one full context at startup unless the caller sets a separate pool budget.
   int pooled_tokens = 0;
+  uint32_t min_segments = 0;
   uint32_t pages_per_segment = kHy4FlashKvDefaultPagesPerSegment;
   Hy4KvTier kv_tier = Hy4KvTier::kBf16;
   std::optional<bool> compact_index;
@@ -187,6 +189,7 @@ struct Hy4ArenaPlan {
   Hy4SlotLayout slot;
   Hy4WorkspaceLayout workspace;
   uint64_t segments = 0, slab_bytes = 0, segment_bytes = 0, table_bytes = 0;
+  uint32_t max_segments = 0;
   uint64_t overflow_bytes = 0, page_staging_bytes = 0, slot_bytes = 0, rollback_bytes = 0;
   uint64_t weights_bytes = 0, resident_bytes = 0, screen_bytes = 0, engram_gpu_bytes = 0;
   uint64_t cache_bytes = 0, staging_bytes = 0, uma_bytes = 0;
@@ -199,16 +202,20 @@ constexpr Hy4ArenaPlan PlanArena(const Hy4ArenaRequest& r) {
   const auto refuse = [&](std::string_view why) { p.refusal = why; return p; };
   if (r.slots < 1 || r.slots > kMaxBatchSlots || r.context_tokens < 1 || r.context_tokens > kMaxContext ||
       r.prefill_rows < 1 || r.prefill_rows > kMaxPrefillRows || r.pooled_tokens < 0 ||
-      r.pooled_tokens > r.slots * r.context_tokens) return refuse("invalid slot, context or pass size");
+      r.pooled_tokens > kMaxPoolTokens) return refuse("invalid slot, context or pass size");
   if (!Hy4ValidTier(r.kv_tier) || !IsValidHy4FlashPagesPerSegment(r.pages_per_segment))
     return refuse("invalid KV tier or segment size");
   if (!r.text_bytes || r.head_k < kMinExl3K || r.head_k > kMaxExl3K || r.cache_bytes > kEngramCacheBudget)
     return refuse("invalid weight or cache configuration");
   p.geometry = r.exact_mode ? ComputeHy4FlashPagedKvGeometry() : ComputeHy4FlashPagedKvGeometry(r.kv_tier, r.compact_index);
   const auto pages = [](int tokens) { return (tokens + kHy4FlashKvPageMask) >> kHy4FlashKvPageShift; };
-  const auto count = r.pooled_tokens ? pages(r.pooled_tokens) : r.slots * pages(r.context_tokens);
+  const auto count = pages(r.pooled_tokens ? r.pooled_tokens : r.context_tokens);
   p.segments = (count + r.pages_per_segment - 1) / r.pages_per_segment;
+  if (!r.pooled_tokens) p.segments = std::max<uint64_t>(p.segments, r.min_segments);
+  if (r.min_segments > p.segments) return refuse("--kv-min-segments exceeds the resident KV pool");
   if (p.segments > kHy4FlashKvMaxSegments) return refuse("KV pool exceeds 256 addressable segments");
+  // Growth above the startup charge requires a fresh memory check for every segment.
+  p.max_segments = r.pooled_tokens ? uint32_t(p.segments) : kHy4FlashKvMaxSegments;
   p.segment_bytes = p.geometry.SegmentAllocBytes(r.pages_per_segment);
   p.slab_bytes = p.segments * p.segment_bytes;
   p.table_bytes = sizeof(Hy4FlashKvSegTables);
@@ -238,7 +245,7 @@ constexpr Hy4ArenaPlan PlanArena(const Hy4ArenaRequest& r) {
   if (!add(p.weights_bytes, r.vision_bytes) || !add(p.weights_bytes, r.draft_bytes) ||
       !add(p.resident_bytes, p.weights_bytes) || !add(p.uma_bytes, p.resident_bytes) ||
       !add(p.uma_bytes, r.reserve_bytes)) return refuse("UMA byte count overflow");
-  if (p.uma_bytes > r.budget_bytes) return refuse("UMA budget exceeded: reduce the resident pool or enable SSD spill");
+  if (p.uma_bytes > r.budget_bytes) return refuse("UMA budget exceeded: reduce the context or the resident KV pool");
   return p;
 }
 

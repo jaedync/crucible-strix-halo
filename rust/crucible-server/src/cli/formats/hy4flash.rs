@@ -2,7 +2,7 @@
 use super::json::{config_of_type, read_json};
 use crate::cli::hf_hub;
 use crate::cli::memory_fit::hy4flash::{
-    Arena, BF16_DRAFT, DEFAULT_PPS, EXL3_DRAFT, HONKWARE, MAX_CTX, MAX_PREFILL, MAX_SLOTS, VISION, XYLOLABS,
+    Arena, BF16_DRAFT, DEFAULT_PPS, EXL3_DRAFT, HONKWARE, MAX_CTX, MAX_POOL_TOKENS, MAX_PREFILL, VISION, XYLOLABS,
 };
 use crate::cli::mtp_fetch::read_safetensors_header;
 use crate::cli::options::Args;
@@ -239,14 +239,13 @@ pub(in crate::cli) fn hy4flash_arena(dir: &Path, args: &Args, window: i64) -> Re
     if window != 0 && arena.draft == 0 {
         return Err("Hy4.1-flash needs --mtp FILE or mtp.safetensors. Set --mtp-window 0 to disable DFly2-LC.".into());
     }
-    let streams = args.int("streams");
-    arena.slots = streams.unwrap_or(1) as u64;
+    arena.slots = args.int("streams").unwrap_or(1) as u64;
     arena.context = args.int("ctx").unwrap_or(MAX_CTX as i64) as u64;
-    if !(1..=MAX_SLOTS).contains(&arena.slots) || !(1..=MAX_CTX).contains(&arena.context) {
-        return Err("Hy4.1-flash requires --streams 1..16 and --ctx 1..1048576".into());
+    if !(1..=MAX_CTX).contains(&arena.context) {
+        return Err("Hy4.1-flash requires --ctx 1..1048576".into());
     }
     if args.int("short_streams").unwrap_or(0) != 0 || args.int("short_ctx").unwrap_or(0) != 0 {
-        return Err("Hy4.1-flash uses equal slot contexts. Remove --short-streams and --short-ctx.".into());
+        return Err("Hy4.1-flash does not support --short-streams or --short-ctx.".into());
     }
     arena.prefill = args.int("prefill").filter(|&n| n != 0).unwrap_or(MAX_PREFILL as i64) as u64;
     if !(1..=MAX_PREFILL).contains(&arena.prefill) {
@@ -257,17 +256,9 @@ pub(in crate::cli) fn hy4flash_arena(dir: &Path, args: &Args, window: i64) -> Re
         return Err("--kv-pages-per-segment must be a power of two from 1 to 1024".into());
     }
     arena.min_segments = args.kv_pool_controls()?.2;
-    // Without --streams, the UMA planner derives the slot count and checks the final pool size.
-    let pool_slots = if streams.is_some() { arena.slots } else { MAX_SLOTS };
     arena.pooled = match args.int("kv_pool_tokens") {
-        Some(n) if n > 0 && n as u64 <= pool_slots * arena.context => n as u64,
-        Some(_) => return Err("--kv-pool-tokens must be positive and at most streams × context".into()),
-        None if args.str("state_dir").is_some()
-            && args.int("state_disk_write_gib_per_day") != Some(0)
-            && arena.slots * arena.context > MAX_CTX =>
-        {
-            MAX_CTX
-        }
+        Some(n) if n > 0 && n as u64 <= MAX_POOL_TOKENS => n as u64,
+        Some(_) => return Err(format!("--kv-pool-tokens must be in 1..={MAX_POOL_TOKENS}")),
         None => 0,
     };
     arena.compact = matches!(args.str("kv_tier").as_deref(), Some("fp8" | "q8"));

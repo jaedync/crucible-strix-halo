@@ -83,6 +83,14 @@
       "what": "own, try_deliver and close_jobs"
     },
     {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "submission_error: a connected caller gets HTTP 503 if shutdown interrupts dispatch before enqueue"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/pd.rs",
+      "what": "The remote wait returns BrokenPipe on cancellation or shutdown. The model abstracts dispatch as a single submit action."
+    },
+    {
       "path": "rust/crucible-server/src/sched/batch/admit.rs",
       "what": "compile_pending, sweep_cancelled and cancelled"
     },

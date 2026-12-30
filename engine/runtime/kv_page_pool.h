@@ -276,7 +276,8 @@ class KvPagePool {
                             std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                             const PrefixPlan& plan, AdmitResult* out_result = nullptr,
                             size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
-                            bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
+                            bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {},
+                            PrefixUse use = PrefixUse::Prompt) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
@@ -311,10 +312,10 @@ class KvPagePool {
     }
     if (!valid || cold != plan.cold_matched_pages) {
       return OpenSequence(seq_id, tenant, tokens, images, clock, admit_order, out_result,
-                          max_prefix_match_tokens, canonicalize_unmatched, chain);
+                          max_prefix_match_tokens, canonicalize_unmatched, chain, use);
     }
     return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
-                                canonicalize_unmatched, chain);
+                                canonicalize_unmatched, chain, use);
   }
 
   // Opens an active sequence, sharing matched prefix pages (up to max_prefix_match_tokens) zero-copy
@@ -325,7 +326,8 @@ class KvPagePool {
                     std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                     AdmitResult* out_result = nullptr,
                     size_t max_prefix_match_tokens = std::numeric_limits<size_t>::max(),
-                    bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {}) {
+                    bool canonicalize_unmatched = true, std::span<const TenantSpan> chain = {},
+                    PrefixUse use = PrefixUse::Prompt) {
     if (seq_id == 0 || tokens.empty() ||
         tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
         sequences_.contains(seq_id)) {
@@ -333,19 +335,20 @@ class KvPagePool {
     }
     const PrefixPlan plan = PlanPrefix(tenant, tokens, images, max_prefix_match_tokens, chain);
     return OpenSequenceFromPlan(seq_id, tenant, tokens, images, clock, admit_order, plan, out_result,
-                                canonicalize_unmatched, chain);
+                                canonicalize_unmatched, chain, use);
   }
 
  private:
   bool OpenSequenceFromPlan(uint64_t seq_id, const StateTenant& tenant, std::span<const int32_t> tokens,
                             std::span<const ImageSpanDesc> images, PoolClock clock, uint64_t admit_order,
                             const PrefixPlan& plan, AdmitResult* out_result,
-                            bool canonicalize_unmatched, std::span<const TenantSpan> chain) {
+                            bool canonicalize_unmatched, std::span<const TenantSpan> chain, PrefixUse use) {
     if (!CanAdmitPlan(plan)) return false;
 
     ActiveSequence seq;
     seq.request_id = seq_id;
     seq.admit_order = admit_order;
+    seq.use = use;
     seq.tenant = tenant;
     seq.chain.assign(chain.begin(), chain.end());
     seq.tokens.assign(tokens.begin(), tokens.end());
@@ -357,7 +360,7 @@ class KvPagePool {
     for (size_t i = 0; i < plan.matched_nodes.size(); ++i) {
       const uint32_t node_id = plan.matched_nodes[i];
       const int32_t page_id = plan.matched_page_ids[i];
-      PinTreeNodeActive(node_id, /*promote=*/true);
+      PinTreeNodeActive(node_id, use == PrefixUse::Prompt);
       seq.page_ids.push_back(page_id);
       seq.block_hashes.push_back(plan.matched_hashes[i]);
       ++stats_.prefix_page_hits;
@@ -831,7 +834,13 @@ class KvPagePool {
     // Release from tip toward root so children detach cleanly before parents if keep_in_cache is false.
     const auto page_ids = std::move(it->second.page_ids);
     sequences_.erase(it);
+    // A hit deep in a sequence, unlike a shared system prompt, indicates reuse of a large session.
+    constexpr size_t kLargePages = (100000 + kKvPageTokens - 1) / kKvPageTokens;
+    const auto anchor = page_ids.size() >= kLargePages ? pages_[page_ids[kLargePages - 1]].tree_node : kInvalidTreeNode;
+    const bool hot = keep_in_cache && anchor != kInvalidTreeNode && nodes_[anchor].proven;
     for (auto rit = page_ids.rbegin(); rit != page_ids.rend(); ++rit) {
+      const auto node = pages_[*rit].tree_node;
+      if (hot && node != kInvalidTreeNode) nodes_[node].hot_large = true;
       ReleaseActivePage(*rit, keep_in_cache);
     }
     return true;
@@ -903,7 +912,21 @@ class KvPagePool {
     if (ColdLeafCount() == 0) return out;
     out.from_probation = NextVictimIsUnproven(order);
     auto& leaves = out.from_probation ? probation_leaves_ : protected_leaves_;
-    const uint32_t node_id = leaves.front();
+    auto victim = leaves.begin();
+    // Prefer a small helper within the same tier. Limit the search cost per page.
+    // Contraction still takes the oldest conversation, and expired leaves always leave first.
+    const TreeNode& first = nodes_[*victim];
+    if (order == EvictOrder::UnprovenFirst && first.hot_large && !pages_[first.page_id].expired) {
+      constexpr int kLookahead = 32;
+      auto next = victim;
+      for (int i = 0; i < kLookahead && ++next != leaves.end(); ++i) {
+        if (!nodes_[*next].hot_large) {
+          victim = next;
+          break;
+        }
+      }
+    }
+    const uint32_t node_id = *victim;
     if (allow_spill) {
       const auto& checkpoint = nodes_[node_id].gdp_checkpoint;
       // Background eviction can wait for checkpoint space. Urgent allocation remains nonblocking.
@@ -912,7 +935,7 @@ class KvPagePool {
         return EvictResult{};
       }
     }
-    leaves.pop_front();
+    leaves.erase(victim);
     ++(out.from_probation ? stats_.probation_evictions : stats_.protected_evictions);
 
     TreeNode& node = nodes_[node_id];
@@ -1051,6 +1074,7 @@ class KvPagePool {
     bool alive = false;
     bool proven = false;
     bool write_through_queued = false;
+    bool hot_large = false;
     int32_t page_id = kInvalidPageId;
     uint32_t parent = kInvalidTreeNode;
     PageKey key{};
@@ -1073,6 +1097,7 @@ class KvPagePool {
     uint64_t admit_order = 0;
     StateTenant tenant = kLocalTenant;
     TenantChain chain;
+    PrefixUse use = PrefixUse::Prompt;
     std::vector<int32_t> tokens;
     std::vector<ImageSpanDesc> images;
     // Change the generation with every physical ID edit, including same-length
@@ -1251,7 +1276,7 @@ class KvPagePool {
       const TreeNode& existing = nodes_[it->second];
       if (existing.alive && existing.parent == parent_node &&
           std::equal(existing.tokens.begin(), existing.tokens.end(), block_tokens.begin())) {
-        PinTreeNodeActive(it->second, /*promote=*/true);
+        PinTreeNodeActive(it->second, seq.use == PrefixUse::Prompt);
         seq.page_ids[block_idx] = existing.page_id;
         seq.mapping_generation = ++mapping_nonce_;
         seq.block_hashes.push_back(block_hash);

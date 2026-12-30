@@ -6,6 +6,7 @@ mod command;
 mod dispatch;
 mod draft_tally;
 mod events;
+mod rotation;
 mod stage;
 
 use super::backend::{ActiveSlotDiag, InFlightSnapshot, Shared};
@@ -99,7 +100,7 @@ pub fn pass_row_cap_for_arch(arch: &str, setting: &str, decoders: i64, slots: i6
     super::family_policy::SchedFamilyPolicy::from_arch(arch).pass_row_cap(setting, decoders, slots)
 }
 
-/// Mid-generation LIFO-paused request waiting to resume once KV pool pages free up.
+/// A logical request between engine leases.
 #[derive(Clone)]
 pub struct PausedJob {
     pub job: Arc<SchedJob>,
@@ -109,6 +110,9 @@ pub struct PausedJob {
     pub paused_at: f64,
     pub paused_count: u32,
     pub paused_epoch: u64,
+    /// A voluntary yield takes a new place behind current waiters. Pool pauses keep priority.
+    pub turn: Option<u64>,
+    pub(super) tally: Option<Box<draft_tally::DraftTally>>,
     pub original_request_id: u64,
     /// The lease that paused. The engine keeps its state history under this ID.
     pub paused_generation: u64,
@@ -130,6 +134,8 @@ pub struct LiveRequest {
     pub resumed_max_tokens: Option<i64>,
     pub generated_tokens: Vec<i64>,
     tally: Option<Box<draft_tally::DraftTally>>,
+    lease_seconds: [f64; 2],
+    prior_drafts: Option<[i64; 3]>,
     pub paused_count: u32,
     pub original_request_id: Option<u64>,
     resumed_cached: i64,
@@ -197,6 +203,8 @@ impl LiveRequest {
             resumed_max_tokens: None,
             generated_tokens: Vec::new(),
             tally: None,
+            lease_seconds: [0.0; 2],
+            prior_drafts: None,
             paused_count: 0,
             original_request_id: None,
             resumed_cached: 0,
@@ -931,6 +939,7 @@ impl Batch {
         }
         self.sync_count();
         progress = self.schedule()? || progress;
+        progress = self.rotate_paged()? || progress;
         if self.active.values().any(|entry| entry.job.is_cancelled()) {
             progress = self.cancelled()? || progress;
         }

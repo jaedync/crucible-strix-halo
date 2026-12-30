@@ -195,6 +195,29 @@ impl Args {
     pub fn int(&self, dest: &str) -> Option<i64> {
         self.get(dest).int()
     }
+    /// Resolve the legacy hint before either startup path sizes a workspace. An oversized hint
+    /// must not force the widest step: it can require more private MTP state than the host has.
+    /// Return true when zero-config must also remove the hint from the server command line.
+    pub(super) fn normalize_streams(
+        &mut self,
+        family: super::family::FamilyId,
+        loop_adapter: bool,
+    ) -> Result<bool, &'static str> {
+        let Some(n) = self.int("streams") else { return Ok(false) };
+        if self.flag("serial") {
+            return Err("--serial runs one request at a time; do not use it with --streams");
+        }
+        let width = family.paged_step_width(loop_adapter, self.int("short_streams").unwrap_or(0), self.flag("dflash_tree"));
+        match width {
+            Some(max) if n > max => {
+                self.set("streams", Arg::None);
+                Ok(true)
+            }
+            None if n > 16 => Err("Static backends require --streams in 1..16"),
+            _ => Ok(false),
+        }
+    }
+
     /// The idle delay, the age limit of cold pages (None: off) and the segment floor.
     pub(super) fn kv_pool_controls(&self) -> Result<(Option<f64>, Option<f64>, u64), &'static str> {
         let idle = self.get("kv_idle_shrink_seconds").float();
@@ -348,6 +371,20 @@ mod tests {
         for t in ["", "e5", ".", "1e", "x", "--1", "1_"] {
             assert!(to_float(t).is_err(), "{t}");
         }
+    }
+
+    #[test]
+    fn paged_stream_hints_parse_positive_legacy_values_only() {
+        let p = parser("crucible", "test", 100);
+        let parse = |s: &str| p.parse_args(&["model".into(), "--streams".into(), s.into()]);
+        assert_eq!(Args(p.parse_args(&["model".into()]).unwrap()).int("streams"), None);
+        for (s, count) in [("1", 1), ("+17", 17), ("8_192", 8192), ("9223372036854775808", i64::MAX)] {
+            assert_eq!(Args(parse(s).unwrap()).int("streams"), Some(count));
+        }
+        for s in ["0", "-0", "-1", "1.5", "not-a-number"] {
+            assert!(parse(s).is_err(), "{s}");
+        }
+        assert!(help_of("streams").contains("does not limit"));
     }
 
     #[test]

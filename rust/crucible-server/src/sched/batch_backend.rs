@@ -1032,8 +1032,12 @@ fn work(shared: &Arc<Shared>, state: &Arc<Mutex<Batch>>, closer: &Closer, worker
     lock(state).finish();
 }
 
-fn submission_error(error: SchedError) -> Fail {
+fn submission_error(shared: &Shared, error: SchedError, gone: &mut dyn FnMut() -> bool) -> Fail {
     match error {
+        // Shutdown also interrupts a remote ticket wait. A connected caller still owns an HTTP reply.
+        SchedError::Os { kind: "BrokenPipeError", .. } if shared.closed.is_set() && !gone() => {
+            Fail::Api(ApiError::status("The engine is not available. Check its stderr log.", 503))
+        }
         SchedError::Os { kind: "BrokenPipeError", .. } => Fail::Gone("BrokenPipeError"),
         other => other.into(),
     }
@@ -1055,7 +1059,7 @@ impl Backend for BatchedEngineBackend {
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<JobRef> {
         let job = batch_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)
-            .map_err(submission_error)?;
+            .map_err(|error| submission_error(&self.shared, error, gone))?;
         Ok(job)
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
@@ -1070,7 +1074,7 @@ impl Backend for BatchedEngineBackend {
         gone: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
         let jobs = batch_submit_choices(&self.shared, ids, requests, &SubmitOptions::from_dict(options), gone)
-            .map_err(submission_error)?;
+            .map_err(|error| submission_error(&self.shared, error, gone))?;
         Ok(jobs.into_iter().map(|job| job as JobRef).collect())
     }
     fn has_continue_job(&self) -> bool {
@@ -1090,9 +1094,13 @@ impl Backend for BatchedEngineBackend {
         let (busy, total) = self.counts();
         Some(Value::List(vec![Value::Int(busy), Value::Int(total)]))
     }
+    fn choice_slots(&self) -> i64 {
+        if self.shared.config().kv_pool_op { crate::api::MAX_CHOICES } else { self.streams }
+    }
     fn health_load(&self) -> crate::traits::Load {
         let (active, queued) = self.shared.request_load();
-        crate::traits::Load { active, queued, sessions: Some(self.streams) }
+        let sessions = (!self.shared.config().kv_pool_op).then_some(self.streams);
+        crate::traits::Load { active, queued, sessions }
     }
     fn fatal(&self) -> Value {
         self.shared.fatal().map(Value::Str).unwrap_or(Value::Null)
@@ -1300,6 +1308,12 @@ mod tests {
             assert!(submit.join().unwrap().is_err());
             assert!(start.elapsed() < Duration::from_secs(1));
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            // A connected caller still needs an HTTP reply if shutdown interrupts remote admission.
+            let opts = Dict::new();
+            let single = server.backend.submit_checked(&[1, 2, 3], &req, &opts, &mut || false);
+            assert!(matches!(single, Err(Fail::Api(e)) if e.status == 503));
+            let group = server.backend.submit_choices(&[1, 2, 3], &[req.clone(), req.clone()], &opts, &mut || false);
+            assert!(matches!(group, Err(Fail::Api(e)) if e.status == 503));
             assert_eq!(server.pending_tokens(), 0);
         });
     }

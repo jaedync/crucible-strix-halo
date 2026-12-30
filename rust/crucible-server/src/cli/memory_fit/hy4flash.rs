@@ -16,6 +16,7 @@ const CACHE: u64 = 256 << 20;
 const SOURCES: u64 = 12;
 const PAGE: u64 = 64;
 const SEGMENTS: u64 = 256;
+pub const MAX_POOL_TOKENS: u64 = SEGMENTS * 1024 * PAGE;
 const HIDDEN: u64 = 3072;
 const VOCAB: u64 = 120_832;
 const VERIFY: u64 = 8;
@@ -204,7 +205,7 @@ impl Arena {
         if !(1..=MAX_SLOTS).contains(&self.slots)
             || !(1..=MAX_CTX).contains(&self.context)
             || !(1..=MAX_PREFILL).contains(&self.prefill)
-            || self.pooled > self.slots * self.context
+            || self.pooled > MAX_POOL_TOKENS
         {
             return Err("invalid slot, context or pass size");
         }
@@ -214,14 +215,18 @@ impl Arena {
         if self.text == 0 || !(3..=8).contains(&self.head_k) || self.cache > CACHE {
             return Err("invalid weight or cache configuration");
         }
-        let pages =
-            if self.pooled == 0 { self.slots * self.context.div_ceil(PAGE) } else { self.pooled.div_ceil(PAGE) };
-        let segments = pages.div_ceil(self.pps);
+        // PlanArena charges one shared context. A larger floor raises that charge. An explicit
+        // pool is a separate ceiling, so it can exceed the context but not be below the floor.
+        let segments = if self.pooled == 0 {
+            self.context.div_ceil(PAGE * self.pps).max(self.min_segments)
+        } else {
+            self.pooled.div_ceil(PAGE * self.pps)
+        };
         if self.min_segments > segments {
             return Err("--kv-min-segments exceeds the resident KV pool");
         }
         if segments > SEGMENTS {
-            return Err("KV pool exceeds 256 addressable segments. Reduce the pool or enable SSD spill.");
+            return Err("KV pool exceeds 256 addressable segments. Reduce the pool or increase --kv-pages-per-segment.");
         }
         Ok(segments)
     }
@@ -253,7 +258,7 @@ impl Arena {
         let resident = sum(&[slab, table, overflow, page_staging, self.slots * (slot + rollback), weights])?;
         let uma = sum(&[self.cache, staging, screen, workspace, resident, self.reserve])?;
         if uma > self.budget {
-            return Err("UMA budget exceeded: reduce the resident pool or enable SSD spill");
+            return Err("UMA budget exceeded: reduce the context or the resident KV pool");
         }
         Ok(Plan {
             weights,

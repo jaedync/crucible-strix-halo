@@ -7,13 +7,33 @@ use crucible_chat::{Dict, Value};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default)]
-pub(super) struct DraftTally {
+pub(in crate::sched) struct DraftTally {
     rounds: i64,
     accepted: i64,
     hist: [i64; K + 1],
     last: Option<(i64, usize)>,
     detail: Option<BTreeMap<(i64, usize), i64>>,
     cut: i64,
+}
+
+impl super::LiveRequest {
+    // The first token of a speculative step carries cumulative counters for this lease only.
+    pub(super) fn inherit_drafts(&mut self) {
+        let Some(Value::Dict(live)) = self.job.turn_get("draft_live") else { return };
+        let counts = crate::metrics_draft::ENGINE_DRAFT_FIELDS.map(|k| super::int_of(live.get(k)));
+        if let [Some(proposed), Some(accepted), Some(steps)] = counts {
+            self.prior_drafts = Some([proposed, accepted, steps]);
+        }
+    }
+
+    pub(super) fn include_prior_drafts(&self, event: &mut Dict) {
+        let Some(prior) = self.prior_drafts else { return };
+        for (key, base) in crate::metrics_draft::ENGINE_DRAFT_FIELDS.into_iter().zip(prior) {
+            if let Some(Value::Int(n)) = event.get_mut(key) {
+                *n = n.saturating_add(base);
+            }
+        }
+    }
 }
 
 impl DraftTally {

@@ -61,6 +61,9 @@ When a cold leaf detaches, its parent enters the matching eviction list immediat
 Each page records the release that made it cold, and both lists keep that order.
 The parent of an evicted leaf is as old as the leaf, so it leaves next in its list.
 An allocation empties `probation_leaves_` first, so one long prompt does not flush returning prefixes.
+When a released sequence has a proven prefix of at least 100,000 tokens, the pool marks its nodes `hot_large`.
+If the first usable leaf is hot, the pool checks the next 32 leaves in the same tier.
+It selects the first leaf without this mark, if available. This keeps a short helper from displacing a long, reused prefix.
 A contraction compares the fronts of both lists and takes the older page.
 It therefore gives up the least recently used conversation from its end and keeps other conversations whole.
 
@@ -172,6 +175,21 @@ When concurrent sequences hit the pool ceiling with no expansion or cold evictio
   It reuses cached prefix pages and continues the stream with zero lost or duplicated tokens.
 - A single active sequence that hits the hard ceiling ends cleanly with `finish_reason: "length"` and `pool_limit: true`. On Qwen4 and Flash-Next, a sequence exceeding maximum pool capacity ends the same way without pausing other sequences.
 - Client disconnects during `PausedLifo` or `QueuedFifo` release bookkeeping immediately.
+
+### Turn-based scheduling
+
+The [scheduler](../rust/crucible-server/src/sched/batch/rotation.rs) separates admitted requests from physical execution lanes.
+When other requests wait, each decoder yields after a pass reaches its token target.
+The target starts at eight tokens. For long prompts, it increases to one token per 1,024 prompt rows, up to 256 tokens.
+If a resume needs more prefill, the target can grow to one token per 64 uncached rows, up to 2,048 tokens.
+The increase stops at half the original output budget. The first turn stays short, even for a cache bypass.
+A blocked output queue can cause an earlier yield. Held requests keep their lane for the continuation.
+The scheduler closes the engine lease, not the HTTP response. It reopens the prompt and committed tokens with the remaining output budget.
+Replaying the output of a request does not count as a separate cache hit for eviction.
+KV pressure pauses keep priority. Voluntary yields go behind current waiters and ahead of later arrivals.
+
+On paged runs, the optional positive `--streams` hint selects execution width. Values above the supported width have the same effect as an omitted hint.
+Batch admission retains queue and pending-token limits. Full queues return HTTP 503.
 
 ### Live KV pool telemetry endpoint (`GET /v1/crucible/kv-pool`)
 
@@ -295,6 +313,7 @@ On pooled backends, the route returns sanitized numeric metrics and opaque reque
 
 In each `segments.items[]` entry, `pages_active` counts all active pages in that segment.
 `pages_shared` counts active pages with `active_ref > 1`, so `unique = pages_active - pages_shared`.
+In `sessions`, `max_streams` reports execution width. `paused_count` includes both pressure pauses and requests between turns.
 
 ### On-demand release (`POST /v1/crucible/kv-pool/release`)
 
@@ -342,7 +361,7 @@ It also reserves `2,048 MiB` workspace, optional vision (`3.63 GiB`), and the ho
 - Default startup uses `min_segments = 1` (`1,024` pages, `402.25 MiB` / `0.39 GiB`), expanding on demand up to `256` segments (`100.56 GiB`).
 - Each active slot holds one fixed O(1) GDP bank (`32 * 989,184 = 31,653,888` bytes) plus an FP32 hidden anchor (`12,288` bytes).
   The combined turn checkpoint payload is `31,666,176` bytes (`30.20 MiB`).
-- Omitting `--streams` selects `8` streams on 128 GB hosts, `4` on 96 GB hosts, and `2` on smaller hosts, stepping down to `1` if needed.
+- Omitting `--streams` targets a step width of `8` on 128 GB hosts, `4` on 96 GB hosts, and `2` on smaller hosts, stepping down to `1` if needed.
 
 ### Kernel layout and shifted draft alignment
 
@@ -364,7 +383,7 @@ Qwen4 (`qwen4_moe`, `qwen4_dense`) and Flash-Next (`qwen4_exp`) share [qwen4_kv_
 
 ### Startup memory check
 
-In paged batch mode (`--fit auto` and `--fit off`), all streams share one trunk KV and indexer pool.
+In paged batch mode (`--fit auto` and `--fit off`), all execution lanes share one trunk KV and indexer pool.
 The startup check estimates memory for one full context:
 
 - Counts `max(ceil(ctx / 16384), minimum)` segments once per pool (`minimum = 2` unless `--kv-min-segments` is positive).
@@ -413,7 +432,7 @@ GLM-5.3-Flash (`glm5_next`) has 11 target MLA+DSA layers, 1 shared-index MTP dra
 - **Segments**: `512` pages (`32,768` tokens, `225,968,128` bytes, `215.50 MiB`) per segment, addressed with `uint32_t(pid) >> 10` and `uint32_t(pid) & 1023`. Startup floor is `min_segments = 2` (`431.00 MiB`), up to `256` segments.
 - **Fixed per-slot state and KDA checkpoint**: `81,391,616` bytes (`77.62 MiB`) total per slot.
   This covers `34` KDA layers (`81,330,176` B), `11` MLA rolling DSA tails (`45,056` B), and final FP32 hidden state (`16,384` B).
-- **Draft alignment and streams**: shifted draft alignment (`pos_shift = 1`) keeps completed 64-token pages immutable across target and draft branches. Default streams are `8` on 128 GB UMA hosts (`4` on 96 GB, `2` on smaller hosts), with `GET /v1/crucible/kv-pool` reporting `model: "glm-5.3-flash"`.
+- **Draft alignment and execution width**: shifted draft alignment (`pos_shift = 1`) keeps completed 64-token pages immutable across target and draft branches. The target step width is `8` on 128 GB UMA hosts (`4` on 96 GB, `2` on smaller hosts), with `GET /v1/crucible/kv-pool` reporting `model: "glm-5.3-flash"`.
 
 ## DeepSeek-V4.1-Flash
 
@@ -432,7 +451,7 @@ Sliding-window rings, DSpark windows, compressor partial groups, and the 3-token
   `crucible serve` restricts `--kv-pages-per-segment` to Hy4.1-flash; `--kv-pool-pages` and `--kv-max-segments` are internal plugin serve flags only.
   `Dsv41SpillIdentity` scopes the `--state-dir` folder by checkpoint path, layer count, DSpark flag, and `tokenizer.json` SHA-256 (plus `window-trailer=1`).
   The Engram token map digest enters the per-page policy tenant (`Dsv41PolicyTenant`).
-- **Prefix sharing and streams**: completed prompt pages canonicalize into the shared tree; decode blocks under routed thinking (`think_moe_top_k > 0`) stay private. Default streams are `8` on 128 GB UMA hosts (`4` on 96 GB, `2` on smaller hosts), with `GET /v1/crucible/kv-pool` reporting `model: "deepseek-v4.1-flash"`.
+- **Prefix sharing and execution width**: completed prompt pages canonicalize into the shared tree; decode blocks under routed thinking (`think_moe_top_k > 0`) stay private. The target step width is `8` on 128 GB UMA hosts (`4` on 96 GB, `2` on smaller hosts), with `GET /v1/crucible/kv-pool` reporting `model: "deepseek-v4.1-flash"`.
 
 ## Hy4.1-flash
 
@@ -445,6 +464,7 @@ It keeps 30 sliding-window attention (SWA) rings, 12 indexer group tails, and En
 | `fp8` or `q8` (compact index) | 529,152 | 135,462,912 (129.19 MiB) | 17,713,160 (16.89 MiB) |
 
 - **Segments and CLI controls**: default segment size is `256` pages (`16,384` tokens), startup floor `min_segments = 2`, up to `256` segments. `crucible serve` exposes Hy4.1-flash controls `--kv-tier bf16|fp8|q8`, `--kv-pages-per-segment N` (power of 2 from `1` to `1024`), and `--kv-pool-tokens N`.
+- **Pool capacity**: startup counts the larger of one context and the segment floor once. The pool can grow up to 256 segments subject to a fresh memory check. An explicit `--kv-pool-tokens` sets a separate budget rounded up to whole segments.
 - **Spill identity**: `--state-dir` scopes `kv_pages_v1/<identity>/` by checkpoint, Engram map digest, KV tier, compact-index flag, draft flag, and exact mode.
 
 ## Verification

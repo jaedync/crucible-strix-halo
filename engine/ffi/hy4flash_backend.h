@@ -79,7 +79,7 @@ inline Options ParseFlags(const ServeConfig& config) {
       sc.kv_pages_per_segment = args.Int(1, h::kHy4FlashKvMaxPagesPerSeg);
       if (!h::IsValidHy4FlashPagesPerSegment(sc.kv_pages_per_segment))
         args.Refuse("--kv-pages-per-segment must be a power of two");
-    } else if (args.Is("--kv-pool-tokens")) o.pool_tokens = args.Int(1, h::kMaxBatchSlots * h::kMaxContext);
+    } else if (args.Is("--kv-pool-tokens")) o.pool_tokens = args.Int(1, h::kMaxPoolTokens);
     else if (args.Is("--kv-tier")) {
       const auto tier = args.Value();
       if (tier == "bf16") o.tier = h::Hy4KvTier::kBf16;
@@ -97,7 +97,6 @@ inline Options ParseFlags(const ServeConfig& config) {
   CheckPagedServeStart(kFamily, sc);
   CheckShortStreams(kFamily, o, "less than --streams");
   CheckShortContext(kFamily, o, o.load.context, "in 1..ctx-1");
-  if (o.pool_tokens > o.load.context * o.streams) args.Refuse("KV pool exceeds the requested contexts");
   if (o.numerics.exact_mode) o.tier = h::Hy4KvTier::kBf16;
   if (o.load.prefill_rows == 0) o.load.prefill_rows = h::kMaxPrefillRows;
   o.load.vision = o.vision;
@@ -114,9 +113,7 @@ inline h::Hy4ArenaPlan Arena(const Options& o, const SessionConfig& sc, uint64_t
   r.context_tokens = o.load.context;
   r.prefill_rows = o.load.prefill_rows;
   r.pooled_tokens = o.pool_tokens;
-  if (!r.pooled_tokens && !sc.state_dir.empty() && sc.state_disk_write_gib_per_day != 0 &&
-      int64_t(sc.slots) * o.load.context > h::kMaxContext)
-    r.pooled_tokens = h::kMaxContext;
+  r.min_segments = sc.kv_min_segments;
   if (sc.kv_pages_per_segment) r.pages_per_segment = sc.kv_pages_per_segment;
   r.kv_tier = o.tier;
   r.exact_mode = o.numerics.exact_mode;
@@ -127,9 +124,7 @@ inline h::Hy4ArenaPlan Arena(const Options& o, const SessionConfig& sc, uint64_t
   r.draft_bytes = draft;
   r.reserve_bytes = (uint64_t(sc.host_reserve_mib) << 20) +
                     h::Hy4CheckpointPeakBytes(uint64_t(sc.cache_mib) << 20, draft != 0);
-  auto p = h::PlanArena(r);
-  if (p.fits() && sc.kv_min_segments > p.segments) p.refusal = "--kv-min-segments exceeds the resident KV pool";
-  return p;
+  return h::PlanArena(r);
 }
 
 inline EngineInfo ModelInfo(const Options& o, bool vision, bool draft) {
@@ -441,7 +436,7 @@ class RuntimeSession final : public Hy4Session {
     const auto start = SteadyNowSeconds();
     auto match = Mutate([&] {
       return kv_.OpenSequence(physical, id, turn.slot_generation, req.tenant, "target", req.ids, turn.images,
-                              req.cache_control, config_.slot_resume);
+                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()));
     });
     if (!match.admitted) {
       turns_.erase(it);

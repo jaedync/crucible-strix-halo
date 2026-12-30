@@ -254,7 +254,7 @@ pub fn fallback_response_dict(service: &Service) -> Dict {
     build_response_dict(service, engine_load, Value::Dict(Dict::new()), Value::Null)
 }
 
-fn build_response_dict(service: &Service, load_seconds: Option<f64>, runtime_flags: Value, weights: Value) -> Dict {
+fn build_response_dict(service: &Service, load_seconds: Option<f64>, mut runtime_flags: Value, weights: Value) -> Dict {
     let mut model = dict! {
         "id" => service.opt.model.as_str(),
         "name" => if service.opt.model_name.is_empty() { Value::Null } else { Value::str(&service.opt.model_name) },
@@ -266,7 +266,16 @@ fn build_response_dict(service: &Service, load_seconds: Option<f64>, runtime_fla
         model.insert("layers".into(), Value::Int(ei.layers));
         model.insert("hidden".into(), Value::Int(ei.hidden));
         model.insert("context".into(), Value::Int(ei.context));
-        model.insert("streams".into(), Value::Int(ei.streams));
+        if ei.kv_pool_op {
+            // A saved launch plan can include an internal step width. It is not a session limit.
+            if let Value::Dict(flags) = &mut runtime_flags {
+                for flag in ["streams", "short_streams", "short_ctx", "slot_resume", "slot_checkpoints"] {
+                    flags.shift_remove(flag);
+                }
+            }
+        } else {
+            model.insert("streams".into(), Value::Int(ei.streams));
+        }
         model.insert("prefill_rows".into(), ei.prefill_rows.map(Value::Int).unwrap_or(Value::Null));
         model.insert("engine_id".into(), ei.engine_id.map(Value::Str).unwrap_or(Value::Null));
         model.insert("kv_pool_op".into(), Value::Bool(ei.kv_pool_op));

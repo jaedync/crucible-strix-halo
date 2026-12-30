@@ -53,7 +53,7 @@ MUTANTS = {
     'f6-unheld-answer-hits-limit': (BATCH_BACKEND, 'Reservation::for_continuation(shared, ids.len() as i64)?', 'Reservation::new(shared, ids.len() as i64)?'),
     # Other rules of the scheduler.
     'release-keeps-epoch': (EVENTS, 'self.completion_epoch = self.completion_epoch.saturating_add(1);', ''),
-    'new-job-takes-paused-slot': (ADMIT, 'self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot))', 'self.slot_for(job)'),
+    'new-job-takes-paused-slot': (ADMIT, 'self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot, job.arrived()))', 'self.slot_for(job)'),
     'refusal-drops-ticket': (ADMIT, 'self.pd_retries.insert(job.key(), PdRetry::Staging(Some(Box::new(p))));', 'drop(p);'),
     'second-append-accepted': (APPEND, 'appends.len() >= shared.jobs.maxsize() || duplicate', 'appends.len() >= shared.jobs.maxsize() || (duplicate && false)'),
     'compiling-resume-loses-state': (ADMIT, 'if let Some(pj) = resumed {', 'if let Some(pj) = resumed.filter(|_| false) {'),

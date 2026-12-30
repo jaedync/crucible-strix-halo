@@ -295,18 +295,15 @@ pub(in crate::cli) fn hy4flash_defaults(
     host: &HostMemory, budget: u64, arena: memory_fit::hy4flash::Arena, reserve_mib: i64,
     streams: Option<i64>, context: Option<i64>, cache_mib: i64,
 ) -> UmaDefaults {
-    use memory_fit::hy4flash::{MAX_CTX, MAX_SLOTS};
-    let slots = streams.unwrap_or_else(|| (MAX_CTX as i64 / context.unwrap_or(MAX_CTX as i64).max(1)).clamp(1, MAX_SLOTS as i64));
-    let target = if arena.pooled != 0 { MAX_CTX as i64 } else { MAX_CTX as i64 / slots.max(1) };
+    use memory_fit::hy4flash::MAX_CTX;
+    let width = streams.unwrap_or_else(|| host.class.step_width());
     let mut rec = UmaDefaults {
-        class: host.class, streams: slots, ctx: context.unwrap_or(target), short_streams: 0, short_ctx: 0,
+        class: host.class, streams: width, ctx: context.unwrap_or(MAX_CTX as i64), short_streams: 0, short_ctx: 0,
         conversation_cache_mib: cache_mib, host_reserve_mib: reserve_mib,
     };
-    // 1 × 1M, 4 × 256K, 8 × 128K and 16 × 64K all reserve the same independent token total.
-    // A fixed pool sets a floor on slots. Shrinking context cannot reduce its resident bytes.
-    let min_slots = arena.pooled.div_ceil(rec.ctx.max(1) as u64).max(1) as i64;
+    // Narrow the step before reducing the context. A fixed pool costs the same at any context.
     while arena.layout(rec.streams, rec.ctx, reserve_mib, cache_mib, budget).plan().is_err() {
-        if streams.is_none() && rec.streams > min_slots {
+        if streams.is_none() && rec.streams > 1 {
             rec.streams -= 1;
         } else if arena.pooled == 0 && context.is_none() && rec.ctx > 16_384 {
             rec.ctx /= 2;
@@ -317,8 +314,8 @@ pub(in crate::cli) fn hy4flash_defaults(
     rec
 }
 
-/// Pick safe UMA defaults for `host` and `ckpt` (respecting `ple_host` residency).
-/// Returns `None` for Hy4 checkpoints (single-slot fixed contract).
+/// Estimate defaults offline. Without checkpoint geometry, QSA assumes static KV. The CLI uses
+/// `recommend_with_checkpoint` and the measured page layout instead. Hy4 has a fixed contract.
 pub fn recommend_defaults(host: &HostMemory, ckpt: &CheckpointFootprint, ple_host: bool) -> Option<UmaDefaults> {
     let moe = MoeFit::resolve(None, None, false);
     let vision = match ckpt.family.uma_policy().sizing {
@@ -346,6 +343,8 @@ pub(in crate::cli) struct RecommendRunOpts {
     pub moe: MoeFit,
     pub reserve_override_mib: Option<i64>,
     pub full_cache_mib: i64,
+    /// For a live paged QSA start, the caller runs the exact layout ladder after this first target.
+    pub paged_qsa: bool,
 }
 
 pub(in crate::cli) fn recommend_with_checkpoint(
@@ -366,7 +365,9 @@ pub(in crate::cli) fn recommend_with_run(
     reserve_override_mib: Option<i64>,
     full_cache_mib: i64,
 ) -> Option<UmaDefaults> {
-    recommend_inner(None, host, ckpt, RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib })
+    // Without checkpoint geometry, this API can only give a conservative static estimate.
+    let opts = RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib, paged_qsa: false };
+    recommend_inner(None, host, ckpt, opts)
 }
 
 fn recommend_inner(
@@ -375,10 +376,26 @@ fn recommend_inner(
     ckpt: &CheckpointFootprint,
     opts: RecommendRunOpts,
 ) -> Option<UmaDefaults> {
-    let RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib } = opts;
+    let RecommendRunOpts { ple_host, run, moe, reserve_override_mib, full_cache_mib, paged_qsa } = opts;
     let policy = ckpt.family.uma_policy();
     if !policy.recommends_layout {
         return None;
+    }
+    if paged_qsa {
+        // Never switch a paged start to split contexts. price_qsa checks the actual workspace for
+        // this width, then smaller steps, before it tries a shorter default context.
+        let streams = match host.class {
+            MemoryClass::Full128G | MemoryClass::Unknown if ckpt.weights_bytes == 0 => 4,
+            MemoryClass::Full128G | MemoryClass::Unknown => 12,
+            MemoryClass::Mid96G if policy.sizing == UmaSizing::DenseQsa => 4,
+            MemoryClass::Mid96G if ckpt.family.is_qwen4() => 8,
+            MemoryClass::Mid96G => 2,
+            MemoryClass::Low64G | MemoryClass::Small => 1,
+        };
+        return Some(UmaDefaults {
+            streams, host_reserve_mib: reserve_override_mib.unwrap_or_else(|| reserve_mib_for_class(host.class)),
+            ..full_128g_defaults(host.class, full_cache_mib)
+        });
     }
     if policy.sizing == UmaSizing::Hy4Flash {
         use memory_fit::hy4flash::{Arena, EXL3_DRAFT, RESERVE_MIB, VISION};
@@ -476,8 +493,7 @@ fn recommend_qsa_defaults(
     let is_qwen4 = ckpt.family.is_qwen4();
     let dense = ckpt.family.uma_policy().sizing == UmaSizing::DenseQsa;
     let has_weights = ckpt.weights_bytes > 0;
-    // Choose concurrency conservatively: allow simultaneous full contexts, including the wide-stream
-    // scratch cushion. Only admission and the cache margin price the actual shared pool.
+    // Static KV, or an offline estimate without measured storage: allow simultaneous full contexts.
     let slot_bytes = if ckpt.slot_256k_bytes > 0 {
         ckpt.slot_256k_bytes
     } else if is_qwen4 {
@@ -641,7 +657,7 @@ mod tests {
             &format!(r#"{{"metadata":{{"total_size":{weights_bytes}}}}}"#),
         );
         dir.write("vision_k6.safetensors", "tower");
-        let (fp, _, moe) = measure_checkpoint_for_run(&dir.0, 0, None, MoeFit::default(), true, None).unwrap();
+        let (fp, storage, moe) = measure_checkpoint_for_run(&dir.0, 0, None, MoeFit::default(), true, None).unwrap();
         let aux_2048 = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, ..Default::default() }
             .auxiliary(&fp, moe, 2048);
         let aux_4096 = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, ..Default::default() }
@@ -650,10 +666,9 @@ mod tests {
 
         // Place budget right between 4-stream vision need for hidden=2048 and hidden=4096.
         let reserve_mib = reserve_mib_for_class(MemoryClass::Full128G);
-        let fixed = qsa_fixed_bytes(&fp, false, moe, reserve_mib);
-        let cache = super::super::qsa_cache_bytes(0, true);
-        let need_2048 = fixed + cache + fp.slot_256k_bytes * 4 + aux_2048 + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
-        let need_4096 = fixed + cache + fp.slot_256k_bytes * 4 + aux_4096 + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
+        let layout = QsaLayout { streams: 4, ctx: CTX_DEFAULT, vision: true, reserve_mib, ..Default::default() };
+        let need_4096 = layout.budget(&dir.0, &fp, storage, moe).total() + WIDE_STREAM_SCRATCH_CUSHION_BYTES;
+        let need_2048 = need_4096 - aux_4096 + aux_2048;
         let mid_budget = need_2048 + (need_4096 - need_2048) / 2;
         let mid_kb = mid_budget / 1024;
         let host = HostMemory {
@@ -681,7 +696,7 @@ mod tests {
             .map(|w| w[1].parse().unwrap())
             .unwrap();
         assert!(
-            has_short || streams < 4,
+            !has_short && streams < 4 && prep.argv.windows(2).any(|w| w == ["--ctx", "262144"]),
             "Qwen4Dense hidden_size=4096 vision ladder must not select 4 full streams at mid_budget: {:?}",
             prep.argv
         );

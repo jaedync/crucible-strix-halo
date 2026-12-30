@@ -38,6 +38,10 @@
       "what": "work_once, its phases and its state, LiveRequest::shown_id"
     },
     {
+      "path": "rust/crucible-server/src/sched/batch/rotation.rs",
+      "what": "A lease close ends an epoch. The model checks pool pauses. Voluntary yields after a token budget or on output backpressure are outside its bounds. The paged_rotation tests cover those transitions."
+    },
+    {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",
       "what": "reserve_request_id, batch_submit, batch_submit_choices, batch_continue"
     },

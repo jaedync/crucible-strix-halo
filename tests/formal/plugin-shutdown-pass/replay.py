@@ -29,7 +29,7 @@ TEXTS = [
 # The steps of the Rust link and of the C ABI that the driver and the model copy, in their order in each file.
 ANCHORS = {
     'rust/crucible-ffi/src/plugin.rs': [
-        'raw: ', 'state: Box<LineState>', 'plugin: Arc<EnginePlugin>',
+        'raw: ServeHandle,', 'state: Option<NonNull<LineState>>,', 'plugin: Arc<EnginePlugin>,',
     ],
     'rust/crucible-server/src/cli/plugin_link.rs': [
         'UNJOINED_OWNER_THREADS.fetch_add(1, Ordering::SeqCst);',

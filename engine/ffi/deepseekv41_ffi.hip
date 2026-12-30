@@ -559,7 +559,8 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     try {
       chosen.dev_state.Reset(stream_->handle);
       res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, policy.tenant, policy_key, req_cache_key, images, needs_mtp,
-                                  request.cache_control, /*allow_hit=*/true);
+                                  request.cache_control, /*allow_hit=*/true,
+                                  ClassifyPrefix(request.penalty_prompt, request.ids.size()));
     } catch (...) {
       poisoned_ = true;
       throw;

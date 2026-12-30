@@ -19,6 +19,10 @@
   ],
   "covers": [
     {
+      "path": "rust/crucible-ffi/src/lib.rs",
+      "what": "ServeHandle and stop_keeps_handle. The model covers owner-thread stops that free the handle. A refused stop can retain the callback state and library."
+    },
+    {
       "path": "rust/crucible-ffi/src/plugin.rs",
       "what": "load, load_resident, PluginServeLine (start, command, stop, drop order), dlclose"
     },

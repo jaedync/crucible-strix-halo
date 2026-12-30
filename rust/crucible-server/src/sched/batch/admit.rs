@@ -67,7 +67,7 @@ impl Batch {
             *looped_blocked = true;
             return None;
         }
-        self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot))
+        self.slot_for(job).filter(|&slot| !self.paused_blocks_slot(slot, job.arrived()))
     }
 
     /// A job without a free slot does not wait on its disk read. That wait starts again with the next free slot.
@@ -231,7 +231,8 @@ impl Batch {
             return Ok(true);
         }
         // Resume LIFO-paused sessions ahead of brand-new waiting sessions as soon as pages free up.
-        match self.admit_paused()? {
+        let first = self.waiting.front().map_or(u64::MAX, |job| job.arrived());
+        match self.admit_paused(first)? {
             PausedAdmit::Admitted => return Ok(true),
             PausedAdmit::Busy => return Ok(false),
             PausedAdmit::None => {}
@@ -267,6 +268,10 @@ impl Batch {
                 }
             }
         }
+        // A grammar or prefix wait can leave a lane free despite an earlier arrival.
+        if first != u64::MAX && !self.free_contexts.is_empty() && self.paused.iter().any(|p| p.turn.is_some()) {
+            return Ok(matches!(self.admit_paused(u64::MAX)?, PausedAdmit::Admitted));
+        }
         Ok(false)
     }
 
@@ -300,7 +305,7 @@ impl Batch {
 
     /// The preempted job got the last token below its think cap. Its client answers with a continuation, so a resume would
     /// decode past the cap. As in a held slot (append.rs), the wait ends after output_timeout or when the thought closed.
-    fn waits_at_cap(&self, pj: &PausedJob) -> bool {
+    pub(super) fn waits_at_cap(&self, pj: &PausedJob) -> bool {
         let generated = pj.generated_tokens.len() as i64;
         !pj.job.is_cancelled()
             && generated < pj.original_max_tokens
@@ -311,10 +316,12 @@ impl Batch {
     /// True if any resumable paused job can use `slot` (anti-starvation without blocking smaller slots or
     /// unrelated jobs behind a paused job waiting at its cap or in grammar compilation backoff). The backoff of an
     /// implicit grammar is short, so its job keeps its place.
-    pub(in crate::sched) fn paused_blocks_slot(&self, slot: i64) -> bool {
+    pub(in crate::sched) fn paused_blocks_slot(&self, slot: i64, arrival: u64) -> bool {
         let now = self.mono();
         self.paused.iter().any(|pj| {
-            !pj.job.is_cancelled()
+            pj.turn.is_none_or(|t| t < arrival)
+                && !self.rotation_waits(pj)
+                && !pj.job.is_cancelled()
                 && !self.waits_at_cap(pj)
                 && (pj.job.has_implicit_constraint()
                     || !self.compile_waits.get(&pj.job.key()).is_some_and(|w| now < w.1))
@@ -322,10 +329,11 @@ impl Batch {
         })
     }
 
-    /// Ascending by original_request_id: the strict arrival order of the resumes (M4).
+    /// Pressure pauses keep the original ID order. Voluntary yields follow in turn order.
     pub(in crate::sched) fn insert_paused(&mut self, pj: PausedJob) {
         pj.job.show_waiting();
-        let later = |other: &PausedJob| other.original_request_id > pj.original_request_id;
+        let key = |p: &PausedJob| (p.turn, p.original_request_id);
+        let later = |other: &PausedJob| key(other) > key(&pj);
         let pos = self.paused.iter().position(later).unwrap_or(self.paused.len());
         self.paused.insert(pos, pj);
     }
@@ -333,7 +341,7 @@ impl Batch {
     /// Re-admit the oldest eligible LIFO-paused session as soon as an older session completes or a fitting slot opens.
     /// Scans in arrival order so a paused head waiting on `compile_waits` or a larger slot class never deadlocks a
     /// smaller free slot, while preserving strict FIFO among paused jobs competing for the same slot class.
-    fn admit_paused(&mut self) -> SchedResult<PausedAdmit> {
+    fn admit_paused(&mut self, before: u64) -> SchedResult<PausedAdmit> {
         let now = self.mono();
         let mut blocked_min_need: Option<i64> = None;
         let mut chosen: Option<(usize, i64)> = None;
@@ -344,7 +352,10 @@ impl Batch {
                 self.kv_pool_blocked = false;
                 return Ok(PausedAdmit::Admitted);
             }
-            if self.waits_at_cap(pj) {
+            if pj.turn.is_some_and(|turn| turn >= before) {
+                break;
+            }
+            if self.waits_at_cap(pj) || self.rotation_waits(pj) {
                 continue;
             }
             let need = pj.original_prompt_len + pj.original_max_tokens - 1;

@@ -29,6 +29,24 @@ fn qsa_zero_cache_has_a_floor_only_for_the_shared_pool() {
 }
 
 #[test]
+fn paged_join_prices_one_cut_buffer_independent_of_step_width() {
+    let dir = TestDir::checkpoint("paged-cut", FamilyId::Qwen4Moe);
+    let (fp, storage, moe) = measure_checkpoint_for_window(&dir.0, 4096, None, MoeFit::default());
+    let cost = |width, prefill| {
+        let run = MoeFit { prefill: Some(prefill), ..moe };
+        let layout = QsaLayout { streams: width, ctx: CTX_DEFAULT, ..Default::default() };
+        layout.budget(&dir.0, &fp, storage, run).state_and_scratch - run.stage_bytes(true)
+    };
+    let joined = std::env::var("CRUCIBLE_PF_LAUNCH_ROWS").map_or(true, |s| s.contains('+'));
+    let enabled = joined && std::env::var("CRUCIBLE_PAGED_CUT").as_deref() != Ok("0")
+        && std::env::var("CRUCIBLE_EXACT").as_deref() != Ok("1");
+    for width in [1, 8, 16] {
+        let extra = if enabled { storage.recurrent_bytes(true) } else { 0 };
+        assert_eq!(cost(width, 4096), cost(width, 0) + extra);
+    }
+}
+
+#[test]
 fn glm_zero_cache_covers_the_store_and_the_incoming_checkpoint() {
     let mut cfg = formats::Glm5NextConfig::flash_53(false);
     for (heads, expected) in [(64, 512 * BYTES_PER_MIB), (128, 4 * (34 * 16384 * (256 + 36) + 11 * 4096 + 16384))] {

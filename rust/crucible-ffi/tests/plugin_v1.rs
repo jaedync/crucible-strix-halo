@@ -25,7 +25,7 @@ fn plugin_load_validates_vtable_and_metadata() {
 }
 
 #[test]
-fn hy4flash_host_plugin_accepts_the_pooled_layout_and_refuses_four_million_independent_tokens() {
+fn hy4flash_host_plugin_shares_explicit_and_default_pools_across_sixteen_lanes() {
     let Some(path) = option_env!("CRUCIBLE_HY4FLASH_HOST_SO") else {
         assert!(!repo_root().join("engine/ffi/hy4flash_backend.cc").exists());
         return;
@@ -48,8 +48,12 @@ fn hy4flash_host_plugin_accepts_the_pooled_layout_and_refuses_four_million_indep
     let events = lines.lock().unwrap().join("\n");
     assert!(events.contains(r#""arch":"hy4flash""#) && events.contains(r#""pass_rows":128"#), "{events}");
     assert!(events.contains(r#""event":"batch_end","op":"ping""#), "{events}");
-    let result = start(&["--streams", "16", "--ctx", "262144"], Default::default());
-    assert!(result.is_err());
+    let mut shared = start(&["--streams", "16", "--ctx", "262144"], Default::default()).unwrap();
+    shared.command(r#"{"op":"ping"}"#).unwrap();
+    shared.stop().unwrap();
+    // Even the largest segment geometry addresses only 256 * 1024 pages of 64 tokens.
+    let oversized = ["--streams", "16", "--ctx", "262144", "--kv-pool-tokens", "16777217"];
+    assert!(start(&oversized, Default::default()).is_err());
 }
 
 #[test]

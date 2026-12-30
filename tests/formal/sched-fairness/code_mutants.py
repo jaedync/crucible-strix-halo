@@ -24,6 +24,9 @@ MUTANTS = {
     'decode-waits-too-long': (SCHEDULER, 'now - last_step >= decode_bound', 'now - last_step > decode_bound'),
     'small-chunk-counts-the-grid': (DISPATCH, 'rows = rows.min(cap);', ''),
     'chunk-without-floor': (ADAPT, '.clamp(floor, base)', '.min(base)'),
+    'no-yield': ('batch/rotation.rs', 'e.count >= turn_tokens(e)', 'false'),
+    'lost-token': ('batch/events.rs', 'entry.generated_tokens.push(token);', 'let _ = token;'),
+    'stale-lease': ('batch/rotation.rs', 'self.park_lease(id, self.mono(), 0, Some(self.arrivals))?;', ''),
 }
 
 
@@ -31,7 +34,8 @@ def main():
     spec = importlib.util.spec_from_file_location('sched_fork_pd_mutants', SOURCE)
     base = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(base)
-    base.MUTANTS, base.OTHER_TEST, base.REPLAY = MUTANTS, {}, 'the_scheduler_follows_the_fairness_model'
+    replay = {name: 'replay_paged_rotation' for name in ('no-yield', 'lost-token', 'stale-lease')}
+    base.MUTANTS, base.OTHER_TEST, base.REPLAY = MUTANTS, replay, 'the_scheduler_follows_the_fairness_model'
     return base.main()
 
 

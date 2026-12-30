@@ -59,6 +59,14 @@ pub(super) fn launch_room(prefill: Option<i64>) -> u64 {
     Stage { launch: setting.as_deref(), ..Default::default() }.room_rows(grid).max(grid)
 }
 
+/// Match Engine::PagedCutBytes. Joined prefills keep one extra recurrent slab, shared across steps.
+pub(super) fn uses_paged_cut(prefill: Option<i64>) -> bool {
+    let setting = env::var("CRUCIBLE_PF_LAUNCH_ROWS").ok();
+    let stage = Stage { launch: setting.as_deref(), ..Default::default() };
+    let (_, join) = stage.launch_rows(prefill.unwrap_or(4096).clamp(0, 4096) as u64);
+    join > 0 && env::var("CRUCIBLE_EXACT").as_deref() != Ok("1") && env::var("CRUCIBLE_PAGED_CUT").as_deref() != Ok("0")
+}
+
 /// engine.hip `scores_`: one float for each 4-token block in a pass of up to 2048 rows. The reserve covers 256K.
 pub(super) fn score_growth_bytes(prefill: Option<i64>, ctx: i64) -> u64 {
     let rows = launch_room(prefill).clamp(PACKED, SCORE_ROWS);
@@ -72,9 +80,9 @@ pub(super) fn score_growth_bytes(prefill: Option<i64>, ctx: i64) -> u64 {
 
 impl Stage<'_> {
     // model/flashnext/prefill_launch.h: only the 4096-row grid merges by default.
-    fn room_rows(&self, grid: u64) -> u64 {
+    fn launch_rows(&self, grid: u64) -> (u64, u64) {
         if grid == 0 {
-            return 0;
+            return (0, 0);
         }
         if let Some(value) = self.launch.map(str::trim_start) {
             let unsigned = value.strip_prefix('+').unwrap_or(value);
@@ -82,14 +90,15 @@ impl Stage<'_> {
             // PrefillJoinSetting reads the number after the first '+', even a leading sign.
             let join = if value.starts_with('+') { launch } else { join };
             if let (Ok(rows), Ok(tail)) = (launch.parse::<u16>(), join.parse::<u16>()) {
-                return u64::from(rows) + u64::from(tail);
+                return (u64::from(rows), u64::from(tail));
             }
         }
-        if grid == 4096 {
-            16_384 + 3584
-        } else {
-            grid
-        }
+        if grid == 4096 { (16_384, 3584) } else { (grid, 0) }
+    }
+
+    fn room_rows(&self, grid: u64) -> u64 {
+        let (launch, join) = self.launch_rows(grid);
+        launch + join
     }
 
     fn extra(&self, prefill: Option<i64>, top_k: i64) -> u64 {

@@ -81,7 +81,7 @@
     },
     {
       "path": "docs/SERVER.md",
-      "what": "466: buffered calls delay the tool_use block until close"
+      "what": "469: buffered calls delay the tool_use block until close"
     }
   ],
   "invariants": [
