@@ -7,6 +7,7 @@
 #include "../../engine/runtime/sampling.h"
 #include "pack_fixture.h"
 
+#include <cstring>
 #include <memory>
 #include <random>
 #include <unistd.h>
@@ -488,6 +489,36 @@ void TestSplitProjectionKernels(const fs::path& dir) {
   std::puts("PASS: TestSplitProjectionKernels (Split1 S=4 and Split8 S=2,4 + null-partial guards)");
 }
 
+// Attention batches share one scratch buffer. Distinct matrices and a guard
+// catch overlap between jobs or a final store past a partial group.
+static void CheckWmmaBatch(const std::vector<ink::Inkling2LinearRef>& weights, const float* input,
+                           ink::DeviceArena& arena) {
+  constexpr int jobs = 5, width = 256, guard = 128;
+  for (int rows : {40, 48, 129}) {
+    const size_t count = size_t(jobs) * rows * width;
+    auto* scratch = reinterpret_cast<__half*>(arena.AllocBytes((count + guard) * sizeof(__half)));
+    auto* ref = reinterpret_cast<float*>(arena.AllocBytes(count * sizeof(float)));
+    auto* got = reinterpret_cast<float*>(arena.AllocBytes(count * sizeof(float)));
+    ink::Exl3ProjectionBatch a, b;
+    for (int j = 0; j < jobs; ++j) {
+      a.Add(weights[j + 2], input, ref + j * rows * width, width, width);
+      b.Add(weights[j + 2], input, got + j * rows * width, width, width);
+    }
+    HIP_OK(hipMemset(scratch, 0xff, (count + guard) * sizeof(__half)));
+    HIP_OK(hipMemset(got, 0xff, count * sizeof(float)));
+    ink::LaunchExl3Wmma32Projections(a, rows, nullptr);
+    if (rows <= 64) ink::LaunchExl3Wmma64Projections(b, rows, scratch, nullptr);
+    else ink::LaunchExl3Wmma128Projections(b, rows, scratch, nullptr);
+    std::vector<float> expected(count), actual(count);
+    std::vector<uint16_t> padding(guard);
+    HIP_OK(hipMemcpy(expected.data(), ref, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(actual.data(), got, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(padding.data(), scratch + count, guard * sizeof(__half), hipMemcpyDeviceToHost));
+    assert(std::memcmp(expected.data(), actual.data(), count * sizeof(float)) == 0);
+    for (auto word : padding) assert(word == 0xffff);
+  }
+}
+
 // Exercise LaunchExl3Wmma128Projections and LaunchExl3Wmma128Routed across K=2..8, tail row counts,
 // poisoned scratch/output buffers, and fail-closed invalid-argument checks.
 void TestWmma128ProjectionAndRoutedParity() {
@@ -581,11 +612,17 @@ void TestWmma128ProjectionAndRoutedParity() {
         ref2 += double(a[i]) * double(a[i]);
       }
       assert(std::sqrt(diff2 / std::max(ref2, 1e-12)) < 2e-3);
+      // The inline kernel has independent activation addressing but the same WMMA order.
+      ink::LaunchExl3Wmma32Projections(ref_b, rows, nullptr);
+      HIP_OK(hipMemcpy(a.data(), d_ref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+      assert(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
     }
   }
 
+  CheckWmmaBatch(proj_w, d_x, io_arena);
+
   // 2. LaunchExl3Wmma128Routed (down=false and down=true) vs LaunchRoutedExl3 across K=2..8 and group tail sizes.
-  const std::vector<int> group_sizes{1, 15, 16, 17, 63, 64, 65, 127, 128};
+  const std::vector<int> group_sizes{1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128};
   int total_slots = 0;
   for (int n : group_sizes) total_slots += n;
   std::vector<float> h_rx(size_t(total_slots) * kIn);
@@ -654,6 +691,10 @@ void TestWmma128ProjectionAndRoutedParity() {
         ref2 += double(a[i]) * double(a[i]);
       }
       assert(std::sqrt(diff2 / std::max(ref2, 1e-12)) < 2e-3);
+      ink::LaunchExl3Wmma32Routed(d_experts, d_rx, d_rref, total_slots, kIn, kOut, down, d_ref_tasks,
+                                  int(h_ref_tasks.size()), nullptr);
+      HIP_OK(hipMemcpy(a.data(), d_rref, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+      assert(std::memcmp(a.data(), b.data(), y_elems * sizeof(float)) == 0);
       if (!down) {
         ink::LaunchExl3Wmma128Routed(d_experts, d_gathered, d_rref, d_rxh, total_slots, kIn, kOut, false,
                                      d_tasks, int(h_tasks.size()), nullptr);
@@ -719,6 +760,7 @@ void TestApexKernelsAndGpuSampler() {
         gb.Add(ws_m[k], dx, dgot, kIn, kOut);
         HIP_OK(hipMemset(dgot, 0xA5, size_t(rows) * kOut * sizeof(float)));
         ink::LaunchExl3Projections(rb, rows, nullptr);
+        HIP_OK(hipMemset(dxh, 0xff, size_t(rows) * kIn * sizeof(__half)));
         ink::LaunchExl3Wmma64Projections(gb, rows, dxh, nullptr);
         HIP_OK(hipDeviceSynchronize());
         std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
@@ -731,6 +773,9 @@ void TestApexKernelsAndGpuSampler() {
           r2 += double(a[i]) * double(a[i]);
         }
         assert(std::sqrt(d2 / std::max(r2, 1e-12)) < 2e-3);
+        ink::LaunchExl3Wmma32Projections(rb, rows, nullptr);
+        HIP_OK(hipMemcpy(a.data(), dref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+        assert(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
       }
     }
   }
