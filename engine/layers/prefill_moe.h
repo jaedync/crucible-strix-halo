@@ -1,6 +1,7 @@
 // Compact expert transforms and stable combine preserve each router slot.
 #pragma once
 #include "moe_window_policy.h"
+#include "prefill_moe_kset.h"
 #include "ops.h"
 #include "weight_views.h"
 #include "../exl3/prefill_linear.h"
@@ -176,8 +177,8 @@ __device__ __forceinline__ int PrefillBlockScan512(int v, int* s, int* total) {
   return r;
 }
 
-// Units (expert row tiles) and X items in expert order, then the shared
-// expert. Gate/up items of unit u are i_gu[20u, 20u + 20). X items of expert
+// Units (expert row tiles) and X items use the same expert order.
+// Each unit has PrefillGateUpPer(a) consecutive gate/up items. X items of expert
 // e are fx_items[xoff[e] + 2 * group + which], one per 16 compact rows.
 __device__ __forceinline__ void PrefillFxUnits(PrefillMoe a, int e, int M, int ut, int ux) {
   const int T=a.tile_rows, tiles=(M+T-1)/T, groups=(M+15)/16;
@@ -191,23 +192,42 @@ __device__ __forceinline__ void PrefillFxUnits(PrefillMoe a, int e, int M, int u
 }
 #if !defined(MODULAR_BUILD) || defined(MODULAR_PREFILL_MOE_GEMM_F32_TU)
 __global__ void __launch_bounds__(512) PrefillMoeFxPlanKernel(PrefillMoe a,
-    const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
+    const ExpertPtrs* experts, Lin sg, Lin su, Lin sd, bool pc = false) {
   __shared__ int scan[16];
   PrefillMoeJobs(a,experts,sg,su,sd);
-  const int e=threadIdx.x, R=a.dispatch.rows, T=a.tile_rows, M=(e < kExperts) ? a.dispatch.counts[e] : 0;
-  int tiles, xs;
-  const int ut=PrefillBlockScan512((M+T-1)/T,scan,&tiles);
-  const int ux=PrefillBlockScan512(2*((M+15)/16),scan,&xs);
-  const int sh_tiles=(R+T-1)/T;
-  const int sh_xs=2*((R+15)/16);
-  const int per_down=kMoeDownGroups/PrefillMoeNb(a);
-  if (e < kExperts) {
-    PrefillFxUnits(a,e,M,ut,ux);
-    PrefillDownItemsOrdered(a,e,M,ut);
+  const int t = threadIdx.x, R = a.dispatch.rows, T = a.tile_rows;
+  int e = t;
+#ifdef QWEN4_MODEL_TARGET
+  // Only PC launches use the matching one-block-per-item down grid.
+  const bool sorted = pc;
+  if (sorted) {
+    __shared__ int counts[kExperts], order[kExperts];
+    if (t < kExperts) counts[t] = a.dispatch.counts[t];
+    __syncthreads();
+    if (t < kExperts) order[PrefillMoeRank(counts, t, kExperts)] = t;
+    __syncthreads();
+    if (t < kExperts) e = order[t];
   }
-  if (e==0) {
-    PrefillFxUnits(a,kExperts,R,tiles,xs);
-    PrefillDownItemsOrdered(a,kExperts,R,tiles);
+#else
+  constexpr bool sorted = false;
+#endif
+  const int M = e < kExperts ? a.dispatch.counts[e] : 0;
+  const int n = (M + T - 1) / T;
+  int tiles, xs;
+  const int ut = PrefillBlockScan512(n, scan, &tiles);
+  const int ux = PrefillBlockScan512(2 * ((M + 15) / 16), scan, &xs);
+  const int sh_tiles = (R + T - 1) / T;
+  const int sh_xs = 2 * ((R + 15) / 16);
+  const int per_down = kMoeDownGroups / PrefillMoeNb(a);
+  if (e < kExperts) {
+    // The ring reuses units in gate/up order. X items must follow that
+    // same order. Down reverses the routed ranges, not the tiles within one expert.
+    PrefillFxUnits(a, e, M, sorted ? sh_tiles + ut : ut, sorted ? sh_xs + ux : ux);
+    PrefillDownItemsOrdered(a, e, M, sorted ? sh_tiles + tiles - ut - n : ut);
+  }
+  if (t == 0) {
+    PrefillFxUnits(a, kExperts, R, sorted ? 0 : tiles, sorted ? 0 : xs);
+    PrefillDownItemsOrdered(a, kExperts, R, sorted ? 0 : tiles);
     a.item_counts[0]=(tiles+sh_tiles)*PrefillGateUpPer(a);
     a.item_counts[1]=(tiles+sh_tiles)*per_down;
     a.fx_count[0]=0; a.fx_count[1]=0; a.fx_count[2]=xs+sh_xs;
@@ -1296,7 +1316,7 @@ inline void DispatchPrefillMoeCombineLora(bool half_pd, bool store_y, int R, Pre
 #ifdef MODULAR_BUILD
 void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts, int R, int top_k = kTopK,
                                       bool alpha_norm = false);
-void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd);
+void LaunchPrefillMoePlanModular(bool fused, bool pc, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd);
 void LaunchPrefillMoeInputModular(bool packed, int R, PrefillMoe a);
 void LaunchPrefillMoeMidModular(int R, PrefillMoe a);
 void LaunchPrefillMoeCombineModular(bool half_pd, bool store_y, int R, PrefillMoe a,
@@ -1312,8 +1332,8 @@ void LaunchPrefillMoeRouteWaveModular(const float* logits, int* sel, float* wts,
   if (top_k == kTopK) PrefillMoeRouteWaveKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R);
   else PrefillMoeRouteWaveDynKernel<<<(R + 7) / 8, 256>>>(logits, sel, wts, R, top_k, alpha_norm ? 1 : 0);
 }
-void LaunchPrefillMoePlanModular(bool fused, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
-  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
+void LaunchPrefillMoePlanModular(bool fused, bool pc, PrefillMoe a, const ExpertPtrs* experts, Lin sg, Lin su, Lin sd) {
+  if (fused) PrefillMoeFxPlanKernel<<<1, 512>>>(a, experts, sg, su, sd, pc);
   else if (a.top_k != kTopK) PrefillMoePlanDynKernel<<<1, 512>>>(a, experts, sg, su, sd);
   else PrefillMoePlanKernel<<<1, 512>>>(a, experts, sg, su, sd);
 }

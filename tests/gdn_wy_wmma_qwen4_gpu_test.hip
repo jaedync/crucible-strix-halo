@@ -28,6 +28,10 @@ namespace {
 using namespace crucible;
 using namespace crucible::prefill;
 
+static_assert(HalfGroupFor(kGdnQkvWidth + kGdnValueWidth) == 8);
+static_assert(HalfGroupFor(kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth) == 8);
+static_assert(HalfGroupFor(kHidden) == 1);
+
 void FillRand(std::vector<float>& v, unsigned seed, float scale) {
   unsigned s = seed;
   for (float& x : v) {

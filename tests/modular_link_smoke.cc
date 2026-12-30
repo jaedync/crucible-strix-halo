@@ -36,7 +36,7 @@ void LaunchQsaRetainRaw(const QsaArgs& a, hipStream_t stream);
 void LaunchPrefillMoeTilePairModular(int kmax, const PrefillMoe& a, int lead);
 void LaunchPrefillMoeTileDownModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
 void LaunchPrefillMoePcEngineModular(int kmax, const PrefillMoe& a, int lead);
-void LaunchPrefillMoePcDownEngineModular(int kmax, const Exl3GemmJob* jobs, const Exl3GemmItem* items, const int* count);
+void LaunchPrefillMoePcDownEngineModular(int kmax, const PrefillMoe& a);
 
 namespace prefill {
 struct GdnPrefill;

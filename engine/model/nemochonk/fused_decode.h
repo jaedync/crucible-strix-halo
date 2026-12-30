@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(32 * lin_fused::kWaves<1>) TrunkUp(LinJob j,fl
   }
   __shared__ __attribute__((aligned(16))) uint32_t weight[waves*lin_fused::kWords<5>];
   extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
-  lin_fused::DecodeBlock<5,1>(j,trunk::Store{out,nullptr,nullptr,j.O},blockIdx.x/(kFrontCols/waves),weight,xs);
+  lin_fused::DecodeBlock<5,1,false>(j,trunk::Store{out,nullptr,nullptr,j.O},blockIdx.x/(kFrontCols/waves),weight,xs);
 }
 
 inline void ProjectTrunkUp(LinJob j,const float* x,float* out,const float* mixture,Projection up) {

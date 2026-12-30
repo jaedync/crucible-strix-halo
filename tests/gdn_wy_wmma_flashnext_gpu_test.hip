@@ -31,6 +31,10 @@ namespace {
 using namespace crucible;
 using namespace crucible::prefill;
 
+static_assert(HalfGroupFor(kGdnQkvWidth + kGdnValueWidth) == 16);
+static_assert(HalfGroupFor(kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth) == 16);
+static_assert(HalfGroupFor(kHidden) == 8);
+
 static_assert(kGdnHeads == 48 && kGdnKeyHeads == 16 && kGdnValueWidth == 6144, "Flash-Next GDN geometry");
 
 void FillRand(std::vector<float>& v, unsigned seed, float scale) {

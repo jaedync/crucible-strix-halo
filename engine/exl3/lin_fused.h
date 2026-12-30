@@ -56,7 +56,35 @@ __device__ __forceinline__ void Transform(const LinJob& j, int split, int blocks
   }
 }
 
-template<int K, int R>
+// Each pair shares one activation. Swap only the factors on Y so the two
+// reads in each source slot use different gfx11 banks. Give each unrolled
+// row its own even/odd accumulator pair to avoid copies between dots.
+__device__ __forceinline__ void DecodeDots(int row, const __half2 w[4], __half2 a, __half2 b,
+                                           float& x, float& y) {
+#if defined(__gfx1151__)
+  const auto bits = [](__half2 h) { return __builtin_bit_cast(uint32_t, h); };
+#define FRONT_DOTS(X, Y)                                                                            \
+  asm("v_dual_dot2acc_f32_f16 %0, %2, %6 :: v_dual_dot2acc_f32_f16 %1, %6, %4\n\t"                \
+      "v_dual_dot2acc_f32_f16 %0, %3, %7 :: v_dual_dot2acc_f32_f16 %1, %7, %5"                    \
+      : "+{v" #X "}"(x), "+{v" #Y "}"(y)                                                          \
+      : "{v1}"(bits(w[0])), "{v3}"(bits(w[1])), "{v2}"(bits(w[2])), "{v6}"(bits(w[3])),           \
+        "{v4}"(bits(a)), "{v5}"(bits(b)))
+  switch (row) {
+    case 0: FRONT_DOTS(8, 9); return;
+    case 1: FRONT_DOTS(10, 11); return;
+    case 2: FRONT_DOTS(12, 13); return;
+    case 3: FRONT_DOTS(14, 15); return;
+    case 4: FRONT_DOTS(16, 17); return;
+    case 5: FRONT_DOTS(18, 19); return;
+    case 6: FRONT_DOTS(20, 21); return;
+    case 7: FRONT_DOTS(22, 23); return;
+  }
+#undef FRONT_DOTS
+#endif
+  DualDot2(w, a, b, x, y);
+}
+
+template<int K, bool PairDots, int R>
 __device__ __forceinline__ void Contract(const uint32_t* tile, const __half2* xs, int lane,
                                          float (&acc)[R][2]) {
   constexpr int T = TileDwords(K);
@@ -69,7 +97,8 @@ __device__ __forceinline__ void Contract(const uint32_t* tile, const __half2* xs
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       const auto* x = xs + (f * R + r) * 8 + (lane & 3);
-      DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
+      if constexpr (PairDots) DecodeDots(r, p, x[0], x[4], acc[r][0], acc[r][1]);
+      else DualDot2(p, x[0], x[4], acc[r][0], acc[r][1]);
       // Finish these dots before the scheduling barrier. Otherwise LLVM
       // can keep four tiles of decoded pairs and activations live together.
       asm volatile("" : "+v"(acc[r][0]), "+v"(acc[r][1]));
@@ -133,7 +162,8 @@ __device__ __forceinline__ void Finish(const LinJob& j, Store store, int split, 
   }
 }
 
-template<int K, int R, class Store>
+// Mixed MoE grids also call this helper. Only the two front grids opt in.
+template<int K, int R, bool PairDots, class Store>
 __device__ __forceinline__ void DecodeBlock(const LinJob& j, Store store, int idx,
                                             uint32_t* weight, uint32_t* xs) {
   constexpr int waves = kWaves<R>, parts = kFrontCols / waves, depth = kPrefetchChunks;
@@ -163,7 +193,7 @@ __device__ __forceinline__ void DecodeBlock(const LinJob& j, Store store, int id
     for (int d = 0; d < depth; ++d) {
       ring[d].Stage(tile, lane);
       ring[d].Load(rs, (q + d + depth) * stride, lane);
-      Contract<K>(tile, x + (q + d) * kFrontTiles * R * 8, lane, acc);
+      Contract<K, PairDots>(tile, x + (q + d) * kFrontTiles * R * 8, lane, acc);
     }
   }
   Finish<R>(j, store, split, group, group * kFrontCols + column, wave, lane, acc, xs);
@@ -174,7 +204,7 @@ __global__ void __launch_bounds__(32 * kWaves<R>) FrontDecode(LinJob j, Store st
   constexpr int parts = kFrontCols / kWaves<R>;
   __shared__ __attribute__((aligned(16))) uint32_t weight[kWaves<R> * std::max(kWords<K>, kVectorWords)];
   extern __shared__ __attribute__((aligned(16))) uint32_t xs[];
-  DecodeBlock<K, R>(j, store, blockIdx.x / parts, weight, xs);
+  DecodeBlock<K, R, true>(j, store, blockIdx.x / parts, weight, xs);
 }
 
 // Single-pass Split-K FrontTile WMMA for batched decode/verify (R in [9..32]).

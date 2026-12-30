@@ -179,10 +179,10 @@ struct Fixture {
     return v;
   }
   bool alias_x = false;
-  void Plan(int rows) {
+  void Plan(int rows, bool pc = false) {
     a.tile_rows = rows;
     HIP_OK(hipMemsetAsync(ic.p, 0, 8));
-    PrefillMoeFxPlanKernel<<<1, 512>>>(a, ep.p, sg, su, sd);
+    PrefillMoeFxPlanKernel<<<1, 512>>>(a, ep.p, sg, su, sd, pc);
     if (alias_x) {
       AliasXKernel<<<(2 * kExperts + 255) / 256, 256>>>(gj.p, kExperts, 2, xg.p, xu.p);
       AliasXKernel<<<(kExperts + 255) / 256, 256>>>(dj.p, kExperts, 1, xd.p, xd.p);
@@ -223,10 +223,10 @@ struct Fixture {
   // moe-pc: the engine's launches for a tile launch with KMAX 5 or 6 (prefill_engine.inc: the fat gate/up kernel,
   // then the tile down kernel).
   void PcGateUp(int lead = kTileFxLead) {
-    Plan(kTileRows);
+    Plan(kTileRows, true);
     LaunchPrefillMoePcEngine(set.Kmax(), a, lead);
   }
-  void PcDown() { LaunchPrefillMoePcDownEngine(set.Kmax(), a.g_down, a.i_down, a.item_counts + 1); }
+  void PcDown() { LaunchPrefillMoePcDownEngine(set.Kmax(), a); }
   // LDS arm: the engine's fat gate/up kernel with the old 32-word A plane skew (the same bytes on other LDS banks).
   void PcGateUpPlane32(int lead = kTileFxLead) {
     Plan(kTileRows);
