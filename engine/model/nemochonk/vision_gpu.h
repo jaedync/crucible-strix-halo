@@ -7,6 +7,7 @@
 #include "../../layers/numerics.h"
 #include "weights.h"
 #include "kernels/panel.h"
+#include "../../gfx1151/cache_hints.h"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -41,19 +42,19 @@ __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
   const int warp = int(threadIdx.x) >> 5;
   const int lane = int(threadIdx.x) & 31;
   const int o = int(blockIdx.x) * 8 + warp;
-  if (o >= hidden) return;
 
   constexpr int p = kVisionPatch;
   constexpr int p2 = p * p;        // 196
   constexpr int patch_dim = 3 * p2;  // 588
   const int w_px = pw * p;
-  const uint16_t* w_row = w_bf16 + size_t(o) * patch_dim;
+  const uint16_t* w_row = o < hidden ? (w_bf16 + size_t(o) * patch_dim) : nullptr;
 
+  __shared__ float s_patch[patch_dim];
+  const int tid = int(threadIdx.x);
   for (int tok = int(blockIdx.y); tok < n_patches; tok += int(gridDim.y)) {
     const int gh = tok / pw;
     const int gw = tok - gh * pw;
-    float acc = 0.0f;
-    for (int k = lane; k < patch_dim; k += 32) {
+    for (int k = tid; k < patch_dim; k += 256) {
       const int ch = k / p2;
       const int rem = k - ch * p2;
       const int dy = rem / p;
@@ -64,11 +65,16 @@ __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
       const float mean = (ch == 0) ? kVisionMean[0] : (ch == 1 ? kVisionMean[1] : kVisionMean[2]);
       const float inv_std = (ch == 0) ? (1.0f / kVisionStd[0])
                                       : (ch == 1 ? (1.0f / kVisionStd[1]) : (1.0f / kVisionStd[2]));
-      const float norm = RoundBf((float(px) / 255.0f - mean) * inv_std);
-      acc = fmaf(UnpackBf(w_row[k]), norm, acc);
+      s_patch[k] = RoundBf((float(px) / 255.0f - mean) * inv_std);
     }
-    acc = WarpSum(acc);
-    if (lane == 0) out[size_t(tok) * size_t(hidden) + size_t(o)] = RoundBf(acc);
+    __syncthreads();
+    if (o < hidden) {
+      float acc = 0.0f;
+      for (int k = lane; k < patch_dim; k += 32) acc = fmaf(UnpackBf(w_row[k]), s_patch[k], acc);
+      acc = WarpSum(acc);
+      if (lane == 0) out[size_t(tok) * size_t(hidden) + size_t(o)] = RoundBf(acc);
+    }
+    __syncthreads();
   }
 }
 
@@ -158,93 +164,6 @@ __global__ void __launch_bounds__(256) PackPixtral(const float* __restrict__ src
 
 using H16 = short __attribute__((ext_vector_type(16)));
 using F8 = float __attribute__((ext_vector_type(8)));
-
-// Non-causal Pixtral attention for head_dim == 128 via BF16 WMMA on gfx1151 Wave32.
-// 64 queries per block (4 waves x 16 queries), 32 keys per loop step.
-// Scores and online softmax stay in FP32; unnormalized probabilities P in [0, 1] round to BF16 in LDS.
-// Grid: (ceil(N / 64), heads), Block: 128 (4 waves). SCRATCH=0.
-__global__ void __launch_bounds__(128) PixtralWmmaKernel(const uint16_t* __restrict__ Q,
-                                                         const uint16_t* __restrict__ K,
-                                                         const uint16_t* __restrict__ Vt, int n, int npad,
-                                                         float* __restrict__ out) {
-  __shared__ uint16_t pl[4][16][32];
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, h = blockIdx.y;
-  const int q0 = blockIdx.x * 64 + wave * 16;
-  const uint16_t* qh = Q + (size_t)h * npad * 128;
-  const uint16_t* kh = K + (size_t)h * npad * 128;
-  const uint16_t* vh = Vt + (size_t)h * 128 * npad;
-  auto load16 = [](const uint16_t* p) {
-    H16 f;
-    reinterpret_cast<uint4*>(&f)[0] = reinterpret_cast<const uint4*>(p)[0];
-    reinterpret_cast<uint4*>(&f)[1] = reinterpret_cast<const uint4*>(p)[1];
-    return f;
-  };
-  H16 qf[8];
-  const int qrow = min(q0 + (lane & 15), npad - 1);
-#pragma unroll
-  for (int d = 0; d < 8; ++d) qf[d] = load16(qh + (size_t)qrow * 128 + d * 16);
-  constexpr float kScale = 0.08838834764831844f * 1.4426950408889634f;  // 128^-0.5 * log2(e)
-  F8 o[8] = {};
-  float m[8], l[8];
-#pragma unroll
-  for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
-  for (int k0 = 0; k0 < n; k0 += 32) {
-    F8 s[2] = {};
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      const int key = k0 + 16 * t + (lane & 15);
-#pragma unroll
-      for (int d = 0; d < 8; ++d)
-        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(kh + (size_t)key * 128 + d * 16), s[t]);
-    }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      float a = k0 + (lane & 15) < n ? s[0][i] * kScale : -INFINITY;
-      float b = k0 + 16 + (lane & 15) < n ? s[1][i] * kScale : -INFINITY;
-      float mx = fmaxf(a, b);
-      for (int x = 8; x; x >>= 1) mx = fmaxf(mx, __shfl_xor(mx, x));
-      const float next = fmaxf(m[i], mx), alpha = exp2f(m[i] - next);
-      m[i] = next;
-      a = exp2f(a - next);
-      b = exp2f(b - next);
-      l[i] = l[i] * alpha + a + b;
-#pragma unroll
-      for (int d = 0; d < 8; ++d) o[d][i] *= alpha;
-      const int prow = 2 * i + (lane >> 4);
-      pl[wave][prow][lane & 15] = kernels::format::Bfloat(a);
-      pl[wave][prow][16 + (lane & 15)] = kernels::format::Bfloat(b);
-    }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-#pragma unroll
-    for (int t = 0; t < 2; ++t) {
-      H16 pf;
-#pragma unroll
-      for (int e = 0; e < 16; ++e) pf[e] = pl[wave][lane & 15][16 * t + e];
-      const int key = k0 + 16 * t;
-#pragma unroll
-      for (int d = 0; d < 8; ++d)
-        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            pf, load16(vh + (size_t)(d * 16 + (lane & 15)) * npad + key), o[d]);
-    }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-  }
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    float total = l[i];
-    for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x);
-    const int row = q0 + 2 * i + (lane >> 4);
-    if (row >= n) continue;
-#pragma unroll
-    for (int d = 0; d < 8; ++d) {
-      const int dim = d * 16 + (lane & 15);
-      out[(size_t)row * gridDim.y * 128 + h * 128 + dim] = RoundBf(o[d][i] / total);
-    }
-  }
-}
 
 // Full bidirectional multi-head self-attention for vision patches [N, heads, head_dim] (head_dim <= 128).
 // Online softmax with LDS-tiled K/V (8 waves/block = 8 queries/block, 16 K/V rows/tile = 16 KiB LDS).
@@ -402,6 +321,348 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
   }
 }
 
+
+// Packed-BF16 Vision producers (W6-43) and 256/128/64-row channel-staggered BF16 WMMA
+// DensePanel (W7-02 + Abs3 Rank 2), with fused QKV/W1W3 multi-target dispatch and fused residual add.
+__global__ void __launch_bounds__(256) VisionRmsNormBfKernel(
+    const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
+    int dim, uint16_t* __restrict__ out_bf) {
+  const int row = int(blockIdx.x), tid = int(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const float* src = x + size_t(row) * size_t(dim);
+  uint16_t* dst = out_bf + size_t(row) * size_t(dim);
+  __shared__ float s_red[8];
+  float ss = 0.0f;
+  for (int i = tid; i < dim; i += 256) {
+    const float v = src[i];
+    ss = fmaf(v, v, ss);
+  }
+  ss = WarpSum(ss);
+  if (lane == 0) s_red[warp] = ss;
+  __syncthreads();
+  if (tid == 0) {
+    float total = 0.0f;
+    for (int i = 0; i < 8; ++i) total += s_red[i];
+    s_red[0] = rsqrtf(total / float(dim) + kVisionNormEps);
+  }
+  __syncthreads();
+  const float inv = s_red[0];
+  for (int i = tid; i < dim; i += 256) {
+    dst[i] = uint16_t(__float_as_uint(RoundBf(src[i] * inv * UnpackBf(w_bf16[i]))) >> 16);
+  }
+}
+
+__global__ void __launch_bounds__(256) VisionSwiGluBfKernel(
+    const float* __restrict__ gate, const float* __restrict__ up,
+    uint16_t* __restrict__ out_bf, size_t n) {
+  const size_t i = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
+  if (i < n) {
+    const float g = RoundBf(gate[i]);
+    const float u = RoundBf(up[i]);
+    const float silu = g / (1.0f + expf(-g));
+    out_bf[i] = uint16_t(__float_as_uint(RoundBf(silu * u)) >> 16);
+  }
+}
+
+__global__ void __launch_bounds__(256) VisionUnfoldMergeBfKernel(
+    const float* __restrict__ src, int pw, int gw, int hidden, uint16_t* __restrict__ dst_bf) {
+  const int m = int(blockIdx.x);
+  const int d = int(blockIdx.y) * 256 + int(threadIdx.x);
+  if (d >= hidden) return;
+  const int mr = m / gw, mc = m - mr * gw;
+  const size_t p00 = size_t((2 * mr + 0) * pw + (2 * mc + 0)) * size_t(hidden) + size_t(d);
+  const size_t p01 = size_t((2 * mr + 0) * pw + (2 * mc + 1)) * size_t(hidden) + size_t(d);
+  const size_t p10 = size_t((2 * mr + 1) * pw + (2 * mc + 0)) * size_t(hidden) + size_t(d);
+  const size_t p11 = size_t((2 * mr + 1) * pw + (2 * mc + 1)) * size_t(hidden) + size_t(d);
+  uint16_t* out = dst_bf + size_t(m) * size_t(hidden * 4) + size_t(d * 4);
+  out[0] = uint16_t(__float_as_uint(src[p00]) >> 16);
+  out[1] = uint16_t(__float_as_uint(src[p01]) >> 16);
+  out[2] = uint16_t(__float_as_uint(src[p10]) >> 16);
+  out[3] = uint16_t(__float_as_uint(src[p11]) >> 16);
+}
+
+__global__ void __launch_bounds__(256) VisionGeluTanhBfKernel(
+    const float* __restrict__ x, uint16_t* __restrict__ out_bf, size_t n) {
+  const size_t i = size_t(blockIdx.x) * 256u + size_t(threadIdx.x);
+  if (i < n) {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    const float v = RoundBf(x[i]);
+    const float v3 = v * v * v;
+    const float y = RoundBf(0.5f * v * (1.0f + tanhf(kSqrt2OverPi * (v + 0.044715f * v3))));
+    out_bf[i] = uint16_t(__float_as_uint(y) >> 16);
+  }
+}
+
+__global__ void __launch_bounds__(128) PixtralWmmaBfKernel(const uint16_t* __restrict__ Q,
+                                                           const uint16_t* __restrict__ K,
+                                                           const uint16_t* __restrict__ Vt, int n, int npad,
+                                                           uint16_t* __restrict__ out_bf) {
+  __shared__ uint16_t pl[4][16][32];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, h = blockIdx.y;
+  const int q0 = blockIdx.x * 64 + wave * 16;
+  const uint16_t* qh = Q + (size_t)h * npad * 128;
+  const uint16_t* kh = K + (size_t)h * npad * 128;
+  const uint16_t* vh = Vt + (size_t)h * 128 * npad;
+  auto load16 = [](const uint16_t* p) {
+    H16 f;
+    reinterpret_cast<uint4*>(&f)[0] = reinterpret_cast<const uint4*>(p)[0];
+    reinterpret_cast<uint4*>(&f)[1] = reinterpret_cast<const uint4*>(p)[1];
+    return f;
+  };
+  H16 qf[8];
+  const int qrow = min(q0 + (lane & 15), npad - 1);
+#pragma unroll
+  for (int d = 0; d < 8; ++d) qf[d] = load16(qh + (size_t)qrow * 128 + d * 16);
+  constexpr float kScale = 0.08838834764831844f * 1.4426950408889634f;
+  F8 o[8] = {};
+  float m[8], l[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) { m[i] = -INFINITY; l[i] = 0.f; }
+  for (int k0 = 0; k0 < n; k0 += 32) {
+    F8 s[2] = {};
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      const int key = k0 + 16 * t + (lane & 15);
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        s[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf[d], load16(kh + (size_t)key * 128 + d * 16), s[t]);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float a = k0 + (lane & 15) < n ? s[0][i] * kScale : -INFINITY;
+      float b = k0 + 16 + (lane & 15) < n ? s[1][i] * kScale : -INFINITY;
+      float mx = fmaxf(a, b);
+      for (int x = 8; x; x >>= 1) mx = fmaxf(mx, __shfl_xor(mx, x));
+      const float next = fmaxf(m[i], mx), alpha = exp2f(m[i] - next);
+      m[i] = next;
+      a = exp2f(a - next);
+      b = exp2f(b - next);
+      l[i] = l[i] * alpha + a + b;
+#pragma unroll
+      for (int d = 0; d < 8; ++d) o[d][i] *= alpha;
+      const int prow = 2 * i + (lane >> 4);
+      pl[wave][prow][lane & 15] = kernels::format::Bfloat(a);
+      pl[wave][prow][16 + (lane & 15)] = kernels::format::Bfloat(b);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      H16 pf;
+#pragma unroll
+      for (int e = 0; e < 16; ++e) pf[e] = pl[wave][lane & 15][16 * t + e];
+      const int key = k0 + 16 * t;
+#pragma unroll
+      for (int d = 0; d < 8; ++d)
+        o[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            pf, load16(vh + (size_t)(d * 16 + (lane & 15)) * npad + key), o[d]);
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float total = l[i];
+    for (int x = 8; x; x >>= 1) total += __shfl_xor(total, x);
+    const int row = q0 + 2 * i + (lane >> 4);
+    if (row >= n) continue;
+#pragma unroll
+    for (int d = 0; d < 8; ++d) {
+      const int dim = d * 16 + (lane & 15);
+      const float val = RoundBf(o[d][i] / total);
+      out_bf[(size_t)row * gridDim.y * 128 + h * 128 + dim] = uint16_t(__float_as_uint(val) >> 16);
+    }
+  }
+}
+
+template <int NTargets>
+struct DenseBfTargets {
+  const uint16_t* w[NTargets];
+  void* y[NTargets];
+};
+
+// Fast packed-BF16 WMMA projection for Vision layers.
+// Breaks 4096B power-of-2 DRAM channel camping via per-block K-strip stagger,
+// streams weights with kCacheSlcDlc when grid.y==1, and prefetches next K strip into registers.
+template <int M, int N, int Threads, int NTargets, bool AddResidual, bool BfOut, bool StreamW>
+__global__ void __launch_bounds__(Threads) VisionDenseBfKernel(
+    DenseBfTargets<NTargets> targets, const uint16_t* __restrict__ x,
+    int rows, int n, int k, int stride) {
+  static_assert((M == 256 && N == 64 && Threads == 256) ||
+                (M == 128 && N == 128 && Threads == 256) ||
+                (M == 128 && N == 64 && Threads == 128) ||
+                (M == 64 && N == 64 && Threads == 128));
+  constexpr int kWaves = Threads / 32;
+  constexpr int kColWaves = N / 32;
+  constexpr int kRowWaves = kWaves / kColWaves;
+  constexpr int kGroups = M / (kRowWaves * 16);
+  constexpr int kALoads = (M * 4) / Threads;
+  constexpr int kBLoads = (N * 4) / Threads;
+
+  __shared__ crucible::U32x4 sa[4][M];
+  __shared__ crucible::U32x4 sb[4][N];
+
+  const int t = int(threadIdx.x), lane = t & 31, wave = t >> 5;
+  const int rw = wave / kColWaves, cw = wave % kColWaves;
+  const int r0 = rw * (kGroups * 16), c0 = cw * 32 + (lane & 15);
+  const int row_base = int(blockIdx.y) * M;
+  const int col_base = int(blockIdx.x) * N;
+  const int target_id = NTargets > 1 ? int(blockIdx.z) : 0;
+  const uint16_t* w_base = targets.w[target_id];
+  const int span = min(M, rows - row_base);
+
+  int a_off[kALoads];
+#pragma unroll
+  for (int i = 0; i < kALoads; ++i) {
+    const int r = min((t + i * Threads) >> 2, span - 1);
+    a_off[i] = (row_base + r) * k + (t & 3) * 8;
+  }
+  __amdgpu_buffer_rsrc_t w_rs[kBLoads];
+#pragma unroll
+  for (int i = 0; i < kBLoads; ++i) {
+    const int c = min(col_base + ((t + i * Threads) >> 2), n - 1);
+    w_rs[i] = crucible::StreamRsrc(reinterpret_cast<const uint32_t*>(w_base + size_t(c) * k), uint32_t(k * 2));
+  }
+  const uint32_t b_lane_off = uint32_t((t & 3) * 16);
+
+  const int strips = k >> 5;
+  // Offset each block's starting strip by 4 strips (256 B = 1 LPDDR5X channel) to break 4096 B camping.
+  const int start_strip = ((int(blockIdx.x) * 4 + target_id * 2 + int(blockIdx.y)) % strips);
+
+  auto load_strip = [&](int strip, crucible::U32x4 (&ar)[kALoads], crucible::U32x4 (&br)[kBLoads]) {
+    const int j = strip << 5;
+    const uint32_t jb = uint32_t(j * 2);
+#pragma unroll
+    for (int i = 0; i < kBLoads; ++i)
+      br[i] = crucible::LoadB128<StreamW ? crucible::kCacheSlcDlc : crucible::kCacheDefault>(w_rs[i], b_lane_off, jb);
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i)
+      __builtin_memcpy(&ar[i], x + size_t(a_off[i] + j), sizeof(crucible::U32x4));
+  };
+
+  // Double-buffer strip loads up to 5 vectors (64x64: 104 VGPRs, 128x128: 136, 256x64: 147; 0 spills).
+  // Single-buffer 128x64 (6 loads: 134 VGPRs, 12 KiB LDS, 0 spills) to keep register pressure bounded.
+  constexpr bool kDoubleReg = (kALoads + kBLoads) <= 5;
+  crucible::U32x4 a_cur[kALoads], b_cur[kBLoads];
+  load_strip(start_strip, a_cur, b_cur);
+
+  F8 acc[kGroups][2] = {};
+#pragma unroll 1
+  for (int step = 0; step < strips; ++step) {
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i) sa[t & 3][(t + i * Threads) >> 2] = a_cur[i];
+#pragma unroll
+    for (int i = 0; i < kBLoads; ++i) sb[t & 3][(t + i * Threads) >> 2] = b_cur[i];
+    kernels::linear::PanelSync();
+
+    if constexpr (kDoubleReg) {
+      crucible::U32x4 a_next[kALoads], b_next[kBLoads];
+      if (step + 1 < strips) {
+        int next_s = start_strip + step + 1;
+        if (next_s >= strips) next_s -= strips;
+        load_strip(next_s, a_next, b_next);
+      }
+#pragma unroll
+      for (int p = 0; p < 4; p += 2) {
+        const crucible::U32x4 pb0[2] = {sb[p][c0], sb[p + 1][c0]};
+        const crucible::U32x4 pb1[2] = {sb[p][c0 + 16], sb[p + 1][c0 + 16]};
+        const H16 b0 = __builtin_bit_cast(H16, pb0);
+        const H16 b1 = __builtin_bit_cast(H16, pb1);
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+          const int ar_idx = r0 + 16 * g + (lane & 15);
+          const crucible::U32x4 pa[2] = {sa[p][ar_idx], sa[p + 1][ar_idx]};
+          const H16 a = __builtin_bit_cast(H16, pa);
+          acc[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[g][0]);
+          acc[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[g][1]);
+        }
+      }
+      if (step + 1 < strips) {
+        kernels::linear::PanelSync();
+#pragma unroll
+        for (int i = 0; i < kALoads; ++i) a_cur[i] = a_next[i];
+#pragma unroll
+        for (int i = 0; i < kBLoads; ++i) b_cur[i] = b_next[i];
+      }
+    } else {
+      // Single-buffered strip path for <128, 64, 128> (134 VGPRs, 0 spills).
+#pragma unroll
+      for (int p = 0; p < 4; p += 2) {
+        const crucible::U32x4 pb0[2] = {sb[p][c0], sb[p + 1][c0]};
+        const crucible::U32x4 pb1[2] = {sb[p][c0 + 16], sb[p + 1][c0 + 16]};
+        const H16 b0 = __builtin_bit_cast(H16, pb0);
+        const H16 b1 = __builtin_bit_cast(H16, pb1);
+#pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+          const int ar_idx = r0 + 16 * g + (lane & 15);
+          const crucible::U32x4 pa[2] = {sa[p][ar_idx], sa[p + 1][ar_idx]};
+          const H16 a = __builtin_bit_cast(H16, pa);
+          acc[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[g][0]);
+          acc[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[g][1]);
+        }
+      }
+      if (step + 1 < strips) {
+        int next_s = start_strip + step + 1;
+        if (next_s >= strips) next_s -= strips;
+        load_strip(next_s, a_cur, b_cur);
+        kernels::linear::PanelSync();
+      }
+    }
+  }
+
+  void* y_raw = targets.y[target_id];
+#pragma unroll
+  for (int i = 0; i < kGroups * 8; ++i) {
+    const int r = r0 + 2 * i + (lane >> 4);
+    if (r >= span) continue;
+    const size_t row_off = size_t(row_base + r) * size_t(stride);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int col = col_base + c0 + h * 16;
+      if (col >= n) continue;
+      const float v = acc[i >> 3][h][i & 7];
+      if constexpr (AddResidual) {
+        float* dst = reinterpret_cast<float*>(y_raw) + row_off + col;
+        *dst = RoundBf(*dst + RoundBf(v));
+      } else if constexpr (BfOut) {
+        reinterpret_cast<uint16_t*>(y_raw)[row_off + col] = uint16_t(__float_as_uint(RoundBf(v)) >> 16);
+      } else {
+        reinterpret_cast<float*>(y_raw)[row_off + col] = v;
+      }
+    }
+  }
+}
+
+template <int NTargets, bool AddResidual = false, bool BfOut = false>
+inline void LaunchVisionDenseBf(DenseBfTargets<NTargets> targets, const uint16_t* x,
+                                int rows, int n, int k, int stride) {
+  if (rows <= 64) {
+    const dim3 grid((n + 63) / 64, 1, NTargets);
+    VisionDenseBfKernel<64, 64, 128, NTargets, AddResidual, BfOut, true><<<grid, 128>>>(targets, x, rows, n, k, stride);
+  } else if (rows <= 128) {
+    const dim3 grid((n + 127) / 128, 1, NTargets);
+    VisionDenseBfKernel<128, 128, 256, NTargets, AddResidual, BfOut, true><<<grid, 256>>>(targets, x, rows, n, k, stride);
+  } else if (rows <= 256) {
+    if constexpr (NTargets == 1) {
+      if (n <= 2048) {
+        // Fill all 40 CUs (64 blocks vs 32) on wo/w2 with MALL-cached weights (8-25 MB <= 32 MiB MALL).
+        const dim3 grid((n + 63) / 64, (rows + 127) / 128, 1);
+        VisionDenseBfKernel<128, 64, 128, 1, AddResidual, BfOut, false><<<grid, 128>>>(targets, x, rows, n, k, stride);
+        HIP_OK(hipGetLastError());
+        return;
+      }
+    }
+    const dim3 grid((n + 63) / 64, 1, NTargets);
+    VisionDenseBfKernel<256, 64, 256, NTargets, AddResidual, BfOut, true><<<grid, 256>>>(targets, x, rows, n, k, stride);
+  } else {
+    const dim3 grid((n + 63) / 64, (rows + 255) / 256, NTargets);
+    VisionDenseBfKernel<256, 64, 256, NTargets, AddResidual, BfOut, false><<<grid, 256>>>(targets, x, rows, n, k, stride);
+  }
+  HIP_OK(hipGetLastError());
+}
+
 }  // namespace vision_detail
 
 // Dedicated aliased GPU scratch arena allocated only when --vision 1 is active.
@@ -522,91 +783,125 @@ inline std::vector<float> GpuEncodeVisionImage(
   HIP_OK(hipGetLastError());
 
   // 3. ViT transformer layers
-  // BF16 probability rounding changes the reduction. CRUCIBLE_EXACT=1 and images under 64 patches keep the original path.
+  // BF16 probability rounding and channel-staggered WMMA run in default mode; CRUCIBLE_EXACT=1 keeps original path.
   const bool use_wmma = !NumericsExact() && head_dim == 128 && n_patches >= 64;
   const size_t x_elems = size_t(n_patches) * size_t(hidden);
-  for (int l = 0; l < num_layers; ++l) {
-    const auto& lw = w.layers[l];
-    vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.attention_norm, hidden, ws.buf_h);
-    HIP_OK(hipGetLastError());
-
-    HIP_OK(kernels::DensePanel(lw.wq, ws.buf_h, ws.q, n_patches, hidden, hidden, hidden, nullptr));
-    HIP_OK(kernels::DensePanel(lw.wk, ws.buf_h, ws.k, n_patches, hidden, hidden, hidden, nullptr));
-    HIP_OK(kernels::DensePanel(lw.wv, ws.buf_h, ws.v, n_patches, hidden, hidden, hidden, nullptr));
-
-    vision_detail::Vision2DRopeKernel<<<dim3(n_patches, heads), 64>>>(ws.q, ws.k, ws.v, pw, heads, head_dim);
-    HIP_OK(hipGetLastError());
-
-    float* attention = ws.buf_h;
-    if (use_wmma) {
-      // Recycle each FP32 buffer only after its last read on this stream.
-      // padded <= 2*n_patches, so the existing arena holds each BF16 panel.
-      const int padded = (n_patches + 31) & ~31;
-      const dim3 grid(padded / 2, heads);
+  const size_t out_elems = size_t(n_merged) * size_t(text_dim);
+  if (use_wmma) {
+    auto* buf_bf = reinterpret_cast<uint16_t*>(ws.buf_h);
+    auto* attn_bf = reinterpret_cast<uint16_t*>(ws.v);
+    const int padded = (n_patches + 31) & ~31;
+    const dim3 pack_grid(padded / 2, heads);
+    for (int l = 0; l < num_layers; ++l) {
+      const auto& lw = w.layers[l];
+      vision_detail::VisionRmsNormBfKernel<<<n_patches, 256>>>(ws.x, lw.attention_norm, hidden, buf_bf);
+      HIP_OK(hipGetLastError());
+      vision_detail::LaunchVisionDenseBf<3>({{lw.wq, lw.wk, lw.wv}, {ws.q, ws.k, ws.v}},
+                                            buf_bf, n_patches, hidden, hidden, hidden);
+      vision_detail::Vision2DRopeKernel<<<dim3(n_patches, heads), 64>>>(ws.q, ws.k, ws.v, pw, heads, head_dim);
+      HIP_OK(hipGetLastError());
       auto* q = reinterpret_cast<uint16_t*>(ws.buf_h);
       auto* k = reinterpret_cast<uint16_t*>(ws.q);
       auto* vt = reinterpret_cast<uint16_t*>(ws.k);
-      vision_detail::PackPixtral<false><<<grid, 256>>>(ws.q, q, n_patches, padded);
+      vision_detail::PackPixtral<false><<<pack_grid, 256>>>(ws.q, q, n_patches, padded);
       HIP_OK(hipGetLastError());
-      vision_detail::PackPixtral<false><<<grid, 256>>>(ws.k, k, n_patches, padded);
+      vision_detail::PackPixtral<false><<<pack_grid, 256>>>(ws.k, k, n_patches, padded);
       HIP_OK(hipGetLastError());
-      vision_detail::PackPixtral<true><<<grid, 256>>>(ws.v, vt, n_patches, padded);
+      vision_detail::PackPixtral<true><<<pack_grid, 256>>>(ws.v, vt, n_patches, padded);
       HIP_OK(hipGetLastError());
-      attention = ws.v;
-      vision_detail::PixtralWmmaKernel<<<dim3((n_patches + 63) / 64, heads), 128>>>(
-          q, k, vt, n_patches, padded, attention);
-    } else {
+      vision_detail::PixtralWmmaBfKernel<<<dim3((n_patches + 63) / 64, heads), 128>>>(
+          q, k, vt, n_patches, padded, attn_bf);
+      HIP_OK(hipGetLastError());
+      vision_detail::LaunchVisionDenseBf<1, true, false>({{lw.wo}, {ws.x}}, attn_bf, n_patches, hidden, hidden, hidden);
+
+      vision_detail::VisionRmsNormBfKernel<<<n_patches, 256>>>(ws.x, lw.ffn_norm, hidden, buf_bf);
+      HIP_OK(hipGetLastError());
+      for (int r0 = 0; r0 < n_patches; r0 += VisionGpuWorkspace::kMlpTile) {
+        const int rc = std::min(VisionGpuWorkspace::kMlpTile, n_patches - r0);
+        const uint16_t* in_bf = buf_bf + size_t(r0) * size_t(hidden);
+        float* x_ptr = ws.x + size_t(r0) * size_t(hidden);
+        vision_detail::LaunchVisionDenseBf<2>({{lw.w1, lw.w3}, {ws.mlp_gate, ws.mlp_up}},
+                                              in_bf, rc, inner, hidden, inner);
+        const size_t tile_inner = size_t(rc) * size_t(inner);
+        // ws.v (offset 198 MB in phase arena) is disjoint from mlp_gate/mlp_up (0..50.4 MB).
+        auto* act_bf = reinterpret_cast<uint16_t*>(ws.v);
+        vision_detail::VisionSwiGluBfKernel<<<(tile_inner + 255) / 256, 256>>>(ws.mlp_gate, ws.mlp_up, act_bf, tile_inner);
+        HIP_OK(hipGetLastError());
+        vision_detail::LaunchVisionDenseBf<1, true, false>({{lw.w2}, {x_ptr}}, act_bf, rc, hidden, inner, hidden);
+      }
+    }
+    // 4. pre_mm_projector_norm BEFORE patch_merger
+    vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, w.pre_mm_projector_norm, hidden, ws.x);
+    HIP_OK(hipGetLastError());
+    // 5. Channel-major 2x2 patch_merger (packed BF16)
+    auto* unfold_bf = reinterpret_cast<uint16_t*>(ws.unfold);
+    auto* merged_bf = reinterpret_cast<uint16_t*>(ws.merged);
+    vision_detail::VisionUnfoldMergeBfKernel<<<dim3(n_merged, (hidden + 255) / 256), 256>>>(
+        ws.x, pw, gw, hidden, unfold_bf);
+    HIP_OK(hipGetLastError());
+    vision_detail::LaunchVisionDenseBf<1, false, true>({{w.patch_merger}, {merged_bf}},
+                                                       unfold_bf, n_merged, hidden, hidden * 4, hidden);
+    // 6. vision_language_adapter: w_in -> GELU(tanh) -> w_out
+    vision_detail::LaunchVisionDenseBf<1>({{w.adapter_w_in}, {ws.adapter_mid}},
+                                          merged_bf, n_merged, text_dim, hidden, text_dim);
+    // ws.unfold (99 MB) is dead after patch_merger and disjoint from adapter_mid/out.
+    auto* adapter_bf = reinterpret_cast<uint16_t*>(ws.unfold);
+    vision_detail::VisionGeluTanhBfKernel<<<(out_elems + 255) / 256, 256>>>(ws.adapter_mid, adapter_bf, out_elems);
+    HIP_OK(hipGetLastError());
+    vision_detail::LaunchVisionDenseBf<1>({{w.adapter_w_out}, {ws.out}},
+                                          adapter_bf, n_merged, text_dim, text_dim, text_dim);
+    vision_detail::VisionRoundBfKernel<<<(out_elems + 255) / 256, 256>>>(ws.out, out_elems);
+    HIP_OK(hipGetLastError());
+  } else {
+    for (int l = 0; l < num_layers; ++l) {
+      const auto& lw = w.layers[l];
+      vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.attention_norm, hidden, ws.buf_h);
+      HIP_OK(hipGetLastError());
+      HIP_OK(kernels::DensePanel(lw.wq, ws.buf_h, ws.q, n_patches, hidden, hidden, hidden, nullptr));
+      HIP_OK(kernels::DensePanel(lw.wk, ws.buf_h, ws.k, n_patches, hidden, hidden, hidden, nullptr));
+      HIP_OK(kernels::DensePanel(lw.wv, ws.buf_h, ws.v, n_patches, hidden, hidden, hidden, nullptr));
+      vision_detail::Vision2DRopeKernel<<<dim3(n_patches, heads), 64>>>(ws.q, ws.k, ws.v, pw, heads, head_dim);
+      HIP_OK(hipGetLastError());
+      float* attention = ws.buf_h;
       vision_detail::VisionBidirectionalAttnKernel<<<dim3((n_patches + 7) / 8, heads), 256>>>(
           ws.q, ws.k, ws.v, n_patches, heads, head_dim, attention);
-    }
-    HIP_OK(hipGetLastError());
-
-    // wo writes into ws.q (disjoint from attention and ws.x) then residual-adds into ws.x.
-    HIP_OK(kernels::DensePanel(lw.wo, attention, ws.q, n_patches, hidden, hidden, hidden, nullptr));
-    vision_detail::VisionResidualAddKernel<<<(x_elems + 255) / 256, 256>>>(ws.x, ws.q, x_elems);
-    HIP_OK(hipGetLastError());
-
-    // FFN: tiled in chunks of kMlpTile rows to bound scratch memory
-    vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.ffn_norm, hidden, ws.buf_h);
-    HIP_OK(hipGetLastError());
-    for (int r0 = 0; r0 < n_patches; r0 += VisionGpuWorkspace::kMlpTile) {
-      const int rc = std::min(VisionGpuWorkspace::kMlpTile, n_patches - r0);
-      const float* in_ptr = ws.buf_h + size_t(r0) * size_t(hidden);
-      float* x_ptr = ws.x + size_t(r0) * size_t(hidden);
-      HIP_OK(kernels::DensePanel(lw.w1, in_ptr, ws.mlp_gate, rc, inner, hidden, inner, nullptr));
-      HIP_OK(kernels::DensePanel(lw.w3, in_ptr, ws.mlp_up, rc, inner, hidden, inner, nullptr));
-      const size_t tile_inner = size_t(rc) * size_t(inner);
-      vision_detail::VisionSwiGluKernel<<<(tile_inner + 255) / 256, 256>>>(ws.mlp_gate, ws.mlp_up, tile_inner);
       HIP_OK(hipGetLastError());
-      // Reuse ws.mlp_up as delta buffer (rc * hidden <= rc * inner).
-      HIP_OK(kernels::DensePanel(lw.w2, ws.mlp_gate, ws.mlp_up, rc, hidden, inner, hidden, nullptr));
-      const size_t tile_h = size_t(rc) * size_t(hidden);
-      vision_detail::VisionResidualAddKernel<<<(tile_h + 255) / 256, 256>>>(x_ptr, ws.mlp_up, tile_h);
+      HIP_OK(kernels::DensePanel(lw.wo, attention, ws.q, n_patches, hidden, hidden, hidden, nullptr));
+      vision_detail::VisionResidualAddKernel<<<(x_elems + 255) / 256, 256>>>(ws.x, ws.q, x_elems);
       HIP_OK(hipGetLastError());
+      vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, lw.ffn_norm, hidden, ws.buf_h);
+      HIP_OK(hipGetLastError());
+      for (int r0 = 0; r0 < n_patches; r0 += VisionGpuWorkspace::kMlpTile) {
+        const int rc = std::min(VisionGpuWorkspace::kMlpTile, n_patches - r0);
+        const float* in_ptr = ws.buf_h + size_t(r0) * size_t(hidden);
+        float* x_ptr = ws.x + size_t(r0) * size_t(hidden);
+        HIP_OK(kernels::DensePanel(lw.w1, in_ptr, ws.mlp_gate, rc, inner, hidden, inner, nullptr));
+        HIP_OK(kernels::DensePanel(lw.w3, in_ptr, ws.mlp_up, rc, inner, hidden, inner, nullptr));
+        const size_t tile_inner = size_t(rc) * size_t(inner);
+        vision_detail::VisionSwiGluKernel<<<(tile_inner + 255) / 256, 256>>>(ws.mlp_gate, ws.mlp_up, tile_inner);
+        HIP_OK(hipGetLastError());
+        HIP_OK(kernels::DensePanel(lw.w2, ws.mlp_gate, ws.mlp_up, rc, hidden, inner, hidden, nullptr));
+        const size_t tile_h = size_t(rc) * size_t(hidden);
+        vision_detail::VisionResidualAddKernel<<<(tile_h + 255) / 256, 256>>>(x_ptr, ws.mlp_up, tile_h);
+        HIP_OK(hipGetLastError());
+      }
     }
+    vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, w.pre_mm_projector_norm, hidden, ws.x);
+    HIP_OK(hipGetLastError());
+    vision_detail::VisionUnfoldMergeKernel<<<dim3(n_merged, (hidden + 255) / 256), 256>>>(
+        ws.x, pw, gw, hidden, ws.unfold);
+    HIP_OK(hipGetLastError());
+    HIP_OK(kernels::DensePanel(w.patch_merger, ws.unfold, ws.merged, n_merged, hidden, hidden * 4, hidden, nullptr));
+    const size_t merged_elems = size_t(n_merged) * size_t(hidden);
+    vision_detail::VisionRoundBfKernel<<<(merged_elems + 255) / 256, 256>>>(ws.merged, merged_elems);
+    HIP_OK(hipGetLastError());
+    HIP_OK(kernels::DensePanel(w.adapter_w_in, ws.merged, ws.adapter_mid, n_merged, text_dim, hidden, text_dim, nullptr));
+    vision_detail::VisionGeluTanhKernel<<<(out_elems + 255) / 256, 256>>>(ws.adapter_mid, out_elems);
+    HIP_OK(hipGetLastError());
+    HIP_OK(kernels::DensePanel(w.adapter_w_out, ws.adapter_mid, ws.out, n_merged, text_dim, text_dim, text_dim, nullptr));
+    vision_detail::VisionRoundBfKernel<<<(out_elems + 255) / 256, 256>>>(ws.out, out_elems);
+    HIP_OK(hipGetLastError());
   }
-
-  // 4. pre_mm_projector_norm BEFORE patch_merger
-  vision_detail::VisionRmsNormKernel<<<n_patches, 256>>>(ws.x, w.pre_mm_projector_norm, hidden, ws.x);
-  HIP_OK(hipGetLastError());
-
-  // 5. Channel-major 2x2 patch_merger
-  vision_detail::VisionUnfoldMergeKernel<<<dim3(n_merged, (hidden + 255) / 256), 256>>>(
-      ws.x, pw, gw, hidden, ws.unfold);
-  HIP_OK(hipGetLastError());
-  HIP_OK(kernels::DensePanel(w.patch_merger, ws.unfold, ws.merged, n_merged, hidden, hidden * 4, hidden, nullptr));
-  const size_t merged_elems = size_t(n_merged) * size_t(hidden);
-  vision_detail::VisionRoundBfKernel<<<(merged_elems + 255) / 256, 256>>>(ws.merged, merged_elems);
-  HIP_OK(hipGetLastError());
-
-  // 6. vision_language_adapter: w_in -> GELU(tanh) -> w_out
-  HIP_OK(kernels::DensePanel(w.adapter_w_in, ws.merged, ws.adapter_mid, n_merged, text_dim, hidden, text_dim, nullptr));
-  const size_t out_elems = size_t(n_merged) * size_t(text_dim);
-  vision_detail::VisionGeluTanhKernel<<<(out_elems + 255) / 256, 256>>>(ws.adapter_mid, out_elems);
-  HIP_OK(hipGetLastError());
-  HIP_OK(kernels::DensePanel(w.adapter_w_out, ws.adapter_mid, ws.out, n_merged, text_dim, text_dim, text_dim, nullptr));
-  vision_detail::VisionRoundBfKernel<<<(out_elems + 255) / 256, 256>>>(ws.out, out_elems);
-  HIP_OK(hipGetLastError());
 
   std::vector<float> host_out(out_elems);
   Buffer::Fetch(host_out.data(), ws.out, out_elems * sizeof(float));

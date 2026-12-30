@@ -31,7 +31,77 @@ struct VerifySpace {
 static_assert(sizeof(VerifySpace)<=sizeof(PanelBuffers));
 static_assert(sizeof(PanelBuffers) < (768ULL<<20));
 
-static __global__ void JoinTeacher(float* dst, const float* embeds, const float* previous) {
+static __global__ void __launch_bounds__(256) EmbedWideKernel(
+    float* dst, const uint16_t* table, const int* tokens, int streams) {
+  const size_t row = blockIdx.y;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const int tok = tokens[row];
+  const float val = UnpackBf(table[size_t(tok) * kDim + c]);
+  for (int s = 0; s < streams; ++s) dst[(row * streams + s) * kDim + c] = val;
+}
+
+static __global__ void __launch_bounds__(256) ScatterWideKernel(
+    float* dst, const int* rows, const float* src, int streams) {
+  const size_t idx = blockIdx.y;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  const size_t row = size_t(rows[idx]);
+  const float val = RoundBf(src[idx * kDim + c]);
+  for (int s = 0; s < streams; ++s) dst[(row * streams + s) * kDim + c] = val;
+}
+
+struct DraftGatherArgs {
+  int tokens[kPackedRows];
+  const float* prev[kPackedRows];
+};
+
+static __global__ void __launch_bounds__(256) GatherDraftInputsKernel(
+    float* dst_x, float* dst_temp, const uint16_t* table, DraftGatherArgs args) {
+  const size_t row = blockIdx.y;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  dst_x[row * kDim + c] = UnpackBf(table[size_t(args.tokens[row]) * kDim + c]);
+  dst_temp[row * kDim + c] = args.prev[row][c];
+}
+
+inline void EmbedPanel(Gpu& w, GpuExecution& exec, float* dst, float* staging,
+                       std::span<const int> tokens, const std::vector<const float*>& overrides,
+                       int first, int streams) {
+  const int m = int(tokens.size()) - first;
+  if (m <= 0) return;
+  for (int i = 0; i < m; ++i)
+    Require(tokens[first + i] >= 0 && tokens[first + i] < kVocab, "invalid Flash input");
+  auto* tok_dev = reinterpret_cast<int*>(exec.token_ids.Data());
+  Buffer::Upload(tok_dev, tokens.data() + first, size_t(m) * sizeof(int));
+  EmbedWideKernel<<<dim3(kDim / 256, m), 256>>>(dst, w.Vector("tok_embeddings.weight"), tok_dev, streams);
+  HIP_OK(hipGetLastError());
+  if (overrides.empty()) return;
+  std::vector<int> ov_rows;
+  std::vector<const float*> ov_ptrs;
+  for (int i = 0; i < m; ++i) {
+    if (const float* p = overrides.at(first + i)) {
+      ov_rows.push_back(i);
+      ov_ptrs.push_back(p);
+    }
+  }
+  if (ov_rows.empty()) return;
+  auto* rows_dev = reinterpret_cast<int*>(exec.override_rows.Data());
+  Buffer::Upload(rows_dev, ov_rows.data(), ov_rows.size() * sizeof(int));
+  bool contiguous = true;
+  for (size_t i = 1; i < ov_ptrs.size(); ++i) {
+    if (ov_ptrs[i] != ov_ptrs[0] + i * kDim) { contiguous = false; break; }
+  }
+  if (contiguous) {
+    Buffer::Upload(staging, ov_ptrs[0], ov_ptrs.size() * kDim * sizeof(float));
+  } else {
+    std::vector<float> flat(ov_ptrs.size() * kDim);
+    for (size_t i = 0; i < ov_ptrs.size(); ++i)
+      std::copy_n(ov_ptrs[i], kDim, flat.data() + i * kDim);
+    Buffer::Upload(staging, flat.data(), flat.size() * sizeof(float));
+  }
+  ScatterWideKernel<<<dim3(kDim / 256, int(ov_rows.size())), 256>>>(dst, rows_dev, staging, streams);
+  HIP_OK(hipGetLastError());
+}
+
+static __global__ void __launch_bounds__(256) JoinTeacher(float* dst, const float* embeds, const float* previous) {
   const int row = blockIdx.y, c = blockIdx.x*256+threadIdx.x;
   dst[2*row*kDim+c] = embeds[row*kDim+c];
   dst[(2*row+1)*kDim+c] = previous[row*kDim+c];
@@ -77,77 +147,105 @@ template<class Storage> class PromptPanel {
     GpuOps::Norm(runtime.Hidden(),a.wide,w.Vector("mtp_norm"),nullptr,m,kDim,true);
   }
   void Run(std::span<const int> tokens, const std::vector<const float*>& overrides) {
-    for (int i=0;i<m;++i) {
-      auto* dst=a.wide+3*i*kDim;
-      Require(tokens[i]>=0 && tokens[i]<kVocab, "invalid Flash input");
-      if (!overrides.empty() && overrides.at(i)) {
-        runtime.Upload(dst,overrides[i],kDim);
-        GpuOps::Round(dst,kDim);
-      } else w.Embed(dst,tokens[i]);
-      runtime.Copy(dst+kDim,dst,kDim);
-      runtime.Copy(dst+2*kDim,dst,kDim);
-    }
+    EmbedPanel(w, runtime, a.wide, a.q, tokens, overrides, 0, 3);
     int gdp = 0, dsa = 0;
-    for (const auto l : Layers()) {
+    const auto layers = Layers();
+    struct LayerNames { std::string p, stem, conn; };
+    auto layer_names = [](const auto& l) {
       const auto p = l.Prefix(false);
-      const auto stem = p+(l.kind=='E' || l.kind=='-' ? "ffn" : "attention");
-      const auto connection = stem+"_connection.";
-      Wide(a.x,connection+"reader.read_logit",stem+"_norm.weight");
-      if (size_t(l.index+1)<kLayers.size() && kLayers[l.index+1]=='E')
-        Wide(a.shortcut,p+"shortcut_moe_reader.read_logit",p+"shortcut_moe_pre_norm.weight");
+      const auto stem = p + (l.kind=='E' || l.kind=='-' ? "ffn" : "attention");
+      return LayerNames{p, stem, stem + "_connection."};
+    };
+    {
+      const auto [p0, stem0, conn0] = layer_names(layers[0]);
+      if (kLayers.size() > 1 && kLayers[1] == 'E') {
+        fused::ReadNormPair(a.x, w.Vector(conn0+"reader.read_logit"), w.Vector(stem0+"_norm.weight"),
+                            a.shortcut, w.Vector(p0+"shortcut_moe_reader.read_logit"),
+                            w.Vector(p0+"shortcut_moe_pre_norm.weight"), a.wide, m);
+      } else {
+        fused::ReadNorm(a.x, a.wide, w.Vector(conn0+"reader.read_logit"), w.Vector(stem0+"_norm.weight"), m);
+      }
+    }
+    for (size_t idx = 0; idx < kLayers.size(); ++idx) {
+      const auto l = layers[idx];
+      const auto [p, stem, conn] = layer_names(l);
       switch (l.kind) {
         case 'M': Recurrent(p+"attention.",gdp++); break;
         case '*': Attention(p+"attention.",dsa++); break;
-        case '-': Dense(p+"ffn.",kDense); break;
-        case 'E': Mixture(p); break;
+        case '-': Dense(p+"ffn.",kDense,false); break;
+        case 'E': Mixture(p,false,false); break;
       }
-      GpuOps::Write(a.wide,a.update,w.Vector(connection+"writer.write_logit"),
-                    w.Vector(connection+"writer.retention_logit"),m,kDim);
+      const uint16_t* wl = w.Vector(conn+"writer.write_logit");
+      const uint16_t* rl = w.Vector(conn+"writer.retention_logit");
+      const bool routed_add = (l.kind == 'E');
+      if (idx + 1 < kLayers.size()) {
+        const auto nl = layers[idx + 1];
+        const auto [np, nstem, nconn] = layer_names(nl);
+        const uint16_t* r0 = w.Vector(nconn+"reader.read_logit");
+        const uint16_t* n0 = w.Vector(nstem+"_norm.weight");
+        const bool pair = (idx + 2 < kLayers.size() && kLayers[idx + 2] == 'E');
+        const uint16_t* r1 = pair ? w.Vector(np+"shortcut_moe_reader.read_logit") : nullptr;
+        const uint16_t* n1 = pair ? w.Vector(np+"shortcut_moe_pre_norm.weight") : nullptr;
+        if (routed_add) {
+          if (pair) fused::StepResidualNorm<true,true>(a.wide,a.update,a.routed,wl,rl,a.x,r0,n0,a.shortcut,r1,n1,m);
+          else      fused::StepResidualNorm<true,false>(a.wide,a.update,a.routed,wl,rl,a.x,r0,n0,nullptr,nullptr,nullptr,m);
+        } else {
+          if (pair) fused::StepResidualNorm<false,true>(a.wide,a.update,nullptr,wl,rl,a.x,r0,n0,a.shortcut,r1,n1,m);
+          else      fused::StepResidualNorm<false,false>(a.wide,a.update,nullptr,wl,rl,a.x,r0,n0,nullptr,nullptr,nullptr,m);
+        }
+      } else {
+        const uint16_t* r0 = w.Vector("wide_residual_readout.read_logit");
+        const uint16_t* n0 = w.Vector("norm.weight");
+        if (routed_add) fused::StepResidualNorm<true,false>(a.wide,a.update,a.routed,wl,rl,runtime.Hidden(),r0,n0,nullptr,nullptr,nullptr,m);
+        else            fused::StepResidualNorm<false,false>(a.wide,a.update,nullptr,wl,rl,runtime.Hidden(),r0,n0,nullptr,nullptr,nullptr,m);
+      }
     }
-    Wide(runtime.Hidden(),"wide_residual_readout.read_logit","norm.weight");
   }
  private:
-  void Wide(float* dst, const std::string& read, const std::string& norm) {
-    GpuOps::Read(dst,a.wide,w.Vector(read),m,kDim);
-    GpuOps::Norm(dst,dst,w.Vector(norm),nullptr,m,kDim);
-  }
   void Recurrent(const std::string& p, int layer) {
     if (batch || m<16) w.RecurrentInputs(p,a.x,a.q,a.k,a.v,a.gate,m);
+    else if (m%kExactChunk==0 || m%kExactChunk>=16) w.RecurrentInputsPanel(p,a.x,a.q,a.k,a.v,a.gate,m);
     else {
       w.Apply(p+"wq",a.x,a.q,kDim,kQWidth,m);
       w.Apply(p+"wk",a.x,a.k,kDim,kKWidth,m);
       w.Apply(p+"wv",a.x,a.v,kDim,kVWidth,m);
       w.Apply(p+"wo_gate",a.x,a.gate,kDim,kGateWidth,m);
     }
-    w.Apply(p+"w_decay",a.x,a.decay,kDim,40,m,batch!=nullptr);
-    w.Apply(p+"w_beta",a.x,a.beta,kDim,120,m,batch!=nullptr);
+    w.RecurrentHalfInputs(p,a.x,a.decay,a.beta,m,batch!=nullptr);
     if (!batch && m>=16) {
       scan::Run(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
-                w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),state.Gdp(layer),m);
+                w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),state.Gdp(layer),m,a.inner);
+    } else if (batch) {
+      scan::BatchArgs args{};
+      const int nslots=int(batch->inputs.size());
+      for (int i=0;i<nslots;i++) {
+        const auto& bw=batch->windows[i];
+        args.slots[i]={bw.first,bw.size,bw.bank,{nullptr,nullptr,nullptr}};
+        for (int j=0;j<bw.size && j<3;j++) args.slots[i].snapshots[j]=batch->rows[bw.first+j].snapshot;
+      }
+      scan::RunBatch(a.heads,a.q,a.k,a.v,a.gate,a.decay,a.beta,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
+                     w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),args,layer,nslots);
     } else for (int i=0;i<m;++i) {
-      auto* bank = batch ? batch->windows[batch->rows[i].window].bank+layer*State::kGdpFloats : state.Gdp(layer);
+      auto* bank = state.Gdp(layer);
       runtime.Gdp(a.heads+i*kGateWidth,a.q+i*kQWidth,a.k+i*kKWidth,a.v+i*kVWidth,a.gate+i*kGateWidth,
           a.decay+i*40,a.beta+i*120,w.Vector(p+"qc"),w.Vector(p+"kc"),w.Vector(p+"vc"),
           w.Vector(p+"A_log"),w.Vector(p+"dt_bias"),w.Vector(p+"o_norm"),bank);
-      if (!batch) runtime.Capture(i,layer,bank);
-      else if (auto* dst=batch->rows[i].snapshot) {
-        runtime.Copy(dst+layer*State::kGdpFloats,bank,State::kGdpFloats);
-      }
+      runtime.Capture(i,layer,bank);
     }
     w.Apply(p+"wo",a.heads,a.update,kGateWidth,kDim,m,batch!=nullptr);
-    GpuOps::Round(a.update,m*kDim);
   }
   template<bool Draft=false> void Attention(const std::string& p, int layer) {
-    w.Apply(p+"wq",a.x,a.q,kDim,8192,m,batch!=nullptr);
-    w.Apply(p+"wk",a.x,a.k,kDim,256,m,batch!=nullptr);
-    w.Apply(p+"wv",a.x,a.v,kDim,256,m,batch!=nullptr);
-    GpuOps::Round(a.q,m*8192);
-    GpuOps::Round(a.k,m*256);
-    GpuOps::Round(a.v,m*256);
+    if (!Draft && (batch || m<16)) w.DsaInputs(p,a.x,a.q,a.k,a.v,m);
+    else if (!Draft && (m%kExactChunk==0 || m%kExactChunk>=16)) w.DsaInputsPanel(p,a.x,a.q,a.k,a.v,m);
+    else {
+      w.Apply(p+"wq",a.x,a.q,kDim,8192,m,batch!=nullptr);
+      w.Apply(p+"wk",a.x,a.k,kDim,256,m,batch!=nullptr);
+      w.Apply(p+"wv",a.x,a.v,kDim,256,m,batch!=nullptr);
+    }
+    fused::RoundQkv(a.q,a.k,a.v,m);
     const auto idx = p+"indexer.";
     w.Apply(idx+"wk",a.x,a.ik,kDim,128,m,batch!=nullptr);
-    GpuOps::Round(a.ik,m*128);
-    GpuOps::Norm(a.ik,a.ik,w.Vector(idx+"k_norm.weight"),w.Vector(idx+"k_norm.bias"),m,128);
+    fused::RoundLayerNorm128(a.ik,w.Vector(idx+"k_norm.weight"),w.Vector(idx+"k_norm.bias"),m);
     bool indexed=!batch && pos+m>dsa_detail::topk;
     if (batch) for (int i=0;i<m;i++) indexed |= batch->rows[i].pos>=dsa_detail::topk;
     if (indexed) {
@@ -160,7 +258,18 @@ template<class Storage> class PromptPanel {
     if (!Draft && !batch && m>=16 && pos+m<=attention::kPanelContext) {
       auto** table=reinterpret_cast<void**>(runtime.segments.Data())+layer*GpuExecution::kStride;
       attention::Panel(a.heads,a.q,a.k,a.v,a.iq,a.ik,a.iw,table,reinterpret_cast<int32_t*>(runtime.pages.Data()),
-                       a.queries,pos,m);
+                       a.queries,pos,m,!NumericsExact());
+    } else if (!Draft && batch && !indexed && m<=kPackedRows) {
+      auto** table=reinterpret_cast<void**>(runtime.segments.Data())+layer*GpuExecution::kStride;
+      attention::DecodeBatchArgs dargs{};
+      int max_pos=0;
+      for (int i=0;i<m;++i) {
+        dargs.pos[i]=batch->rows[i].pos;
+        dargs.page_off[i]=batch->windows[batch->rows[i].window].pages;
+        if (dargs.pos[i]>max_pos) max_pos=dargs.pos[i];
+      }
+      attention::DecodeBatch(a.heads,a.q,a.k,a.v,a.ik,table,reinterpret_cast<int32_t*>(runtime.pages.Data()),
+                             a.queries,dargs,m,max_pos);
     } else {
       for (int i=0;i<m;++i)
         runtime.Dsa<Draft>(a.heads+i*8192,a.q+i*8192,a.k+i*256,a.v+i*256,a.iq+i*1024,a.ik+i*128,
@@ -168,17 +277,33 @@ template<class Storage> class PromptPanel {
                            batch ? batch->windows[batch->rows[i].window].pages : 0);
     }
     w.Apply(p+"wo",a.heads,a.update,8192,kDim,m,batch!=nullptr);
-    GpuOps::Round(a.update,m*kDim);
+    if constexpr (Draft) GpuOps::Round(a.update,m*kDim);
   }
-  void Dense(const std::string& p, int width) {
+  void Dense(const std::string& p, int width, bool round_out = true) {
     w.Apply(p+"w1",a.x,a.inner,kDim,width,m,batch!=nullptr);
-    GpuOps::Activate(a.inner,m*width);
+    fused::Activate(a.inner,m*width,false);
     w.Apply(p+"w2",a.inner,a.update,width,kDim,m,batch!=nullptr);
-    GpuOps::Round(a.update,m*kDim);
+    if (round_out) GpuOps::Round(a.update,m*kDim);
   }
-  void Mixture(const std::string& p,bool draft=false) {
+  void Mixture(const std::string& p, bool draft = false, bool combine_out = true) {
     const auto* src=draft ? a.x : a.shortcut;
     w.Apply(p+"gate",src,a.logits,kDim,kExperts,m,batch!=nullptr);
+    if (!draft && (batch || m<16)) {
+      // Reuse a.q (unused during FFN; size m*8192 >= m*kExpert) for shared.w1.
+      w.MoePreInputs(p,a.x,src,a.q,a.down,m);
+      fused::Activate(a.q,m*kExpert,false);
+      RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
+      HIP_OK(hipGetLastError());
+      w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
+      fused::MixNorm(a.mixture,a.experts,a.mix,w.Vector(p+"routed_expert_norm.weight"),m);
+      w.MoePostInputs(p,a.q,a.mixture,a.update,a.routed,m);
+      if (combine_out) {
+        GpuOps::Round(a.routed,m*kDim);
+        GpuOps::Round(a.update,m*kDim);
+        GpuOps::Add(a.update,a.update,a.routed,m*kDim,false);
+      }
+      return;
+    }
     w.Apply(p+"routed_expert_down_proj",src,a.down,kDim,kRank,m,batch!=nullptr);
     RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
     HIP_OK(hipGetLastError());
@@ -187,12 +312,13 @@ template<class Storage> class PromptPanel {
       HIP_OK(hipGetLastError());
       w.DraftExperts(a.experts,a.inner,a.ids,m*kTop);
     } else w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,batch!=nullptr);
-    GpuOps::Mix(a.mixture,a.experts,a.mix,kRank,m);
-    GpuOps::Norm(a.mixture,a.mixture,w.Vector(p+"routed_expert_norm.weight"),nullptr,m,kRank,true);
+    fused::MixNorm(a.mixture,a.experts,a.mix,w.Vector(p+"routed_expert_norm.weight"),m);
     w.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim,m,batch!=nullptr);
-    GpuOps::Round(a.routed,m*kDim);
-    Dense(p+"shared.",kExpert);
-    GpuOps::Add(a.update,a.update,a.routed,m*kDim,draft);
+    Dense(p+"shared.",kExpert,combine_out);
+    if (combine_out) {
+      GpuOps::Round(a.routed,m*kDim);
+      GpuOps::Add(a.update,a.update,a.routed,m*kDim,draft);
+    }
   }
   Gpu& w;
   GpuExecution& runtime;
@@ -203,6 +329,21 @@ template<class Storage> class PromptPanel {
 };
 
 inline void Gpu::AllocatePanel() { panel_.Allocate(sizeof(PanelBuffers)); }
+inline void Gpu::GdpScalar(float* heads, const float* q, const float* k, const float* v, const float* gate,
+                           const float* decay, const float* beta, const uint16_t* qc, const uint16_t* kc,
+                           const uint16_t* vc, const uint16_t* a_log, const uint16_t* dt_bias,
+                           const uint16_t* norm, float* bank) const {
+  scan::RunScalar1024(heads, q, k, v, gate, decay, beta, qc, kc, vc, a_log, dt_bias, norm, bank);
+}
+inline void Gpu::DsaScalar(GpuExecution& exec, int layer, int pos, float* heads, const float* q,
+                           const float* k, const float* v, const float* ik) const {
+  auto** table = reinterpret_cast<void**>(exec.segments.Data()) + layer * GpuExecution::kStride;
+  auto* queries = reinterpret_cast<VerifySpace*>(panel_.Data())->data.queries;
+  attention::DecodeBatchArgs dargs{};
+  dargs.pos[0] = pos;
+  dargs.page_off[0] = 0;
+  attention::DecodeBatch(heads, q, k, v, ik, table, reinterpret_cast<int32_t*>(exec.pages.Data()), queries, dargs, 1, pos);
+}
 
 // Committed draft rows need only the cache. Their queries and FFN outputs
 // never feed another step. Each input is paired with the previous target.
@@ -213,13 +354,7 @@ inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos,
   const int m = int(tokens.size())-first;
   if (!m) return;
   auto& a = *reinterpret_cast<PanelBuffers*>(panel_.Data());
-  for (int r=0;r<m;++r) {
-    const int i = r+first;
-    if (!overrides.empty() && overrides.at(i)) {
-      exec.Upload(a.x+r*kDim,overrides[i],kDim);
-      GpuOps::Round(a.x+r*kDim,kDim);
-    } else Embed(a.x+r*kDim,tokens[i]);
-  }
+  EmbedPanel(*this, exec, a.x, a.q, tokens, overrides, first, 1);
   if (pos) exec.Copy(a.temp,exec.Work()->previous,kDim);
   if (m>int(pos>0)) exec.Copy(a.temp+int(pos>0)*kDim,exec.Hidden(),(m-int(pos>0))*kDim);
   DraftKeys(*this,a,m);
@@ -238,39 +373,48 @@ inline void Gpu::PrepareRollback(Batch& batch) {
 
 inline void Gpu::DraftRows(GpuExecution& exec, State& state, const Batch& batch) {
   auto& a=reinterpret_cast<VerifySpace*>(panel_.Data())->data;
+  DraftGatherArgs gather{};
   for (int i=0;i<batch.count;i++) {
     const auto& row=batch.rows[i];
-    const auto* h=row.previous<0 ? batch.windows[row.window].anchor : exec.Hidden()+row.previous*kDim;
-    exec.Copy(a.temp+i*kDim,h,kDim);
-    Embed(a.x+i*kDim,batch.tokens[i]);
+    gather.tokens[i]=batch.tokens[i];
+    gather.prev[i]=row.previous<0 ? batch.windows[row.window].anchor : exec.Hidden()+size_t(row.previous)*kDim;
   }
+  GatherDraftInputsKernel<<<dim3(kDim/256,batch.count),256>>>(a.x,a.temp,Vector("tok_embeddings.weight"),gather);
+  HIP_OK(hipGetLastError());
   // Gather every surviving predecessor before reusing Hidden for the new step.
   PromptPanel(*this,exec,state,batch.count,0,a,&batch).Propose();
 }
 
 inline void Gpu::TeachCommitted(GpuExecution& exec, const Batch& batch) {
   auto& a=reinterpret_cast<VerifySpace*>(panel_.Data())->data;
+  DraftGatherArgs gather{};
   int n=0;
   for (size_t i=0;i<batch.inputs.size();i++) {
     const auto& r=batch.inputs[i];
     if (!r.mtp) continue;
     const auto& w=batch.windows[i];
-    for (int j=int(r.pos==0);j<w.kept;j++,n++) {
-      Embed(a.x+n*kDim,batch.tokens[w.first+j]);
-      exec.Copy(a.temp+n*kDim,j ? exec.Hidden()+(w.first+j-1)*kDim : w.anchor,kDim);
+    // Propose step 0 already computed and wrote draft KV row r.pos-1 from w.anchor.
+    const int start_j=(w.depth>0 && r.pos>0) ? 1 : int(r.pos==0);
+    for (int j=start_j;j<w.kept;j++,n++) {
+      gather.tokens[n]=batch.tokens[w.first+j];
+      gather.prev[n]=j ? exec.Hidden()+size_t(w.first+j-1)*kDim : w.anchor;
     }
   }
   if (!n) return;
+  GatherDraftInputsKernel<<<dim3(kDim/256,n),256>>>(a.x,a.temp,Vector("tok_embeddings.weight"),gather);
+  HIP_OK(hipGetLastError());
   DraftKeys(*this,a,n);
   auto** table=reinterpret_cast<void**>(exec.segments.Data())+State::kDraftLayer*GpuExecution::kStride;
   int off=0;
   for (size_t i=0;i<batch.inputs.size();i++) {
     const auto& r=batch.inputs[i];
     const auto& w=batch.windows[i];
-    const int count=w.kept-int(r.pos==0);
-    if (!r.mtp || !count) continue;
+    const int start_j=(w.depth>0 && r.pos>0) ? 1 : int(r.pos==0);
+    const int count=w.kept-start_j;
+    if (!r.mtp || count<=0) continue;
+    const int teach_pos=r.pos==0 ? 0 : (r.pos-1+start_j);
     gpu_flash_teach(a.k+off*256,a.v+off*256,a.ik+off*128,table,
-                    reinterpret_cast<int32_t*>(exec.pages.Data())+w.pages,std::max(0,r.pos-1),count);
+                    reinterpret_cast<int32_t*>(exec.pages.Data())+w.pages,teach_pos,count);
     off+=count;
   }
 }
