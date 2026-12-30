@@ -799,18 +799,8 @@ fn live_dlopen_glm5next_host_plugin_speaks_batch_v1() {
         streams: 2,
         requested_prefill: Some(512),
         expected_contexts: vec![262_144, 262_144],
-        free_contexts: vec![],
-        requested_state_dir: None,
-        state_disk: false,
-        stage_job: false,
-        prefill_rows: None,
-        prefill_interleave: false,
-        prefill_batch: false,
-        prefill_batch_rows: None,
         requested_layout: (2, 262_144, 0),
-        short_streams: 0,
-        short_ctx: 0,
-        memory_fit: None,
+        ..ReadyCheck::default()
     };
     check.validate(&mut cfg, &ready).expect("ReadyCheck::validate must accept live glm5next ready event");
     assert_eq!(check.prefill_rows, Some(512));
