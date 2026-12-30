@@ -198,10 +198,10 @@ template<int K> static __global__ void __launch_bounds__(128) PanelProduct(Exl3G
 }
 
 inline void GpuPanel(float* y, const float* x, const uint32_t* tiles, const uint16_t* suh, const uint16_t* svh,
-                     int rows, int in, int out, int k, uint16_t* scratch) {
+                     int rows, int in, int out, int k, uint16_t* scratch, int capacity=256) {
   linear_gpu::CheckShape(rows,in,out,k);
   if (!rows) return;
-  if (rows>256 || !scratch || !x || !y || !tiles || !suh || !svh || out>262144)
+  if (rows>capacity || !scratch || !x || !y || !tiles || !suh || !svh || out>262144)
     throw std::invalid_argument("invalid Flash prefill panel");
   auto* xh = reinterpret_cast<__half*>(scratch);
   Transform<true><<<dim3(in/128,rows),32>>>(y,x,xh,reinterpret_cast<const __half*>(suh),in);

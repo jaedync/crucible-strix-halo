@@ -1,6 +1,6 @@
 #pragma once
 #include "flash_forward.h"
-#include "flash_linear_gpu.h"
+#include "flash_groups.h"
 #include "vision_gpu.h"
 
 namespace crucible::nemochonk {
@@ -37,6 +37,7 @@ struct GpuExecution {
   static constexpr int kStride = State::kMaxSegments+1;
   explicit GpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)),
       pages((size_t(capacity)/64+2)*sizeof(int32_t)) {}
+  static int PassRows() { return NumericsExact() ? kExactChunk : groups::kRows; }
   Scratch* Work() { return reinterpret_cast<Scratch*>(workspace.Data()); }
   float* Hidden() { return reinterpret_cast<float*>(hidden.Data()); }
   static void Upload(float* dst, const float* src, int n) { Buffer::Upload(dst,src,n*sizeof(float)); }
@@ -82,7 +83,7 @@ struct GpuExecution {
   }
   std::array<void*,(State::kDsaLayers+1)*kStride> table{};
   Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
-  Buffer hidden{size_t(kDim)*kExactChunk*sizeof(float)}, saved_;
+  Buffer hidden{size_t(kDim)*groups::kRows*sizeof(float)}, saved_;
   int captured_ = 0;
 };
 
@@ -128,17 +129,23 @@ class Gpu : public Host {
       GpuExpertRows(y,mid,t+kExperts,ids,count,kExpert,kRank,false);
     }
   }
+  void Grouped(const std::string& key, groups::Plan* plan, const int* ids, int rows,
+               const float* x, float* middle, float* output, bool decode) const {
+    groups::Run(plan,targets_.at(key),ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),output,decode);
+  }
   void AllocatePanel();
   void Teach(GpuExecution&, std::span<const int>, int, int, const std::vector<const float*>&);
   void Panel(GpuExecution&, State&, std::span<const int>, int, const std::vector<const float*>&);
-  void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1) const {
+  void Apply(const std::string& key, const float* x, float* y, int in, int out, int rows = 1, bool decode = false) const {
     const auto& w = MatrixAt(key);
     Require(w.in == in && w.out == out, "invalid Flash GPU dimensions");
     const auto& p = projections_.at(&w);
     if (w.k>0) {
       const auto* tiles = reinterpret_cast<const uint32_t*>(p.data);
-      if (rows >= 16) GpuPanel(y,x,tiles,p.su,p.sv,rows,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()));
-      else GpuLinear(y,x,tiles,p.su,p.sv,rows,in,out,w.k,nullptr);
+      const int tail=rows%kExactChunk;
+      const int panel=decode ? 0 : rows-(tail<16 ? tail : 0);
+      if (panel) GpuPanel(y,x,tiles,p.su,p.sv,panel,in,out,w.k,reinterpret_cast<uint16_t*>(xh_.Data()),groups::kRows);
+      if (rows>panel) GpuLinear(y+panel*out,x+panel*in,tiles,p.su,p.sv,rows-panel,in,out,w.k,nullptr);
     } else if (p.scales) {
       throw std::logic_error("use routed execution for MXFP4");
     } else if (w.k<0) {
@@ -214,7 +221,7 @@ class Gpu : public Host {
   std::unordered_map<std::string,const uint16_t*> vectors_;
   std::unordered_map<std::string,const float*> biases_;
   gpu::VisionGpuWorkspace vision_workspace_;
-  Buffer panel_, xh_{size_t(kExactChunk)*kDense*2};
+  Buffer panel_, xh_{size_t(groups::kRoutes)*kExpert*2};
 };
 }  // namespace flash
 }  // namespace crucible::nemochonk

@@ -3,8 +3,8 @@
 #include "flash_state.h"
 
 namespace crucible::nemochonk::flash {
-inline void CheckPass(std::span<const int> tokens, int pos, int capacity) {
-  Require(!tokens.empty() && tokens.size() <= kExactChunk && pos >= 0 && pos <= capacity-int(tokens.size()) &&
+inline void CheckPass(std::span<const int> tokens, int pos, int capacity, size_t limit) {
+  Require(!tokens.empty() && tokens.size() <= limit && pos >= 0 && pos <= capacity-int(tokens.size()) &&
           std::all_of(tokens.begin(),tokens.end(),[](int id) { return id>=0 && id<kVocab; }), "invalid Flash input");
 }
 
@@ -38,6 +38,7 @@ struct Scratch {
 
 struct CpuExecution {
   using Ops = CpuOps;
+  static constexpr int PassRows() { return kExactChunk; }
   static const char* Arithmetic() { return "cpu-v1"; }
   explicit CpuExecution(int capacity) : dsa(dsa_scratch_bytes(capacity)/4) {}
   Scratch* Work() { return a.get(); }
@@ -66,7 +67,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   template<class... Args> Decoder(int capacity, bool draft, Args&&... args)
       : State(capacity,draft), w_(std::forward<Args>(args)...),
         exec_(capacity), a_(exec_.Work()) {}
-  int PassRows() const override { return kExactChunk; }
+  int PassRows() const override { return Exec::PassRows(); }
   bool IsFlash() const override { return true; }
   bool HasVision() const override { return w_.HasVision(); }
   std::vector<float> EncodeVisionImage(const uint8_t* rgb, int h, int w) override {
@@ -86,7 +87,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   }
   void Target(std::span<const int> tokens, int pos, int rows) override {
     DiscardPass();
-    CheckPass(tokens,pos,Capacity());
+    CheckPass(tokens,pos,Capacity(),PassRows());
     Require(rows >= 0 && rows <= int(tokens.size()), "invalid Flash pass");
     exec_.Begin(*this,pos+int(tokens.size()));
     pending_pos_ = pos;
@@ -118,7 +119,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
     logit_rows_ = rows;
   }
   void Commit(std::span<const int> tokens, int pos, bool mtp) override {
-    CheckPass(tokens,pos,Capacity());
+    CheckPass(tokens,pos,Capacity(),PassRows());
     Require(pending_ == tokens.size() && MatchesPass(tokens,pos) && (!mtp || this->HasDraft()), "invalid Flash commit");
     if (mtp) {
       if (pos) exec_.Upload(a_->previous,Anchor(),kDim);
@@ -310,7 +311,7 @@ template<class Projections, class Exec = CpuExecution> class Decoder final : pub
   Projections w_;
   Exec exec_;
   Scratch* a_;
-  std::array<int,kExactChunk> pending_ids_{};
+  std::array<int,4*kExactChunk> pending_ids_{};
   int pending_pos_ = 0;
   size_t pending_ = 0;
   std::vector<float> scores_;

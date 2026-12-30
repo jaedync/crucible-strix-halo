@@ -5,27 +5,17 @@
 // use the batched GEMV path. Exact mode uses only the row schedule.
 namespace crucible::nemochonk::flash {
 struct PanelBuffers {
-  static constexpr int rows = kExactChunk;
+  static constexpr int rows = groups::kRows;
   float wide[rows*3*kDim], x[rows*kDim], shortcut[rows*kDim], update[rows*kDim];
   float q[rows*8192], k[rows*kKWidth], v[rows*kVWidth], gate[rows*kGateWidth];
   float beta[rows*120], decay[rows*40], heads[rows*8192];
   float iq[rows*1024], ik[rows*128], iw[rows*8], temp[rows*kDim];
-  float logits[rows*kExperts], down[rows*kRank], inner[rows*kDense], experts[rows*kTop*kRank];
+  float logits[rows*kExperts], down[rows*kRank], inner[groups::kRoutes*kExpert], experts[rows*kTop*kRank];
   float mixture[rows*kRank], routed[rows*kDim], mix[rows*kTop];
-  float group_in[rows*kRank], group_out[rows*kRank];
-  int ids[rows*kTop], order[rows*kTop];
+  int ids[groups::kRoutes];
+  groups::Plan plan;
 };
-static_assert(sizeof(PanelBuffers) < (192ULL<<20));
-
-// A route index is row*top_k+rank. One expert can occur at most once per
-// row, so the largest group fits in a single prompt panel.
-template<bool Scatter> static __global__ void ExpertRows(float* dst, const float* src, const int* order) {
-  const int col = blockIdx.x*256+threadIdx.x;
-  const int slot = order[blockIdx.y];
-  const int in = Scatter ? int(blockIdx.y) : slot/kTop;
-  const int out = Scatter ? slot : int(blockIdx.y);
-  dst[out*kRank+col] = src[in*kRank+col];
-}
+static_assert(sizeof(PanelBuffers) < (768ULL<<20));
 
 class PromptPanel {
  public:
@@ -113,39 +103,12 @@ class PromptPanel {
     w.Apply(p+"w2",a.inner,a.update,width,kDim,m);
     GpuOps::Round(a.update,m*kDim);
   }
-  void GroupedExperts(const std::string& p) {
-    std::vector<int> ids(m*kTop), order(m*kTop);
-    Buffer::Fetch(ids.data(),a.ids,ids.size()*sizeof(int));
-    std::array<int,kExperts+1> start{};
-    for (int id : ids) {
-      Require(id>=0 && id<kExperts,"invalid Flash expert index");
-      ++start[id+1];
-    }
-    std::partial_sum(start.begin(),start.end(),start.begin());
-    auto next=start;
-    for (int i=0;i<m*kTop;++i) order[next[ids[i]]++]=i;
-    Buffer::Upload(a.order,order.data(),order.size()*sizeof(int));
-    for (int id=0;id<kExperts;++id) {
-      const int count = start[id+1]-start[id];
-      if (!count) continue;
-      Require(count<=m,"duplicate Flash expert");
-      auto key=p+"experts."+std::to_string(id)+".";
-      const int width=w.Inner(key);
-      const auto* slots=a.order+start[id];
-      ExpertRows<false><<<dim3(kRank/256,count),256>>>(a.group_in,a.down,slots);
-      w.Apply(key+"w1",a.group_in,a.inner,kRank,width,count);
-      GpuOps::Activate(a.inner,count*width,true);
-      w.Apply(key+"w2",a.inner,a.group_out,width,kRank,count);
-      ExpertRows<true><<<dim3(kRank/256,count),256>>>(a.experts,a.group_out,slots);
-      HIP_OK(hipGetLastError());
-    }
-  }
   void Mixture(const std::string& p) {
     w.Apply(p+"gate",a.shortcut,a.logits,kDim,kExperts,m);
     w.Apply(p+"routed_expert_down_proj",a.shortcut,a.down,kDim,kRank,m);
     RankLogits<<<m,kExperts>>>({a.ids,a.mix,a.logits,w.Bias(p)},kTop,kTop,kTop);
     HIP_OK(hipGetLastError());
-    GroupedExperts(p);
+    w.Grouped(p,&a.plan,a.ids,m,a.down,a.inner,a.experts,false);
     GpuOps::Mix(a.mixture,a.experts,a.mix,kRank,m);
     GpuOps::Norm(a.mixture,a.mixture,w.Vector(p+"routed_expert_norm.weight"),nullptr,m,kRank,true);
     w.Apply(p+"routed_expert_up_proj",a.mixture,a.routed,kRank,kDim,m);
@@ -172,7 +135,7 @@ static __global__ void JoinTeacher(float* dst, const float* embeds, const float*
 
 inline void Gpu::Teach(GpuExecution& exec, std::span<const int> tokens, int pos, int capacity,
                        const std::vector<const float*>& overrides) {
-  CheckPass(tokens,pos,capacity);
+  CheckPass(tokens,pos,capacity,groups::kRows);
   const int first = pos ? 0 : 1;
   const int m = int(tokens.size())-first;
   if (!m) return;
