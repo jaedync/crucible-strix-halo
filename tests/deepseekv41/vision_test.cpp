@@ -456,6 +456,30 @@ void TestImagePrefixCachingCases() {
     return ids;
   };
 
+  // The first image ends before the second one starts. Keep its rows until the last duplicate.
+  {
+    crucible::ffi::SessionConfig sc;
+    sc.cache_mib = 16;
+    auto s = eng.CreateSession(sc);
+    auto& dsv = dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41HostSession&>(*s);
+    crucible::ffi::OpenRequest req;
+    req.ids = make_prompt_with_imgA({10, 11});
+    req.max_tokens = 1;
+    auto later = imgA_off2;
+    later.offset = static_cast<int>(req.ids.size());
+    req.ids.insert(req.ids.end(), 8, img_tok);
+    req.ids.push_back(33);
+    const std::vector<Dsv41ImageInput> images{imgA_off2, later};
+    const auto first = RunVisionSessionRequest(dsv, 1, req, images);
+    assert(first.vision_encoded_delta == 1);
+    req.ids.front() = 42;
+    const auto hit = RunVisionSessionRequest(dsv, 2, req, images);
+    assert(hit.cached_tokens == 0 && hit.vision_encoded_delta == 0);
+    AssertExactLogitsAndTokens(hit, run_cold(req, images));
+    req.tenant[0] ^= 1;
+    assert(RunVisionSessionRequest(dsv, 3, req, images).vision_encoded_delta == 1);
+  }
+
   // --- Case A: Follow-up turn with unchanged earlier image reuses prefix PAST image, 0 new ViT runs ---
   {
     crucible::ffi::SessionConfig sc;

@@ -583,6 +583,27 @@ void TestMultimodalSessionCases(bool slot_checkpoints) {
     return ids;
   };
 
+  // Separate chunks must share one encode even if cross-request reuse is off.
+  {
+    OpenRequest twice;
+    twice.tenant[0] = 0xd1;
+    twice.ids = make_prompt_imgA({});
+    twice.max_tokens = 1;
+    auto later = imgA;
+    later.offset = 12;
+    std::fill_n(twice.ids.begin() + later.offset, 4, img_tok);
+    const auto first = RunSessionTurn(sess, 80, twice, {imgA, later});
+    CHECK(first.images_encoded == 1);
+    twice.ids.front() = 41;
+    const auto hit = RunSessionTurn(sess, 81, twice, {imgA, later});
+    CHECK(hit.opened_cached == 0 && hit.images_encoded == 0);
+    AssertBitExact(hit, run_cold(twice, {imgA, later}));
+    twice.cache_control = "bypass";
+    CHECK(RunSessionTurn(sess, 82, twice, {imgA, later}).images_encoded == 1);
+    twice.cache_control = "refresh";
+    CHECK(RunSessionTurn(sess, 83, twice, {imgA, later}).images_encoded == 1);
+  }
+
   // 1. Follow-up turn reuse past image A -> images_encoded == 0, 0-ULP logits vs cold!
   OpenRequest r1;
   r1.ids = make_prompt_imgA({});  // len=20 -> frontier at 16 (past imgA [2, 6))

@@ -68,6 +68,15 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
     CHECK(eng.LogitRows() == (end < extension.ids.size() ? 0 : 1));
   }
 
+  // The text before the image changes. Neither KV nor a prefix checkpoint can supply this result.
+  {
+    auto req = short_turn;
+    req.ids.front() = 27;
+    const auto hit = RunGpuTurn(eng, sess, 31, req, {imgA});
+    CHECK(hit.opened_cached == 0 && hit.images_encoded == 0);
+    AssertGpuParity(hit, run_cold(req, {imgA}), "image_after_prefix_change");
+  }
+
   // 1. Follow-up turn reuse past image A (images_encoded == 0, 0-ULP under CRUCIBLE_EXACT=1).
   OpenRequest r1;
   r1.ids = {5, 6, kImgTok, kImgTok, kImgTok, kImgTok, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};  // len=16
