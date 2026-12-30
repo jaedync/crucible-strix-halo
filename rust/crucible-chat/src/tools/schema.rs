@@ -303,6 +303,19 @@ impl WorkBudget {
     }
 }
 
+/// Follow one unescaped JSON Pointer token. Only arrays require an index (RFC 6901, section 4).
+pub fn pointer_child<'a>(node: &'a Value, token: &str) -> Option<&'a Value> {
+    match node {
+        Value::Dict(fields) => fields.get(token),
+        Value::List(items) => match token.as_bytes() {
+            b"0" => items.first(),
+            [b'1'..=b'9', ..] => items.get(token.parse::<usize>().ok()?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// tool_schema.resolve: follow local "$ref" pointers.
 pub fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: usize, b: &mut WorkBudget) -> ToolResult<&'a Value> {
     b.visit(0)?;
@@ -317,10 +330,7 @@ pub fn resolve<'a>(schema: &'a Value, root: &'a Value, depth: usize, b: &mut Wor
     for part in reference[2..].split('/') {
         b.visit(0)?;
         let key = part.replace("~1", "/").replace("~0", "~");
-        match target.as_dict().and_then(|d| d.get(&key)) {
-            Some(next) => target = next,
-            None => return Err(ToolError::Value("a local schema reference is missing".into())),
-        }
+        target = pointer_child(target, &key).ok_or_else(|| value_error("a local schema reference is missing"))?;
     }
     resolve(target, root, depth + 1, b)
 }
@@ -841,6 +851,36 @@ mod tests {
         assert!(budget.matches_active.is_empty());
         let bytes = budget.matches_cache.capacity() * size_of::<(MatchKey, (bool, usize))>();
         assert!(bytes < 2 * 1024 * 1024, "{bytes} bytes of cache entries");
+    }
+
+    #[test]
+    fn local_references_select_array_elements() {
+        let root = v(r##"{"type":"object","properties":{
+            "value":{"anyOf":[{"type":"string"},{"type":"integer"}]},
+            "copy":{"$ref":"#/properties/value/anyOf/0"}
+        }}"##);
+        let mut b = WorkBudget::new();
+        check_schema(&root, &root, 0, &mut b).unwrap();
+        assert!(matches(&v(r#"{"copy":"abc"}"#), &root, &root, &mut b).unwrap());
+        assert!(!matches(&v(r#"{"copy":42}"#), &root, &root, &mut b).unwrap());
+    }
+
+    #[test]
+    fn array_indices_and_object_keys_can_alternate() {
+        let root = v(r##"{"$defs":{"01":{"anyOf":[false,{"properties":{"a/b~":{"type":"integer"}}}]}}}"##);
+        let link = v(r##"{"$ref":"#/$defs/01/anyOf/1/properties/a~1b~0"}"##);
+        let target = resolve(&link, &root, 0, &mut WorkBudget::new()).unwrap();
+        assert_eq!(target.get("type").and_then(Value::as_str), Some("integer"));
+    }
+
+    #[test]
+    fn array_references_require_an_in_bounds_decimal_index() {
+        let root = v(r#"{"anyOf":[true,false]}"#);
+        for index in ["", "00", "01", "+1", "-0", "-", " 0", "1a", "１", "2", "18446744073709551616"] {
+            let link = v(&format!(r##"{{"$ref":"#/anyOf/{index}"}}"##));
+            let err = resolve(&link, &root, 0, &mut WorkBudget::new()).unwrap_err();
+            assert_eq!(err, ToolError::Value("a local schema reference is missing".into()), "{index:?}");
+        }
     }
 
     #[test]

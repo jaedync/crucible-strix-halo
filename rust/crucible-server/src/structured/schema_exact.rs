@@ -9,7 +9,7 @@ use super::crash;
 use super::pattern_grammar::refusal;
 use crate::error::ApiError;
 use crucible_chat::pyjson::float_repr;
-use crucible_chat::tools::schema::{is_schema_limit, matches, WorkBudget, MAX_SCHEMA_NODES};
+use crucible_chat::tools::schema::{is_schema_limit, matches, pointer_child, WorkBudget, MAX_SCHEMA_NODES};
 use crucible_chat::tools::{py_items, ToolError};
 use crucible_chat::value::{py_cmp_num, py_eq};
 use crucible_chat::{Dict, Value};
@@ -1021,7 +1021,7 @@ fn uncheckable(d: &Dict, head: &str, root: &Value) -> Option<&'static str> {
         if let Some(reference) = get("$ref").and_then(Value::as_str).filter(|r| r.starts_with("#/")) {
             let mut target = Some(root);
             for part in ref_path(reference) {
-                target = target.and_then(|t| t.as_dict()).and_then(|t| t.get(&part));
+                target = target.and_then(|t| pointer_child(t, &part));
             }
             stack.push(target.map(Item::Value));
         }
