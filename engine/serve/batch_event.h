@@ -131,7 +131,8 @@ inline HeadScreenHint PhaseHeadScreenHint(const sampling::Options& base, const s
   auto hint = HeadScreenHint::kGreedy;
   phases.Reachable(base, phase, [&](const sampling::Options& o) {
     // CopyLogits can rebuild the full head if DRY becomes active during verification.
-    if (!o.GreedyProposal()) hint = CombineHeadScreenHint(hint, sampling::CanPenaltyShortlist(o)
+    // A penalty can expose a token outside the Q2 blocks, even on a later phase of this pass.
+    if (!o.GreedyProposal()) hint = CombineHeadScreenHint(hint, !o.Penalized() && sampling::CanPenaltyShortlist(o)
         ? HeadScreenHint::kTopK : HeadScreenHint::kExact);
   });
   return hint;

@@ -191,6 +191,8 @@ engine/runtime_memory_policy.h	engine/gfx1151/runtime_memory_policy.h	gfx1151	SV
 engine/sampling.h	engine/runtime/sampling.h	runtime	Filtered sampling.	
 engine/runtime/sampling_topk_gpu.h	engine/runtime/sampling_topk_gpu.h	runtime	Parallel top-k candidate selection for keyed sampling.	Bounded transfer with full-logit fallback.
 engine/sampling_generation.h	engine/runtime/sampling_generation.h	runtime	Sampled decode and rejection.	
+engine/exl3/head_support.h	engine/exl3/head_support.h	exl3	Native head support packet and error bound.	Tests: tests/head_support_test.cpp.
+engine/runtime/head_support.h	engine/runtime/head_support.h	runtime	Exact support checks for filtered sampling.	Tests: tests/head_support_test.cpp.
 engine/runtime/sampling_shortlist.h	engine/runtime/sampling_shortlist.h	runtime	Bounded GPU candidate transfer for keyed verification.	New file.
 engine/runtime/sampling_penalty.h	engine/runtime/sampling_penalty.h	runtime	Presence, frequency and repetition penalties of a request (other engines semantics).	
 engine/sequence_state.h	engine/runtime/sequence_state.h	runtime	Mutable per-sequence state.	
