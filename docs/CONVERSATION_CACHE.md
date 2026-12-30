@@ -10,6 +10,20 @@ Crucible keeps the attention state of each conversation, so a later turn pays on
 | Host cache (`--conversation-cache-mib`) | Turn checkpoints and resume points in RAM | `2.79 MiB` to `163.66 MiB` per full-window paged checkpoint (shorter Inkling 2 and Muse-Glimmer prompts save only live sliding rows; see [Mid-prefill cache checkpoints](SERVER.md#mid-prefill-cache-checkpoints)); about `26.5 KB/token` plus `150 MB` per state in legacy Flash-Next static-slot mode |
 | Disk cache (`--state-dir`) | Reusable pages and checkpoints, or legacy states, across restarts | By real size, up to `--state-disk-gib` (`200 GiB` default in `./crucible setup`, `64 GiB` default in `crucible serve`) |
 
+## Choosing a checkpoint interval
+
+A longer `--prefill-checkpoint-interval` leaves wider gaps, so an edit can require more work.
+When the host cache fills, wider spacing can also preserve an earlier checkpoint that a shorter
+interval would evict.
+
+On Nano, `--conversation-cache-mib 2048` leaves room for 67 full checkpoints. A 310,741-token
+prompt has 75 periodic cuts at 4,096 tokens and 37 at 8,192. Turn checkpoints and explicit
+breakpoints share the [same budget](SERVER.md#mid-prefill-cache-checkpoints).
+
+To compare intervals, start each run with an empty cache and replay the same edits in the same
+order. Compare time to first token and `usage.prompt_tokens_details.cached_tokens` for each
+chat completion.
+
 ## Pauses between turns
 
 The host cache uses pressure and capacity limits by default (`--cache-idle-minutes 0`).

@@ -46,6 +46,7 @@ inline std::optional<Glm5NextMlaSplitKScratchPlan> PlanGlm5NextMlaSplitKScratch(
 }  // namespace crucible::glm5next
 
 #ifndef GLM5NEXT_SPLITK_SCRATCH_ONLY
+#include "../../gfx1151/graph.h"
 #include "../../layers/ablation_inplace_device.h"
 #include "../../layers/numerics.h"
 #include "cpu_ref.h"
@@ -69,8 +70,6 @@ inline std::optional<Glm5NextMlaSplitKScratchPlan> PlanGlm5NextMlaSplitKScratch(
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <numeric>
 #include <stdexcept>
@@ -2754,7 +2753,7 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
         throw;
       }
       HIP_OK(hipStreamEndCapture(exec_stream, &graph));
-      const hipError_t inst_err = hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+      const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
       (void)hipGraphDestroy(graph);
       HIP_OK(inst_err);
       ws.StoreDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, exec, abl_key);

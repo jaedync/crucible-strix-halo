@@ -3,6 +3,7 @@
 #include "generation.h"
 #include "sampling.h"
 #include "sampling_penalty.h"
+#include "rabitq_sampling.h"
 #include "head_support.h"
 #include "../layers/numerics.h"
 #include "../exl3/head_screen_policy.h"
@@ -253,13 +254,16 @@ class SampledGeneration {
                              ? crucible::HeadScreenHint::kTopK
                              : crucible::HeadScreenHint::kExact;
     crucible::ScopedHeadScreenHint hs_scope(eng_, hs_hint);
+    rabitq::Scope screen(eng_, rabitq::MakePlan(o_.sampling, o_.target_trace || save || !o_.dump.empty()));
     eng_.Forward(&result_.ids.back(), 1, replay_, 1, o_.dump);
-    std::optional<int> compact_token;
-    const auto support = TargetSupport(1);
-    if (!support.empty())
-      compact_token = sampling::TryHeadDraw(support.front(), eng_.Vocabulary(), o_.sampling, penalties_, Next(), nullptr);
+    auto compact_token = rabitq::Draw(screen.request, eng_.Vocabulary(), o_.sampling, penalties_, Next());
+    if (!screen.request.packet) {
+      const auto support = TargetSupport(1);
+      if (!support.empty())
+        compact_token = sampling::TryHeadDraw(support.front(), eng_.Vocabulary(), o_.sampling, penalties_, Next(), nullptr);
+    }
     if constexpr (requires { eng_.TargetShortlistPackets(1, 0, sampling::ShortlistRowSpecs{}); }) {
-      if (!o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
+      if (!screen.request.packet && !o_.target_trace && !save && sampling::CanPenaltyShortlist(o_.sampling)) {
         sampling::ShortlistRowSpecs specs{};
         sampling::FillShortlistRowSpec(specs, 0, o_.sampling, std::nullopt, false, &penalties_);
         const auto packets = eng_.TargetShortlistPackets(1, 0, specs);

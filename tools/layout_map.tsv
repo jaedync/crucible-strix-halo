@@ -57,6 +57,7 @@ engine/common.h	engine/gfx1151/common.h	gfx1151	Wave32 device helpers (HIP_OK, w
 engine/gfx1151/cache_hints.h	engine/gfx1151/cache_hints.h	gfx1151	Raw buffer descriptors and load hints.	tests/gfx1151_primitives_test.hip.
 engine/gfx1151/channel_stagger.h	engine/gfx1151/channel_stagger.h	gfx1151	Channel offsets and cyclic tile order.	tests/channel_stagger_test.cpp.
 engine/gfx1151/dual_dot.h	engine/gfx1151/dual_dot.h	gfx1151	Ordered pairs of FP16 dot products.	tests/gfx1151_primitives_test.hip.
+engine/gfx1151/graph.h	engine/gfx1151/graph.h	gfx1151	HIP graph instantiation and null stream query.	tests/paged_slabs_raii_host_test.hip.
 engine/gfx1151/exl3_k4_ring_gemm.cuh	engine/gfx1151/exl3_k4_ring_gemm.cuh	gfx1151	Wave-specialized 1:7 LdsStreamRing EXL3 K=4 prefill GEMM kernel (zero spills, 4 KiB LDS).	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
 engine/gfx1151/huffman_bf16_codec.h	engine/gfx1151/huffman_bf16_codec.h	gfx1151	Shared 0-ULP Wave32 BF16 exponent-Huffman codec, F16 exactness gate, and single-blob packer.	New file (v0.45.2); tests/huffman_bf16_codec_test.cpp.
 engine/gfx1151/huffman_bf16_gemv.cuh	engine/gfx1151/huffman_bf16_gemv.cuh	gfx1151	Zero-spill Wave32 gfx1151 BF16 Huffman-in-LDS GEMV, superblock, unpack, and draft kernels.	New file (v0.45.2); tests/test_huffman_silicon_v0452_gpu.hip.
@@ -724,3 +725,12 @@ engine/model/hy4flash/weights.h	engine/model/hy4flash/weights.h	model/hy4flash	T
 engine/runtime/paged_spill_identity.h	engine/runtime/paged_spill_identity.h	runtime	Runtime identity key builder for the unified paged KV SSD spill store.	New file; tests/paged_spill_identity_test.cpp.
 engine/runtime/tap_segment_writer.h	engine/runtime/tap_segment_writer.h	runtime	Crash-safe C++20 TSV2/TSI2 4 GiB tap segment writer, Castagnoli CRC32C, and public DCT3 spool codec.	New file (torchspec-v2-pr3); tests/tap_segment_writer_test.cpp.
 engine/model/nemochonk/kernels/native_select_fp8.h	engine/model/nemochonk/kernels/native_select_fp8.h	model/nemochonk/kernels	Direct FP8 E4M3FN-to-LDS WMMA DSA index scorers for long-context prefill.	Tests: tests/nemochonk/test_native_select.hip.
+engine/exl3/rabitq_policy.h	engine/exl3/rabitq_policy.h	exl3	Sampling eligibility and sparse packet contract.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/exl3/rabitq_cache.h	engine/exl3/rabitq_cache.h	exl3	FP64 basis and digest validation.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/exl3/rabitq_index.h	engine/exl3/rabitq_index.h	exl3	Weight identity and device workspace.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/exl3/rabitq_encode.h	engine/exl3/rabitq_encode.h	exl3	Activation projection, rotation and nested quantization.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/exl3/rabitq_gpu.h	engine/exl3/rabitq_gpu.h	exl3	Split score estimates, thresholds and packet gathering.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/exl3/rabitq_exl3.h	engine/exl3/rabitq_exl3.h	exl3	Front-order EXL3 adapter and exact rescore.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/model/nemochonk/rabitq.h	engine/model/nemochonk/rabitq.h	model/nemochonk	Nano Q8 and Q6 adapter and exact rescore.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
+engine/runtime/rabitq_head.h	engine/runtime/rabitq_head.h	runtime	Fragment inside class Engine: EXL3 RaBitQ initialization and single-row scoring.	Tests: tests/rabitq_gpu_test.hip and bench/rabitq/.
+engine/runtime/rabitq_sampling.h	engine/runtime/rabitq_sampling.h	runtime	Candidate certification and keyed sampling.	Tests: tests/rabitq_test.cpp and bench/rabitq/.
