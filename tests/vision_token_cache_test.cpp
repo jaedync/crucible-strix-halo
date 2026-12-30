@@ -1,5 +1,6 @@
 // Pure host tests. No checkpoint, HIP runtime, or pixel staging directory is required.
 #include "../engine/runtime/vision_token_cache.h"
+#include "../engine/model/flashnext/vision_slices.h"
 
 #include <algorithm>
 #include <atomic>
@@ -151,10 +152,10 @@ void TestRequestAliases() {
   struct Image { int offset, height, width; std::string digest; };
   std::vector<Image> images{{2, 1, 2, "same"}, {9, 1, 2, "other"}, {20, 1, 2, "same"}};
   std::vector<VisionTokenSpan> spans(3);
-  VisionTokenCache cache(0);
+  VisionTokenCache cache(2);
   int calls = 0;
   auto bind = [&](int i, uint8_t content) {
-    BindVisionSpan(cache, Key(content), "auto", images, spans, i, images[i].offset + 1, 1,
+    BindVisionSpan(cache, Key(content), "bypass", images, spans, i, images[i].offset + 1, 1,
                    [&] { return std::vector<uint16_t>{uint16_t(++calls)}; });
   };
   bind(0, 0);
@@ -169,6 +170,119 @@ void TestRequestAliases() {
   bind(2, 1);
   assert(spans[0].rows != spans[2].rows && calls == 4);
 }
+void TestPendingBudget() {
+  // Each group has a second span far beyond the current chunk. A bypass must not pin all 13 buffers.
+  struct Image { int offset, height, width; std::string digest; };
+  std::vector<Image> images;
+  constexpr int groups = 13;
+  for (int i = 0; i < 2 * groups; ++i) images.push_back({i, 1, 2, std::to_string(i % groups)});
+  VisionTokenCache cache(4);
+  std::vector<VisionTokenSpan> spans(images.size());
+  std::vector<std::weak_ptr<const VisionTokenRows>> held;
+  int calls = 0;
+  auto bind = [&](int i) {
+    const int id = i % groups;
+    BindVisionSpan(cache, Key(uint8_t(id)), "bypass", images, spans, i, i + 1, 2, [&] {
+      ++calls;
+      return std::vector<uint16_t>{uint16_t(id), 123};
+    });
+    assert(spans[i].rows->Bf16()[0] == id);
+    held.push_back(spans[i].rows);
+    spans[i].rows.reset();
+    assert(cache.Bytes() == 0);
+  };
+  for (int i = 0; i < groups; ++i) bind(i);
+  assert(std::count_if(held.begin(), held.end(), [](auto& ref) { return !ref.expired(); }) == 1);
+  for (int i = groups; i < 2 * groups; ++i) bind(i);
+  assert(calls == 2 * groups - 1);
+  assert(std::all_of(held.begin(), held.end(), [](auto& ref) { return ref.expired(); }));
+  bind(0);
+  assert(!held.back().expired());
+  spans.clear();
+  assert(held.back().expired());
+}
+
+void TestInterleavedSlices() {
+  FlashVisionCache cache("pack", 128);
+  ImageInput image;
+  image.height = image.width = 32;
+  std::vector<uint8_t> rgb(image.Bytes(), 21);
+  image.digest = ImageDigest(32, 32, rgb.data(), rgb.size());
+  auto second = image;
+  second.offset = 6;
+  int calls = 0;
+  struct Slot {
+    BoundVisionImage image;
+    float residual = 0;
+    uint16_t result = 0;
+  };
+  auto step = [&](Slot& slot, int slice) {
+    cache.Step(slot.image, slice ? nullptr : rgb.data(), &slot.residual, slice, 5, 1,
+               [&] {
+                 assert(slot.residual == slice);
+                 ++calls;
+                 if (slice < 4) ++slot.residual;
+                 else slot.result = uint16_t(100 + slot.residual);
+               },
+               [](float* to, const float* from) { *to = *from; },
+               [&] { return std::vector<uint16_t>{slot.result}; },
+               [&](std::span<const uint16_t> rows) { slot.result = rows[0]; });
+  };
+  auto finish = [&](Slot& slot, int slice) {
+    for (; slice < 5; ++slice) step(slot, slice);
+    assert(slot.result == 104);
+  };
+  // One device thread interleaves the two slots. The first one cancels while the second is still behind it.
+  Slot b{image};
+  {
+    Slot a{image};
+    step(a, 0);
+    step(a, 1);
+    step(b, 0);
+    step(a, 2);
+  }
+  finish(b, 1);
+  Slot hit{second};
+  finish(hit, 0);
+  assert(calls == 5);
+  auto inputs = BindVisionInputs({image, second}, {}, "bypass");
+  Slot first{inputs[0]}, alias{inputs[1]};
+  finish(first, 0);
+  finish(alias, 0);
+  assert(calls == 10);
+  Slot tenant{BindVisionInputs({image}, {1}, "auto")[0]};
+  finish(tenant, 0);
+  assert(calls == 15);
+  rgb.back() ^= 1;
+  Slot distinct{image};
+  finish(distinct, 0);
+  assert(calls == 20);
+
+  // Each trial has one racing group. Cancel arbitrary participants, but keep one live from the start.
+  std::mt19937 rng(761);
+  for (int trial = 0; trial < 100; ++trial) {
+    rgb[0] = uint8_t(trial);
+    rgb[1] = 99;
+    const auto start = calls;
+    std::vector<std::pair<std::unique_ptr<Slot>, int>> group;
+    for (int i = 0; i < 6; ++i) group.emplace_back(std::make_unique<Slot>(Slot{image}), 0);
+    step(*group.front().first, 0);
+    group.front().second = 1;
+    while (!group.empty()) {
+      auto it = group.begin() + rng() % group.size();
+      if (it != group.begin() && rng() % 4 == 0) {
+        group.erase(it);
+        continue;
+      }
+      step(*it->first, it->second++);
+      if (it->second == 5) {
+        assert(it->first->result == 104);
+        group.erase(it);
+      }
+    }
+    assert(calls - start == 5);
+  }
+}
 }  // namespace
 
 int main() {
@@ -178,4 +292,6 @@ int main() {
   TestFlight(false);
   TestFlight(true);
   TestRequestAliases();
+  TestPendingBudget();
+  TestInterleavedSlices();
 }

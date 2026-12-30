@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -571,13 +572,13 @@ void TestImagePrefixCachingCases() {
     assert(t2.vision_encoded_delta == 0);
     AssertExactLogitsAndTokens(t2, run_cold(r2, {imgA_off2}));
 
-    // Follow-up diverging after image (pos=13): restores mid-image Shared frontier at pos=6, encodes imgA once, 0-ULP!
+    // Follow-up diverging after image (pos=13): restore the cut at 6 and reuse the image rows.
     crucible::ffi::OpenRequest r_mid = r1;
     r_mid.shared_prefix_tokens = 0;
     r_mid.ids = make_prompt_with_imgA({99, 100});
     const auto t_mid = RunVisionSessionRequest(dsv, 3, r_mid, {imgA_off2}, /*use_verify=*/true);
     assert(t_mid.cached_tokens == 6);
-    assert(t_mid.vision_encoded_delta == 1);
+    assert(t_mid.vision_encoded_delta == 0);
     AssertExactLogitsAndTokens(t_mid, run_cold(r_mid, {imgA_off2}));
 
     // Same-offset different image with slot_resume=false must NOT reuse host-RAM snapshot past offset=2.
@@ -814,6 +815,7 @@ void TestRandomizedImagePrefixFuzz() {
     auto& sess = dynamic_cast<crucible::ffi::deepseekv41::DeepseekV41HostSession&>(*sess_ptr);
 
     std::vector<int> conv_ids;
+    std::set<std::string> resident;
     std::vector<Dsv41ImageInput> conv_imgs;
     uint64_t next_id = 1;
 
@@ -878,16 +880,27 @@ void TestRandomizedImagePrefixFuzz() {
         const uint64_t cid = next_id++;
         auto oev = sess.OpenWithImages(cid, req, imgs);
         size_t cur = static_cast<size_t>(oev[0].cached_tokens);
+        const size_t begin = cur;
         if (cur < req.ids.size()) (void)sess.PrefillChunk(cid, cur);
+        for (const auto& img : imgs) {
+          if (req.cache_control != "bypass" && size_t(img.offset) < cur && size_t(img.End(vg)) > begin)
+            resident.insert(img.digest);
+        }
         sess.Close(cid);
       }
 
       const uint64_t rid = next_id++;
       const auto res = RunVisionSessionRequest(sess, rid, req, imgs, req.spec > 0);
 
-      // Verify expected image-encoding count matches Dsv41ImagesToEncode(imgs, vg, res.cached_tokens).
-      const auto expected_enc = Dsv41ImagesToEncode(imgs, vg, static_cast<size_t>(res.cached_tokens));
-      assert(res.vision_encoded_delta == expected_enc.size());
+      // The image pool fits in memory. A cancelled prefill can publish completed rows, never a partial image.
+      std::set<std::string> seen;
+      size_t expected = 0;
+      for (const auto& img : imgs) {
+        if (size_t(img.End(vg)) <= res.cached_tokens || !seen.insert(img.digest).second) continue;
+        if (req.cache_control != "auto" || !resident.contains(img.digest)) ++expected;
+        if (req.cache_control != "bypass") resident.insert(img.digest);
+      }
+      assert(res.vision_encoded_delta == expected);
 
       // Compare 0-ULP bit-exact logits & tokens against a fresh cold session.
       crucible::ffi::SessionConfig cold_sc;

@@ -573,7 +573,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
 
   Glm5NextGpuSession(const crucible::glm5next::Glm5NextDeviceWeights& dw, int slots, int context, int prefill_rows,
                      bool mtp_enabled, Glm5NextGpuLogitView* logit_view, const SessionConfig& settings,
-                     const crucible::FamilyDeviceAblation* abl = nullptr, std::string spill_identity = {})
+                     const crucible::FamilyDeviceAblation* abl, std::string spill_identity, std::string vision_pack)
       : Glm5NextSessionBase(slots, settings),
         dw_(dw),
         abl_(abl),
@@ -585,7 +585,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         info_{slots, context, prefill_rows},
         mtp_enabled_(mtp_enabled && !dw.mtp_layers.empty()),
         prefill_checkpoint_interval_(settings.prefill_checkpoint_interval),
-        logit_view_(logit_view) {
+        logit_view_(logit_view), vision_pack_(std::move(vision_pack)) {
     try {
       crucible::CheckPrefillCheckpointInterval(prefill_checkpoint_interval_, crucible::NumericsExact());
     } catch (const std::invalid_argument& e) {
@@ -995,9 +995,9 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
         std::vector<float> chunk_embeds;
         std::vector<int> chunk_slots;
         if (!r.images.empty()) {
-          std::vector<PreparedChunkImage> prepared;
+          std::vector<crucible::glm5next::Glm5NextPreparedImage> prepared;
           try {
-            prepared = PrepareChunkImages(r, off, off + n);
+            prepared = PrepareGlm5NextImages(r, dw_.cfg.vision, off, off + n);
           } catch (const crucible::FatalError&) {
             poisoned_ = true;
             throw;
@@ -1007,7 +1007,10 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           }
           if (!prepared.empty()) {
             mutated = true;
-            EncodePreparedChunkImages(r, prepared);
+            EncodeGlm5NextImages(r, dw_.cfg, prepared, vision_tokens_, vision_pack_, exact_mode,
+                                 vision_images_encoded_, [&](const float* pixels, int h, int w) {
+              return crucible::glm5next::RunGlm5NextVisionTu(dw_, pixels, h, w, ws_, nullptr);
+            });
           }
           glm5next::CollectGlm5NextChunkImageEmbeds(r.encoded_spans, off, n, dw_.cfg.geom.hidden_size, chunk_embeds,
                                                     chunk_slots);
@@ -2128,54 +2131,6 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
     }
   }
 
-  struct PreparedChunkImage {
-    size_t index = 0;
-    int grid_h = 0;
-    int grid_w = 0;
-    std::vector<float> cthw;
-  };
-
-  std::vector<PreparedChunkImage> PrepareChunkImages(Glm5NextGpuRequest& r, size_t chunk_off, size_t chunk_end) const {
-    const auto& v = dw_.cfg.vision;
-    std::vector<PreparedChunkImage> out;
-    for (size_t i = 0; i < r.images.size(); ++i) {
-      const auto& img = r.images[i];
-      const size_t img_s = static_cast<size_t>(img.offset);
-      const size_t img_e = static_cast<size_t>(img.End(v));
-      if (img_s < chunk_end && img_e > chunk_off && r.encoded_image_flags[i] == 0u) {
-        const std::vector<uint8_t> rgb =
-            (i < r.staged_images.size()) ? glm5next::ConsumeGlm5NextStagedImage(r.staged_images[i], img)
-                                         : glm5next::ReadGlm5NextImageRgb(img);
-        std::vector<float> cthw =
-            glm5next::NormalizeGlm5NextRgbToCthw(rgb, img.height, img.width, v.temporal_patch_size);
-        out.push_back({i, img.height / v.patch_size, img.width / v.patch_size, std::move(cthw)});
-      }
-    }
-    return out;
-  }
-
-  void EncodePreparedChunkImages(Glm5NextGpuRequest& r, const std::vector<PreparedChunkImage>& prepared) {
-    const auto& v = dw_.cfg.vision;
-    for (const auto& item : prepared) {
-      const auto& img = r.images[item.index];
-      std::vector<float> emb =
-          crucible::glm5next::RunGlm5NextVisionTu(dw_, item.cthw.data(), item.grid_h, item.grid_w, ws_, nullptr);
-      r.encoded_spans[item.index] = {img.offset, img.End(v), std::move(emb)};
-      r.encoded_image_flags[item.index] = 1u;
-      ++vision_images_encoded_;
-    }
-  }
-
-  static void ReleaseConsumedImageSpans(Glm5NextGpuRequest& r, size_t cursor_end) noexcept {
-    for (size_t i = 0; i < r.encoded_spans.size(); ++i) {
-      if (r.encoded_image_flags[i] == 1u && static_cast<size_t>(r.encoded_spans[i].end) <= cursor_end) {
-        r.encoded_spans[i].embeds.clear();
-        r.encoded_spans[i].embeds.shrink_to_fit();
-        r.encoded_image_flags[i] = 2u;
-      }
-    }
-  }
-
   void ValidateStepIds(const std::vector<uint64_t>& ids) const {
     if (ids.empty()) throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, "glm5next GPU session: empty step request_ids");
     std::set<uint64_t> seen;
@@ -2279,6 +2234,8 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
   std::unique_ptr<glm5next::Glm5NextPagedKvManager> kv_mgr_;
   uint64_t next_generation_ = 1;
   uint64_t next_pool_seq_id_ = 0;
+  VisionTokenCache vision_tokens_;
+  std::string vision_pack_;
   uint64_t vision_images_encoded_ = 0;
   bool poisoned_ = false;
   std::map<uint64_t, Glm5NextGpuRequest> requests_;
@@ -2377,7 +2334,8 @@ class Glm5NextGpuEngine final : public EngineBackend {
         BuildGlm5NextSpillIdentity(checkpoint_path_, cfg_, mtp_enabled_, vision_enabled_, ablation_);
     return std::make_unique<Glm5NextGpuSession>(*device_weights_, slots, info_.context, info_.prefill_rows,
                                                 mtp_enabled_, &logit_view_, config,
-                                                ablation_ ? &(*ablation_) : nullptr, spill_id);
+                                                ablation_ ? &(*ablation_) : nullptr, spill_id,
+                                                device_weights_->vision.loaded ? CheckpointSha256(checkpoint_path_) : "");
   }
 
   void CopyLogits(int first_row, int rows, float* dst) override {

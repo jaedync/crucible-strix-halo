@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "../model/flashnext/model.h"
-#include "../model/flashnext/multimodal.h"
+#include "../model/flashnext/vision_slices.h"
 #include "../exl3/plans.h"
 #include "retained_prefix.h"
 #include "spec_span.h"
@@ -52,7 +52,7 @@ struct SequenceState {
   // The images whose embeddings this request needs, in prompt order (image_spans[i] belongs to vision_images[i]).
   // An image's embeddings exist from its first encoder slice until the prompt cursor passes its end, so a batch
   // slot holds only the images that overlap one prompt chunk (train13-audit L1).
-  struct BoundImage { ImageInput image; uint16_t* embeds = nullptr; };
+  struct BoundImage { BoundVisionImage image; uint16_t* embeds = nullptr; };
   std::vector<BoundImage> vision_images;
   size_t vision_next = 0;     // the first image whose encoder pass is not complete
   int vision_slice = 0;       // the next slice of vision_images[vision_next]

@@ -1,6 +1,7 @@
 // Identity, options, NVMe thermal probe, and aligned direct I/O helpers for the NVMe state tier.
 #pragma once
 
+#include "checkpoint_digest.h"
 #include "conversation_resume.h"
 #include "nvme_controller.h"
 #include "retained_prefix.h"
@@ -64,59 +65,10 @@ inline StateDiskIdentity StateDiskIdentityFor(const std::string& epoch, const st
   const std::string text = "binary=" + epoch + "\ncheckpoint=" + checkpoint_sha + "\nsettings=" + settings_sha + "\n";
   return {StateSha(text), epoch.substr(0, 16) + "-" + checkpoint_sha.substr(0, 16) + "-" + settings_sha.substr(0, 16)};
 }
-// Upper bounds for FileSha256 and sidecar hashing (matching each loader's own byte cap).
-inline constexpr uint64_t kFileShaMaxBytes = uint64_t(4) << 30;               // 4 GiB (matches kMaxSidecarIdBytes)
-inline constexpr uint64_t kCheckpointJsonMaxBytes = uint64_t(64) << 20;       // 64 MiB for checkpoint metadata JSONs
 inline constexpr uint64_t kAblateSidecarMaxBytes = uint64_t(16) << 20;        // matches ablation_core.h kAblationMaxBytes
 inline constexpr uint64_t kRouterBiasSidecarMaxBytes = uint64_t(256) << 10;   // matches router_bias.h kRouterBiasMaxBytes
 inline constexpr uint64_t kLoopAdapterSidecarMaxBytes = uint64_t(1024) << 20; // matches loop_adapter.h kLoopMaxFileBytes
 inline constexpr uint64_t kMtpSidecarMaxBytes = uint64_t(4) << 30;            // matches active_config.h kMaxSidecarIdBytes
-
-enum class FileShaError { kOk, kOpenFailed, kSymlink, kNotRegular, kTooLarge, kReadError };
-
-inline std::string FileSha256Bounded(const std::filesystem::path& path, uint64_t max_bytes, bool follow_symlinks,
-                                     FileShaError* err_out = nullptr, int* errno_out = nullptr) {
-  const auto fail = [&](FileShaError why, int err = 0) -> std::string {
-    if (err_out) *err_out = why;
-    if (errno_out) *errno_out = err;
-    return {};
-  };
-  int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
-  if (!follow_symlinks) flags |= O_NOFOLLOW;
-  const StateFd fd(::open(path.c_str(), flags));
-  if (!fd.Valid()) {
-    const int err = errno;
-    return fail(err == ELOOP ? FileShaError::kSymlink : FileShaError::kOpenFailed, err);
-  }
-  struct stat st{};
-  if (::fstat(fd.Get(), &st) != 0) return fail(FileShaError::kOpenFailed, errno);
-  if (!S_ISREG(st.st_mode)) return fail(FileShaError::kNotRegular);
-  if (st.st_size < 0 || uint64_t(st.st_size) > max_bytes) return fail(FileShaError::kTooLarge);
-  Sha256 hash;
-  std::array<uint8_t, 65536> buf{};
-  uint64_t total = 0;
-  for (;;) {
-    const ssize_t n = ::read(fd.Get(), buf.data(), buf.size());
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      return fail(FileShaError::kReadError, errno);
-    }
-    if (n == 0) break;
-    if (uint64_t(n) > max_bytes - total) return fail(FileShaError::kTooLarge);
-    hash.Update(buf.data(), static_cast<size_t>(n));
-    total += static_cast<size_t>(n);
-  }
-  if (err_out) *err_out = FileShaError::kOk;
-  if (errno_out) *errno_out = 0;
-  return hash.HexDigest();
-}
-
-// "" when the file cannot be read or exceeds max_bytes (allows symlinks when follow_symlinks=true for
-// /proc/self/exe and HF snapshots; rejects FIFOs/dirs and enforces the byte cap).
-inline std::string FileSha256(const std::filesystem::path& path, uint64_t max_bytes = kFileShaMaxBytes,
-                              bool follow_symlinks = true) {
-  return FileSha256Bounded(path, max_bytes, follow_symlinks);
-}
 
 // Sidecar identity value: rejects symlinks (O_NOFOLLOW), non-regular files (S_ISREG), and files above max_bytes.
 // Distinguishes empty and unreadable/refused sidecars by failure reason and path hash so distinct unreadable
@@ -137,27 +89,6 @@ inline std::string SidecarIdentityValue(const std::string& path, uint64_t max_by
     case FileShaError::kOk: break;
   }
   return std::string("unreadable:") + reason + ":" + std::to_string(errnum) + ":" + StateSha(path);
-}
-// The checkpoint identity of the gate records (tools/gates.py checkpoint_identity).
-inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
-  std::string text;
-  for (const char* name : {"config.json", "quantization_config.json", "model.safetensors.index.json"}) {
-    const std::string sha = FileSha256(checkpoint / name, kCheckpointJsonMaxBytes, /*follow_symlinks=*/true);
-    text += std::string(name) + ":" + (sha.empty() ? "-" : sha) + "\n";
-  }
-  // The weight files themselves, cheaply: name, size and modification time (a changed file gives a new identity).
-  std::vector<std::string> weights;
-  std::error_code error;
-  for (const auto& item : std::filesystem::directory_iterator(checkpoint, error)) {
-    const std::string name = item.path().filename();
-    struct stat info{};
-    if (!name.ends_with(".safetensors") || ::stat(item.path().c_str(), &info) != 0) continue;
-    weights.push_back(name + ":" + std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
-                      std::to_string(info.st_mtim.tv_nsec));
-  }
-  std::sort(weights.begin(), weights.end());
-  for (const auto& item : weights) text += item + "\n";
-  return StateSha(text);
 }
 // Every CRUCIBLE_* switch of this process that can change state bytes (numerics A/Bs, layouts, profiles, unknown names,
 // and the exact-speed and diagnostic switches that state_switches.h keeps), the content of an ablation file and of the

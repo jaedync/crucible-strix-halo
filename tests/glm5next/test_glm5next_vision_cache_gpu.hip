@@ -181,6 +181,19 @@ void RunSessionSuite(EngineBackend& eng, const fs::path& tmp, bool slot_checkpoi
   CHECK(bo.opened_cached == 0 && bo.images_encoded == 1);
   AssertGpuParity(bo, run_cold(rb_other, {imgW}), "tenant_isolation");
 
+  // Each prompt starts with a new text prefix. A fresh session supplies the independent cold logits.
+  for (int i = 0; i < 25; ++i) {
+    const auto image = WriteImage(tmp, "varied.rgb", 2, 16, 16, 5000u + 25u * slot_checkpoints + i);
+    auto req = short_turn;
+    req.tenant[0] = 0xe3;
+    req.ids.front() = 30 + i;
+    const auto first = RunGpuTurn(eng, sess, 100 + 2 * i, req, {image});
+    CHECK(!first.opened_cached && first.images_encoded == 1);
+    req.ids.front() += 40;
+    const auto hit = RunGpuTurn(eng, sess, 101 + 2 * i, req, {image});
+    CHECK(!hit.opened_cached && !hit.images_encoded);
+    AssertGpuParity(hit, run_cold(req, {image}), "varied_image");
+  }
   std::printf("[PASS] GPU Glm5NextGpuSession suite (slot_checkpoints=%d exact=%d)\n",
               slot_checkpoints ? 1 : 0, crucible::NumericsExact() ? 1 : 0);
 }

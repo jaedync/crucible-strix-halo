@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -42,6 +43,8 @@ struct ImageFileId {
   bool operator==(const ImageFileId&) const = default;
 };
 
+struct FlashVisionPolicy;
+
 struct ImageInput {
   int offset = 0, height = 0, width = 0;
   std::string digest;          // 64 hex characters: sha256 of shape and pixels (server/vision.py)
@@ -50,6 +53,7 @@ struct ImageInput {
   std::string path;
   // The file that CheckImageFile accepted; ReadImagePixels takes no other one. Copies of the image keep it.
   mutable std::optional<ImageFileId> checked_file;
+  std::shared_ptr<FlashVisionPolicy> vision_policy = {};  // Set only on copies bound to a request.
   int GridH() const { return height / 16; }
   int GridW() const { return width / 16; }
   int Tokens() const { return (height / kVisionUnit) * (width / kVisionUnit); }

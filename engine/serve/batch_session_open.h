@@ -1,6 +1,7 @@
 // BatchSession: the open of a request, its fork from a sibling, and the append to a held one.
 #pragma once
 #include "batch_session.h"
+#include "../model/flashnext/vision_slices.h"
 
 namespace crucible {
 template <class E>
@@ -406,7 +407,9 @@ void BatchSession<E>::BindSlotModes(int slot, const AddonSet& addons, RopeMode r
 template <class E>
 void BatchSession<E>::BindRequestImages(Request& owned) {
   if constexpr (requires { engine_.BindImages(engine_.ActiveSequence(), owned.options.images, size_t{0}, true); }) {
-    owned.vision = engine_.BindImages(engine_.ActiveSequence(), owned.options.images, owned.cached, true);
+    const auto& request = owned.options;
+    const auto images = BindVisionInputs(request.images, request.tenant, request.cache_control, owned.cached);
+    owned.vision = engine_.BindImages(engine_.ActiveSequence(), images, owned.cached, true);
     owned.vision_slices = engine_.VisionSlicesLeft(engine_.ActiveSequence());
   }
 }
