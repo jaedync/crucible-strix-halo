@@ -45,22 +45,23 @@ def check(root, source, label):
 def main():
     record = json.loads((HERE / 'fv.json').read_text(encoding='utf-8'))
     source = (HERE / record['spec']).read_text(encoding='utf-8')
-    fixed = next(item for item in record['checks'] if item['name'] == 'fixed')
-    [change] = fixed['replace']
+    stop = next(item for item in record['checks'] if item['name'] == 'mutant-stopped')
+    [change] = stop['replace']
     recovery = 'val recovering = Set("resume", "undo").contains(s.pc)'
     if source.count(recovery) != 1 or source.count(change['from']) != 1:
-        raise ValueError('Expected one recovery guard and one fix switch')
+        raise ValueError('Expected one recovery guard and one stop guard')
     with tempfile.TemporaryDirectory(prefix='watchdog-temporal-') as directory:
         root = Path(directory)
         (root / 'tlc.json').write_text(json.dumps({'workers': '1', 'maxHeap': '-Xmx2G'}), encoding='utf-8')
         check(root, source.replace(recovery, 'val recovering = s.pc == "undo"'), 'lost-resume')
-        # Remove only the operator's return. Fair polling cannot revive an unavailable profile.
+        # The old stop path needs an operator. Fair polling alone cannot recover.
         resume = 'action returnToService = all { s.pc == "parked",'
         if source.count(resume) != 1:
             raise ValueError('Expected one operator transition')
-        check(root, source.replace(resume, 'action returnToService = all { false,'), 'permanent-stop')
+        old = source.replace(change['from'], change['to'])
+        check(root, old.replace(resume, 'action returnToService = all { false,'), 'permanent-stop')
+        check(root, old, 'operator-return')
         check(root, source, 'at-sync')
-        check(root, source.replace(change['from'], change['to']), 'fixed')
 
 
 if __name__ == '__main__':

@@ -8,7 +8,8 @@ python -m tools.spec_train.gate watch --profile NAME [--once]
 
 Configure Kiln's draft_pointer as STORE/NAME/active.json. Use init once to
 register the current public export. Supply the local measurement adapter
-specified in tools.spec_train.serving. Promotion requires 50 prior turns.
+specified in tools.spec_train.serving. Promotion requires 50 settled turns
+from the current draft. Set --kiln-state if Kiln uses a custom state_file.
 By default promote waits for the live verdict. Use watch after interruption,
 or schedule watch --once to continue a promotion started with --once.
 """
@@ -50,7 +51,7 @@ def _promote(store, args, geometry):
         report = dict(offline=screen, exact=exact, serving=bench, baseline=previous['sha256'],
                       candidate=candidate.sha256, dataset=replay.identity)
         publish((store.root / pointer['path']).parent / 'verification.json', report)
-        watchdog.activate(store, previous, pointer, args.kiln_db, args.unit)
+        watchdog.activate(store, previous, pointer, args.kiln_db, args.unit, kiln_state=args.kiln_state)
         return pointer['run_id']
 
 
@@ -87,6 +88,8 @@ def _parse(argv):
                 sub.add_argument('--' + option, type=Path, required=True)
             sub.add_argument('--runner', required=True)
             sub.add_argument('--unit', required=True)
+            sub.add_argument('--kiln-state', type=Path, default=Path.home() / '.local/state/kiln/active.json',
+                             help='Kiln state_file for distinguishing a failed start from a clean stop')
             sub.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     return parser.parse_args(argv)
 

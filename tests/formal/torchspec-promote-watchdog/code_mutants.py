@@ -12,6 +12,17 @@ suite = SimpleNamespace(**runpy.run_path(str(HERE / 'replay.py')))
 
 # Each row selects a trace by its fault or witness, never by the expected result.
 CHANGES = {
+    'manual-stop': ('noManualStop', 'watchdog', "(phase != 'failed' or state['stopped'])", "phase != 'failed'"),
+    'kiln-profile': ('noWrongProfile', 'watchdog', "if kiln_state is not None and _kiln_phase(kiln_state, store.profile) != 'ready':", "if False:"),
+    'readiness': ('noStarting', 'watchdog', "if phase in ('starting', 'stopping'):", "if phase == 'starting':\n        return 'ready'\n    if phase == 'stopping':"),
+    'temperature': ('noTemperature', 'serving', " or type(result.get('temperature')) not in (int, float)", ''),
+    'baseline': ('noLateBaseline', 'watchdog', 'if not _settled(conn, profile, baseline_since, rows[-1][4], cutoff):', 'if False:'),
+    'prior-run': ('noCrossRun', 'watchdog', 'None, _baseline_since(store, previous)', 'None, 0'),
+    'restart-race': ('noStartRace', 'watchdog', 'if _clean_stop(phase, state, current):', "if state['stopped'] or _clean_stop(phase, state, current):"),
+    'crash': ('noCrashReceipt', 'watchdog', 'publish(store.watch, pending)', 'publish(store.watch, state)'),
+    'stale-stop': ('noStartRace', 'watchdog', 'rollback_from=current.identifier, stopped=False', 'rollback_from=current.identifier'),
+    'lost-reply': ('noLostReply', 'watchdog', "elif current.phase == 'active' and current.identifier != state['rollback_from'] and phase in (None, 'ready'):", 'elif False:'),
+    'stopped': ('noCancel', 'watchdog', 'if _clean_stop(phase, state, current):', "if state['stopped'] and _clean_stop(phase, state, current):"),
     'gain': ('gain', 'offline', 'check_gain(old, new)', 'check_gain(old, old + MIN_GAIN)'),
     'nonce': ('nonce', 'serving', "response.get('nonce') != nonce or ", ''),
     'digest': ('digest', 'serving', "response.get('sha256') != request['sha256']", 'False'),
@@ -37,7 +48,7 @@ CHANGES = {
     'boundary': ('noBoundary', 'watchdog', 'if live < Fraction(', 'if live <= Fraction('),
     'drop': ('noLow', 'watchdog', 'MAX_DROP = Fraction(15, 100)', 'MAX_DROP = Fraction(16, 100)'),
     'restore': ('noRetry', 'watchdog', "if active == candidate or state['status'] == 'rolling_back':", 'if active == candidate:'),
-    'wake': ('noStopped', 'watchdog', "if not state['stopped']:", 'if True:'),
+    'wake': ('noStopped', 'watchdog', 'if _clean_stop(phase, state, current):', "if not state['stopped'] and _clean_stop(phase, state, current):"),
     'final': ('noBoundary', 'watchdog', "if state['status'] in FINAL:", 'if False:'),
     'early': ('noEarlyRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if not 0 < count < TURNS and (current.phase != 'active' or current.identifier != state['invocation']):"),
     'unsettled': ('noPendingRestart', 'watchdog', "if current.phase != 'active' or current.identifier != state['invocation']:", "if (count != TURNS or live is not None) and (current.phase != 'active' or current.identifier != state['invocation']):"),
@@ -63,7 +74,7 @@ def cases():
         yield name, selected[key], (module, before, after)
     # temporal.py: lost-resume. Returning the journal leaves the recovery
     # transition disabled, even with a fair caller.
-    yield 'lost-resume', selected['noDuplicate'], (
+    yield 'lost-resume', selected['noCrashReceipt'], (
         'watchdog', "return _restore(store, state, state.get('reason', 'interrupted activation'))", 'return state')
 
 
