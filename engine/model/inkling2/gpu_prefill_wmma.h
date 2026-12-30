@@ -622,7 +622,7 @@ __device__ __forceinline__ void PackedWmmaAccumulate(
     // Packed A reads return zero past the group. Keep the K order and FP32
     // accumulators of the original prefill kernel, including the last tile.
     const crucible::Exl3GemmItem item{0, 0, 0, blk * 8};
-    crucible::Exl3GemmBody<K, RM, true, false, 1, true, true, false, true, true>(
+    crucible::Exl3GemmBody<K, RM, true, false, 4, true, true, true, true, true>(
         job, item, smem.weights, acc);
   } else if constexpr (K < crucible::kMaxWideDecodeK) {
     PackedWmmaAccumulate<RM, K + 1>(job, blk, smem, acc);

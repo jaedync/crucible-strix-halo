@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(96) InklingAttnVerifySlotsFlashKernel(
   for (int z = blockIdx.z; z < tiles; z += parts) {
     FlashAttentionTile<3, 16, precision, true, Split>(q + first * kFlashHd, k, v, chunk_k, chunk_v,
         rel + first * 16, proj, Split ? nullptr : sinks + first, Split ? nullptr : gate + first * kFlashHd,
-        rows, pos, heads, extent, window, cap, Full, true, out + first * pitch, 0, 0, parts, z, meta.pages[b]);
+        rows, pos, heads, extent, window, cap, Full, true, out + first * pitch, 0, int(blockIdx.x), 0, parts, z, meta.pages[b]);
     if (z + parts < tiles) __syncthreads();
   }
 }

@@ -21,6 +21,7 @@ namespace crucible::inkling2 {
 
 inline constexpr int kMaxMtpTaps = 16;
 inline constexpr int kMaxMtpHeadDim = 128;  // Matches kMaxHeadDim enforced in WarmMtpContextGpu/ProposeMtpBlockGpu.
+inline constexpr int kMtpAttnSplits = 8;
 
 struct DeviceMtpLayerWeights {
   bool is_local = false;
@@ -136,7 +137,8 @@ struct Inkling2MtpDeviceWorkspace {
   float* q_blk = nullptr;     // [b, q_dim]
   float* k_self = nullptr;    // [b, kv_dim]
   float* v_self = nullptr;    // [b, kv_dim]
-  float* attn_out = nullptr;  // [b, q_dim]
+  float* attn_out = nullptr;       // [b, q_dim]
+  float* attn_partials = nullptr;  // [b, q_heads, kMtpAttnSplits, head_dim + 2]
   float* o_proj = nullptr;    // [b, D]
   float* gate = nullptr;      // [b, inter]
   float* up = nullptr;        // [b, inter]
@@ -186,7 +188,10 @@ struct Inkling2MtpDeviceWorkspace {
     add(CheckedMul3(b, q_dim, sizeof(float)));
     add(CheckedMul3(b, kv_dim, sizeof(float)));
     add(CheckedMul3(b, kv_dim, sizeof(float)));
+    const size_t attn_part_bytes =
+        CheckedMul4(size_t(kMtpAttnSplits), b, size_t(g.q_heads), CheckedMulBytes(size_t(g.head_dim + 2), sizeof(float)));
     add(CheckedMul3(b, q_dim, sizeof(float)));
+    add(attn_part_bytes);
     add(CheckedMul3(b, d, sizeof(float)));
     add(CheckedMul3(b, inter, sizeof(float)));
     add(CheckedMul3(b, inter, sizeof(float)));
@@ -217,6 +222,7 @@ struct Inkling2MtpDeviceWorkspace {
     k_self = reinterpret_cast<float*>(alloc(CheckedMul3(b, kv_dim, sizeof(float))));
     v_self = reinterpret_cast<float*>(alloc(CheckedMul3(b, kv_dim, sizeof(float))));
     attn_out = reinterpret_cast<float*>(alloc(CheckedMul3(b, q_dim, sizeof(float))));
+    attn_partials = reinterpret_cast<float*>(alloc(attn_part_bytes));
     o_proj = reinterpret_cast<float*>(alloc(CheckedMul3(b, d, sizeof(float))));
     gate = reinterpret_cast<float*>(alloc(CheckedMul3(b, inter, sizeof(float))));
     up = reinterpret_cast<float*>(alloc(CheckedMul3(b, inter, sizeof(float))));

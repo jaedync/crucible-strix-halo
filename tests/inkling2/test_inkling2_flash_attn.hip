@@ -5,6 +5,7 @@
 //   3. Host checks of the tile range, the distance slot and int64 KV row offsets.
 #include "../../engine/model/inkling2/gpu_attention_flash.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
+#include "../../engine/model/inkling2/gpu_message_gate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -309,7 +310,131 @@ static void TestSplitKv() {
   std::printf("PASS: %d split-KV cases through 128K, worst relative L2 %.6g\n", cases, double(worst));
 }
 
+
+static void TestSinkProjBitExact() {
+  constexpr int q_heads = 24, hidden = 2304, hd = 128, d_rel = 16, rel_ext = 16;
+  std::mt19937 rng(20261230u);
+  std::uniform_real_distribution<float> dist(-0.2f, 0.2f);
+  auto mk = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  constexpr int kMaxN = 131;
+  const auto h_qin = mk(size_t(kMaxN) * hidden);
+  const auto h_sw = mk(size_t(q_heads) * hidden);
+  const auto h_q = mk(size_t(kMaxN) * q_heads * hd);
+  const auto h_rel = mk(size_t(kMaxN) * q_heads * d_rel);
+  const auto h_qs = mk(size_t(q_heads) * hd);
+  const auto h_rs = mk(size_t(q_heads) * d_rel);
+  const auto h_rp = mk(size_t(d_rel) * rel_ext);
+
+  float *d_qin = nullptr, *d_sw = nullptr, *d_q1 = nullptr, *d_q2 = nullptr, *dev_rel = nullptr;
+  float *d_qs = nullptr, *d_rs = nullptr, *d_rp = nullptr, *d_ro1 = nullptr, *d_ro2 = nullptr;
+  float *d_s1 = nullptr, *d_s2 = nullptr;
+  HIP_OK(hipMalloc(&d_qin, h_qin.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_sw, h_sw.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_q1, h_q.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_q2, h_q.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dev_rel, h_rel.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_qs, h_qs.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_rs, h_rs.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_rp, h_rp.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_ro1, h_rel.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_ro2, h_rel.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s1, size_t(kMaxN) * q_heads * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s2, size_t(kMaxN) * q_heads * sizeof(float)));
+  HIP_OK(hipMemcpy(d_qin, h_qin.data(), h_qin.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_sw, h_sw.data(), h_sw.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dev_rel, h_rel.data(), h_rel.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_rs, h_rs.data(), h_rs.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_rp, h_rp.data(), h_rp.size() * sizeof(float), hipMemcpyHostToDevice));
+
+  for (int n : {1, 32, 65, 131}) {
+    HIP_OK(hipMemcpy(d_q1, h_q.data(), size_t(n) * q_heads * hd * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_q2, h_q.data(), size_t(n) * q_heads * hd * sizeof(float), hipMemcpyHostToDevice));
+    InklingQRelClipKernel<SerialRows, true><<<dim3(q_heads, n), 256>>>(
+        d_q1, dev_rel, d_qin, d_qs, d_rs, d_rp, d_sw, n, 128, nullptr, q_heads, hd, d_rel, rel_ext,
+        hidden, true, 1.0f, 1.0f, 128.0f, 0.1f, true, d_ro1, d_s1, d_ro1);
+    InklingQRelClipKernel<SerialRows, false><<<dim3(q_heads, n), 256>>>(
+        d_q2, dev_rel, d_qin, d_qs, d_rs, d_rp, d_sw, n, 128, nullptr, q_heads, hd, d_rel, rel_ext,
+        hidden, true, 1.0f, 1.0f, 128.0f, 0.1f, true, d_ro2, d_s2, d_ro2);
+    LaunchInklingSinkProj(d_qin, d_sw, n, q_heads, hidden, d_s2, nullptr);
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<uint32_t> s1(size_t(n) * q_heads), s2(size_t(n) * q_heads);
+    HIP_OK(hipMemcpy(s1.data(), d_s1, s1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(s2.data(), d_s2, s2.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    Require(s1 == s2, "InklingSinkProj 0-ULP mismatch");
+  }
+  for (float* p : {d_qin, d_sw, d_q1, d_q2, dev_rel, d_qs, d_rs, d_rp, d_ro1, d_ro2, d_s1, d_s2}) HIP_OK(hipFree(p));
+  std::printf("PASS: InklingSinkProj 0-ULP bit-exact parity (q=24, hidden=2304, n=1..131)\n");
+}
+
+static void TestMsgGateDownMultiRankBitExact() {
+  constexpr int d = 2304, rank = 64, branches = 3, kMaxN = 128;
+  const size_t row_s = GateRowStride(d, rank);
+  std::mt19937 rng(0x51928u);
+  std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+  std::vector<float> h_out(size_t(kMaxN) * d);
+  std::vector<float> h_sc(size_t(branches) * kMaxN * row_s, 0.0f);
+  std::vector<uint16_t> h_w(size_t(rank) * 2 * d);
+  for (float& v : h_out) v = dist(rng);
+  for (int b = 0; b < branches; ++b) {
+    for (int t = 0; t < kMaxN; ++t) {
+      float* rp = h_sc.data() + (size_t(b) * kMaxN + t) * row_s;
+      for (int i = 0; i < d; ++i) rp[i] = dist(rng);
+      rp[d] = 0.73f + 0.01f * float(t % 7);
+      rp[d + 1] = 0.61f + 0.02f * float(b);
+    }
+  }
+  for (uint16_t& w : h_w) {
+    float f = dist(rng);
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    w = uint16_t(bits >> 16);
+  }
+  float *d_out = nullptr, *d_s1 = nullptr, *d_s2 = nullptr;
+  uint16_t* d_w = nullptr;
+  HIP_OK(hipMalloc(&d_out, h_out.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s1, h_sc.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_s2, h_sc.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)));
+  HIP_OK(hipMemcpy(d_out, h_out.data(), h_out.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+  for (int n : {16, 65, 128}) {
+    HIP_OK(hipMemcpy(d_s1, h_sc.data(), size_t(branches) * n * row_s * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_s2, h_sc.data(), size_t(branches) * n * row_s * sizeof(float), hipMemcpyHostToDevice));
+    InklingAttnPrepParams p1{}, p2{};
+    p1.n_tokens = p2.n_tokens = n;
+    p1.hidden = p2.hidden = d;
+    p1.rank = p2.rank = rank;
+    p1.scratch = d_s1;
+    p2.scratch = d_s2;
+    for (int b = 0; b < branches; ++b) {
+      p1.out[b] = p2.out[b] = d_out;
+      p1.ctrl[b].down = p2.ctrl[b].down = DevicePrepMatrix{d_w, PrepType::kBf16};
+    }
+    const int tiles = (n + 7) / 8;
+    InklingMsgGateDownFastBf16Kernel<8, false><<<dim3(rank, branches, tiles), 128>>>(p1);
+    InklingMsgGateDownMultiRankBf16Kernel<8, 4, false><<<dim3((rank + 3) / 4, branches, tiles), 128>>>(p2);
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<uint32_t> z1(size_t(branches) * n * row_s), z2(size_t(branches) * n * row_s);
+    HIP_OK(hipMemcpy(z1.data(), d_s1, z1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(z2.data(), d_s2, z2.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    Require(z1 == z2, "InklingMsgGateDownMultiRank 0-ULP mismatch");
+  }
+  HIP_OK(hipFree(d_out));
+  HIP_OK(hipFree(d_s1));
+  HIP_OK(hipFree(d_s2));
+  HIP_OK(hipFree(d_w));
+  std::printf("PASS: InklingMsgGateDownMultiRank 0-ULP bit-exact parity (d=2304, rank=64, n=16..128)\n");
+}
+
 int main() {
+  TestSinkProjBitExact();
+  TestMsgGateDownMultiRankBitExact();
   TestSplitKv();
   TestHostIndexMath();
   TestRelOut();

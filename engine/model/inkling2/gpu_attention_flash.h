@@ -204,7 +204,7 @@ __device__ __forceinline__ void FlashAttentionTile(
     const float* __restrict__ rel, const float* __restrict__ rel_proj,
     const float* __restrict__ sinks, const float* __restrict__ gate_lin,
     int n_tokens, int pos0, int q_heads, int rel_ext, int sliding_window, int kv_cap, bool is_full,
-    bool bf16_act, float* __restrict__ attn_gated_out, int chunk_pitch, int tile, int parts, int slice, KvPages pages) {
+    bool bf16_act, float* __restrict__ attn_gated_out, int chunk_pitch, int kvh, int tile, int parts, int slice, KvPages pages) {
   constexpr int HD = kFlashHd, BQ = kFlashBq, BN = kFlashBn, NT = 32 * G;
   constexpr int SLOTS = BQ + BN;  // 47 used, one pad row.
   constexpr bool kScoreLo = Prec != kFlashPlain && Prec != kFlashRounded, kValueLo = Prec == kFlashFull;
@@ -216,7 +216,6 @@ __device__ __forceinline__ void FlashAttentionTile(
   static_assert(!kPacked || (Bf16 && Prec == kFlashRounded), "packed rows hold rounded BF16 values");
   static_assert(DR == 16, "FlashSmem::rel holds 16 rel channels");
   static_assert(!PackedPanel || (kPacked && !Split));
-  const int kvh = blockIdx.x;
   // Late query tiles see the most keys. Start them first so the short tiles fill the tail.
   // The last tile is private to each query. In WMMA, a zero probability
   // does not remove the rounding effect of a future, nonzero V element.
@@ -232,10 +231,11 @@ __device__ __forceinline__ void FlashAttentionTile(
   const float inv_sqrt_hd = rsqrtf(float(HD));
 
   __shared__ __align__(16) FlashSmem<G, Prec, Bf16> sm;
-  // A 20-float stride rotates the bank group for consecutive distance slots.
-  constexpr int bias_stride = DR + (PackedPanel ? 4 : 0);
+  // A 20-float stride rotates the bank group for consecutive distance slots on all paths.
+  constexpr int bias_stride = DR + 4;
   __shared__ __align__(16) float s_rp[SLOTS][bias_stride];
   static_assert(!PackedPanel || sizeof(sm) + sizeof(s_rp) <= 32 * 1024);
+  static_assert(sizeof(sm) + sizeof(s_rp) <= 64 * 1024);
 
   // Query row r of head h as 8 B fragments (dims 16c..16c+15), unscaled. Lanes r and r + 16 match.
   const int t = q_row0 + r;
@@ -587,9 +587,11 @@ __global__ void __launch_bounds__(32 * G) InklingAttnFlashKernel(
     KvPages pages = {}) {
   const int parts = Split ? int(gridDim.z) - n_tokens + 1 : 1;
   constexpr bool packed_panel = !Split && std::is_same_v<Kv, uint16_t>;
+  const int kvh = Split ? int(blockIdx.x) : int(blockIdx.y);
+  const int tile = Split ? int(gridDim.y - 1 - blockIdx.y) : int(gridDim.x - 1 - blockIdx.x);
   FlashAttentionTile<G, DR, Prec, Bf16, Split, packed_panel>(q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks,
       gate_lin, n_tokens, Split ? DevicePosition(pos_arg, pos_dev) : pos_arg, q_heads, rel_ext, sliding_window,
-      kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, gridDim.y - 1 - blockIdx.y, parts, blockIdx.z, pages);
+      kv_cap, is_full, bf16_act, attn_gated_out, chunk_pitch, kvh, tile, parts, blockIdx.z, pages);
 }
 
 // The fused path needs the Mini shape: head_dim 128, 3 query heads per KV head, d_rel 16.
@@ -604,7 +606,8 @@ inline void LaunchInklingAttnFlashT(
     const float* rel, const float* rel_proj, const float* sinks, const float* gate_lin,
     int n_tokens, int pos0, int q_heads, int kv_heads, int rel_ext, int sliding_window, int kv_cap,
     bool is_full, bool bf16_act, float* out, hipStream_t stream, int chunk_pitch = 0, KvPages pages = {}) {
-  const dim3 grid(kv_heads, (n_tokens + kFlashBq - 1) / kFlashBq);
+  // Schedule all query tiles of one KV head consecutively so the KV slice stays in MALL.
+  const dim3 grid((n_tokens + kFlashBq - 1) / kFlashBq, kv_heads);
   InklingAttnFlashKernel<3, 16, Prec, Bf16, false, Kv><<<grid, 96, 0, stream>>>(
       q, kv_k, kv_v, k_chunk, v_chunk, rel, rel_proj, sinks, gate_lin, n_tokens, pos0, q_heads, rel_ext,
       sliding_window, kv_cap, is_full, bf16_act, out, nullptr, chunk_pitch, pages);

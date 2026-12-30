@@ -270,6 +270,87 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingA
   }
 }
 
+// Four-rank activation-sharing BF16 message gate down projection (W19-28): cuts h and m reads 4x on prefill
+// while keeping the exact i-loop, expression order, WaveSum, and s_red tree per rank.
+template <int Rows, int Ranks, bool NT = false>
+__global__ void __launch_bounds__(128) InklingMsgGateDownMultiRankBf16Kernel(InklingAttnPrepParams p) {
+  const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
+  const int r0 = int(blockIdx.x) * Ranks, b = int(blockIdx.y), first = int(blockIdx.z) * Rows, d = p.hidden;
+  if (r0 >= p.rank) return;
+  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const int n_ranks = min(Ranks, p.rank - r0);
+  using U32x2 = uint32_t __attribute__((ext_vector_type(2)));
+  __amdgpu_buffer_rsrc_t w_rsrc[Ranks];
+#pragma unroll
+  for (int rk = 0; rk < Ranks; ++rk) {
+    const int rr = r0 + (rk < n_ranks ? rk : 0);
+    const uint16_t* row = static_cast<const uint16_t*>(p.ctrl[b].down.data) + size_t(rr) * 2 * d;
+    w_rsrc[rk] = __builtin_amdgcn_make_buffer_rsrc(const_cast<uint16_t*>(row), short(0), d * 4, 0x31004000);
+  }
+  const int wm_byte_off = d * 2;
+  float inv_h[Rows], inv_m[Rows];
+  const float4* h_ptr[Rows];
+  const float4* m_ptr[Rows];
+#pragma unroll
+  for (int a = 0; a < Rows; ++a) {
+    const int t = first + (a < n_live ? a : 0);
+    const float* rp = GateRow(p, b, t);
+    inv_h[a] = rp[d];
+    inv_m[a] = rp[d + 1];
+    h_ptr[a] = reinterpret_cast<const float4*>(p.out[b] + size_t(t) * d);
+    m_ptr[a] = reinterpret_cast<const float4*>(rp);
+  }
+  float acc[Ranks][Rows]{};
+  const int n4 = d >> 2;
+  constexpr int kCache = NT ? 6 : 0;
+  for (int i = tid; i < n4; i += 128) {
+    const uint32_t boff = uint32_t(i) * 8u;
+    float4 hvs[Rows], mvs[Rows];
+#pragma unroll
+    for (int a = 0; a < Rows; ++a) {
+      if (a >= n_live) break;
+      hvs[a] = h_ptr[a][i];
+      mvs[a] = m_ptr[a][i];
+    }
+#pragma unroll
+    for (int rk = 0; rk < Ranks; ++rk) {
+      if (rk >= n_ranks) break;
+      const U32x2 rwh = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc[rk], boff, 0, kCache);
+      const U32x2 rwm = __builtin_amdgcn_raw_buffer_load_b64(w_rsrc[rk], boff, wm_byte_off, kCache);
+      const float wh0 = UnpackBf16Half(rwh[0], 0), wh1 = UnpackBf16Half(rwh[0], 1);
+      const float wh2f = UnpackBf16Half(rwh[1], 0), wh3 = UnpackBf16Half(rwh[1], 1);
+      const float wm0 = UnpackBf16Half(rwm[0], 0), wm1 = UnpackBf16Half(rwm[0], 1);
+      const float wm2f = UnpackBf16Half(rwm[1], 0), wm3 = UnpackBf16Half(rwm[1], 1);
+#pragma unroll
+      for (int a = 0; a < Rows; ++a) {
+        if (a >= n_live) break;
+        const float sh = inv_h[a], sm = inv_m[a];
+        acc[rk][a] += (hvs[a].x * sh) * wh0 + (mvs[a].x * sm) * wm0 +
+                      (hvs[a].y * sh) * wh1 + (mvs[a].y * sm) * wm1 +
+                      (hvs[a].z * sh) * wh2f + (mvs[a].z * sm) * wm2f +
+                      (hvs[a].w * sh) * wh3 + (mvs[a].w * sm) * wm3;
+      }
+    }
+  }
+  __shared__ float s_red[4][Ranks][Rows];
+#pragma unroll
+  for (int rk = 0; rk < Ranks; ++rk) {
+    if (rk >= n_ranks) break;
+#pragma unroll
+    for (int a = 0; a < Rows; ++a) {
+      if (a >= n_live) break;
+      const float ws = crucible::WaveSum(acc[rk][a]);
+      if (lane == 0) s_red[wave][rk][a] = ws;
+    }
+  }
+  __syncthreads();
+  if (tid < n_ranks * n_live) {
+    const int rk = tid / n_live, a = tid - rk * n_live;
+    const float z = (s_red[0][rk][a] + s_red[1][rk][a]) + (s_red[2][rk][a] + s_red[3][rk][a]);
+    GateRow(p, b, first + a)[d + 2 + r0 + rk] = z;
+  }
+}
+
 // High-occupancy 4-wave split-rank BF16 message gate apply (128 B coalesced wave loads, off under CRUCIBLE_EXACT=1).
 template <int Rows, bool NT = true>
 __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(InklingAttnPrepParams p) {
@@ -361,6 +442,8 @@ inline void LaunchMessageGate(const InklingAttnPrepParams& p, int branches, hipS
   if (all_down_bf16) {
     if (tiles == 1) {
       InklingMsgGateDownFastBf16Kernel<Rows, true><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
+    } else if (p.rank >= 4) {
+      InklingMsgGateDownMultiRankBf16Kernel<Rows, 4, false><<<dim3((p.rank + 3) / 4, branches, tiles), 128, 0, stream>>>(p);
     } else {
       InklingMsgGateDownFastBf16Kernel<Rows, false><<<dim3(p.rank, branches, tiles), 128, 0, stream>>>(p);
     }

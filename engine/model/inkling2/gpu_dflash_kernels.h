@@ -297,6 +297,197 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnKernel(const float* __restr
   }
 }
 
+// Cooperative row + GQA KV-shared bidirectional sliding-window attention (W5-20).
+// Block: 256 threads (8 waves = 8 query rows sharing 16-key BF16 ring tiles and 8-row FP32 block tiles in 8 KiB LDS).
+// Each wave owns HeadsPerWave adjacent query heads of the same KV head, matching DFlashBlockAttnKernel bit-for-bit.
+template <int HeadsPerWave>
+__device__ __forceinline__ void DFlashBlockAttnCoopBody(
+    const float* __restrict__ q, const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
+    const float* __restrict__ kb, const float* __restrict__ vb,
+    int q_heads, int kv_heads, int head_dim, int rows, int row_base_global, int r_base, int window,
+    int pos, int ctx_rows, int qh_base, float* __restrict__ out) {
+  __shared__ union {
+    struct { uint16_t k[16][128], v[16][128]; } bf16;
+    struct { float k[8][128], v[8][128]; } f32;
+  } smem;
+
+  const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
+  const int t_tok = tid >> 4, t_seg = tid & 15;
+  const int r = r_base + wave;
+  const bool row_live = r < rows;
+  const int row_g = row_base_global + r;
+  const int kvh = qh_base / (q_heads / kv_heads);
+  const int kvd = kv_heads * head_dim;
+  const int per = head_dim >> 5;  // 1..4
+  const int seg = head_dim >> 4;
+  const float scale = rsqrtf(float(head_dim));
+
+  float qv[HeadsPerWave][4]{}, acc[HeadsPerWave][4]{};
+  float m[HeadsPerWave], l[HeadsPerWave];
+#pragma unroll
+  for (int h = 0; h < HeadsPerWave; ++h) {
+    m[h] = -INFINITY;
+    l[h] = 0.0f;
+    if (row_live) {
+      const float* qp = q + (size_t(row_g) * size_t(q_heads) + size_t(qh_base + h)) * size_t(head_dim) + size_t(lane * per);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (j < per) qv[h][j] = qp[j];
+      }
+    }
+  }
+
+  auto step_h = [&](int h, float dot_part, const float* vv) {
+    const float s = WaveSum(dot_part) * scale;
+    const float m_new = fmaxf(m[h], s);
+    const float alpha = l[h] > 0.0f ? __expf(m[h] - m_new) : 0.0f;
+    const float beta = __expf(s - m_new);
+    l[h] = fmaf(l[h], alpha, beta);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[h][j] = fmaf(acc[h][j], alpha, beta * vv[j]);
+    m[h] = m_new;
+  };
+
+  const int wg_first = max(pos - ctx_rows, pos + r_base - window + 1);
+  const int r_first = max(pos - ctx_rows, pos + r - window + 1);
+  for (int p0 = wg_first; p0 < pos; p0 += 16) {
+    const int tile_n = min(16, pos - p0);
+    if (t_tok < tile_n) {
+      const int p = p0 + t_tok;
+      const size_t off = size_t(p % window) * size_t(kvd) + size_t(kvh) * size_t(head_dim) + size_t(t_seg * seg);
+      if (head_dim == 128) {
+        *reinterpret_cast<uint4*>(&smem.bf16.k[t_tok][t_seg * 8]) = *reinterpret_cast<const uint4*>(k_ring + off);
+        *reinterpret_cast<uint4*>(&smem.bf16.v[t_tok][t_seg * 8]) = *reinterpret_cast<const uint4*>(v_ring + off);
+      } else {
+        for (int j = 0; j < seg; ++j) {
+          smem.bf16.k[t_tok][t_seg * seg + j] = k_ring[off + j];
+          smem.bf16.v[t_tok][t_seg * seg + j] = v_ring[off + j];
+        }
+      }
+    }
+    __syncthreads();
+    if (row_live) {
+      for (int tk = 0; tk < tile_n; ++tk) {
+        if (p0 + tk < r_first) continue;
+        float kv[4]{}, vv[4]{};
+        if (per == 4) {
+          const uint2 kw = *reinterpret_cast<const uint2*>(&smem.bf16.k[tk][lane * 4]);
+          const uint2 vw = *reinterpret_cast<const uint2*>(&smem.bf16.v[tk][lane * 4]);
+          kv[0] = __uint_as_float(kw.x << 16);
+          kv[1] = __uint_as_float(kw.x & 0xFFFF0000u);
+          kv[2] = __uint_as_float(kw.y << 16);
+          kv[3] = __uint_as_float(kw.y & 0xFFFF0000u);
+          vv[0] = __uint_as_float(vw.x << 16);
+          vv[1] = __uint_as_float(vw.x & 0xFFFF0000u);
+          vv[2] = __uint_as_float(vw.y << 16);
+          vv[3] = __uint_as_float(vw.y & 0xFFFF0000u);
+        } else {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            if (j < per) {
+              kv[j] = DFlashBf16ToF32(smem.bf16.k[tk][lane * per + j]);
+              vv[j] = DFlashBf16ToF32(smem.bf16.v[tk][lane * per + j]);
+            }
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < HeadsPerWave; ++h) {
+          float d = 0.0f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) d += qv[h][j] * kv[j];
+          step_h(h, d, vv);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  for (int j0 = 0; j0 < rows; j0 += 8) {
+    const int tile_n = min(8, rows - j0);
+    if (wave < tile_n) {
+      const size_t off = size_t(row_base_global + j0 + wave) * size_t(kvd) + size_t(kvh) * size_t(head_dim) + size_t(lane * per);
+      if (per == 4) {
+        *reinterpret_cast<float4*>(&smem.f32.k[wave][lane * 4]) = *reinterpret_cast<const float4*>(kb + off);
+        *reinterpret_cast<float4*>(&smem.f32.v[wave][lane * 4]) = *reinterpret_cast<const float4*>(vb + off);
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (j < per) {
+            smem.f32.k[wave][lane * per + j] = kb[off + j];
+            smem.f32.v[wave][lane * per + j] = vb[off + j];
+          }
+        }
+      }
+    }
+    __syncthreads();
+    if (row_live) {
+      for (int tk = 0; tk < tile_n; ++tk) {
+        float kv[4]{}, vv[4]{};
+        if (per == 4) {
+          const float4 kf = *reinterpret_cast<const float4*>(&smem.f32.k[tk][lane * 4]);
+          const float4 vf = *reinterpret_cast<const float4*>(&smem.f32.v[tk][lane * 4]);
+          kv[0] = kf.x; kv[1] = kf.y; kv[2] = kf.z; kv[3] = kf.w;
+          vv[0] = vf.x; vv[1] = vf.y; vv[2] = vf.z; vv[3] = vf.w;
+        } else {
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            if (j < per) {
+              kv[j] = smem.f32.k[tk][lane * per + j];
+              vv[j] = smem.f32.v[tk][lane * per + j];
+            }
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < HeadsPerWave; ++h) {
+          float d = 0.0f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) d += qv[h][j] * kv[j];
+          step_h(h, d, vv);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (row_live) {
+#pragma unroll
+    for (int h = 0; h < HeadsPerWave; ++h) {
+      const float inv_l = 1.0f / l[h];
+      float* dst = out + (size_t(row_g) * size_t(q_heads) + size_t(qh_base + h)) * size_t(head_dim) + size_t(lane * per);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (j < per) dst[j] = DFlashRoundBf16(acc[h][j] * inv_l);
+      }
+    }
+  }
+}
+
+template <int HeadsPerWave>
+__global__ void __launch_bounds__(256) DFlashBlockAttnCoopKernel(
+    const float* __restrict__ q, const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
+    const float* __restrict__ kb, const float* __restrict__ vb,
+    int q_heads, int kv_heads, int head_dim, int rows, int window, int pos, int ctx_rows,
+    float* __restrict__ out) {
+  DFlashBlockAttnCoopBody<HeadsPerWave>(
+      q, k_ring, v_ring, kb, vb, q_heads, kv_heads, head_dim, rows, 0, int(blockIdx.y) * 8,
+      window, pos, ctx_rows, int(blockIdx.x) * HeadsPerWave, out);
+}
+
+inline void LaunchDFlashBlockAttn(
+    const float* q, const uint16_t* k_ring, const uint16_t* v_ring, const float* kb, const float* vb,
+    int q_heads, int kv_heads, int head_dim, int rows, int window, int pos, int ctx_rows,
+    float* out, hipStream_t stream) {
+  const int gqa = q_heads / kv_heads;
+  if (head_dim <= 128 && (head_dim % 32) == 0 && (gqa % 2) == 0) {
+    // Use 2 heads/wave (16 blocks for 32 q_heads) so B=1 saturates CUs while cutting KV reads 16x.
+    DFlashBlockAttnCoopKernel<2><<<dim3(q_heads / 2, (rows + 7) / 8), 256, 0, stream>>>(
+        q, k_ring, v_ring, kb, vb, q_heads, kv_heads, head_dim, rows, window, pos, ctx_rows, out);
+    return;
+  }
+  DFlashBlockAttnKernel<<<dim3(q_heads, rows), 32, 0, stream>>>(
+      q, k_ring, v_ring, kb, vb, q_heads, kv_heads, head_dim, rows, window, pos, ctx_rows, out);
+}
+
 // gate[i] = round_bf16(silu(gate[i]) * up[i]). Grid ceil(n / 256), 256 threads.
 __global__ void __launch_bounds__(256) DFlashSiluMulKernel(float* __restrict__ gate, const float* __restrict__ up,
                                                            int n) {
@@ -802,6 +993,38 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnBatchKernel(
   for (int j = 0; j < 4; ++j) {
     if (j < per) out[(size_t(row) * q_heads + qh) * head_dim + lane * per + j] = DFlashRoundBf16(acc[j] * inv_l);
   }
+}
+
+template <int HeadsPerWave>
+__global__ void __launch_bounds__(256) DFlashBlockAttnBatchCoopKernel(
+    const float* __restrict__ q, DFlashBatchRings8 rings, const float* __restrict__ kb, const float* __restrict__ vb,
+    int q_heads, int kv_heads, int head_dim, int blk_size, int window, DFlashBatchMeta8 meta,
+    float* __restrict__ out) {
+  const int b = int(blockIdx.z);
+  DFlashBlockAttnCoopBody<HeadsPerWave>(
+      q, rings.k[b], rings.v[b], kb, vb, q_heads, kv_heads, head_dim, blk_size, b * blk_size, int(blockIdx.y) * 8,
+      window, meta.pos[b], meta.ctx_rows[b], int(blockIdx.x) * HeadsPerWave, out);
+}
+
+inline void LaunchDFlashBlockAttnBatch(
+    const float* q, DFlashBatchRings8 rings, const float* kb, const float* vb,
+    int q_heads, int kv_heads, int head_dim, int blk_size, int batch_size, int window, DFlashBatchMeta8 meta,
+    float* out, hipStream_t stream) {
+  const int gqa = q_heads / kv_heads;
+  if (head_dim <= 128 && (head_dim % 32) == 0) {
+    if (batch_size >= 2 && (gqa % 4) == 0) {
+      DFlashBlockAttnBatchCoopKernel<4><<<dim3(q_heads / 4, (blk_size + 7) / 8, batch_size), 256, 0, stream>>>(
+          q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
+      return;
+    }
+    if ((gqa % 2) == 0) {
+      DFlashBlockAttnBatchCoopKernel<2><<<dim3(q_heads / 2, (blk_size + 7) / 8, batch_size), 256, 0, stream>>>(
+          q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
+      return;
+    }
+  }
+  DFlashBlockAttnBatchKernel<<<dim3(q_heads, batch_size * blk_size), 32, 0, stream>>>(
+      q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
 }
 
 __global__ void __launch_bounds__(256) DFlashLatticeBatchKernel(
