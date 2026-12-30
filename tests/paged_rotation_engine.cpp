@@ -1,11 +1,11 @@
 // CPU batch-v1 peer for the Rust scheduler. Only the model and GPU slab are test doubles.
-#include "engine/gfx1151/limits.h"
-#include "engine/layers/cache_storage.h"
-#include "engine/model/flashnext/fixed_state.h"
-#include "engine/runtime/qwen4_kv_pool.h"
-#include "engine/serve/batch_serve_loop.h"
-#include "tests/batch_mock_engine.h"
-#include "tests/mock_qsa_kv_slab.h"
+#include "../engine/gfx1151/limits.h"
+#include "../engine/layers/cache_storage.h"
+#include "../engine/model/flashnext/fixed_state.h"
+#include "../engine/runtime/qwen4_kv_pool.h"
+#include "../engine/serve/batch_serve_loop.h"
+#include "batch_mock_engine.h"
+#include "mock_qsa_kv_slab.h"
 #include <iostream>
 #include <fstream>
 using namespace crucible;
