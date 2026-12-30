@@ -86,9 +86,16 @@ constexpr int kHalfStagePad = 128 + 4;       // floats per staged output row
 // k blocks per LDS stage. One beats two (bench/gemm_out_next.hip, 8,192 rows: GDN in 17.0 against
 // 18.5 ms): the smaller LDS stages fit more blocks on a CU.
 constexpr int kHalfKC = 1;
-// Row blocks per item group (HalfItems): 16 for the wide input groups, 8 for the 2,560-column
-// output projections (bench: out 7.5 ms with 8, 8.2 ms with 16).
-inline int HalfGroupFor(int columns) { return columns > 4096 ? 16 : 8; }
+// Qwen4 output projections reuse the packed input across all columns of
+// one row block. Wider groups reuse the weights across multiple row blocks.
+constexpr int HalfGroupFor(int columns) {
+#ifdef QWEN4_MODEL_TARGET
+  if (columns == kHidden) return 1;
+  if (columns == kGdnQkvWidth + kGdnValueWidth || columns == kQsaQWidth + 2 * kQsaKvWidth + kQsaIdxWidth) return 8;
+#endif
+  return columns > 4096 ? 16 : 8;
+}
+
 // Smaller launches keep the EXL3 kernels: the copy costs a fixed decode pass per launch.
 constexpr int kHalfMinRows = kPrefillHalfMinRows;
 
