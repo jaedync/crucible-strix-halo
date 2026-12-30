@@ -1,7 +1,7 @@
 {
   "spec": "pagedRotation.qnt",
   "quint": "0.33.1",
-  "syncCommit": "41b3fbc798187a28bdb055fae49de5a6d85ed30c",
+  "syncCommit": "b42f2b2e08f84eaf3a14c1e9fcc10b5e4dc7dafe",
   "invariants": [
     "boundedWait",
     "tokensConserved",

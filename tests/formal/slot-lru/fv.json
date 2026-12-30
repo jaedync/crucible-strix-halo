@@ -1,7 +1,7 @@
 {
   "spec": "slotLru.qnt",
   "quint": "0.33.1",
-  "syncCommit": "8e4a4114bbf59c26e28694a539a9f5834003f755",
+  "syncCommit": "b42f2b2e08f84eaf3a14c1e9fcc10b5e4dc7dafe",
   "covers": [
     {
       "path": "rust/crucible-server/src/sched/slot_lru.rs",
