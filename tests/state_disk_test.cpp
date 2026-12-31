@@ -1004,16 +1004,19 @@ void WearGuards() {
     Spill(disk, one);
     assert(disk.Drain(kDrainS));
     Spill(disk, one, Policy(), false, "present");  // the same full key: no second write
+    assert(disk.Stats().present == 1);  // one refusal counts once
     auto two_ids = Tokens(10); two_ids.push_back(5);
     Spill(disk, Make(two_ids, 3 * 4096, 2));
     assert(disk.Drain(kDrainS));
+    // The cap has room for no file, but a state on disk is still "present": it is not lost.
+    Spill(disk, one, Policy(), false, "present");
     auto three_ids = two_ids; three_ids.push_back(6);
     const auto three = Make(three_ids, 3 * 4096, 3);
     Spill(disk, three, Policy(), false, "daily");
     // A stop flush obeys the budget too, and nothing stalls.
     assert(disk.Spill(three->hist, Policy(), false, false, false, three, *three, true) == "daily");
     const auto stats = disk.Stats();
-    assert(stats.written == 2 && stats.written_bytes == 2 * file && stats.present == 1 && stats.refused_daily == 2);
+    assert(stats.written == 2 && stats.written_bytes == 2 * file && stats.present == 2 && stats.refused_daily == 2);
     assert(disk.DayWritten() == 2 * file);
     assert(disk.Present(one->hist, Policy(), false) && !disk.Present(three->hist, Policy(), false));
     const auto meta = disk.Best(one->hist, Policy(), false, Any);

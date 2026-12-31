@@ -191,8 +191,10 @@ class SlotCheckpoints {
   // The longest checkpoint of `tenant` whose key `key` (a prompt's cache key) extends by at least one token: the last
   // prompt row must still run. An End point with outputs also serves a key of its own length (ResumesWhole, fix A).
   // `accept` can refuse a point (the host restore rule for Frontier points, MEDIUM-2).
-  template <class Accept>
-  std::optional<int> Best(int slot, std::span<const int> key, const StateTenant& tenant, Accept accept) const {
+  // `starts` tells whether a point's key starts `key`. A caller that counted the shared tokens before answers from them.
+  template <class Accept, class Starts>
+  std::optional<int> Best(int slot, std::span<const int> key, const StateTenant& tenant, Accept&& accept,
+                          Starts&& starts) const {
     std::optional<int> best;
     const auto& held = Slot(slot);
     for (int i = 0; i < kSlotCheckpoints; ++i) {
@@ -201,9 +203,14 @@ class SlotCheckpoints {
           (item->key.size() == key.size() && !ResumesWhole(*item)) ||
           (best && item->key.size() <= held[*best]->key.size()))
         continue;
-      if (std::equal(item->key.begin(), item->key.end(), key.begin()) && accept(*item)) best = i;
+      if (starts(item->key) && accept(*item)) best = i;
     }
     return best;
+  }
+  template <class Accept>
+  std::optional<int> Best(int slot, std::span<const int> key, const StateTenant& tenant, Accept accept) const {
+    return Best(slot, key, tenant, accept,
+                [&](const std::vector<int>& point) { return std::equal(point.begin(), point.end(), key.begin()); });
   }
   std::optional<int> Best(int slot, std::span<const int> key, const StateTenant& tenant) const {
     return Best(slot, key, tenant, [](const SlotCheckpoint&) { return true; });

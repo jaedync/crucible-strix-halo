@@ -284,10 +284,9 @@ class BatchConversationCache {
       if (entry.parent == restored->serial && !entry.snapshot->resume.prompt_only && entry.serial > serial)
         newest = tail, serial = entry.serial;
     });
-    const size_t start = restored->snapshot->hist.size(), limit = std::min(newest.size(), ids.size());
-    if (!serial || start > limit) return {};
-    const size_t common = size_t(std::mismatch(newest.begin() + start, newest.begin() + limit, ids.begin() + start).first -
-                                 newest.begin());
+    const size_t start = restored->snapshot->hist.size();
+    if (!serial || start > std::min(newest.size(), ids.size())) return {};
+    const size_t common = start + CommonPrefix(newest.subspan(start), ids.subspan(start));
     if (common >= newest.size()) return {};
     return TailDivergence{newest.size(), common, ids.size() <= newest.size()};
   }
@@ -560,16 +559,18 @@ class BatchConversationCache {
   }
   // Defect 1 of the plan: the result of a direct spill of a refused slot state (BatchDiskTier::SpillDirect: "queued",
   // "waiting", "present", "daily", "memory", ...; "" when the disk did not take the refusal) on that state's record.
-  void NoteSpill(std::span<const int> key, const ConversationPolicy& policy, std::string_view result) {
+  // `lost`: the record that NoteRefused made for this key (0: none). A live one is the record that the scan finds,
+  // because a new record of a key replaces the old one.
+  void NoteSpill(std::span<const int> key, const ConversationPolicy& policy, std::string_view result, uint64_t lost = 0) {
     if (result.empty() || key.empty()) return;
+    if (Lost* const record = lost ? FindLost(lost) : nullptr) return ApplySpill(*record, key, policy, result);
     try {
-      std::vector<uint64_t> hashes;
-      Fingerprint(key, hashes);
-      for (Lost& record : *lost_)
-        if (record.length == key.size() && record.policy == policy && record.hashes.back() == hashes.back()) {
-          ApplySpill(record, key, policy, result);
-          return;
-        }
+      std::vector<uint64_t> hashes;  // made for the first record that can be this state
+      for (Lost& record : *lost_) {
+        if (record.length != key.size() || !(record.policy == policy)) continue;
+        if (hashes.empty()) Fingerprint(key, hashes);
+        if (record.hashes.back() == hashes.back()) return ApplySpill(record, key, policy, result);
+      }
     } catch (const std::bad_alloc&) {
       return;  // a diagnostic never stops a release (L8): the record keeps its cause
     }
@@ -673,15 +674,17 @@ class BatchConversationCache {
     }
   }
   // `cause`: the lost cause word of the state (miss_ledger.h kLostCauses); a refused save of a slot state is lost
-  // when its slot is handed over.
-  void NoteRefused(std::span<const int> key, const ConversationPolicy& policy, size_t prompt = 0,
-                   const char* cause = "handover") {
+  // when its slot is handed over. Returns the lost record's id (0: none), for NoteSpill.
+  uint64_t NoteRefused(std::span<const int> key, const ConversationPolicy& policy, size_t prompt = 0,
+                       const char* cause = "handover") {
     const char* why = LastRefusal();
     if (!(std::strcmp(why, "host") == 0 || std::strcmp(why, "protected") == 0 ||
           std::strcmp(why, "resident") == 0))
-      return;
+      return 0;
     const char* word = LedgerWord(cause ? cause : "", kLostCauses);
-    RememberLost(key, policy, prompt, Now(), true, word ? word : "handover", LineageFor(key, policy));
+    std::vector<uint64_t> grid;  // the hashes that the lineage search made start the fingerprint
+    const uint64_t lineage = LineageFor(key, policy, true, &grid);
+    return RememberLost(key, policy, prompt, Now(), true, word ? word : "handover", lineage, 0, grid);
   }
   size_t Evictions() const { return cache_.Evictions(); }
   size_t SupersededEvictions() const { return cache_.SupersededEvictions(); }
@@ -953,14 +956,6 @@ class BatchConversationCache {
     // Evict still needs the source link to reparent children. PrefixLink is copy-only:
     // moving this entry leaves item.prefix intact and gives the queued victim an empty link.
     victims_->emplace_back(std::move(item), tier, freed, lost);
-  }
-  static size_t CommonPrefix(std::span<const int> a, std::span<const int> b) {
-    constexpr size_t kBlock = 64;
-    const size_t limit = std::min(a.size(), b.size());
-    size_t i = 0;
-    while (limit - i >= kBlock && !std::memcmp(a.data() + i, b.data() + i, kBlock * sizeof(int))) i += kBlock;
-    while (i < limit && a[i] == b[i]) ++i;
-    return i;
   }
   // Equal keys. The last tokens go first (IsTokenPrefix): keys of one length often share a long system prompt.
   static bool SameKey(std::span<const int> a, std::span<const int> b) { return a.size() == b.size() && IsTokenPrefix(a, b); }

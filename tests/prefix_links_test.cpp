@@ -2,6 +2,7 @@
 // enter and leave, and after each step every answer equals the answer of a compare with every state.
 #include "../engine/runtime/conversation_cache.h"
 #include "../engine/runtime/prefix_links.h"
+#include "../engine/serve/prompt_matches.h"
 
 #include <algorithm>
 #include <cassert>
@@ -20,6 +21,25 @@ namespace {
 
 bool Starts(std::span<const int> prefix, std::span<const int> longer) {
   return prefix.size() <= longer.size() && std::equal(prefix.begin(), prefix.end(), longer.begin());
+}
+
+// The count of shared tokens, with the difference at each place around the ends of the compared blocks.
+void CommonPrefixStopsAtTheFirstDifference() {
+  for (const size_t size : {0u, 1u, 31u, 32u, 33u, 1023u, 1024u, 1025u, 1056u, 2113u}) {
+    std::vector<int> a(size);
+    for (size_t i = 0; i < size; ++i) a[i] = int(i * 7);
+    auto b = a;
+    assert(CommonPrefix(a, b) == size);
+    b.push_back(1);
+    assert(CommonPrefix(a, b) == size && CommonPrefix(b, a) == size);
+    for (size_t at = 0; at < size; ++at) {
+      b[at] ^= 1;
+      if (at + 1 < size) b[at + 1] ^= 1;  // a later difference changes nothing
+      assert(CommonPrefix(a, b) == at && CommonPrefix(b, a) == at);
+      b[at] ^= 1;
+      if (at + 1 < size) b[at + 1] ^= 1;
+    }
+  }
 }
 
 void PrefixCompareFindsEachDifference() {
@@ -178,11 +198,54 @@ void CacheEqualsFullScans(uint32_t seed) {
   }
 }
 
+// The shared tokens of a prompt and the slot states (engine/serve/prompt_matches.h).
+size_t SharedTokens(const std::vector<int>& a, const std::vector<int>& b) {
+  size_t i = 0;
+  while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+  return i;
+}
+
+// Each answer equals a compare of the two keys, for the first question and for the next ones, in any order.
+void AnswersEqualACompare() {
+  std::mt19937 rng(3);
+  for (int round = 0; round < 500; ++round) {
+    std::vector<int> prompt(rng() % 300);
+    for (int& token : prompt) token = int(rng() % 3);
+    std::vector<std::vector<int>> states(1 + rng() % 6);
+    for (auto& state : states) {
+      state.assign(prompt.begin(), prompt.begin() + ptrdiff_t(rng() % (prompt.size() + 1)));
+      if (rng() % 2 && !state.empty()) state[rng() % state.size()] ^= 1;
+      for (int n = int(rng() % 40); n > 0; --n) state.push_back(int(rng() % 3));
+    }
+    const bool held = rng() % 2;
+    const PromptMatches matches = held ? PromptMatches(std::vector<int>(prompt)) : PromptMatches(std::span<const int>(prompt));
+    assert(matches.Size() == prompt.size() && std::ranges::equal(matches.Key(), prompt));
+    assert((matches.Key().data() == prompt.data()) == !held || prompt.empty());
+    for (int ask = 0; ask < 20; ++ask) {
+      const auto& state = states[rng() % states.size()];
+      const size_t want = SharedTokens(state, prompt);
+      if (rng() % 2) assert(matches.Shared(state) == want);
+      else assert(matches.StartsWith(state) == (want == state.size()));
+    }
+  }
+}
+
+// Two states that begin at one address have different lengths, so they have different answers.
+void APrefixOfAStateIsAnotherState() {
+  const std::vector<int> prompt{1, 2, 3, 4}, state{1, 2, 3, 9};
+  const PromptMatches matches{std::span<const int>(prompt)};
+  assert(matches.Shared(state) == 3 && matches.Shared(std::span(state).first(2)) == 2 && matches.Shared(state) == 3);
+  assert(!matches.StartsWith(state) && matches.StartsWith(std::span(state).first(3)));
+  assert(matches.StartsWith({}) && matches.StartsWith(prompt));
+}
 }  // namespace
 
 int main() {
   PrefixCompareFindsEachDifference();
+  CommonPrefixStopsAtTheFirstDifference();
   for (uint32_t seed = 1; seed <= 60; ++seed) LinksEqualFullScans(seed);
   for (uint32_t seed = 1; seed <= 60; ++seed) CacheEqualsFullScans(seed);
+  AnswersEqualACompare();
+  APrefixOfAStateIsAnotherState();
   std::puts("prefix_links_test passed");
 }

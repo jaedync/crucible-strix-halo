@@ -31,6 +31,7 @@ engine/serve/draft_caps.h	engine/serve/draft_caps.h	serve	The draft row caps of 
 engine/serve/batch_session_validate.h	engine/serve/batch_session_validate.h	serve	BatchSession members: the request checks before an open.	New file; tests/batch_session_test.cpp.
 engine/serve/batch_session_open.h	engine/serve/batch_session_open.h	serve	BatchSession members: slot choice, claim, cache restore and the open report.	New file; tests/batch_session_test.cpp.
 engine/serve/batch_session_slots.h	engine/serve/batch_session_slots.h	serve	BatchSession members: append, fork, pause, end and close of a slot.	New file; tests/batch_append_test.cpp, tests/batch_fork_test.cpp.
+engine/serve/prompt_matches.h	engine/serve/prompt_matches.h	serve	The cache key of one prompt and the tokens that it shares with each slot state, counted once.	New file; tests/prefix_links_test.cpp.
 engine/serve/batch_session_copies.h	engine/serve/batch_session_copies.h	serve	BatchSession members: twin and prefix copies between slots.	New file; tests/batch_session_test.cpp.
 engine/serve/batch_session_launch.h	engine/serve/batch_session_launch.h	serve	BatchSession members: the plan of one prefill launch (rows, cuts and save points).	New file; tests/batch_session_test.cpp.
 engine/serve/batch_session_prefill.h	engine/serve/batch_session_prefill.h	serve	BatchSession members: one prefill chunk, alone or in a bucket.	New file; tests/prefill_join_test.cpp.

@@ -18,12 +18,12 @@ BatchStage BatchSession<E>::Stage(const ServeRequest& request, size_t position, 
     return Stage(retry, position, read, job);
   }
   if (request.cache_control != "auto") return {};
-  const std::vector<int> key = Key(request, request.ids);
+  const PromptMatches prompt = Matches(request);
   size_t floor = 0;
   for (int slot = 0; slot < slots_; ++slot) {
-    if (Resumable(slot, request, key)) floor = std::max(floor, resident_[size_t(slot)]->key.size());
+    if (Resumable(slot, request, prompt)) floor = std::max(floor, resident_[size_t(slot)]->key.size());
     if (cache_.checkpoint_load)
-      if (const auto best = BestPoint(slot, request, key)) floor = std::max(floor, checkpoints_.At(slot, *best).hist.size());
+      if (const auto best = BestPoint(slot, request, prompt)) floor = std::max(floor, checkpoints_.At(slot, *best).hist.size());
   }
   // The slots' (tenant, key) pairs, made only when a read must evict: the held states and the running requests' prompts.
   std::optional<std::vector<std::pair<StateTenant, std::vector<int>>>> slot_keys;
@@ -48,15 +48,14 @@ BatchStage BatchSession<E>::Stage(const ServeRequest& request, size_t position, 
 // prompt repeats almost all of that state; then an empty slot; then a slot that shares more than the system prompt
 // (its own older slot); else the slot left longest ago, so other sessions keep their states.
 template <class E>
-int BatchSession<E>::FreeSlot(const ServeRequest& request) const {
-  const std::vector<int> key = Key(request, request.ids);
+int BatchSession<E>::FreeSlot(const ServeRequest& request, const PromptMatches& prompt) const {
   int best = -1;
   std::tuple<int, size_t, uint64_t> best_key{};
   for (int slot = 0; slot < slots_; ++slot) {
     bool used = false;
     for (const auto& [id, state] : active_) used |= state->slot == slot;
     if (used || !RequestFitsContext(request.ids.size(), request.max_tokens, contexts_[slot])) continue;
-    const auto rank = Affinity(slot, request, key);
+    const auto rank = Affinity(slot, request, prompt);
     if (best < 0 || contexts_[slot] < contexts_[best] || (contexts_[slot] == contexts_[best] && rank > best_key))
       best = slot, best_key = rank;
   }
@@ -64,22 +63,21 @@ int BatchSession<E>::FreeSlot(const ServeRequest& request) const {
   return best;
 }
 
-// `key`: the request's prompt key. Only the tail's own tenant and matching addons resume it.
+// `prompt`: the request's prompt key. Only the tail's own tenant and matching addons resume it.
 template <class E>
-bool BatchSession<E>::Resumable(int slot, const ServeRequest& request, const std::vector<int>& key) const {
+bool BatchSession<E>::Resumable(int slot, const ServeRequest& request, const PromptMatches& prompt) const {
   const auto& held = resident_[size_t(slot)];
   return held && request.cache_control == "auto" && held->tenant == request.tenant &&
-         held->addons == RequestAddons(request) && held->key.size() < key.size() &&
-         std::equal(held->key.begin(), held->key.end(), key.begin());
+         held->addons == RequestAddons(request) && held->key.size() < prompt.Size() && prompt.StartsWith(held->key);
 }
 
 template <class E>
 std::tuple<int, size_t, uint64_t> BatchSession<E>::Affinity(int slot, const ServeRequest& request,
-                                                            const std::vector<int>& key) const {
+                                                            const PromptMatches& prompt) const {
   const auto& held = resident_[size_t(slot)];
-  if (held && Resumable(slot, request, key)) return {4, held->key.size(), 0};
+  if (held && Resumable(slot, request, prompt)) return {4, held->key.size(), 0};
   // A slot checkpoint that the prompt repeats is the session's own older state (with the pick rule of Checkpoint).
-  const auto best = request.cache_control == "auto" ? BestPoint(slot, request, key) : std::nullopt;
+  const auto best = request.cache_control == "auto" ? BestPoint(slot, request, prompt) : std::nullopt;
   const size_t point = best ? checkpoints_.At(slot, *best).hist.size() : 0;
   // a tail of another tenant shares nothing with this prompt, so its slot ranks as the slot left longest ago.
   // merge-pen review L1: a bypass request uses no state, so it ranks as another tenant: an empty slot first, then
@@ -89,9 +87,9 @@ std::tuple<int, size_t, uint64_t> BatchSession<E>::Affinity(int slot, const Serv
   // Keep checkpoint and small-tail affinity. For size-protected tails, use the scheduler's half-length
   // rule: shared role tokens alone do not make a short helper a continuation of a large session.
   size_t common = 0;
-  if (held && (checkpoint || !size_bonus || held->key.size() <= 2 * key.size()) &&
+  if (held && (checkpoint || !size_bonus || held->key.size() <= 2 * prompt.Size()) &&
       request.cache_control != "bypass" && held->tenant == request.tenant && held->addons == RequestAddons(request))
-    common = size_t(std::mismatch(held->key.begin(), held->key.end(), key.begin(), key.end()).first - held->key.begin());
+    common = prompt.Shared(held->key);
   if (checkpoint) return {3, std::max(point, common), 0};
   // A shared header favors an empty slot or a small tail over losing a large resident.
   const bool header_point = exact_resume_ && header_min_ && point >= header_min_;
@@ -110,12 +108,12 @@ std::tuple<int, size_t, uint64_t> BatchSession<E>::Affinity(int slot, const Serv
 }
 
 // The slot checkpoint to resume from, when it is longer than what the host cache would restore.
-// `key`: the request's prompt key.
+// `prompt`: the request's prompt key.
 template <class E>
 std::optional<int> BatchSession<E>::Checkpoint(int slot, const ServeRequest& request,
-                                               const std::vector<int>& key) const {
+                                               const PromptMatches& prompt) const {
   if (!cache_.checkpoint_load || !cache_.restore || request.cache_control != "auto") return std::nullopt;
-  const auto best = BestPoint(slot, request, key);
+  const auto best = BestPoint(slot, request, prompt);
   if (!best || (cache_.peek && cache_.peek(request) >= checkpoints_.At(slot, *best).hist.size())) return std::nullopt;
   return best;
 }
@@ -133,17 +131,26 @@ size_t BatchSession<E>::BulkEnd(size_t length) const {
 // MEDIUM-2: a Frontier point resumes only where the host rule (Find) would restore a host frontier of its length,
 // so the slot and the host give the same restore for one prompt.
 template <class E>
-std::optional<int> BatchSession<E>::BestPoint(int slot, const ServeRequest& request, std::span<const int> key) const {
+std::optional<int> BatchSession<E>::BestPoint(int slot, const ServeRequest& request,
+                                              const PromptMatches& prompt) const {
   const AddonSet addons = RequestAddons(request);
-  return checkpoints_.Best(slot, key, request.tenant, [&](const SlotCheckpoint& point) {
-    return point.addons == addons && PointFits(request, key, point);
+  return BestPoint(slot, request, prompt, [&](const SlotCheckpoint& point) {
+    return point.addons == addons && PointFits(request, prompt.Size(), point);
   });
 }
 
-// The resume rules for one point of the prompt `key` (BestPoint, and the header donors of another slot).
+// The longest point of `slot` that starts the prompt and that `accept` takes.
 template <class E>
-bool BatchSession<E>::PointFits(const ServeRequest& request, std::span<const int> key,
-                                const SlotCheckpoint& point) const {
+template <class Accept>
+std::optional<int> BatchSession<E>::BestPoint(int slot, const ServeRequest& request, const PromptMatches& prompt,
+                                              Accept accept) const {
+  return checkpoints_.Best(slot, prompt.Key(), request.tenant, accept,
+                           [&](const std::vector<int>& point) { return prompt.StartsWith(point); });
+}
+
+// The resume rules for one point of a prompt of `length` tokens (BestPoint, and the header donors of another slot).
+template <class E>
+bool BatchSession<E>::PointFits(const ServeRequest& request, size_t length, const SlotCheckpoint& point) const {
   if (point.addons != RequestAddons(request)) return false;
   // Exact resume: an End point off the core grid is not a prefill state of a longer prompt (resume-exact);
   // a prompt that repeats it whole still resumes there (fix A).
@@ -156,18 +163,18 @@ bool BatchSession<E>::PointFits(const ServeRequest& request, std::span<const int
   // with the small-row kernels, which a longer cold prompt runs as bulk rows.
   const size_t at = point.hist.size();
   // Whole-prompt End resume for a speculative request requires the prompt's MTP carry.
-  if (at == key.size() && request.spec > 0 && request.max_tokens > 1 && !(point.outputs && point.outputs->carry))
+  if (at == length && request.spec > 0 && request.max_tokens > 1 && !(point.outputs && point.outputs->carry))
     return false;
   // a core point (bulk rows, no head) that leaves 8 rows or fewer
   // before the end of the cold plan's bulk rows would run them with the small-row kernels where cold runs bulk
   // rows. The point is refused; the next older point or the host cache serves.
   if (!exact_resume_ && (point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre) &&
-      point.replay == 0 && at < key.size() && BulkResumes(at, key.size()) && BulkEnd(key.size()) > at &&
-      BulkEnd(key.size()) - at <= size_t(kMaxRows))
+      point.replay == 0 && at < length && BulkResumes(at, length) && BulkEnd(length) > at &&
+      BulkEnd(length) - at <= size_t(kMaxRows))
     return false;
   if (exact_resume_ && (point.kind == CheckpointKind::End || point.kind == CheckpointKind::Pre) &&
-      at < key.size() &&
-      !(point.replay == 0 && BulkEnd(key.size()) > at + size_t(kMaxRows) &&
+      at < length &&
+      !(point.replay == 0 && BulkEnd(length) > at + size_t(kMaxRows) &&
         (point.kind == CheckpointKind::Pre ? at % size_t(kQsaUnionTileRows) == 0 : EndExtends(at))))
     return false;
   return point.kind != CheckpointKind::Frontier || (cache_.frontier_fits && cache_.frontier_fits(request, point));

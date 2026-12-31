@@ -551,7 +551,57 @@ static void DrySpecParityProperty() {
   }
 }
 
+// A history that goes on with a longer prompt equals a new history of all the IDs, over chained turns, and it stays equal
+// while tokens come. A refused suffix changes nothing.
+static void ExtendedPromptEqualsAFreshHistory() {
+  std::mt19937 rng(41);
+  const int vocab = 24;
+  const auto same = [&](PenaltyHistory& a, PenaltyHistory& b) {
+    assert(std::ranges::equal(a.ListedTokens(), b.ListedTokens()));
+    for (int token = 0; token < vocab; ++token) assert(a.Count(token) == b.Count(token) && a.InPrompt(token) == b.InPrompt(token));
+    std::vector<float> left(vocab), right;
+    for (float& x : left) x = float(int(rng() % 200) - 100) / 16;
+    right = left;
+    Options o = Penalties(1.3, 0.5, 0.25);
+    o.dry_multiplier = 0.8;
+    o.dry_base = 1.75;
+    o.dry_allowed_length = 2;
+    a.Apply(left, o);
+    b.Apply(right, o);
+    assert(left == right);
+  };
+  for (int round = 0; round < 400; ++round) {
+    std::vector<int> ids(rng() % 20);
+    for (int& id : ids) id = int(rng() % vocab);
+    PenaltyHistory history(ids, ids.empty() ? 0 : rng() % (ids.size() + 1), vocab);
+    for (int turn = 0; turn < 4; ++turn) {
+      for (int n = int(rng() % 9); n > 0; --n) ids.push_back(int(rng() % vocab)), history.Add(ids.back());
+      std::vector<int> suffix(rng() % 12);
+      for (int& id : suffix) id = int(rng() % vocab);
+      if (rng() % 4 == 0) {
+        PenaltyHistory before = history;
+        auto bad = suffix;
+        bad.push_back(rng() % 2 ? vocab : -1);
+        assert(!Message([&] { history.PrepareExtend(bad); }).empty());
+        same(history, before);
+      }
+      history.PrepareExtend(suffix);
+      history.ExtendPrompt(suffix);
+      ids.insert(ids.end(), suffix.begin(), suffix.end());
+      PenaltyHistory fresh(ids, ids.size(), vocab);
+      same(history, fresh);
+      for (int n = int(rng() % 5); n > 0; --n) {
+        ids.push_back(int(rng() % vocab));
+        history.Add(ids.back());
+        fresh.Add(ids.back());
+      }
+      same(history, fresh);
+    }
+  }
+}
+
 int main() {
+  ExtendedPromptEqualsAFreshHistory();
   DryHandComputedAndRanges();
   DrySpecParityProperty();
   GeneratedHistories();

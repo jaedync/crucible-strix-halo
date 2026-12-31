@@ -652,6 +652,78 @@ static void TestTransferFenceReleasesRequest() {
   assert(!events[0].token && !session.Active() && !session.Poisoned());
 }
 
+// The cache against a plain model of its rule: the most whole shared blocks win, the last use breaks a tie, an equal key
+// is replaced, and the least recently used entries leave first.
+static void TestBaseCacheEqualsAPlainModel() {
+  struct Kept { StateTenant tenant; std::shared_ptr<const ConversationSnapshot> snapshot; size_t bytes; uint64_t tick; };
+  std::mt19937 rng(17);
+  const auto ids = [&] {
+    std::vector<int> out;
+    for (int blocks = int(rng() % 5); blocks > 0; --blocks) {
+      out.insert(out.end(), kStateBlockRows, int(rng() % 4 == 0));
+      if (rng() % 6 == 0) out[out.size() - (rng() % 2 ? 1 : kStateBlockRows)] = 9;  // the first or the last token of a block
+    }
+    out.insert(out.end(), rng() % 3, 5);
+    return out;
+  };
+  size_t hits = 0, evicted = 0, ties = 0;
+  for (int round = 0; round < 40; ++round) {
+    std::vector<Kept> model;
+    uint64_t clock = 0;
+    ConversationSnapshot one;
+    one.hist.resize(2 * kStateBlockRows);
+    one.bytes = SnapshotBytes(4096);
+    const size_t limit = pd::BaseCache::EntryCharge(one) * (1 + rng() % 6) + rng() % (1 << 16);
+    pd::BaseCache cache(limit);
+    const auto used = [&] { size_t sum = 0; for (const Kept& k : model) sum += k.bytes; return sum; };
+    const auto oldest = [&] { return std::min_element(model.begin(), model.end(), [](auto& a, auto& b) { return a.tick < b.tick; }); };
+    for (int op = 0; op < 120; ++op) {
+      StateTenant tenant{};
+      tenant[0] = uint8_t(rng() % 2);
+      if (rng() % 2) {
+        auto made = std::make_shared<ConversationSnapshot>();
+        made->hist = ids();
+        made->bytes = SnapshotBytes(4096);
+        std::shared_ptr<const ConversationSnapshot> snapshot = std::move(made);
+        if (rng() % 5 == 0 && !model.empty()) snapshot = model[rng() % model.size()].snapshot;  // the same object again
+        const size_t bytes = pd::BaseCache::EntryCharge(*snapshot);
+        cache.Insert(tenant, snapshot);
+        if (snapshot->hist.size() >= kStateBlockRows && bytes <= limit) {
+          std::erase_if(model, [&](const Kept& k) { return k.tenant == tenant && k.snapshot->hist == snapshot->hist; });
+          while (used() + bytes > limit) model.erase(oldest()), ++evicted;
+          model.push_back({tenant, snapshot, bytes, ++clock});
+        }
+      } else if (rng() % 12 == 0) {
+        assert(cache.EvictOldest() == !model.empty());
+        if (!model.empty()) model.erase(oldest());
+      } else {
+        const auto prompt = ids();
+        const size_t least = rng() % 3 ? kStateBlockRows : 2 * kStateBlockRows - rng() % 2;
+        Kept* best = nullptr;
+        size_t blocks = 0;
+        for (Kept& k : model) {
+          const auto& hist = k.snapshot->hist;
+          const size_t common = size_t(std::mismatch(hist.begin(), hist.end(), prompt.begin(), prompt.end()).first - hist.begin());
+          const size_t shared = common / kStateBlockRows;
+          if (k.tenant != tenant || !shared || prompt.size() < least || shared * kStateBlockRows < least) continue;
+          ties += best && shared == blocks;
+          if (shared > blocks || (shared == blocks && k.tick > best->tick)) best = &k, blocks = shared;
+        }
+        const auto got = cache.FindLongestPrefix(prompt, tenant, least);
+        assert(got.snapshot == (best ? best->snapshot : nullptr));
+        if (best) {
+          assert(got.blocks && *got.blocks == blocks);
+          best->tick = ++clock;
+          ++hits;
+        }
+      }
+      assert(cache.Size() == model.size() && cache.Bytes() == used());
+    }
+  }
+  std::fprintf(stderr, "base cache model: %zu hits, %zu ties, %zu evictions\n", hits, ties, evicted);
+  assert(hits > 200 && ties > 50 && evicted > 50);
+}
+
 static void TestCacheBaseBudget() {
   constexpr size_t rows = 16384, floor = 1ULL << 30;
   Engine engine;
@@ -1134,9 +1206,9 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
   assert(base_cache.Size() == 2);
 
   // 3. Strict tenant isolation: tenant_2 must NOT see tenant_1's cached base.
-  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+  assert(!base_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows).snapshot);
   // tenant_1 DOES see A's snapshot even though Receiver::base_ is now B.
-  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+  auto hit = base_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows).snapshot;
   assert(hit && hit->hist == prompt_a);
 
   // 4. Receive A2 on tenant_1: Receiver uses BaseLookup (A) for delta reuse and verifies SHA-256.
@@ -1240,8 +1312,8 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
     replace_cache.Insert(tenant_1, b2);
     assert(replace_cache.Size() == 1);
     assert(replace_cache.Bytes() == charge_b2);
-    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows));
-    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows);
+    assert(!replace_cache.FindLongestPrefix(prompt_a, tenant_1, kStateBlockRows).snapshot);
+    auto found_b2 = replace_cache.FindLongestPrefix(prompt_b, tenant_1, kStateBlockRows).snapshot;
     assert(found_b2 == b2);
   }
 
@@ -1251,9 +1323,9 @@ static void TestPagedPdBaseCache(Engine& e, SequenceState& a, SequenceState& b,
     std::atomic<bool> stop{false};
     std::thread reader([&] {
       while (!stop.load(std::memory_order_relaxed)) {
-        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows);
+        auto found = conc_cache.FindLongestPrefix(prompt_a2, tenant_1, kStateBlockRows).snapshot;
         if (found) assert(found->hist == prompt_a);
-        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows));
+        assert(!conc_cache.FindLongestPrefix(prompt_a2, tenant_2, kStateBlockRows).snapshot);
       }
     });
     for (int iter = 0; iter < 64; ++iter) {
@@ -1280,6 +1352,7 @@ int main() {
   TestKeyFileMustBePrivate();
   TestKeyFileHardening();
   TestBaseCacheOomNoUnderflow();
+  TestBaseCacheEqualsAPlainModel();
   TestTransferFenceReleasesRequest();
   TestPoisonedProducerRefusesBeforeAnyPrefill();
   pd::Config cfg{};
@@ -1291,14 +1364,14 @@ int main() {
   pd::Options options;
   // A matching full causal block permits negotiation but never replaces a byte digest.
   std::vector<int> prior(kStateBlockRows + 1, 7), incoming = prior;
-  assert(pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 1);
   incoming.back()++;
-  assert(pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 1);
   incoming[kStateBlockRows - 1]++;
-  assert(!pd::MayReuse(prior, incoming));
+  assert(pd::SharedBlocks(prior, incoming) == 0);
   prior.resize(kStateBlockRows - 1);
-  assert(!pd::MayReuse(prior, prior));
-  assert(!pd::MayReuse(incoming, prior));
+  assert(pd::SharedBlocks(prior, prior) == 0);
+  assert(pd::SharedBlocks(incoming, prior) == 0);
   Engine e;
   constexpr int n = 8320;
   for (int i = 0; i < 2; ++i) {

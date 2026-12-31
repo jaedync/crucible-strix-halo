@@ -128,6 +128,14 @@ struct ServeTenantError : std::runtime_error {
 inline std::vector<int> RequestCacheKey(const ServeRequest& request, std::span<const int> tokens) {
   return CacheKey(tokens, request.images);
 }
+// The key of the first `count` prompt tokens. Text already has the right key, so the result borrows the tokens of
+// `request`. Only image rows need substitutions in a separate buffer.
+inline std::span<const int> BatchPromptKey(const ServeRequest& request, size_t count, std::vector<int>& storage) {
+  const auto tokens = std::span<const int>(request.ids).first(count);
+  if (request.images.empty()) return tokens;
+  storage = RequestCacheKey(request, tokens);
+  return storage;
+}
 inline std::vector<int> RequestIds(st::Scanner& scanner) {
   const auto wide = scanner.IntArray();
   std::vector<int> ids;

@@ -26,9 +26,10 @@ inline void Check(const ServeRequest& r, bool mtp, bool sampled = false) {
 inline bool PdDefaultGdnStateBf16() {
   return GdnStateBf16On(NumericsOn("CRUCIBLE_PERSISTENT_GDN"));
 }
-inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity,
-                          bool numerics_exact = NumericsExact(), bool gdn_state_bf16 = PdDefaultGdnStateBf16(),
-                          std::string_view lora_sha256 = {}) {
+// The metadata of a prompt of `rows` tokens before its token IDs.
+inline std::string PrefixHead(const StateTenant& tenant, size_t rows, const ConversationSnapshot& s, int prefill,
+                              const std::string& identity, bool numerics_exact, bool gdn_state_bf16,
+                              std::string_view lora_sha256) {
   // Version the binary metadata layout independently of the release number.
   std::string out = "PD_META4" + identity;
   if (!lora_sha256.empty()) {
@@ -46,8 +47,14 @@ inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, 
   word(s.bytes.size());
   word(s.qsa_layout.size());
   for (const auto& [layer, raw] : s.qsa_layout) { word(layer); word(raw); }
-  out.append(reinterpret_cast<const char*>(r.tenant.data()), r.tenant.size());
-  word(r.ids.size());
+  out.append(reinterpret_cast<const char*>(tenant.data()), tenant.size());
+  word(rows);
+  return out;
+}
+inline std::string Prefix(const ServeRequest& r, const ConversationSnapshot& s, int prefill, const std::string& identity,
+                          bool numerics_exact = NumericsExact(), bool gdn_state_bf16 = PdDefaultGdnStateBf16(),
+                          std::string_view lora_sha256 = {}) {
+  auto out = PrefixHead(r.tenant, r.ids.size(), s, prefill, identity, numerics_exact, gdn_state_bf16, lora_sha256);
   out.append(reinterpret_cast<const char*>(r.ids.data()), r.ids.size() * sizeof(int));
   return out;
 }

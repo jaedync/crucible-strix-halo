@@ -15,7 +15,9 @@ std::vector<BatchEvent> BatchSession<E>::Open(uint64_t id, const ServeRequest& s
   auto grammar = OpenConstraint(submitted);
   // Check room before consuming a single-use ticket. A missing snapshot must
   // not suppress the resident, checkpoint or host hits of the original job.
-  int slot = FreeSlot(submitted);
+  // The choice of the slot and its resume compare the prompt with the same states: no step between them stores a state.
+  const PromptMatches prompt = Matches(submitted);
+  int slot = FreeSlot(submitted, prompt);
   if (!cache_.pd_claim && !submitted.pd_ticket.empty()) {
     throw RecoverableOpenError("native PD is disabled");
   }
@@ -41,7 +43,8 @@ std::vector<BatchEvent> BatchSession<E>::Open(uint64_t id, const ServeRequest& s
   auto state = std::make_unique<Request>(id, slot, ++generations_[slot], request, std::move(grammar));
   state->cold_plan = request.images.empty();
   state->fork_children = fork.children;
-  PlanResume(slot, request, plan);
+  if (local) PlanResume(slot, request, Matches(request), plan);  // another request can have another key
+  else PlanResume(slot, request, prompt, plan);
   resident_[size_t(slot)].reset();  // this request writes the slot
   DeviceUpdate([&] { OpenOnDevice(request, plan, paged, pd_restore, state); });
   paged.committed = true;
@@ -104,7 +107,7 @@ BatchCacheHooks::PdRestore BatchSession<E>::ClaimPrompt(uint64_t id, const Serve
   local = std::make_unique<ServeRequest>(submitted);
   local->pd_ticket.clear();
   local->cache_control = "auto";
-  const int fallback_slot = FreeSlot(*local);
+  const int fallback_slot = FreeSlot(*local, Matches(*local));
   if (fallback_slot != slot) {
     slot = fallback_slot;
     PlanLoopSlot(slot, plan);
@@ -115,18 +118,17 @@ BatchCacheHooks::PdRestore BatchSession<E>::ClaimPrompt(uint64_t id, const Serve
 
 // The state that the open resumes: the slot's tail, a copy of another slot's Frontier point, or a point of the slot.
 template <class E>
-void BatchSession<E>::PlanResume(int slot, const ServeRequest& request, OpenPlan& plan) {
+void BatchSession<E>::PlanResume(int slot, const ServeRequest& request, const PromptMatches& prompt, OpenPlan& plan) {
   const auto& tail = resident_[size_t(slot)];
   const bool rebind = plan.rope_change || plan.addon_change;
   plan.held = tail.has_value();
-  const std::vector<int> key = Key(request, request.ids);
-  if (cache_.resume && !rebind && Resumable(slot, request, key))
+  if (cache_.resume && !rebind && Resumable(slot, request, prompt))
     plan.resident = BatchResident{tail->key.size(), tail->replay, tail->guarded};
   // frontier-copy: another slot's Frontier point that is longer than the host state and this slot's own point.
   // Exclude the reclaim victims: ReclaimLoopVictim wipes their checkpoints and detaches their loop banks
   // before CopyFrontier runs.
-  if (!plan.resident) plan.donor = Donor(slot, request, key, plan.loop.victims);
-  if (!plan.resident && !plan.donor && !rebind) plan.point = Checkpoint(slot, request, key);
+  if (!plan.resident) plan.donor = Donor(slot, request, prompt, plan.loop.victims);
+  if (!plan.resident && !plan.donor && !rebind) plan.point = Checkpoint(slot, request, prompt);
   if (plan.point) {
     const CheckpointKind kind = checkpoints_.At(slot, *plan.point).kind;
     plan.from_frontier = kind == CheckpointKind::Frontier;
@@ -134,10 +136,10 @@ void BatchSession<E>::PlanResume(int slot, const ServeRequest& request, OpenPlan
   }
   // Where the prompt leaves the slot's previous tail, for the divergence line of a checkpoint resume.
   if (plan.point && tail) {
-    const size_t common = CommonTokens(tail->key, key);
+    const size_t common = prompt.Shared(tail->key);
     if (common < tail->key.size()) plan.left = {tail->key.size(), common};
   }
-  if (cache_.ledger) plan.ledger_tiers = NearestTiers(request, plan.addons, key);
+  if (cache_.ledger) plan.ledger_tiers = NearestTiers(request, plan.addons, prompt);
   if (cache_.durable) plan.slots_durable = SlotsDurable();
   // Part B (kv-fork): the tail that the release gives up, for the fork point after it.
   if (plan.held && cache_.fork_point && cache_.fork_floor) plan.released = tail;
@@ -147,7 +149,7 @@ void BatchSession<E>::PlanResume(int slot, const ServeRequest& request, OpenPlan
 // every slot of this tenant, then the host, lost and disk tiers of the hook).
 template <class E>
 LedgerTiers BatchSession<E>::NearestTiers(const ServeRequest& request, const AddonSet& addons,
-                                          const std::vector<int>& key) const {
+                                          const PromptMatches& prompt) const {
   LedgerTiers tiers;
   // A diagnostic must never stop a turn (L8, review): a failed allocation leaves the tiers empty.
   try {
@@ -158,13 +160,13 @@ LedgerTiers BatchSession<E>::NearestTiers(const ServeRequest& request, const Add
   for (int other = 0; other < slots_; ++other) {
     const auto& tail = resident_[size_t(other)];
     if (tail && tail->tenant == request.tenant && tail->addons == addons) {
-      const size_t shared = CommonTokens(tail->key, key);
+      const size_t shared = prompt.Shared(tail->key);
       if (shared > tiers.slot.shared) tiers.slot = {shared, tail->key.size()};
     }
     checkpoints_.ForEach(other, [&](int, const SlotCheckpoint& saved) {
       if (saved.tenant != request.tenant || saved.addons != addons) return;
       const std::vector<int>& point_key = saved.key.empty() ? saved.hist : saved.key;
-      const size_t shared = CommonTokens(point_key, key);
+      const size_t shared = prompt.Shared(point_key);
       if (shared > tiers.point.shared) tiers.point = {shared, point_key.size()};
     });
   }
@@ -469,10 +471,10 @@ size_t BatchSession<E>::PlainStateTokens(const ServeRequest& request) const {
   ServeRequest plain = request;
   plain.rope = RopeMode::Plain;
   plain.tenant = request.plain_tenant;
-  const std::vector<int> key = Key(plain, plain.ids);
+  const PromptMatches prompt = Matches(plain);
   size_t best = 0;
   for (int slot = 0; slot < slots_; ++slot)
-    if (slot_rope_[size_t(slot)] == RopeMode::Plain && Resumable(slot, plain, key))
+    if (slot_rope_[size_t(slot)] == RopeMode::Plain && Resumable(slot, plain, prompt))
       best = std::max(best, resident_[size_t(slot)]->key.size());
   if (cache_.peek) best = std::max(best, cache_.peek(plain));
   return best;
@@ -585,7 +587,7 @@ template <class E>
 std::vector<BatchEvent> BatchSession<E>::Append(uint64_t id, const ServeRequest& request) {
   SettlePrompt();
   RequireHealthy();
-  const Request& old = HeldRequest(id);
+  Request& old = HeldRequest(id);
   const int slot = old.slot;
   const uint64_t generation = old.generation;
   const size_t prompt = old.options.ids.size(), live = prompt + old.count - 1;
@@ -599,7 +601,13 @@ std::vector<BatchEvent> BatchSession<E>::Append(uint64_t id, const ServeRequest&
     if (size_t(engine_.Length()) != live) throw RecoverableOpenError("the held slot has rows after its last token");
   const int replay = old.spec && spec_.replay ? spec_.replay(id) : 0;
   const bool guarded = old.options.cache_tail == "guard", spec = old.spec;
-  auto state = std::make_unique<Request>(id, slot, generation, request, std::move(grammar));
+  // A penalty that counts the whole prompt goes on from the held request's history, which holds all but the new tokens.
+  const auto suffix = std::span<const int>(request.ids).subspan(live + 1);
+  const bool same_history =
+      old.penalties.Active() && request.sampling.penalty_prompt < 0 && request.Penalized(request.sampling);
+  if (same_history) old.penalties.PrepareExtend(suffix);
+  auto state = std::make_unique<Request>(id, slot, generation, request, std::move(grammar),
+                                         same_history ? std::optional(sampling::PenaltyHistory()) : std::nullopt);
   state->cached = state->cursor = live;
   state->replay = state->tail_replay = replay;
   state->from_tail = true;
@@ -615,6 +623,10 @@ std::vector<BatchEvent> BatchSession<E>::Append(uint64_t id, const ServeRequest&
     if (kv_pool_ && (old.options.NativePrompt() || request.tenant != old.options.tenant)) kv_pool_->StopSharing(slot);
     if (cache_.request) cache_.request(id);
     Request& owned = *state;
+    if (same_history) {
+      owned.penalties = std::move(old.penalties);
+      owned.penalties.ExtendPrompt(suffix);
+    }
     active_.at(id) = std::move(state);
     ExpectTail(owned);
     BindRequestImages(owned);  // its cached rows are the live ones

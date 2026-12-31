@@ -150,10 +150,14 @@ template <class E>
 void BatchSession<E>::CopyFromPeers(Request& state) {
   if (state.header_tried || state.cursor != 0) return;
   state.header_tried = true;
+  // No donor serves these: the look-ups below would refuse each slot.
+  if (state.cached != 0 || !exact_resume_ || (!twin_ && !header_min_) || !state.options.images.empty()) return;
+  // No slot's points change before the first copy that succeeds, so all three look-ups share the counts of one prompt.
+  const PromptMatches prompt = Matches(state.options);
   // A longer cold Frontier point of another slot goes before a twin point.
-  const auto twin = TwinDonor(state);
+  const auto twin = TwinDonor(state, prompt);
   const size_t twin_rows = twin ? checkpoints_.At(twin->first, twin->second).hist.size() : 0;
-  if (state.cached == 0 && !SharedFrontierCopy(state, twin_rows) && !TwinCopy(state)) HeaderCopy(state);
+  if (!SharedFrontierCopy(state, twin_rows, prompt) && !TwinCopy(state, twin)) HeaderCopy(state, prompt);
 }
 
 // The disk reads and the join of a launch, right before it runs.
