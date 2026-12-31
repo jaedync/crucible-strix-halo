@@ -10,6 +10,8 @@
 
 pub mod bmp;
 pub mod convert;
+#[cfg(target_arch = "x86_64")]
+mod crc32_fold;
 mod ffi;
 pub mod gif;
 pub mod jpeg;

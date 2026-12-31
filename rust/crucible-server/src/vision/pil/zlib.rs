@@ -1,4 +1,6 @@
 //! zlib through shim.c: the inflate stream of Pillow's ZipDecode.c, Python's zlib.decompressobj and zlib.crc32.
+#[cfg(target_arch = "x86_64")]
+use super::crc32_fold;
 use super::ffi;
 use std::os::raw::c_int;
 
@@ -50,6 +52,27 @@ impl Drop for Inflater {
 
 /// zlib.crc32(data, crc)
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(crc) = crc32_folded(crc, data) {
+        return crc;
+    }
+    crc32_scalar(crc, data)
+}
+
+/// crc32 with carry-less multiplication. None: the text is short, or the CPU does not have the instruction.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn crc32_folded(crc: u32, data: &[u8]) -> Option<u32> {
+    if data.len() < crc32_fold::MIN_BYTES || !is_x86_feature_detected!("pclmulqdq") {
+        return None;
+    }
+    // zlib takes and gives the inverted register.
+    // SAFETY: the CPU has PCLMULQDQ, the only feature that fold needs besides SSE2 of every x86-64 CPU.
+    let (block, tail) = unsafe { crc32_fold::fold(!crc, data) }?;
+    Some(crc32_scalar(crc32_scalar(!0, &block), tail))
+}
+
+/// The CRC of zlib itself.
+pub(super) fn crc32_scalar(crc: u32, data: &[u8]) -> u32 {
     // SAFETY: data is valid for data.len() bytes; crc32 only reads it.
     (unsafe { ffi::pil_crc32(crc.into(), data.as_ptr(), data.len()) }) as u32
 }
