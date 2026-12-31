@@ -10,6 +10,11 @@ The [README](../README.md) shows the `v0.58.2` five-family sweep and the `v0.58.
 The five families are `NemoChonk Nano`, `Qwen 4 35B`, `Qwen 3.8 Flash Next`, `GLM 5.3 Flash`, and `DeepSeek V4.1 Flash`.
 Compare rates only for the same prompts, pack, settings, and stream count. Earlier per-release sweeps and October 2026 baselines live in [Results](RESULTS.md#archived-release-sweeps).
 
+**LM-head screening note.**
+Default decode requests without `logprobs` use `CRUCIBLE_HEAD_SCREEN=auto` where supported ([`engine/exl3/head_screen.h`](../engine/exl3/head_screen.h), [`engine/switches.h`](../engine/switches.h)).
+Requests with `logprobs` bypass `CRUCIBLE_HEAD_SCREEN=auto` and evaluate the full unscreened LM head.
+KLD tables captured via OpenAI `logprobs` therefore measure the full unscreened LM head rather than the screened default path.
+
 ## Unified v0.58.2 sweep (five families)
 
 As of `v0.58.2` (Dec 25, 2026, commit `4450205`), we ran a unified five-family sweep on Radeon 8060S (`gfx1151`, 128 GB LPDDR5X UMA, ROCm 10.2).
