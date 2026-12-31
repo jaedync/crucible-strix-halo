@@ -141,49 +141,37 @@ void BatchSession<E>::RunStepBucket(const AddonBucket& bucket, const std::map<in
   crucible::ScopedHeadScreenHint step_hs(engine_, PassHeadHint(ids, HeadScreenHint::kGreedy));
   BindRoute(*active_.at(ids.front()));
   BindScores(ids, std::identity{});
-  const auto& single = *active_.at(ids.front());
-  rabitq::Scope screen(engine_, rabitq::MakePlan(single.ActiveSampling(), ids.size() != 1 ||
-      single.options.grammar || single.options.top_logprobs || check_));
   const auto greedy = engine_.ForwardBatch(tokens, slots);
   if (greedy.size() != ids.size()) throw std::runtime_error("engine returned the wrong batch width");
   std::vector<int> sampled;
   sampled.reserve(ids.size());
-  if (screen.request.packet) {
-    const auto& options = single.ActiveSampling();
-    const auto position = single.options.ids.size() + single.count;
-    const auto id = rabitq::Draw(screen.request, kVocab, options, single.penalties, position);
-    // Sample() can reuse the tentative argmax on a greedy row. A failed
-    // certificate invalidates that ID as well as the sparse distribution.
-    sampled.push_back(id ? *id : sampling::Draw(engine_.CopyLogits(1, 0), options, single.penalties, position));
-  } else {
-    const auto packets = CollectBatchShortlistPackets(ids);
-    // Pre-fill guaranteed armed filtered grammar masks in parallel across independent requests.
-    std::vector<Constraint*> batch_grammars(ids.size(), nullptr);
-    size_t batch_grammar_count = 0;
-    const bool screen_active = HeadScreenFromEnv();
-    for (size_t row = 0; row < ids.size(); ++row) {
-      Request& st = *active_.at(ids[row]);
-      if (!st.options.grammar || st.options.grammar->Free()) continue;
-      const sampling::Options& opt = st.ActiveSampling();
-      const bool needs_mask = opt.temperature > 0 &&
-          (opt.top_k == 0 || opt.top_k > constraint_detail::kFastTopKMax) &&
-          (opt.top_k > 0 || opt.top_p < 1 || opt.min_p > 0);
-      const bool may_screen = screen_active && !st.options.top_logprobs && sampling::CanScreenSupport(opt);
-      if (needs_mask && !may_screen) {
-        batch_grammars[row] = st.options.grammar.get();
-        ++batch_grammar_count;
-      }
+  const auto packets = CollectBatchShortlistPackets(ids);
+  // Pre-fill guaranteed armed filtered grammar masks in parallel across independent requests.
+  std::vector<Constraint*> batch_grammars(ids.size(), nullptr);
+  size_t batch_grammar_count = 0;
+  const bool screen_active = HeadScreenFromEnv();
+  for (size_t row = 0; row < ids.size(); ++row) {
+    Request& st = *active_.at(ids[row]);
+    if (!st.options.grammar || st.options.grammar->Free()) continue;
+    const sampling::Options& opt = st.ActiveSampling();
+    const bool needs_mask = opt.temperature > 0 &&
+        (opt.top_k == 0 || opt.top_k > constraint_detail::kFastTopKMax) &&
+        (opt.top_k > 0 || opt.top_p < 1 || opt.min_p > 0);
+    const bool may_screen = screen_active && !st.options.top_logprobs && sampling::CanScreenSupport(opt);
+    if (needs_mask && !may_screen) {
+      batch_grammars[row] = st.options.grammar.get();
+      ++batch_grammar_count;
     }
-    std::vector<std::vector<uint32_t>> batch_masks;
-    if (batch_grammar_count >= 2) {
-      batch_masks.resize(ids.size());
-      FillConstraintMasks(batch_grammars, batch_masks);
-    }
-    for (size_t row = 0; row < ids.size(); ++row) {
-      const std::span<const uint32_t> prefilled =
-          batch_masks.empty() ? std::span<const uint32_t>{} : std::span<const uint32_t>(batch_masks[row]);
-      sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets, prefilled));
-    }
+  }
+  std::vector<std::vector<uint32_t>> batch_masks;
+  if (batch_grammar_count >= 2) {
+    batch_masks.resize(ids.size());
+    FillConstraintMasks(batch_grammars, batch_masks);
+  }
+  for (size_t row = 0; row < ids.size(); ++row) {
+    const std::span<const uint32_t> prefilled =
+        batch_masks.empty() ? std::span<const uint32_t>{} : std::span<const uint32_t>(batch_masks[row]);
+    sampled.push_back(Sample(*active_.at(ids[row]), greedy[row], int(row), nullptr, packets, prefilled));
   }
   // The draft catch-up reads the pass's rows, so it runs before any next bucket or publication can close a request.
   std::vector<uint64_t> spec_ids;

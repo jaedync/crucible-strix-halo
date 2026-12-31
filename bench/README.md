@@ -17,7 +17,6 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | `explore/` | Exploratory prompt generators (`nx_prompts.py`, `source_prompts.py`) |
 | `kernels/` | Rank 8 bench-only EXL3 and microbenchmark kernel headers |
 | [`nemochonk_kernels/`](nemochonk_kernels/README.md) | Standalone `gfx1151` Wave32 checks for NemoChonk DSA, GDP, and Huffman kernels |
-| `rabitq/` | Split-RaBitQ tail audit harness, PCA builder, and paired sampled decode driver |
 | `retune/` | Kernel retuning probes (`rk.hip`) |
 | [`suite/`](suite/README.md) | Reproducible resident benchmark suite (`run.py`, `resident.hip`, `prompts.json`) |
 | [`suite/conversations/`](suite/conversations/README.md) | Scripted multi-turn agent cache-performance fixtures |

@@ -1363,7 +1363,6 @@ struct EngineCleanupHarness {
   std::unique_ptr<MockDevHandle> paged_kv_ctrl_;
   std::unique_ptr<MockDevHandle> paged_kv_slab_;
   std::unique_ptr<MockDevHandle> head_screen_;
-  std::unique_ptr<MockDevHandle> rq_;
   LookaheadRunner lookahead_;
   FILE* route_dump_ = nullptr;
   float* partial_ = reinterpret_cast<float*>(0x1000);
@@ -1527,22 +1526,6 @@ void TestEngineReleaseOwnedResourcesSyncOrderAndCatchAll() {
     CHECK(mock_hip::LiveStreamCount() == 0);
     CHECK(mock_hip::LiveEventCount() == 0);
     CHECK(mock_hip::double_frees.load() == 0);
-  }
-
-  // A partially initialized engine may own only a RaBitQ index.
-  mock_hip::ResetFaults();
-  {
-    EngineCleanupHarness eng;
-    eng.rq_ = std::make_unique<EngineCleanupHarness::MockDevHandle>(64);
-    mock_hip::ClearCallLog(true);
-    eng.ReleaseOwnedResources();
-    CHECK(!eng.rq_);
-    const auto log = mock_hip::SnapshotCallLog();
-    mock_hip::ClearCallLog(false);
-    const auto sync = std::find(log.begin(), log.end(), "hipDeviceSynchronize");
-    const auto release = std::find(log.begin(), log.end(), "hipFree");
-    CHECK(sync < release && release != log.end());
-    CHECK(mock_hip::LiveDevCount() == 0);
   }
 
   // Case 2: Only lead_ready_, marks_, peft_lora_, and draft_groups_[2] present (no m_.buffers / owned_allocs_)

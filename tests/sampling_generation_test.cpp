@@ -242,13 +242,6 @@ static void WideCopies() {
 static void NativeHeadRuns() {
   struct ScreenEngine : Engine {
     int packets = 0;
-    bool reject = false;
-    rabitq::Request* rabitq_request = nullptr;
-    rabitq::Packet bad{};
-    std::vector<int> Forward(const int* tokens, int rows, int replay, int commit, const std::string& dump = "") {
-      if (reject && rabitq_request) rabitq_request->packet = &bad;
-      return Engine::Forward(tokens, rows, replay, commit, dump);
-    }
     HeadScreenHint hint = HeadScreenHint::kExact;
     HeadScreenHint SetHeadScreenHint(HeadScreenHint value) {
       assert(value == HeadScreenHint::kExact);
@@ -276,11 +269,6 @@ static void NativeHeadRuns() {
     const auto run = [&] { return GenerateSampled(engine, prompt, o, stacks.data(), carry.data(), copy, [](int) {}, metrics); };
     const auto expected = run().ids;
     const int before = engine.packets;
-    // A rejected RaBitQ packet requires the full row, not a second screen.
-    engine.reject = true;
-    assert(run().ids == expected);
-    assert(engine.packets == before);
-    engine.reject = false;
     o.spec = 4;
     assert(run().ids == expected);
     if (!k && HeadScreenFromEnv()) assert(before > 0 && engine.packets > before);
