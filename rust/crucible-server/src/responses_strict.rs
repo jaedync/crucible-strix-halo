@@ -16,12 +16,14 @@ use crate::structured::{
     CallForm, ChoiceKind, SpecBudget, TagBudget,
 };
 use crate::tool_requests::function_name;
+use crucible_chat::exact_cache::ExactCache;
 use crucible_chat::tools::schema::{
     check_schema, json_value, WorkBudget, MAX_GRAMMAR_SCHEMA_NODES, MAX_SCHEMA_BYTES, MAX_SCHEMA_NODES,
 };
 use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::BTreeSet;
+use std::convert::Infallible;
 
 /// The request-wide source, emitted-tag, and final structural-tag envelope budgets.
 #[derive(Clone)]
@@ -340,6 +342,8 @@ fn function_mut(tool: &mut Value) -> Option<&mut Value> {
 /// responses_strict.strict_default: http.py calls this with the chat body of a Responses request before
 /// validate_request. It sets strict on each function tool that has none (chat_tools leaves the key out).
 pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str>) {
+    /// The strict flag of each tool that had none, in list order.
+    static STRICT_FLAGS: ExactCache<Vec<Option<bool>>> = ExactCache::new();
     let Value::Dict(chat) = chat else {
         return;
     };
@@ -364,7 +368,23 @@ pub fn strict_default(chat: &mut Value, structured: bool, call_form: Option<&str
     if unset.is_empty() {
         return;
     }
-    apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), parallel, structured, call_form);
+    if !structured {
+        apply_default(tools, &unset, answer.as_ref(), choice.as_ref(), parallel, structured, call_form);
+        return;
+    }
+    let options = format!("{:?}", (parallel, call_form));
+    let flags = STRICT_FLAGS.get_or_compute(&options, &[answer.as_slice(), choice.as_slice(), tools], Vec::len, || {
+        let mut tools = tools.clone();
+        apply_default(&mut tools, &unset, answer.as_ref(), choice.as_ref(), parallel, structured, call_form);
+        let strict = |tool: &Value| tool.get("function")?.get("strict").map(Value::truthy);
+        Ok::<_, Infallible>(unset.iter().map(|&i| strict(&tools[i])).collect())
+    });
+    let Ok(flags) = flags;
+    for (&i, strict) in unset.iter().zip(flags.iter()) {
+        if let (Some(Value::Dict(function)), Some(strict)) = (function_mut(&mut tools[i]), strict) {
+            function.insert("strict".into(), Value::Bool(*strict));
+        }
+    }
 }
 
 /// responses_strict.prompt_request: the request with the template's tools when the template renders strict flags (an
@@ -467,6 +487,37 @@ mod tests {
         let mut body = json(r#"{"messages": []}"#);
         strict_default(&mut body, false, None);
         assert_eq!(dumps_ascii(&body), r#"{"messages": []}"#);
+    }
+
+    #[test]
+    fn a_repeated_tool_list_gets_the_flags_of_the_checks() {
+        let refused = r#"{"type": "function", "function": {"name": "bad", "parameters": {"type": "object", "properties": {"a": {"not": {}}}}}}"#;
+        let lists = [
+            vec![ADD.to_string()],
+            vec![with_strict("true"), ADD.replace("add", "b"), refused.to_string()],
+            vec![refused.to_string(), with_strict("false"), ADD.replace("add", "c")],
+        ];
+        for tools in lists.iter().chain(&lists).chain(&lists) {
+            for (extra, form) in [("", None), (r#"{"tool_choice": "required"}"#, Some("hy4")), (r#"{"parallel_tool_calls": false}"#, None)] {
+                let mut body = chat(tools);
+                if let (Value::Dict(body), false) = (&mut body, extra.is_empty()) {
+                    body.extend(json(extra).as_dict().unwrap().clone());
+                }
+                let mut expected = body.clone();
+                let choice = body.get("tool_choice").cloned();
+                let parallel = body.get("parallel_tool_calls").is_none();
+                let Some(Value::List(list)) = expected.as_dict().unwrap().get("tools").cloned() else { unreachable!() };
+                let mut list = list;
+                let unset = (0..list.len()).filter(|&i| !list[i].get("function").unwrap().as_dict().unwrap().contains_key("strict"));
+                let unset: BTreeSet<usize> = unset.collect();
+                apply_default(&mut list, &unset, None, choice.as_ref(), parallel, true, form);
+                if let Value::Dict(expected) = &mut expected {
+                    expected.insert("tools".into(), Value::List(list));
+                }
+                strict_default(&mut body, true, form);
+                assert_eq!(dumps_ascii(&body), dumps_ascii(&expected));
+            }
+        }
     }
 
     #[test]

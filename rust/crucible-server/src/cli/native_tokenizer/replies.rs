@@ -1,8 +1,6 @@
 //! What the content string of a returned reply does not show, for the next prompt with this reply.
 use super::*;
-use super::system_prompt::with_system_prompt;
 use crucible_chat::reply_marks::{reply_text, Marks};
-use std::borrow::Cow;
 
 #[cfg(test)]
 mod tests;
@@ -97,13 +95,13 @@ impl NativeTokenizer {
         replies: &ReplyMemory<u32>,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
     ) -> Res<Vec<nemochonk::Segment>> {
         self.nemochonk_prompt_segments_with(
             replies,
             request,
             add_generation_prompt,
-            messages,
+            probe,
             self.system_prompt.as_deref(),
         )
     }
@@ -113,21 +111,21 @@ impl NativeTokenizer {
         replies: &ReplyMemory<u32>,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
         system_prompt: Option<&str>,
     ) -> Res<Vec<nemochonk::Segment>> {
-        Self::nemochonk_segments(replies, request, add_generation_prompt, messages, system_prompt)
+        Self::nemochonk_segments(replies, request, add_generation_prompt, probe, system_prompt)
     }
 
     pub(super) fn nemochonk_segments(
         replies: &ReplyMemory<u32>,
         request: &Request,
         add_generation_prompt: bool,
-        messages: Option<&[Value]>,
+        probe: Option<&ProbeChat<'_>>,
         system_prompt: Option<&str>,
     ) -> Res<Vec<nemochonk::Segment>> {
         let replies = (request.cache_control != "bypass").then_some(replies);
-        let tools = if request.tool_choice.as_str() == Some("none") { &[][..] } else { Self::tools_of(request) };
+        let tools = advertised_tools(request, probe);
         let effort = request.effort_word.as_deref().or_else(|| {
             if !request.enable_thinking {
                 Some("low")
@@ -137,7 +135,7 @@ impl NativeTokenizer {
                 Some(request.reasoning_effort.as_str())
             }
         });
-        let messages = with_system_prompt(messages.unwrap_or(&request.messages), system_prompt);
+        let messages = chat_messages(request, probe, system_prompt);
         let mut segments = nemochonk::prompt_with_replies(
             &messages,
             tools,
@@ -154,12 +152,20 @@ impl NativeTokenizer {
     }
 
     /// The history as the model wrote it. Only Muse-Glimmer writes a reply as more than one message.
-    pub(super) fn split_replies<'a>(&self, messages: &'a [Value], request: &Request) -> Cow<'a, [Value]> {
+    pub(super) fn split_replies<'a>(
+        &self,
+        messages: Vec<Cow<'a, Value>>,
+        request: &Request,
+    ) -> Vec<Cow<'a, Value>> {
         match &self.kind {
             Kind::Hf { template, muse_replies, .. } if template.muse_glimmer && request.cache_control != "bypass" => {
-                muse_glimmer::split_replies(messages, muse_replies)
+                let split = |message: Cow<'a, Value>| match muse_glimmer::split_reply(&message, muse_replies) {
+                    Some(parts) => parts.into_iter().map(Cow::Owned).collect(),
+                    None => vec![message],
+                };
+                messages.into_iter().flat_map(split).collect()
             }
-            _ => messages.into(),
+            _ => messages,
         }
     }
 

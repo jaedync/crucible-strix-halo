@@ -22,6 +22,7 @@ mod properties;
 use crate::dict;
 use crate::error::ApiError;
 use crate::request::Request;
+use crucible_chat::exact_cache::{value_bytes, ExactCache};
 use crucible_chat::pyjson;
 use crucible_chat::tools::schema::{
     check_schema, is_schema_limit, resolve, types, TypeSet, WorkBudget, MAX_GRAMMAR_SCHEMA_NODES,
@@ -35,6 +36,7 @@ use grammar_limits::GrammarBudget;
 use schema_exact::check_exact;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// The longest run of JSON whitespace inside a tool call value.
 pub const MAX_WHITESPACE: i64 = 16;
@@ -1232,12 +1234,35 @@ pub fn constraint(
     field: &str,
     form: Option<&str>,
 ) -> Result<Option<Value>, ApiError> {
-    let answer = response_format(body.get("response_format"), kind, field)?;
+    static CONSTRAINTS: ExactCache<Option<Value>> = ExactCache::new();
+    let format = body.get("response_format");
+    let strict = enforced(tools);
+    let options = (kind, parallel, field, form);
+    let build = || build_constraint(format, tools, strict, choice, options);
+    // Without one of these the result needs no schema work, or only that of the implicit call syntax.
+    if format.is_none_or(Value::is_null) && choice.as_str() == Some("auto") && !strict {
+        return build();
+    }
+    let options = format!("{options:?}");
+    let lists = [format.map(std::slice::from_ref).unwrap_or_default(), std::slice::from_ref(choice), tools];
+    let bytes = |constraint: &Option<Value>| constraint.as_ref().map_or(0, value_bytes);
+    CONSTRAINTS.get_or_compute(&options, &lists, bytes, build).map(Arc::unwrap_or_clone)
+}
+
+/// constraint without its cache. strict: enforced(tools). The last argument: kind, parallel, field and form.
+fn build_constraint(
+    format: Option<&Value>,
+    tools: &[Value],
+    strict: bool,
+    choice: &Value,
+    (kind, parallel, field, form): (&str, bool, &str, Option<&str>),
+) -> Result<Option<Value>, ApiError> {
+    let answer = response_format(format, kind, field)?;
     let require_answer = matches!(answer, Some(Answer::TriggeredSuffix(_)));
     if require_answer && !tools.is_empty() {
         return Err(ApiError::param(format!("{field} triggered_suffix cannot be used with tools."), field));
     }
-    let requested = answer.is_some() || choice.as_str() != Some("auto") || enforced(tools);
+    let requested = answer.is_some() || choice.as_str() != Some("auto") || strict;
     let nemochonk = form == Some("nemochonk");
     // Only NemoChonk has an implicit call syntax: its calls start at the control token [TOOL_CALLS]. Prose never holds
     // that token, so the grammar cannot turn prose into a call, and the engine keeps its GPU draws. Qwen, Hy4 and
@@ -2141,6 +2166,41 @@ mod tests {
         let limit = "constraint_limit: the grammar compile exceeds kHelperDeadlineMs = 5000";
         assert!(engine_refusal(Some(limit)).unwrap().contains("(5 s)"));
         const { assert!(0.0 < COMPILE_POLL_SECONDS && COMPILE_POLL_SECONDS <= 0.05 && COMPILE_WAIT_SECONDS >= 60.0) };
+    }
+
+    #[test]
+    fn a_repeated_request_gets_the_constraint_of_the_first_one() {
+        let loose = crate::validation::validate_tools(&v(TOOLS)).unwrap();
+        let mut strict = loose.clone();
+        for tool in &mut strict {
+            let Value::Dict(tool) = tool else { unreachable!() };
+            let Some(Value::Dict(function)) = tool.get_mut("function") else { unreachable!() };
+            function.insert("strict".into(), Value::Bool(true));
+        }
+        let name = function_name(&loose[0]);
+        let choices = [r#""auto""#, r#""none""#, r#""required""#, &format!(r#"{{"function": {{"name": "{name}"}}}}"#)];
+        let formats = [
+            r#"{}"#,
+            r#"{"response_format": null}"#,
+            r#"{"response_format": {"type": "text"}}"#,
+            r#"{"response_format": {"type": "json_object"}}"#,
+            r#"{"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object"}}}}"#,
+            r#"{"response_format": {"type": "wrong"}}"#,
+        ];
+        for _ in 0..3 {
+            for (tools, choice, format) in
+                [&loose, &strict].into_iter().flat_map(|tools| choices.iter().flat_map(move |c| formats.map(|f| (tools, c, f))))
+            {
+                for (parallel, form) in [(true, None), (false, None), (true, Some("hy4")), (true, Some("nemochonk"))] {
+                    let (body, choice) = (v(format), v(choice));
+                    let body = body.as_dict().unwrap();
+                    let format = body.get("response_format");
+                    let expected = build_constraint(format, tools, enforced(tools), &choice, ("chat", parallel, "field", form));
+                    let got = constraint(body, "chat", tools, &choice, parallel, "field", form);
+                    assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                }
+            }
+        }
     }
 
     #[test]

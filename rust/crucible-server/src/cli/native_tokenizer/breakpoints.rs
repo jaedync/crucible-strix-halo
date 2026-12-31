@@ -1,7 +1,9 @@
 //! Cache-breakpoint sentinel splicing, request-local piece memoization, and parallel probe dispatch (ANTHROPIC-02).
+use super::probe_chat::ProbeChat;
 use crate::request::CacheBreakpoint;
 use crucible_chat::content::EncodingCache;
-use crucible_chat::Value;
+use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -296,12 +298,16 @@ pub(super) fn first_later_result(messages: &[Value], msg_idx: usize) -> Option<u
     called.find_map(|id| later.iter().position(|result| *result == Some(id))).map(|at| msg_idx + 1 + at)
 }
 
+/// The messages of a probe: a changed copy of one message, and the others borrowed.
+fn with_message(messages: &[Value], msg_idx: usize, message: Dict) -> Vec<Cow<'_, Value>> {
+    let mut probe: Vec<Cow<'_, Value>> = messages.iter().map(Cow::Borrowed).collect();
+    probe[msg_idx] = Cow::Owned(Value::Dict(message));
+    probe
+}
+
 /// Put the sentinel at the start of a message.
-pub(super) fn splice_sentinel_at_start(messages: &[Value], msg_idx: usize) -> Option<Vec<Value>> {
-    let mut probe_msgs = messages.to_vec();
-    let Value::Dict(msg_dict) = probe_msgs.get_mut(msg_idx)? else {
-        return None;
-    };
+pub(super) fn splice_sentinel_at_start(messages: &[Value], msg_idx: usize) -> Option<Vec<Cow<'_, Value>>> {
+    let mut msg_dict = messages.get(msg_idx)?.as_dict()?.clone();
     match msg_dict.get_mut("content") {
         Some(Value::Str(s)) => s.insert_str(0, BREAKPOINT_SENTINEL),
         Some(Value::List(parts)) => {
@@ -313,7 +319,7 @@ pub(super) fn splice_sentinel_at_start(messages: &[Value], msg_idx: usize) -> Op
         }
         _ => return None,
     }
-    Some(probe_msgs)
+    Some(with_message(messages, msg_idx, msg_dict))
 }
 
 fn trim_trailing_text_parts(parts: &mut [Value]) {
@@ -328,21 +334,17 @@ fn trim_trailing_text_parts(parts: &mut [Value]) {
     }
 }
 
-/// Clone the full `messages` slice and splice `BREAKPOINT_SENTINEL` in place at the breakpoint target.
+/// Splice `BREAKPOINT_SENTINEL` in place at the breakpoint target, in a copy of the target message.
 /// When `trim_end` is true, strip trailing whitespace at message boundaries so templates using `|trim`
 /// or `rstrip` still align with the real prompt tokens.
-pub(super) fn splice_breakpoint_in_place(
-    messages: &[Value],
+pub(super) fn splice_breakpoint_in_place<'a>(
+    messages: &'a [Value],
     bp: &CacheBreakpoint,
     trim_end: bool,
-) -> Option<Vec<Value>> {
+) -> Option<Vec<Cow<'a, Value>>> {
     match *bp {
         CacheBreakpoint::MessagePart { msg_idx, part_idx, text_byte_end } => {
-            if msg_idx >= messages.len() {
-                return None;
-            }
-            let mut probe_msgs = messages.to_vec();
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else { return None };
+            let mut msg_dict = messages.get(msg_idx)?.as_dict()?.clone();
             match msg_dict.get_mut("content") {
                 Some(Value::Str(s)) => {
                     let end = text_byte_end?;
@@ -381,7 +383,7 @@ pub(super) fn splice_breakpoint_in_place(
                 }
                 _ => return None,
             }
-            Some(probe_msgs)
+            Some(with_message(messages, msg_idx, msg_dict))
         }
         CacheBreakpoint::Message(msg_idx) => {
             if msg_idx + 1 >= messages.len() {
@@ -394,8 +396,7 @@ pub(super) fn splice_breakpoint_in_place(
             if has_tool_calls {
                 return splice_sentinel_at_start(messages, msg_idx + 1);
             }
-            let mut probe_msgs = messages.to_vec();
-            let Value::Dict(msg_dict) = &mut probe_msgs[msg_idx] else { return None };
+            let mut msg_dict = messages[msg_idx].as_dict()?.clone();
             match msg_dict.get_mut("content") {
                 Some(Value::Str(s)) => {
                     if trim_end {
@@ -416,7 +417,7 @@ pub(super) fn splice_breakpoint_in_place(
                 }
                 _ => return None,
             }
-            Some(probe_msgs)
+            Some(with_message(messages, msg_idx, msg_dict))
         }
         CacheBreakpoint::Tool(_) => None,
     }
@@ -514,13 +515,46 @@ fn plan_breakpoint_tasks(request: &crate::request::Request, tools: &[Value]) -> 
     BreakpointPlan { unique_bps, tasks, later_targets, bp_later_slot }
 }
 
+/// The count of the leading IDs that are equal. A block compares as one memory comparison.
+fn common_prefix_len(a: &[i64], b: &[i64]) -> usize {
+    const BLOCK_IDS: usize = 64;
+    let (a_blocks, b_blocks) = (a.as_chunks::<BLOCK_IDS>().0, b.as_chunks::<BLOCK_IDS>().0);
+    let equal = a_blocks.iter().zip(b_blocks).take_while(|(x, y)| x == y).count() * BLOCK_IDS;
+    equal + a[equal..].iter().zip(&b[equal..]).take_while(|(x, y)| x == y).count()
+}
+
+/// Cut a rendered prompt at the only sentinel in it. text gives the text of a segment. None: the prompt does not have
+/// exactly one sentinel.
+pub(super) fn cut_at_sentinel<S>(
+    segments: &mut Vec<S>,
+    sentinel: &str,
+    text: impl Fn(&mut S) -> Option<&mut String>,
+) -> Option<()> {
+    let mut found = None;
+    for (idx, segment) in segments.iter_mut().enumerate() {
+        let Some(text) = text(segment) else { continue };
+        let Some(pos) = text.find(sentinel) else { continue };
+        if found.is_some() || text[pos + sentinel.len()..].contains(sentinel) {
+            return None;
+        }
+        found = Some((idx, pos));
+    }
+    let (idx, pos) = found?;
+    segments.truncate(idx + 1);
+    if pos > 0 {
+        text(&mut segments[idx])?.truncate(pos);
+    } else {
+        segments.pop();
+    }
+    Some(())
+}
+
 fn collect_breakpoint_offsets(
     ids: &[i64],
     image_spans: &[(usize, usize)],
     plan: &BreakpointPlan,
     outputs: &BreakpointOutputs,
 ) -> Vec<i64> {
-    let lcp = |a: &[i64], b: &[i64]| a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
     let mut out: Vec<i64> = Vec::with_capacity(plan.unique_bps.len());
     for (bp_slot, bp) in plan.unique_bps.iter().enumerate() {
         let resolved_pos = match *bp {
@@ -529,7 +563,7 @@ fn collect_breakpoint_offsets(
                 let probe = outputs.tool_probe[bp_slot].get().and_then(Option::as_deref);
                 match (base, probe) {
                     (Some(base_ids), Some(probe_ids)) if base_ids != probe_ids => {
-                        let tool_end = lcp(base_ids, probe_ids);
+                        let tool_end = common_prefix_len(base_ids, probe_ids);
                         (tool_end > 0 && ids.starts_with(&base_ids[..tool_end])).then_some(tool_end)
                     }
                     _ => None,
@@ -640,11 +674,11 @@ impl super::NativeTokenizer {
         &self,
         request: &crate::request::Request,
         ids: &[i64],
-        probe: &[Value],
+        probe: Vec<Cow<'_, Value>>,
         memo: Option<&ProbePieceMemo<'_>>,
     ) -> Option<usize> {
-        let prefix = self.encode_prefix_before_sentinel(request, probe, None, BREAKPOINT_SENTINEL, memo)?;
-        let common = prefix.iter().zip(ids.iter()).take_while(|(x, y)| x == y).count();
+        let prefix = self.encode_probe(request, &probe.into(), Some(BREAKPOINT_SENTINEL), memo)?;
+        let common = common_prefix_len(&prefix, ids);
         (common >= prefix.len().saturating_sub(1)).then_some(common)
     }
 
@@ -657,10 +691,10 @@ impl super::NativeTokenizer {
     ) -> Option<usize> {
         let messages = &request.messages;
         splice_breakpoint_in_place(messages, bp, false)
-            .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
             .or_else(|| {
                 splice_breakpoint_in_place(messages, bp, true)
-                    .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
             })
     }
 
@@ -680,7 +714,7 @@ impl super::NativeTokenizer {
         let in_place = self.verify_in_place_breakpoint(request, ids, bp, None);
         let later = first_later_result(messages, msg_idx)
             .and_then(|at| splice_sentinel_at_start(messages, at))
-            .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, None));
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, None));
         [in_place, later].into_iter().flatten().min()
     }
 
@@ -733,14 +767,15 @@ impl super::NativeTokenizer {
         let eval_later = |later_slot: usize, at: usize| -> Option<usize> {
             *outputs.later[later_slot].get_or_init(|| {
                 splice_sentinel_at_start(&request.messages, at)
-                    .and_then(|probe| self.verify_sentinel_probe(request, ids, &probe, memo))
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
             })
         };
 
         let exec_task = |task_idx: usize| match plan.tasks[task_idx] {
             ProbeTask::ToolBase { bp_slot, tool_idx } => {
                 let probe_msgs = tool_msgs.as_deref().expect("tool probe messages");
-                let res = self.encode_probe_full(request, probe_msgs, Some(&tools[..=tool_idx]), memo);
+                let chat = ProbeChat { tools: Some(&tools[..=tool_idx]), ..ProbeChat::of(probe_msgs) };
+                let res = self.encode_probe(request, &chat, None, memo);
                 let _ = outputs.tool_base[bp_slot].set(res);
             }
             ProbeTask::ToolProbe { bp_slot, tool_idx } => {
@@ -754,18 +789,19 @@ impl super::NativeTokenizer {
                         "parameters" => crate::dict! {"type" => "object", "properties" => crucible_chat::Dict::new()},
                     }
                 }));
-                let res = self.encode_probe_full(request, probe_msgs, Some(&probe_tools), memo);
+                let chat = ProbeChat { tools: Some(&probe_tools), ..ProbeChat::of(probe_msgs) };
+                let res = self.encode_probe(request, &chat, None, memo);
                 let _ = outputs.tool_probe[bp_slot].set(res);
             }
             ProbeTask::LastMessage { bp_slot } => {
                 let res = self
-                    .encode_probe_full(request, &request.messages, None, memo)
+                    .encode_probe(request, &ProbeChat::of(&request.messages), None, memo)
                     .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
                 let _ = outputs.direct_pos[bp_slot].set(res);
             }
             ProbeTask::ToolCallMessage { bp_slot, msg_idx, later_slot } => {
                 let direct = self
-                    .encode_probe_full(request, &request.messages[..=msg_idx], None, memo)
+                    .encode_probe(request, &ProbeChat::of(&request.messages[..=msg_idx]), None, memo)
                     .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
                 if direct.is_some() {
                     let _ = outputs.direct_pos[bp_slot].set(direct);
@@ -833,7 +869,57 @@ impl super::NativeTokenizer {
 mod tests {
     use super::*;
     use crate::cli::native_tokenizer::pieces::PieceCache;
+    use proptest::prelude::*;
     use std::sync::atomic::AtomicUsize;
+
+    proptest! {
+        #[test]
+        fn common_prefix_len_counts_the_equal_leading_ids(
+            head in prop::collection::vec(0i64..3, 0..300),
+            a in prop::collection::vec(0i64..3, 0..5),
+            b in prop::collection::vec(0i64..3, 0..5),
+        ) {
+            let (a, b) = ([head.clone(), a].concat(), [head, b].concat());
+            let expected = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            prop_assert_eq!(common_prefix_len(&a, &b), expected);
+        }
+
+        #[test]
+        fn cut_at_sentinel_keeps_the_text_before_the_only_sentinel(
+            texts in prop::collection::vec(prop::collection::vec(prop::sample::select(&["a", "b", "#!"][..]), 0..4), 0..6),
+        ) {
+            let texts: Vec<String> = texts.iter().map(|parts| parts.concat()).collect();
+            let mut cut = texts.clone();
+            let found = cut_at_sentinel(&mut cut, "#!", |text| Some(text));
+            // No text ends in a part of the sentinel, so the joined text has the same sentinels.
+            let joined = texts.concat();
+            prop_assert_eq!(found.is_some(), joined.matches("#!").count() == 1);
+            if found.is_some() {
+                prop_assert_eq!(cut.concat(), joined.split("#!").next().unwrap());
+                prop_assert_eq!(&cut[..cut.len().saturating_sub(1)], &texts[..cut.len().saturating_sub(1)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_splice_copies_only_the_message_that_it_changes() {
+        let message = |text: &str| Value::Dict(crate::dict! {"role" => "user", "content" => text});
+        let messages = [message("a"), message("b \n"), message("c")];
+        let part = CacheBreakpoint::MessagePart { msg_idx: 1, part_idx: 0, text_byte_end: Some(1) };
+        let probes = [
+            (splice_breakpoint_in_place(&messages, &CacheBreakpoint::Message(1), false), format!("b \n{BREAKPOINT_SENTINEL}")),
+            (splice_breakpoint_in_place(&messages, &CacheBreakpoint::Message(1), true), format!("b{BREAKPOINT_SENTINEL}")),
+            (splice_breakpoint_in_place(&messages, &part, false), format!("b{BREAKPOINT_SENTINEL} \n")),
+            (splice_sentinel_at_start(&messages, 1), format!("{BREAKPOINT_SENTINEL}b \n")),
+        ];
+        for (probe, text) in probes {
+            let probe = probe.unwrap();
+            assert!(matches!(probe[..], [Cow::Borrowed(_), Cow::Owned(_), Cow::Borrowed(_)]));
+            assert_eq!(probe[1].get("content").and_then(Value::as_str), Some(text.as_str()));
+        }
+        assert!(splice_sentinel_at_start(&messages, 3).is_none());
+        assert_eq!(messages[1].get("content").and_then(Value::as_str), Some("b \n"));
+    }
 
     #[test]
     fn probe_piece_memo_deduplicates_concurrent_work_and_restores_budget() {

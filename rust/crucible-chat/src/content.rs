@@ -14,7 +14,7 @@ use crate::{Error, Result};
 use indexmap::IndexMap;
 use regex::Regex;
 use sha2::{Digest, Sha256};
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -268,14 +268,14 @@ impl ContentEncoder {
     /// escape: (messages, tools) with each special-token string and edge character replaced by a sentinel, and
     /// {sentinel: string}. The lists keep their lengths, so a message part keeps its index.
     /// In an assistant message, the generated tokens of a remembered returned text stay.
-    pub fn escape(&self, messages: &[Value], tools: &[Value]) -> Result<Escaped> {
+    pub fn escape<M: Borrow<Value>>(&self, messages: &[M], tools: &[Value]) -> Result<Escaped> {
         let mut texts = Vec::new();
-        messages.iter().chain(tools).for_each(|v| Self::strings(v, &mut texts));
+        messages.iter().map(Borrow::borrow).chain(tools).for_each(|v| Self::strings(v, &mut texts));
         let table = self.sentinels(&texts)?;
         if table.is_empty() {
-            return Ok((messages.to_vec(), tools.to_vec(), BTreeMap::new()));
+            return Ok((messages.iter().map(|m| m.borrow().clone()).collect(), tools.to_vec(), BTreeMap::new()));
         }
-        let messages = messages.iter().map(|m| self.replace_message(m, &table)).collect();
+        let messages = messages.iter().map(|m| self.replace_message(m.borrow(), &table)).collect();
         let tools = tools.iter().map(|t| self.replace(t, &table)).collect();
         Ok((messages, tools, table.into_iter().map(|(s, c)| (c, s)).collect()))
     }

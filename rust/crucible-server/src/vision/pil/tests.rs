@@ -201,6 +201,37 @@ fn transparent_pixels_go_onto_white() {
     );
 }
 
+/// The fixed-point arithmetic of ImagingAlphaComposite (libImaging/AlphaComposite.c) for one pixel over opaque white.
+fn pillow_composite_on_white(pixel: [u8; 4]) -> [u8; 4] {
+    const PRECISION_BITS: u32 = 7;
+    let shift = |a: u32| ((a >> 8) + a) >> 8;
+    let alpha = u32::from(pixel[3]);
+    if alpha == 0 {
+        return [255; 4];
+    }
+    let outa255 = alpha * 255 + 255 * (255 - alpha);
+    let coef1 = alpha * 255 * 255 * (1 << PRECISION_BITS) / outa255;
+    let coef2 = 255 * (1 << PRECISION_BITS) - coef1;
+    let channel = |c: u8| {
+        let sum = u32::from(c) * coef1 + 255 * coef2;
+        (shift(sum + (0x80 << PRECISION_BITS)) >> PRECISION_BITS) as u8
+    };
+    [channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), shift(outa255 + 0x80) as u8]
+}
+
+#[test]
+fn composite_on_white_equals_pillow_for_every_channel_and_alpha() {
+    let mut im = Im::new(Mode::Rgba, 256, 256).expect("image");
+    for (i, pixel) in im.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (value, alpha) = ((i % 256) as u8, (i / 256) as u8);
+        *pixel = [value, 255 - value, value.wrapping_mul(7), alpha];
+    }
+    let white = convert::composite_on_white(&im).expect("composite");
+    for (out, pixel) in white.data.as_chunks::<4>().0.iter().zip(im.data.as_chunks::<4>().0) {
+        assert_eq!(*out, pillow_composite_on_white(*pixel), "{pixel:?}");
+    }
+}
+
 /// Builds a 92-byte valid VP8X animated WebP declaring the requested 24-bit canvas dimensions.
 fn vp8x_webp(canvas_width: u32, canvas_height: u32) -> Vec<u8> {
     let wm1 = canvas_width.checked_sub(1).expect("positive width");

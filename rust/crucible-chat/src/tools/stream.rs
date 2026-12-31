@@ -13,6 +13,7 @@ use crate::pystr;
 use crate::value::{Dict, Value};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 // hy4_stream.Hy4CallStream: a child module, so it reads the stream's private state as the Python subclass does.
 #[path = "hy4_stream.rs"]
@@ -48,7 +49,7 @@ pub struct ToolCallStream {
     buffered: Option<Box<BufferedCalls>>,
     flavor: Flavor,
     request: Rc<ToolRequest>,
-    definitions: Rc<Definitions>,
+    definitions: Arc<Definitions>,
     whole: bool,
     /// The calls with the argument text already sent.
     pub calls: Vec<SentCall>,
@@ -81,7 +82,7 @@ fn dumps_str(text: &str) -> String {
 }
 
 impl ToolCallStream {
-    pub fn new(flavor: Flavor, request: Rc<ToolRequest>, definitions: Rc<Definitions>, whole: bool) -> Self {
+    pub fn new(flavor: Flavor, request: Rc<ToolRequest>, definitions: Arc<Definitions>, whole: bool) -> Self {
         ToolCallStream {
             buffered: None,
             flavor,

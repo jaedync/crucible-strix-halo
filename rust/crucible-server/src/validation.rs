@@ -1,10 +1,12 @@
 //! Request value checks: server/tool_requests.py validate_tools (with tool_schema.check_schema and the schema limits
 //! of server/schema_limits.py) and server/json_values.py (json_value, history_arguments, json_arguments).
 use crate::error::ApiError;
+use crucible_chat::exact_cache::{list_bytes, ExactCache};
 use crucible_chat::pyjson::{self, Duplicates, LoadBudget, LoadOptions};
 use crucible_chat::tools::schema::{self, check_schema, is_schema_limit, WorkBudget};
 use crucible_chat::tools::{ToolError, ToolResult};
 use crucible_chat::{Dict, Value};
+use std::sync::Arc;
 
 /// json_values.json_value(value, field): the value when it is plain JSON within the limits.
 pub fn json_value(value: &Value, field: &str) -> Result<Value, ApiError> {
@@ -282,12 +284,17 @@ const TOOL_SCHEMA_INVALID: &str = "The tool schema is invalid or exceeds its siz
 /// tool_requests.validate_tools: the request's function tools, normalized, with their parameter schemas checked
 /// against one shared WorkBudget.
 pub fn validate_tools(value: &Value) -> Result<Vec<Value>, ApiError> {
-    let items = match value {
-        Value::List(items) if items.len() <= MAX_TOOLS => items,
-        _ => {
-            return Err(ApiError::param(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools"))
-        }
-    };
+    static VALIDATED: ExactCache<Vec<Value>> = ExactCache::new();
+    match value {
+        Value::List(items) if items.is_empty() => Ok(vec![]),
+        Value::List(items) if items.len() <= MAX_TOOLS => VALIDATED
+            .get_or_compute("", &[items], |tools| list_bytes(tools), || checked_tools(items))
+            .map(Arc::unwrap_or_clone),
+        _ => Err(ApiError::param(format!("tools must be a list of at most {MAX_TOOLS} functions."), "tools")),
+    }
+}
+
+fn checked_tools(items: &[Value]) -> Result<Vec<Value>, ApiError> {
     let mut normalized: Vec<Value> = vec![];
     let mut names: Vec<String> = vec![];
     let mut budget = WorkBudget::new();
@@ -530,6 +537,26 @@ mod tests {
                 format!("{{{key}:NaN"), format!("{{{key}:1]"), format!("{{{key}:1}}}}"), format!("{{{key} 1")] {
                 let error = history_arguments(&Value::str(bad), "messages").unwrap_err();
                 prop_assert_eq!((error.status, error.param.as_deref()), (400, Some("messages")));
+            }
+        }
+
+        #[test]
+        fn a_repeated_tool_list_gives_the_result_of_the_checks(
+            lists in prop::collection::vec(prop::collection::vec((0usize..3, 0usize..3, prop::option::of(any::<bool>())), 0..4), 1..12),
+        ) {
+            const PARAMETERS: [&str; 3] = ["null", r#"{"properties": {"a": {"type": "string"}}}"#, r#"{"type": "array"}"#];
+            for list in lists {
+                let tool = |(name, parameters, strict): &(usize, usize, Option<bool>)| Value::Dict(dict! {
+                    "type" => "function",
+                    "function" => dict! {
+                        "name" => format!("f{name}"), "parameters" => v(PARAMETERS[*parameters]), "strict" => *strict,
+                    },
+                });
+                let items: Vec<Value> = list.iter().map(tool).collect();
+                let expected = format!("{:?}", checked_tools(&items));
+                for _ in 0..3 {
+                    prop_assert_eq!(format!("{:?}", validate_tools(&Value::List(items.clone()))), expected.as_str());
+                }
             }
         }
 

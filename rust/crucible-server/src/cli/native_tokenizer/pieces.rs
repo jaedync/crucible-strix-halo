@@ -1,7 +1,13 @@
 //! Cache only complete, independently tokenized pieces. A byte prefix inside a piece can change
 //! its last BPE merge when a turn appends text. The tokenizer and its vocabulary are immutable
 //! for the lifetime of this cache.
+//!
+//! The reuse of the pieces of a completion prompt has the same pattern as the tokenizer cache in the router of
+//! sgl-project/sglang (Apache-2.0, https://github.com/sgl-project/sglang/pull/11688).
+use super::{has_surrogate, Kind, NativeTokenizer};
 use crate::cli::startup::{Call, A};
+use crate::request::Request;
+use crucible_chat::content::Restore;
 use crucible_chat::{nemochonk, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -31,10 +37,20 @@ impl Default for Limits {
     }
 }
 
+/// About eight prompts of 250K tokens.
+const COMPLETION_LIMITS: Limits = Limits { bytes: 16 * 1024 * 1024, entries: 4096 };
+
 #[derive(Default)]
 pub(crate) struct PieceCache {
     state: Mutex<State>,
     limits: Limits,
+}
+
+/// The completions have a cache of their own: a client that sends many different documents must not remove the pieces of
+/// the live chats.
+pub(super) struct PieceCaches {
+    pub(super) chats: PieceCache,
+    completions: PieceCache,
 }
 
 #[derive(Default)]
@@ -177,10 +193,61 @@ impl PieceCache {
     }
 }
 
+impl NativeTokenizer {
+    pub(super) fn enable_piece_cache(&mut self) {
+        let deterministic = self.is_deterministic_tokenizer();
+        // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.
+        let split = matches!(&self.kind, Kind::Hf { content: Some(_), .. } | Kind::NemoChonk { .. });
+        if deterministic && (self.qwen4 || self.deepseekv41 || split) {
+            let completions = PieceCache { limits: COMPLETION_LIMITS, ..PieceCache::default() };
+            self.pieces = Some(PieceCaches { chats: PieceCache::default(), completions });
+        }
+    }
+
+    pub(super) fn piece_caches(&self, request: &Request) -> Option<&PieceCaches> {
+        self.pieces.as_ref().filter(|_| request.cache_control == "auto" && request.images.is_empty())
+    }
+
+    /// The IDs of a completion prompt. A client that sends one long prompt again, or with more text after it, gets the
+    /// pieces that the cache holds.
+    pub(super) fn encode_completion(&self, request: &Request, text: &str) -> Result<Vec<i64>, String> {
+        let no_restore = Restore::new();
+        let Some(PieceCaches { completions: cache, .. }) = self.piece_caches(request) else {
+            return self.encode_prompt_text(text, &no_restore);
+        };
+        // The stand-ins of surrogates belong to this thread: check them before another thread gets the text.
+        if has_surrogate(text) {
+            return Err("lone surrogate in prompt".into());
+        }
+        let ids = match &self.kind {
+            Kind::NemoChonk { tokenizer, .. } => {
+                let pieces: Vec<_> = nano_pieces(text).map(|piece| (piece, false)).collect();
+                cache.encode_all(&pieces, |missing| {
+                    let encode = |worker: usize, (text, _): &(&str, bool)| tokenizer.encode_on(worker, text);
+                    crucible_chat::parallel::map_ordered(missing, |(text, _)| text.len(), encode)
+                })
+            }
+            // The Qwen4 split pattern also ends a match at each boundary of nano_pieces, which is after a line feed. A
+            // control token with a line feed can cross such a boundary.
+            Kind::Qwen4 { segment, .. } if segment.is_tiktoken() && !segment.has_control_with('\n') => {
+                let pieces: Vec<_> = nano_pieces(text).map(|piece| (piece, true)).collect();
+                cache.encode_all(&pieces, |missing| segment.tokenize_segments(missing))
+            }
+            Kind::Qwen4 { segment, .. } => {
+                cache.encode_all(&[(text, true)], |missing| segment.tokenize_segments(missing))
+            }
+            Kind::DeepseekV41 { tokenizer } => {
+                cache.encode_all(&[(text, true)], |missing| tokenizer.tokenize_segments(missing))
+            }
+            Kind::Hf { .. } => return self.encode_pieces(text, &no_restore, Some(cache)),
+        };
+        ids.map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crucible_chat::surrogates::has_surrogate;
     use std::path::Path;
 
     #[test]
@@ -353,6 +420,68 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A Qwen4 vocabulary file with the bytes and the merges of a few words.
+    fn tiktoken_vocab() -> String {
+        use base64::Engine as _;
+        let words = ["ab", "abc", " a", "\n\n", "  ", "'s", "//", "/\n", "\n/", "12", "\n ", " \n"];
+        let tokens = (0..=255u8).map(|b| vec![b]).chain(words.iter().map(|word| word.as_bytes().to_vec()));
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let line = |(rank, token): (usize, Vec<u8>)| format!("{} {rank}\n", base64.encode(token));
+        tokens.enumerate().map(line).collect()
+    }
+
+    #[test]
+    fn a_completion_gets_the_ids_of_the_encoder_from_the_cache_too() {
+        use super::super::tests::{flash_added, make_temp_ckpt, synthetic_hf_tokenizer_json};
+        let config = r#"{"model_type":"qwen4_moe","hidden_size":2048}"#;
+        for (tiktoken, control) in [(true, None), (true, Some("<a\nb>")), (false, None)] {
+            let name = format!("completion-{tiktoken}-{}", control.is_some());
+            let dir = make_temp_ckpt(&name, config, &synthetic_hf_tokenizer_json(&flash_added()));
+            if tiktoken {
+                std::fs::write(dir.join("tiktoken.model"), tiktoken_vocab()).unwrap();
+            }
+            if let Some(control) = control {
+                let config = format!("{{\"added_tokens_decoder\": {{\"151700\": {{\"content\": {control:?}}}}}}}");
+                std::fs::write(dir.join("tokenizer_config.json"), config).unwrap();
+            }
+            let mut tok = NativeTokenizer::load(&dir, "text").unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(matches!(&tok.kind, Kind::Qwen4 { segment, .. } if segment.is_tiktoken() == tiktoken));
+            tok.enable_piece_cache();
+            let mut request = Request::new("completion", "m", 1, 0);
+            let mut text = String::new();
+            let words = [control.unwrap_or("ab"), "abc's a 12\n", "// ab\n/\n", "<|im_end|>\n", "a<|im_start|>ab"];
+            let lines = [&words[..], &["\n\n  \n", " \t \n", "\r\n x", "/"]].concat();
+            let mut seed = 7usize;
+            for turn in 0..12 {
+                for _ in 0..1500 {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+                    text.push_str(lines[(seed >> 16) % lines.len()]);
+                }
+                let expected = tok.encode_prompt_text(&text, &Restore::new()).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(tok.encode_completion(&request, &text).unwrap(), expected, "turn {turn}");
+                }
+            }
+            let entries = |cache: &PieceCache| cache.state.lock().unwrap().order.len();
+            let caches = tok.pieces.as_ref().unwrap();
+            let held = entries(&caches.completions);
+            assert_eq!(entries(&caches.chats), 0, "the chats keep their own cache");
+            assert!(held > 0, "the cache kept no piece");
+            request.cache_control = "bypass".into();
+            tok.encode_completion(&request, &"b".repeat(4096)).unwrap();
+            assert_eq!(entries(&caches.completions), held);
+
+            request.cache_control = "auto".into();
+            let before = crucible_chat::surrogates::set(crucible_chat::surrogates::candidates().next());
+            let base = crucible_chat::surrogates::active().unwrap();
+            let lone = format!("{}{}", crucible_chat::surrogates::stand_in(0xd800, base), "a".repeat(500));
+            let refused = tok.encode_completion(&request, &lone);
+            crucible_chat::surrogates::set(before);
+            assert!(refused.is_err());
+        }
     }
 
     #[test]
