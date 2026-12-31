@@ -5,11 +5,15 @@ It ships eight bundled families: DeepSeek V4.1, Flash Next, GLM 5.3, Hy4.1-flash
 See [Qwen4 batch exactness](docs/QWEN4.md#batch-exactness) for Qwen 4 batch rules.
 Start with [README.md](README.md), [the documentation index](docs/README.md), [the architecture](docs/ARCHITECTURE.md), and [the build guide](docs/BUILD.md).
 
-## License
+## License, attribution, and clean-room rules
 
 The engine uses the Apache-2.0 license (see `LICENSE` and `NOTICE`).
 A contribution enters under the same license.
 Do not copy third-party code without its license and its required notices.
+Do not copy code, coined design names, design documents, or parameter sets from copyleft (`AGPL`, `GPL`) or proprietary repositories into Crucible.
+When a change uses an algorithm, kernel technique, or compatibility rule informed by a permissive open-source project (`MIT`, `Apache-2.0`, `BSD`, `HPND`, `CC0-1.0`), verify its SPDX license and credit the upstream repository, license, and PR or document URL in the pull request description and [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) (plus `NOTICE` when required).
+When a rival benchmark requires a local patch to an external binary, check upstream open pull requests first, publish the exact diff under `tools/rival/patches/`, and credit the upstream author and pull request.
+Do not put internal tracker IDs in public code comments.
 Do not include model weights, personal prompts, credentials or private machine details.
 
 ## Before a change
@@ -69,7 +73,7 @@ Include these items:
 - The test commands, the results, the skips and the known risks.
 - The gate results for an engine change.
 - The before and after measurements for a performance change.
-- The third-party sources and notices, if there are any.
+- The third-party sources, verified licenses, and `docs/THIRD_PARTY.md` / `NOTICE` updates for any externally informed technique.
 
 Use commit subjects such as `fix: validate context bounds` or `perf: share expert weight reads`.
 
