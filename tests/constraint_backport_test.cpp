@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -43,24 +44,39 @@ xgrammar::Grammar FromSchema(const std::string& schema) {
   return xgrammar::Grammar::FromJSONSchema(schema, true, std::nullopt, std::nullopt, true, kMaxWhitespace);
 }
 
-std::vector<uint32_t> Mask(xgrammar::GrammarMatcher& matcher, int rows) {
-  std::vector<uint32_t> words(size_t(xgrammar::GetBitmaskSize(rows)), 0xA5A5A5A5u);  // the fill must not read these
-  int64_t shape[1] = {int64_t(words.size())};
+// The mask of MATCHER, written to row INDEX of a batch. The other rows of the batch keep their content.
+std::vector<uint32_t> Mask(xgrammar::GrammarMatcher& matcher, int rows, int index = 0, int batch = 1) {
+  constexpr uint32_t kUnread = 0xA5A5A5A5u;  // the fill must not read these
+  const auto width = size_t(xgrammar::GetBitmaskSize(rows));
+  std::vector<uint32_t> words(width * size_t(batch), kUnread);
+  int64_t shape[2] = {batch, int64_t(width)};
   DLTensor tensor{};
   tensor.data = words.data();
   tensor.device = DLDevice{kDLCPU, 0};
-  tensor.ndim = 1;
+  tensor.ndim = 2;
   tensor.dtype = DLDataType{kDLInt, 32, 1};
   tensor.shape = shape;
-  matcher.FillNextTokenBitmask(&tensor);
-  return words;
+  matcher.FillNextTokenBitmask(&tensor, index);
+  const auto begin = words.begin() + std::ptrdiff_t(width) * index, end = begin + std::ptrdiff_t(width);
+  const auto unread = [](uint32_t word) { return word == kUnread; };
+  assert(std::all_of(words.begin(), begin, unread) && std::all_of(end, words.end(), unread));
+  return {begin, end};
 }
 
-// The mask that MATCHER fills equals the tokens that a fresh matcher at the same place accepts. A fork has no cached
-// masks, and AcceptToken reads no mask.
+// A matcher at the same place without stored masks: a fork has no cached masks, and Rollback(0) drops the replay key
+// that patch 2 copies into it.
+xgrammar::GrammarMatcher FreshFork(const xgrammar::GrammarMatcher& matcher) {
+  auto fresh = matcher.Fork();
+  fresh.Rollback(0);
+  return fresh;
+}
+
+// The mask that MATCHER fills equals the tokens that a fresh matcher at the same place accepts, in each row of a batch.
+// AcceptToken reads no mask.
 int CheckMask(xgrammar::GrammarMatcher& matcher, const Vocab& vocab, const std::string& where) {
   const int rows = int(vocab.tokens.size());
   const auto mask = Mask(matcher, rows);
+  assert(mask == Mask(matcher, rows, 2, 3));
   for (int id = 0; id < rows; ++id) {
     auto probe = matcher.Fork();
     const bool direct = probe.AcceptToken(id);
@@ -104,7 +120,7 @@ void MaskCacheDepths() {
     checked += CheckMask(matcher, vocab, prefix);  // the second fill can come from the cache
   }
   // A counted repeat keeps its count in the parser state, at one grammar position. v0.2.9 refuses some legal tokens
-  // here (a token that contains a refused token), so the reference is the mask of a fork, not AcceptToken.
+  // here (a token that contains a refused token), so the reference is the mask of a fresh fork, not AcceptToken.
   // The compiler writes the last 128 repetitions out, so only longer tokens depend on the count.
   struct Repeat {
     std::string body, unit;
@@ -126,7 +142,7 @@ void MaskCacheDepths() {
     assert(counter.AcceptString("["));
     int accepted = 0;
     do {
-      auto fresh = counter.Fork();
+      auto fresh = FreshFork(counter);
       assert(Mask(counter, rows) == Mask(fresh, rows));
       checked += rows;
       assert(accepted <= repeat.most);
@@ -154,7 +170,37 @@ void AcceptedBitset() {
   std::printf("PASS: accepted bitsets go straight to the output (%d mask bits)\n", checked);
 }
 
-// One matcher keeps its cached masks through accepts, rollbacks and resets. A fork of it has none.
+// Patch 8. The cache holds 32 masks and starts again when it is full. The 64 stacks of six brackets need one mask each,
+// and the second pass fills them again after the cache started again.
+void MaskCacheLimit() {
+  constexpr int kDepth = 6;
+  std::vector<std::string> closers = {""}, tokens = {"(", "[", ")", "]", "a", "b"};
+  for (size_t at = 0; closers[at].size() < kDepth; ++at) {
+    for (const char close : {')', ']'}) closers.push_back(closers[at] + close);
+  }
+  for (const auto& close : closers) tokens.push_back("aa" + close);
+  const Vocab vocab(std::move(tokens));
+  const int rows = int(vocab.tokens.size());
+  const auto grammar = xgrammar::GrammarCompiler(vocab.info, 2, false)
+                           .CompileGrammar(xgrammar::Grammar::FromEBNF(
+                               "root ::= expr\nexpr ::= \"(\" expr \")\" | \"[\" expr \"]\" | [ab]+"));
+  xgrammar::GrammarMatcher live(grammar);
+  int masks = 0;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (unsigned stack = 0; stack < 1u << kDepth; ++stack, ++masks) {
+      std::string prefix;
+      for (int bit = 0; bit < kDepth; ++bit) prefix += stack >> bit & 1u ? '[' : '(';
+      live.Reset();
+      assert(live.AcceptString(prefix + "a"));
+      auto fresh = FreshFork(live);
+      const auto mask = Mask(fresh, rows);
+      assert(mask == Mask(live, rows, 1, 3) && mask == Mask(live, rows, 2, 3));  // the second fill is a cache hit
+    }
+  }
+  std::printf("PASS: masks stay right when the cache is full (%d masks)\n", masks);
+}
+
+// One matcher keeps its cached masks through accepts, rollbacks and resets. A fresh fork has none.
 void MaskCacheWalks() {
   std::vector<std::string> extra = {"\":", "\",", "\"}", "\"]", "\"],", "\"}}", "\"],\"", "\":\"", "\":[\"", "\\\"", "\\u00", "é", "\xc3"};
   for (const char* close : {"\"", "\",", "\"}", "\"]"}) {
@@ -176,8 +222,8 @@ void MaskCacheWalks() {
       live.Reset();
       int history = 0;
       for (int step = 0; step < 90 && !live.IsTerminated(); ++step) {
+        auto fresh = FreshFork(live);
         const auto mask = Mask(live, rows);
-        auto fresh = live.Fork();
         assert(mask == Mask(fresh, rows));
         ++masks;
         if (step % 30 == 7) CheckMask(live, vocab, schemas[at]);
@@ -203,6 +249,7 @@ void MaskCacheWalks() {
 int main() {
   AcceptedBitset();
   MaskCacheDepths();
+  MaskCacheLimit();
   MaskCacheWalks();
   std::puts("PASS: constraint_backport");
 }

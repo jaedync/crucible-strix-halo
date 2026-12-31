@@ -22,8 +22,8 @@ Patches `0007` and `0008` backport and adapt these upstream `mlc-ai/xgrammar` ch
 
 | Patch | Upstream PR | Commits |
 |---|---|---|
-| `0007` | [`#1091`](https://github.com/mlc-ai/xgrammar/pull/1091) | `d3c64075d2bbcf9aac3643438a3d90bf766fdd28`, `57aff571a1a0fc32a9374d89062630e153ffd0cb` |
-| `0008` | [`#1136`](https://github.com/mlc-ai/xgrammar/pull/1136) | `0d77f8293ae6506939f81df4e06bdd683a01f025` |
+| `0007` | [`#1091`](https://github.com/mlc-ai/xgrammar/pull/1091) | `57aff571a1a0fc32a9374d89062630e153ffd0cb` |
+| `0008` | [`#1136`](https://github.com/mlc-ai/xgrammar/pull/1136); `SerializeConfiguration` is also in [`#1084`](https://github.com/mlc-ai/xgrammar/pull/1084) | `0d77f8293ae6506939f81df4e06bdd683a01f025`, `3162db38f23b3d3b463f6ea7a6372895b8423723` (`SerializeConfiguration`) |
 
 ## Reference implementation
 

@@ -1,7 +1,9 @@
 Crucible patch 8 for xgrammar v0.2.9: cache at most 32 token masks in each matcher, by parser
 configuration. Applies after patch 7. Adapted from xgrammar PR #1136 (https://github.com/mlc-ai/xgrammar/pull/1136),
-commit 0d77f8293ae6506939f81df4e06bdd683a01f025 (Apache-2.0).
-Crucible change: the configuration key is built in the matcher, so the header stays as it is.
+commit 0d77f8293ae6506939f81df4e06bdd683a01f025 (the mask cache) and commit
+3162db38f23b3d3b463f6ea7a6372895b8423723 (SerializeConfiguration, also in PR #1084,
+https://github.com/mlc-ai/xgrammar/pull/1084) (Apache-2.0).
+Crucible change: SerializeConfiguration is in the matcher, so the parser and its header stay as they are.
 Test: tests/constraint_backport_test.cpp.
 
 --- a/third_party/xgrammar/cpp/grammar_matcher.cc

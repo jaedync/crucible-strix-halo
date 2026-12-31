@@ -1,8 +1,7 @@
 Crucible patch 7 for xgrammar v0.2.9: accumulate accepted tokens in the output mask when no state has
 a rejected list. Applies after patch 2, and the replay key of patch 2 keeps its own bitset. Adapted from
 xgrammar PR #1091 (https://github.com/mlc-ai/xgrammar/pull/1091),
-commits d3c64075d2bbcf9aac3643438a3d90bf766fdd28
-and 57aff571a1a0fc32a9374d89062630e153ffd0cb (Apache-2.0).
+commit 57aff571a1a0fc32a9374d89062630e153ffd0cb (Apache-2.0).
 Test: tests/constraint_backport_test.cpp.
 
 --- a/third_party/xgrammar/cpp/grammar_matcher.cc
