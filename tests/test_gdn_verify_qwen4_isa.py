@@ -87,6 +87,10 @@ def _compile_gdn_verify_asm(tmp_path: Path, qwen4: bool, *, split: bool = False)
             f"{args}, GdnSplitScratch);\n"
             for rows, args in [(8, "GdnArgs"), (16, "GdnSpanArgs")]
             for state in ["float", "uint16_t"]
+        ) + "".join(
+            f"template __global__ void GdnVerifyHeadKernel<{rows}, 4, false, {args}, {state}>({args});\n"
+            for rows, args in [(8, "PackedStateArgs<GdnArgs, kMaxStreams>"), (16, "GdnSpanPackedArgs")]
+            for state in ["float", "uint16_t"]
         )
     else:
         kernels = (
@@ -162,9 +166,10 @@ def _count_khad_muls_and_mixes(lines: list[str]) -> tuple[list[str], int]:
 @pytest.mark.parametrize("qwen4", [False, True], ids=["flashnext", "qwen4"])
 def test_split_verify_fuses_output_without_scratch(tmp_path: Path, qwen4: bool):
     asm = _compile_gdn_verify_asm(tmp_path, qwen4, split=True)
-    bodies = _split_kernel_bodies(asm, "GdnVerifySplitKernel")
-    assert len(bodies) == 4  # Two row limits, FP32 and BF16 state.
-    for sym, lines in bodies.items():
+    solo = _split_kernel_bodies(asm, "GdnVerifySplitKernel")
+    packed = _split_kernel_bodies(asm, "GdnVerifyHeadKernel")
+    assert len(solo) == len(packed) == 4  # Two row limits, FP32 and BF16 state.
+    for sym, lines in (solo | packed).items():
         # LLVM can duplicate the query-scale multiply when it unrolls row preparation.
         # The output loop must fuse all four stores for each copy of its body.
         _, mixes = _count_khad_muls_and_mixes(lines)

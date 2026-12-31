@@ -267,10 +267,31 @@ void RunHy4GatherHeadTu(const int32_t* ids, int count, float* saved, const Hy4Pa
   HIP_OK(hipGetLastError());
 }
 
-void RunHy4IhcPreTu(const Hy4DeviceIhc& hc, const uint16_t* norm, bool head, const Hy4Pass& p) {
+namespace {
+bool LongIhcPass(const Hy4Pass& p) { return !p.exact_mode && !p.DecodeMath() && p.batch.rows >= kHy4FlashMinRows; }
+
+// Apply the residual of the previous branch when post_norm is set. Then mix
+// the streams for the next branch.
+void RunIhcPrefill(const uint16_t* post_norm, bool add_shared, const Hy4DeviceIhc& hc, const uint16_t* norm,
+                   const Hy4Pass& p) {
+  if (!hc.fn || !hc.base || !hc.scale || !norm) throw std::invalid_argument("Hy4.1: missing iHC pre weights");
   const int rows = PassRows(p);
   const auto& l = p.workspace.layout;
-  const int splits = p.exact_mode || (!p.DecodeMath() && rows >= kHy4FlashMinRows) ? 1 : 4;
+  const IhcPrefillJob job{Hy4Ptr(p, l.streams), Hy4Stride(l.streams), hc.fn, hc.base, hc.scale, norm,
+                          Hy4Ptr(p, l.post), Hy4Ptr(p, l.normalized), Hy4Stride(l.normalized),
+                          Hy4Ptr(p, l.branch), Hy4Ptr(p, l.shared), Hy4Stride(l.branch), Hy4Stride(l.shared), post_norm};
+  auto run = !post_norm ? Hy4IhcPrefillKernel<false>
+                        : add_shared ? Hy4IhcPrefillKernel<true, true> : Hy4IhcPrefillKernel<true>;
+  run<<<rows, 256, 0, p.stream>>>(job);
+  HIP_OK(hipGetLastError());
+}
+}  // namespace
+
+void RunHy4IhcPreTu(const Hy4DeviceIhc& hc, const uint16_t* norm, bool head, const Hy4Pass& p) {
+  if (!head && LongIhcPass(p)) return RunIhcPrefill(nullptr, false, hc, norm, p);
+  const int rows = PassRows(p);
+  const auto& l = p.workspace.layout;
+  const int splits = p.exact_mode || LongIhcPass(p) ? 1 : 4;
   const int cols = 1 + (head ? kHcMult : 2 * kHcMult);
   const auto* x = Hy4Ptr(p, l.streams);
   const int stride = Hy4Stride(l.streams);
@@ -525,7 +546,11 @@ void RunHy4LayerTu(const Hy4DeviceWeights& w, int layer, const Hy4PrefillPolicy&
   const auto& a = l.attention;
   const bool sparse = Sparse(layer);
   const double* freq = sparse ? w.inv_freq_sparse : w.inv_freq_swa;
-  RunHy4IhcPreTu(l.hc_attn, a.input_norm_bf16, false, p);
+  // A long pass applies each residual together with the next iHC mix. The
+  // previous layer already mixed the streams unless Engram changed them.
+  const bool long_ihc = LongIhcPass(p);
+  const auto joined = [&](int i) { return long_ihc && i > 0 && i < kLayers && kEngramSlot[i] < 0; };
+  if (!joined(layer)) RunHy4IhcPreTu(l.hc_attn, a.input_norm_bf16, false, p);
   RunHy4MlaProjectTu(a, layer, freq, p);
   if (sparse) RunHy4CompressedIndexerTu(l.indexer, kSparseSource[layer], freq, p);
   if (policy.expanded_flash && !p.exact_mode && !p.verify && p.batch.rows >= kHy4FlashMinRows)
@@ -533,11 +558,20 @@ void RunHy4LayerTu(const Hy4DeviceWeights& w, int layer, const Hy4PrefillPolicy&
   else RunHy4MlaAbsorbedTu(a, layer, p);
   if (!sparse) RunHy4CommitSwaRingTu(kSwaRing[layer], p);
   RunHy4MlaOutputTu(a, layer, p);
-  RunHy4IhcPostTu(a.post_norm_bf16, false, p);
-  RunHy4IhcPreTu(l.hc_mlp, l.mlp_norm_bf16, false, p);
+  if (long_ihc) {
+    if (!a.post_norm_bf16) throw std::invalid_argument("Hy4.1: missing output norm");
+    RunIhcPrefill(a.post_norm_bf16, false, l.hc_mlp, l.mlp_norm_bf16, p);
+  } else {
+    RunHy4IhcPostTu(a.post_norm_bf16, false, p);
+    RunHy4IhcPreTu(l.hc_mlp, l.mlp_norm_bf16, false, p);
+  }
   if (layer == 0) RunHy4DenseMlpTu(l.dense, p);
   else RunHy4LatentMoeTu(l.moe, p);
-  RunHy4IhcPostTu(l.output_norm_bf16, layer != 0, p);
+  if (joined(layer + 1)) {
+    if (!l.output_norm_bf16) throw std::invalid_argument("Hy4.1: missing output norm");
+    const auto& next = w.layers[layer + 1];
+    RunIhcPrefill(l.output_norm_bf16, layer != 0, next.hc_attn, next.attention.input_norm_bf16, p);
+  } else RunHy4IhcPostTu(l.output_norm_bf16, layer != 0, p);
 }
 
 }  // namespace crucible::hy4flash

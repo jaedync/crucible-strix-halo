@@ -83,6 +83,8 @@ void RunHy4MlaOutputTu(const Hy4DeviceAttention& attention, int layer, const Hy4
 
 // W2 may call this composite launch instead of the individual operations.
 // Execute iHC + attention + MLP for one target layer, after any Engram mix.
+// A long prefill pass must launch all layers in order: each layer also mixes
+// the streams for the next layer when no Engram update separates the two.
 void RunHy4LayerTu(const Hy4DeviceWeights& weights, int layer, const Hy4PrefillPolicy& policy, const Hy4Pass& pass);
 
 // W2: hy4flash_dfly2_kernels_tu.hip. The draft reads accepted target pages

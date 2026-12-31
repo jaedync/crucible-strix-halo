@@ -12,10 +12,13 @@
 //   - CRUCIBLE_EXACT=1 keeps GdnVerifyKernel / GdnKernel for 0-ULP reference parity.
 #pragma once
 
+#include <type_traits>
 #include <utility>
 
 #include "../exl3/plans.h"
+#include "gdn_strip.h"
 #include "gdn_verify.h"
+#include "gdn_verify_head.h"
 
 namespace crucible {
 
@@ -234,14 +237,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
 #pragma unroll
     for (int c = 0; c < 4; ++c) kv[c] = k4[c];
 
-    float mw = 0.f;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      S[4 * c + 0] *= decay; mw += S[4 * c + 0] * kv[c].x;
-      S[4 * c + 1] *= decay; mw += S[4 * c + 1] * kv[c].y;
-      S[4 * c + 2] *= decay; mw += S[4 * c + 2] * kv[c].z;
-      S[4 * c + 3] *= decay; mw += S[4 * c + 3] * kv[c].w;
-    }
+    const float mw = GdnStripDecay(S, kv, decay);
     L.u.red[w][lane] = mw;
     GdnVerifyBarrier();
 
@@ -252,15 +248,7 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
     const int r = i - a.replay;
     if (r >= 0) {
       const float4* q4 = reinterpret_cast<const float4*>(L.q[r] + w * 16);
-      float yw = 0.f;
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const float4 qv = q4[c];
-        S[4 * c + 0] += kv[c].x * delta; yw += S[4 * c + 0] * qv.x;
-        S[4 * c + 1] += kv[c].y * delta; yw += S[4 * c + 1] * qv.y;
-        S[4 * c + 2] += kv[c].z * delta; yw += S[4 * c + 2] * qv.z;
-        S[4 * c + 3] += kv[c].w * delta; yw += S[4 * c + 3] * qv.w;
-      }
+      const float yw = GdnStripUpdate(S, kv, delta, q4);
       GdnVerifyBarrier();  // all waves done reading L.u.red for m before writing y partials
       L.u.red[w][lane] = yw;
       GdnVerifyBarrier();
@@ -274,31 +262,11 @@ __global__ void __launch_bounds__(256) GdnVerifySplitKernel(Args args, GdnSplitS
       }
       if (i + 1 < KR) GdnVerifyBarrier();  // wave 0 done reading L.u.red for y before next row's m
     } else {
-#pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        S[4 * c + 0] += kv[c].x * delta;
-        S[4 * c + 1] += kv[c].y * delta;
-        S[4 * c + 2] += kv[c].z * delta;
-        S[4 * c + 3] += kv[c].w * delta;
-      }
+      GdnStripUpdate(S, kv, delta);
       if (i + 1 < KR) GdnVerifyBarrier();  // all waves done reading L.u.red for m before next row's m
     }
 
-    if (r >= 0 && r == a.commit - 1) {
-      if constexpr (kBf16State) {
-        __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S), state_rs, jo, w * 4096,
-                                               STREAM_STORE ? CACHE : 0);
-        __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S + 8), state_rs, jo + 2048, w * 4096,
-                                               STREAM_STORE ? CACHE : 0);
-      } else {
-#pragma unroll
-        for (int ii = 0; ii < 16; ++ii) {
-          const int k_idx = w * 16 + ii;
-          __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(S[ii]), state_rs, jo + (k_idx & 7) * 512,
-                                                (k_idx >> 3) * 4096, STREAM_STORE ? CACHE : 0);
-        }
-      }
-    }
+    if (r >= 0 && r == a.commit - 1) GdnStripStore<StateT, STREAM_STORE ? CACHE : 0>(S, state_rs, jo, w);
     if constexpr (kBf16State) {
       if (i < KR - 1) {
 #pragma unroll
@@ -387,29 +355,27 @@ inline void LaunchGdnVerifySplit(const Args& a, unsigned spans, int max_span_r, 
                  spans, max_span_r, max_span_kr, static_cast<const void*>(sc.xh_base));
     std::abort();
   }
-  const dim3 grid(kGdnHeads, 4, spans);
-  const bool use16 = (max_span_r > 8) || (max_span_kr > 15);
-  if (state_bf16) {
-    if (use16) {
-      if (state_cache == 6) GdnVerifySplitKernel<16, 4, true, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else if (state_cache == 4) GdnVerifySplitKernel<16, 4, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else GdnVerifySplitKernel<16, 0, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-    } else {
-      if (state_cache == 6) GdnVerifySplitKernel<8, 4, true, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else if (state_cache == 4) GdnVerifySplitKernel<8, 4, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-      else GdnVerifySplitKernel<8, 0, false, Args, uint16_t><<<grid, 256, 0, stream>>>(a, sc);
-    }
-    return;
-  }
-  if (use16) {
-    if (state_cache == 6) GdnVerifySplitKernel<16, 4, true, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else if (state_cache == 4) GdnVerifySplitKernel<16, 4, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else GdnVerifySplitKernel<16, 0, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-  } else {
-    if (state_cache == 6) GdnVerifySplitKernel<8, 4, true, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else if (state_cache == 4) GdnVerifySplitKernel<8, 4, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-    else GdnVerifySplitKernel<8, 0, false, Args, float><<<grid, 256, 0, stream>>>(a, sc);
-  }
+  // Callers pack a pass only when it has several spans. A solo pass keeps the four-block kernel.
+  constexpr bool kPacked =
+      std::is_same_v<Args, PackedStateArgs<GdnArgs, kMaxStreams>> || std::is_same_v<Args, GdnSpanPackedArgs>;
+  const auto launch = [&]<int MAX_R, int CACHE, bool STREAM_STORE, class StateT>() {
+    if constexpr (kPacked)
+      GdnVerifyHeadKernel<MAX_R, CACHE, STREAM_STORE, Args, StateT>
+          <<<dim3(kGdnHeads, spans), kGdnHeadThreads, 0, stream>>>(a);
+    else
+      GdnVerifySplitKernel<MAX_R, CACHE, STREAM_STORE, Args, StateT><<<dim3(kGdnHeads, 4), 256, 0, stream>>>(a, sc);
+  };
+  const auto with_cache = [&]<int MAX_R, class StateT>() {
+    if (state_cache == 6) launch.template operator()<MAX_R, 4, true, StateT>();
+    else if (state_cache == 4) launch.template operator()<MAX_R, 4, false, StateT>();
+    else launch.template operator()<MAX_R, 0, false, StateT>();
+  };
+  const auto with_rows = [&]<class StateT>() {
+    if (max_span_r > 8 || max_span_kr > 15) with_cache.template operator()<16, StateT>();
+    else with_cache.template operator()<8, StateT>();
+  };
+  if (state_bf16) with_rows.template operator()<uint16_t>();
+  else with_rows.template operator()<float>();
 }
 
 }  // namespace crucible

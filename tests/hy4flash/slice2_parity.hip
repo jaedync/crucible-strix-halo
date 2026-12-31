@@ -1444,24 +1444,84 @@ Hy4DeviceWeights CompositeWeights(Fixture& f, const Attention& model, const Inde
   return w;
 }
 
+void ComponentLayer(const Hy4DeviceWeights& w, int i, const Hy4Pass& p, bool flash = false) {
+  const auto& l = w.layers[i];
+  const auto& a = l.attention;
+  const bool sparse = Sparse(i);
+  const auto* freq = sparse ? w.inv_freq_sparse : w.inv_freq_swa;
+  RunHy4IhcPreTu(l.hc_attn, a.input_norm_bf16, false, p);
+  RunHy4MlaProjectTu(a, i, freq, p);
+  if (sparse) RunHy4CompressedIndexerTu(l.indexer, kSparseSource[i], freq, p);
+  if (flash) RunHy4MlaFlashTu(a, i, p);
+  else RunHy4MlaAbsorbedTu(a, i, p);
+  if (!sparse) RunHy4CommitSwaRingTu(kSwaRing[i], p);
+  RunHy4MlaOutputTu(a, i, p);
+  RunHy4IhcPostTu(a.post_norm_bf16, false, p);
+  RunHy4IhcPreTu(l.hc_mlp, l.mlp_norm_bf16, false, p);
+  if (i) RunHy4LatentMoeTu(l.moe, p);
+  else RunHy4DenseMlpTu(l.dense, p);
+  RunHy4IhcPostTu(l.output_norm_bf16, i != 0, p);
+}
+
 void ComponentPass(const Hy4DeviceWeights& w, const Hy4Pass& p) {
   RunHy4EmbedTu(w, p);
-  for (int i : {0, 2}) {
-    const auto& l = w.layers[i];
-    const auto& a = l.attention;
-    RunHy4IhcPreTu(l.hc_attn, a.input_norm_bf16, false, p);
-    RunHy4MlaProjectTu(a, i, i ? w.inv_freq_swa : w.inv_freq_sparse, p);
-    if (!i) RunHy4CompressedIndexerTu(l.indexer, 0, w.inv_freq_sparse, p);
-    RunHy4MlaAbsorbedTu(a, i, p);
-    if (i) RunHy4CommitSwaRingTu(0, p);
-    RunHy4MlaOutputTu(a, i, p);
-    RunHy4IhcPostTu(a.post_norm_bf16, false, p);
-    RunHy4IhcPreTu(l.hc_mlp, l.mlp_norm_bf16, false, p);
-    if (i) RunHy4LatentMoeTu(l.moe, p);
-    else RunHy4DenseMlpTu(l.dense, p);
-    RunHy4IhcPostTu(l.output_norm_bf16, i != 0, p);
-  }
+  for (int i : {0, 2}) ComponentLayer(w, i, p);
   RunHy4IhcPreTu(w.hc_head, w.norm_bf16, true, p);
+}
+
+// A long pass applies each residual in the kernel that mixes the streams for
+// the next branch. Compare every layer boundary with separate launches. Layer
+// 1 starts after an Engram update, and layers 2 and 3 start inside a fused launch.
+void TestJoinedResiduals(const Attention& model, const Indexer& index) {
+  constexpr int rows = 65, start = 448, last = 3;
+  Fixture ref(rows, 1, 16, false), joined(rows, 1, 16, true);
+  auto w = CompositeWeights(ref, model, index);
+  auto noise = [&](int n, int seed, float unit, float offset = 0) {
+    Vec v(n);
+    for (int i = 0; i < n; ++i) v[i] = ((i * 53 + i / 97 * 31 + seed * 17) % 127 - 63) * unit + offset;
+    return v;
+  };
+  int seed = 0;
+  auto gain = [&] { return ref.d.Put(Bf16(noise(kHidden, ++seed, 1.f / 256, 1))); };
+  auto mix = [&] {
+    return Hy4DeviceIhc{ref.d.Put(noise(8 * kHcMult * kHidden, ++seed, 1.f / 4096)), ref.d.Put(noise(8, seed, 1.f / 64)),
+                        ref.d.Put(Vec{.75f, .5f})};
+  };
+  for (int i = 1; i <= last + 1; ++i) {
+    auto& l = w.layers[i];
+    l = w.layers[2];
+    l.attention = Sparse(i) ? model.sparse : model.swa;
+    l.indexer = index.gpu;
+    l.hc_attn = mix();
+    l.hc_mlp = mix();
+    l.attention.input_norm_bf16 = gain();
+    l.attention.post_norm_bf16 = gain();
+    l.mlp_norm_bf16 = gain();
+    l.output_norm_bf16 = gain();
+  }
+  const auto streams = noise(rows * Stride(ref.w.streams), 7, 1.f / 32);
+  for (auto* f : {&ref, &joined}) {
+    f->Plane(kSparseSource[1], false);
+    f->Plane(kSparseSource[1], true);
+    f->Batch({start}, {rows});
+    f->d.Upload(f->At(f->w.streams), streams);
+  }
+  for (int i = 1; i <= last; ++i) {
+    const auto policy = PlanPrefill(rows, ref.p.index_limit * kGroup, Sparse(i), ref.p.exact_mode);
+    ComponentLayer(w, i, ref.p, policy.expanded_flash && !ref.p.exact_mode);
+    RunHy4LayerTu(w, i, policy, joined.p);
+    const auto name = "joined residual layer " + std::to_string(i);
+    const auto got = joined.Read(joined.w.streams, Stride(ref.w.streams), 0, rows);
+    Require(got != streams && std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }), name);
+    Same(name, got, ref.Read(ref.w.streams, Stride(ref.w.streams), 0, rows));
+  }
+  RunHy4IhcPreTu(w.layers[last + 1].hc_attn, w.layers[last + 1].attention.input_norm_bf16, false, ref.p);
+  if (joined.p.exact_mode)
+    RunHy4IhcPreTu(w.layers[last + 1].hc_attn, w.layers[last + 1].attention.input_norm_bf16, false, joined.p);
+  Same("joined stream mix", joined.Read(joined.w.normalized, kHidden, 0, rows),
+       ref.Read(ref.w.normalized, kHidden, 0, rows));
+  Same("joined gates", joined.Read(joined.w.post, kHcMult, 0, rows), ref.Read(ref.w.post, kHcMult, 0, rows));
+  std::cout << "joined residuals passed" << std::endl;
 }
 
 void TestComposite(const Attention& model, const Indexer& index) {
@@ -1540,6 +1600,7 @@ int main() try {
   TestWindows(attention);
   TestBatch(attention, indexer);
   TestComposite(attention, indexer);
+  TestJoinedResiduals(attention, indexer);
   TestGraphBindings();
   for (int rows : {1, kVerifyRows}) for (bool sparse : {false, true}) TestGraph(attention, indexer, rows, sparse);
   Check(hipDeviceSynchronize());

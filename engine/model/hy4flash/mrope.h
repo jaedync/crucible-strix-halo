@@ -33,7 +33,9 @@ __device__ inline Hy4Axes Hy4RowAxes(const Hy4DeviceSlot& slot, int local, const
   return {pos, pos, pos};
 }
 
-__device__ inline void Hy4RotatePair(float* tail64, int pair, Hy4Axes axes, const double* inv_freq) {
+// Sine and cosine of one pair. All heads of a row share them. The FP64
+// reduction is slow, so compute it once per row where possible.
+__device__ inline float2 Hy4RopeTrig(int pair, Hy4Axes axes, const double* inv_freq) {
   constexpr double kTwoPi = 0x1.921fb54442d18p+2, kInvTwoPi = 0x1.45f306dc9c883p-3;
   const int dim = Hy4RopePlane(pair);
   const int pos = dim == 0 ? axes.time : dim == 1 ? axes.height : axes.width;
@@ -41,11 +43,19 @@ __device__ inline void Hy4RotatePair(float* tail64, int pair, Hy4Axes axes, cons
   const double red = raw - rint(raw * kInvTwoPi) * kTwoPi;
   double sd, cd;
   sincos(red, &sd, &cd);
-  const float s = float(sd), c = float(cd);
+  return {float(sd), float(cd)};
+}
+
+__device__ inline void Hy4RotatePair(float* tail64, int pair, float2 trig) {
+  const float s = trig.x, c = trig.y;
   float* x = tail64 + 2 * pair;
   const float a = x[0], b = x[1];
   x[0] = a * c - b * s;
   x[1] = a * s + b * c;
+}
+
+__device__ inline void Hy4RotatePair(float* tail64, int pair, Hy4Axes axes, const double* inv_freq) {
+  Hy4RotatePair(tail64, pair, Hy4RopeTrig(pair, axes, inv_freq));
 }
 
 template <bool HasAxes>
