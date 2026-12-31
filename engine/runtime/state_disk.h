@@ -137,6 +137,15 @@ class StateDisk {
     if (!enabled_) return "off";
     if (key.size() < options_.min_tokens) return "short";
     if (snapshot.hist.size() != key.size()) return "policy";
+    std::string name = Name(policy, compact, key);
+    const char* refused = nullptr;
+    {
+      // Most evicted states are on disk already. Their refusal needs neither the key's copy nor the block plan.
+      std::lock_guard lock(mutex_);
+      RollDay();
+      refused = KnownRefusalLocked(name, StateBytesOfKey(key));
+    }
+    if (refused) return LogRefusal(refused, key.size(), snapshot.bytes.size());
     StateMeta meta;
     meta.key.assign(key.begin(), key.end());
     meta.policy = policy;
@@ -145,30 +154,19 @@ class StateDisk {
     meta.resume.logits.clear();
     meta.payload = snapshot.bytes.size();
     const uint64_t held = HeldBytes(snapshot);
-    meta.name = Name(policy, compact, key);
+    meta.name = std::move(name);
     BlockPlan plan = Plan(snapshot);
     // Pre-allocate the queued_names_ node before taking the lock or mutating queue state.
     std::set<std::string> new_queued_name;
     new_queued_name.insert(meta.name);
-    const char* refused = nullptr;
     std::vector<Job> dropped;  // destroyed after the lock: their bytes leave host memory here
     {
-      std::lock_guard lock(mutex_);
-      RollDay();
+      std::lock_guard lock(mutex_);  // the day stays the one of the first look: one call reads the clock once
       meta.file_bytes = QueueEstimate(meta, snapshot, plan, derive.blocks);
       const uint64_t file_est = FileEstimate(meta);
-      if (const auto found = index_.find(meta.name); found != index_.end()) {
-        found->second.used = ++tick_;
-        ++stats_.present;
-        refused = "present";
-      } else if (queued_names_.contains(meta.name)) {
-        refused = "queued";
-      } else if (ExceedsDailyLimit(day_written_, queued_file_bytes_, file_est, options_.write_per_day)) {
-        ++stats_.refused_daily;
-        refused = "daily";
-      } else if (!flush && held > room) {
-        refused = "memory";
-      } else {
+      refused = KnownRefusalLocked(meta.name, file_est);  // the writer can have changed the index since the first look
+      if (!refused && !flush && held > room) refused = "memory";
+      if (!refused) {
         std::vector<size_t> drop;
         if (!flush && queue_limit && QueueFullLocked(held)) {
           if (!PlanSupersededDropsLocked(meta, held, drop)) {
@@ -200,17 +198,33 @@ class StateDisk {
         Log("state_disk queue_drop tokens=" + std::to_string(job.meta.key.size()) + " bytes=" +
             std::to_string(job.held) + " reason=superseded by=" + std::to_string(key.size()));
       });
-    if (refused) {
-      const std::string reason = refused;
-      if (reason == "busy" || reason == "daily" || reason == "memory")
-        Contain([&] {
-          Log("state_disk spill tokens=" + std::to_string(key.size()) + " bytes=" + std::to_string(snapshot.bytes.size()) +
-              " result=refused reason=" + reason + " day_written=" + std::to_string(DayWritten()) +
-              " write_per_day=" + std::to_string(options_.write_per_day));
-        });
-      return refused;
-    }
+    if (refused) return LogRefusal(refused, key.size(), snapshot.bytes.size());
     return {};
+  }
+  // The state file holds the key and the token history, so a state of `key` writes at least these bytes.
+  static uint64_t StateBytesOfKey(std::span<const int> key) { return 2 * key.size_bytes(); }
+  // Holds mutex_. Why the writer does not take the state `name`, whatever the room is: it is on disk (this counts as a
+  // use), it waits for the writer, or `file_bytes` pass the daily limit. Null when none of them applies.
+  const char* KnownRefusalLocked(const std::string& name, uint64_t file_bytes) {
+    if (const auto found = index_.find(name); found != index_.end()) {
+      found->second.used = ++tick_;
+      ++stats_.present;
+      return "present";
+    }
+    if (queued_names_.contains(name)) return "queued";
+    if (!ExceedsDailyLimit(day_written_, queued_file_bytes_, file_bytes, options_.write_per_day)) return nullptr;
+    ++stats_.refused_daily;
+    return "daily";
+  }
+  // Without mutex_. Returns `reason`. A state on disk or in the queue is not lost, so it gets no line.
+  std::string LogRefusal(std::string reason, size_t tokens, uint64_t bytes) {
+    if (reason == "busy" || reason == "daily" || reason == "memory")
+      Contain([&] {
+        Log("state_disk spill tokens=" + std::to_string(tokens) + " bytes=" + std::to_string(bytes) +
+            " result=refused reason=" + reason + " day_written=" + std::to_string(DayWritten()) +
+            " write_per_day=" + std::to_string(options_.write_per_day));
+      });
+    return reason;
   }
 
  public:
