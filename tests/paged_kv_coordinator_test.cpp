@@ -300,6 +300,107 @@ void TestTailRecoveryPrice() {
   pool.CheckInvariants();
 }
 
+// Compare long suffixes back to a grid checkpoint or the root. A short
+// common start must not hide the rest of the replay cost.
+void TestLongRecoveryPrice() {
+  for (bool tail : {false, true}) {
+    for (size_t prior : {0, 1, 320}) {
+      auto storage = WithSegments(1);
+      Kv<> owner(storage, Config(768, 1, 1, 2), 4 * kGridBytes);
+      auto& pool = owner.Pool();
+      auto& store = owner.Checkpoints();
+      const auto save = [&](uint64_t seq, size_t pages) {
+        const auto id = store.NextGridId();
+        assert(pool.AttachGdpCheckpoint(seq, pages - 1, id, kGridBytes));
+        assert(store.StoreGrid(id, {}, pool.SequenceBlockNode(seq, pages - 1), pages * kKvPageTokens));
+      };
+      const auto longer = Tokens(512 * kKvPageTokens + tail, 1);
+      const auto shorter = Tokens(256 * kKvPageTokens, 2);
+      assert(pool.OpenSequence(1, kLocalTenant, longer, {}, {}, 1));
+      if (prior) save(1, prior);
+      if (tail) {
+        store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 511), .charge = kGridBytes + 4,
+                             .tokens = longer.size(), .suffix = {longer.back()}});
+      } else {
+        save(1, 512);
+      }
+      assert(pool.ReleaseSequence(1));
+      assert(pool.OpenSequence(2, kLocalTenant, shorter, {}, {}, 2));
+      save(2, 256);
+      assert(pool.ReleaseSequence(2));
+
+      // One new page forces a single demand eviction.
+      assert(pool.OpenSequence(3, kLocalTenant, Tokens(kKvPageTokens, 3), {}, {}, 3));
+      store.ReclaimEvicted(pool);
+      store.PruneOrphans(pool, nullptr);
+      const bool keep_longer = 512 - prior > 256;
+      assert(pool.PlanPrefix(kLocalTenant, longer).matched_nodes.size() == (keep_longer ? 512 : 511));
+      assert(pool.PlanPrefix(kLocalTenant, shorter).matched_nodes.size() == (keep_longer ? 255 : 256));
+      assert(store.OffGridCount() == size_t(tail && keep_longer));
+      pool.CheckInvariants();
+    }
+  }
+}
+
+// A partial ancestor can resume the same text. A different suffix still
+// needs the common pages, but cannot supply the recurrent state.
+void TestPartialAncestorRecoveryPrice() {
+  for (bool matches : {true, false}) {
+    auto storage = WithSegments(1);
+    Kv<> owner(storage, Config(768, 1, 1, 2), 4 * kGridBytes);
+    auto& pool = owner.Pool();
+    auto& store = owner.Checkpoints();
+    const auto longer = Tokens(512 * kKvPageTokens, 1);
+    const auto shorter = Tokens(256 * kKvPageTokens, 2);
+    assert(pool.OpenSequence(1, kLocalTenant, longer, {}, {}, 1));
+    const size_t cut = 492 * kKvPageTokens;
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 491), .charge = kGridBytes + 4,
+                         .tokens = cut + 1, .suffix = {matches ? longer[cut] : -1}});
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 511), .charge = kGridBytes + 4,
+                         .tokens = longer.size() + 1, .suffix = {8}});
+    assert(pool.ReleaseSequence(1));
+    assert(pool.OpenSequence(2, kLocalTenant, shorter, {}, {}, 2));
+    store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(2, 255), .charge = kGridBytes + 4,
+                         .tokens = shorter.size() + 1, .suffix = {9}});
+    assert(pool.ReleaseSequence(2));
+    assert(pool.EvictOneColdLeaf({}, false).evicted);
+    assert(pool.PlanPrefix(kLocalTenant, longer).matched_nodes.size() == (matches ? 511 : 512));
+    assert(pool.PlanPrefix(kLocalTenant, shorter).matched_nodes.size() == (matches ? 256 : 255));
+    pool.CheckInvariants();
+  }
+}
+
+// A checkpoint at the front can survive hundreds of successive allocations
+// while another conversation gives up pages with no restore point.
+void TestSkipAncestorWalkForFreeVictim(bool hot) {
+  const size_t pages = hot ? 1600 : 3;
+  KvPagePool pool({.total_pages = uint32_t(2 * pages)});
+  const auto left = Tokens(pages * kKvPageTokens, 1);
+  const auto right = Tokens(pages * kKvPageTokens, 2);
+  if (hot) {
+    assert(pool.OpenSequence(1, kLocalTenant, left, {}, {}, 1));
+    assert(pool.ReleaseSequence(1));
+    assert(pool.OpenSequence(2, kLocalTenant, right, {}, {}, 2));
+    assert(pool.ReleaseSequence(2));
+  }
+  assert(pool.OpenSequence(3, kLocalTenant, left, {}, {}, 3));
+  assert(pool.AttachGdpCheckpoint(3, pages - 2, 1));
+  assert(pool.AttachGdpCheckpoint(3, pages - 1, 2));
+  assert(pool.ReleaseSequence(3));
+  assert(pool.OpenSequence(4, kLocalTenant, right, {}, {}, 4));
+  const auto free_victim = pool.GetPageTableView(4).page_ids[pages - 1];
+  assert(pool.ReleaseSequence(4));
+  std::vector<uint64_t> probes;
+  pool.SetCheckpointRetention([&](uint64_t id) {
+    probes.push_back(id);
+    return KvPagePool::CheckpointRetention::Resident;
+  });
+  const auto result = pool.EvictOneColdLeaf({}, false);
+  assert(result.evicted && result.page_id == free_victim);
+  assert(probes == std::vector<uint64_t>{2});
+  pool.CheckInvariants();
+}
+
 void TestStoreEvictionOrder() {
   CheckpointRig rig(64, kGridBytes, 400);
   Store& s = rig.store;
@@ -1868,6 +1969,10 @@ void TestAdmitAndBindOomRollsBackSequence() {
 
 int main() {
   TestTailRecoveryPrice();
+  TestSkipAncestorWalkForFreeVictim(false);
+  TestSkipAncestorWalkForFreeVictim(true);
+  TestPartialAncestorRecoveryPrice();
+  TestLongRecoveryPrice();
   TestStoreEvictionOrder();
   TestGridCheckpointsUseTheWholeBudget();
   TestBusyStreamKeepsIdleAndSharedCheckpoints();

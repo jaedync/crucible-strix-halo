@@ -51,22 +51,21 @@ When a private tail page reaches 64 tokens, `KvPagePool` checks `hash_index_`. I
 
 ### Cold-leaf eviction order
 
-Only cold leaves (`active_ref == 0` and zero tree children) sit in the eviction lists.
-Each active sequence pins all ancestor pages along its prefix chain, so active ancestors never evict.
-Eviction pops from the front of two doubly linked lists:
+Only cold leaves (no active references or children) can leave. Active sequences pin their ancestors.
+Two lists order leaves by the release that made them cold.
 
-1. `probation_leaves_` (LRU order): newly inserted pages from single-use prompts leave first.
-2. `protected_leaves_` (LRU order): pages promoted on a prefix hit or fork leave second.
+1. `probation_leaves_` holds single-use pages.
+2. `protected_leaves_` holds pages promoted by a prefix hit or fork.
 
-When a cold leaf detaches, its parent enters the matching eviction list immediately if `active_ref == 0` and zero children remain.
-Each page records the release that made it cold, and both lists keep that order.
-The parent of an evicted leaf is as old as the leaf, so it leaves next in its list.
-An allocation empties `probation_leaves_` first, so one long prompt does not flush returning prefixes.
-When a released sequence has a proven prefix of at least 100,000 tokens, the pool marks its nodes `hot_large`.
-If the first usable leaf is hot, the pool checks the next 32 leaves in the same tier.
-It selects the first leaf without this mark, if available. This keeps a short helper from displacing a long, reused prefix.
-A contraction compares the fronts of both lists and takes the older page.
-It therefore gives up the least recently used conversation from its end and keeps other conversations whole.
+Removing a leaf makes its cold parent eligible at its original age.
+Contraction takes the oldest leaf across both lists, trimming one conversation from the end.
+
+Allocation takes probation pages first. It considers the oldest leaf and up to 32 more in that tier.
+It avoids shared checkpoints and `hot_large` sequences (at least 100,000 proven tokens) when possible.
+Among the remaining leaves, it takes the first without a restore point.
+Otherwise it minimizes estimated replay work per byte, oldest first on ties.
+The estimate looks back up to 1,024 pages (65,536 tokens) for a resident grid checkpoint or matching partial tail.
+It counts dependent tails and excludes shared pages from the byte cost.
 
 A prompt can resume only at a stored checkpoint.
 When a checkpoint leaves the host store, pages that only this checkpoint made usable give no hit.

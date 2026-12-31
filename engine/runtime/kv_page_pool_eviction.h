@@ -3,6 +3,9 @@
 
 #include "kv_page_pool.h"
 
+#include <array>
+#include <limits>
+
 namespace crucible {
 
 inline KvPagePool::CheckpointRetention KvPagePool::Retention(const TreeNode& node) const {
@@ -11,44 +14,80 @@ inline KvPagePool::CheckpointRetention KvPagePool::Retention(const TreeNode& nod
   return checkpoint_retention_(node.gdp_checkpoint->checkpoint_id);
 }
 
-// Within one model, replay time is proportional to rows. Price the marginal suffix, not the
-// entire prompt. Another branch or an active lease still needs the common pages. Bound both
-// walks so a long chat cannot add an unbounded scan to every demand allocation.
-inline std::pair<bool, double> KvPagePool::RecoveryPrice(const TreeNode& leaf) const {
-  const auto retention = Retention(leaf);
-  const bool grid = retention != CheckpointRetention::Missing;
-  const auto tails = tail_charge_ ? tail_charge_(leaf.key) : TailCharge{};
-  if (!grid && !tails.count) return {leaf.hot_large, 0.0};
-  constexpr size_t kMaxPages = 128;
+// Price the suffix back to the previous checkpoint. A branch or an active
+// lease still needs the common pages. Bound the walk to 65,536 tokens.
+inline double KvPagePool::RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails) const {
+  const auto& leaf = nodes_[node_id];
+  constexpr size_t kMaxPages = 1024;
+  std::array<uint32_t, kMaxPages> path;
+  path[0] = node_id;
   size_t pages = 1, exclusive = 1;
   for (auto at = leaf.parent; at != kInvalidTreeNode && pages < kMaxPages; at = nodes_[at].parent) {
     const auto& parent = nodes_[at];
     if (Retention(parent) != CheckpointRetention::Missing) break;
     if (exclusive == pages && parent.children.size() == 1 && !pages_[parent.page_id].active_ref) ++exclusive;
-    ++pages;
+    path[pages++] = at;
+  }
+  size_t rows = pages * kKvPageTokens;
+  if (tail_ancestors_ && pages > 1) {
+    const size_t depth = grid ? leaf.gdp_checkpoint->token_pos / kKvPageTokens : tails.full_pages;
+    tail_ancestors_(std::span(path).first(pages), depth, rows, exclusive);
   }
   // Each off-grid continuation also loses its restore point when its last full page leaves.
   const double bytes = double(exclusive) * double(PageBytes()) + tails.bytes +
                        (grid ? double(leaf.gdp_checkpoint->bytes) : 0.0);
-  const double work = double(pages * kKvPageTokens) * double(tails.count + grid) + double(tails.suffix_rows);
-  return {leaf.hot_large || retention == CheckpointRetention::Shared, work / std::max(1.0, bytes)};
+  const double work = double(rows) * double(tails.count + grid) + double(tails.suffix_rows);
+  return work / std::max(1.0, bytes);
 }
 
-// Leaf-only eviction preserves every ancestor of a shared checkpoint. Hints are preferences,
-// not pins: a full pool must still make progress when every leaf has a queued consumer.
+// Look for a leaf that costs no replay before walking any ancestors. Under
+// pressure a single checkpoint can stay at the front for many allocations
+// while the pool releases the pages of a different conversation behind it.
 inline std::list<uint32_t>::iterator KvPagePool::AllocationVictim(std::list<uint32_t>& leaves) const {
   auto victim = leaves.begin();
   const auto& first = nodes_[*victim];
-  if (pages_[first.page_id].expired || (!tail_charge_ && !first.hot_large && !first.gdp_checkpoint)) return victim;
-  auto best = RecoveryPrice(first);
-  auto next = victim;
-  constexpr int kLookahead = 32;
-  for (int i = 0; i < kLookahead && ++next != leaves.end(); ++i) {
-    if (!best.first && best.second == 0) break;
-    const auto price = RecoveryPrice(nodes_[*next]);
+  if (leaves.size() == 1 || pages_[first.page_id].expired) return victim;
+  if (!tail_charge_ && !first.hot_large && !first.gdp_checkpoint) return victim;
+
+  struct Candidate {
+    std::list<uint32_t>::iterator it;
+    bool grid;
+    TailCharge tails;
+  };
+  constexpr size_t kLookahead = 32;
+  std::array<Candidate, kLookahead + 1> candidates;
+  size_t count = 0;
+  bool only_hinted = true;
+  auto free_hint = leaves.end();
+  auto it = victim;
+  for (size_t i = 0; i <= kLookahead && it != leaves.end(); ++i, ++it) {
+    const auto& leaf = nodes_[*it];
+    const auto retention = Retention(leaf);
+    const bool hinted = leaf.hot_large || retention == CheckpointRetention::Shared;
+    if (hinted && (!only_hinted || free_hint != leaves.end())) continue;
+    if (!hinted && only_hinted) {
+      count = 0;  // A hint protects a leaf only if there is another choice.
+      only_hinted = false;
+    }
+    const bool grid = retention != CheckpointRetention::Missing;
+    const auto tails = tail_charge_ ? tail_charge_(leaf.key) : TailCharge{};
+    if (!grid && !tails.count) {
+      if (!hinted) return it;
+      free_hint = it;
+      continue;
+    }
+    candidates[count++] = {it, grid, tails};
+  }
+
+  if (only_hinted && free_hint != leaves.end()) return free_hint;
+  if (count == 1) return candidates[0].it;
+  double best = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < count; ++i) {
+    const auto& c = candidates[i];
+    const double price = RecoveryPrice(*c.it, c.grid, c.tails);
     if (price < best) {
       best = price;
-      victim = next;
+      victim = c.it;
     }
   }
   return victim;
