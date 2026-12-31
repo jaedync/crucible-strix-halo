@@ -203,7 +203,7 @@ impl<'a> GifFile<'a> {
         );
         let mut fp = Reader::new(self.raw);
         fp.seek(self.offset);
-        super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+        super::run_decoder(&mut im, &mut decoder, &mut fp)?;
         Ok(Loaded { im, mode: self.mode, transparency: self.transparency.map(|t| Transparency::Int(i64::from(t))) })
     }
 }
