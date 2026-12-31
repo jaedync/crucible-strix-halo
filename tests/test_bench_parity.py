@@ -103,6 +103,30 @@ def test_concurrent_loopback_wave(tmp_path, monkeypatch):
     assert all(b["enable_thinking"] is False for b in server.calls)
 
 
+@pytest.mark.parametrize("health,identity,takes", [
+    ({"sessions": 4}, None, True), ({"sessions": 3}, None, False), ({"sessions": 0}, {"kv_pool": True}, False),
+    ({}, {"kv_pool": True}, True), ({"sessions": None}, {"kv_pool": True}, True),
+    ({}, {"kv_pool": False}, False), ({}, {}, False),
+])
+def test_only_a_paged_server_can_omit_its_session_count(health, identity, takes):
+    class Server:
+        def json(self, path):
+            assert path == "/v1/identity" and health.get("sessions") is None
+            return {"model": identity}
+
+    assert http.takes_streams(Server(), health, 4) is takes
+
+
+def test_live_run_accepts_a_paged_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "MIN_WINDOW_S", 0)
+    with local_server(tmp_path, monkeypatch) as server:
+        server.sessions, server.kv_pool = None, False
+        with pytest.raises(ValueError, match="too few slots"):
+            bench.main(run_args(server))
+        server.kv_pool = True
+        assert bench.main(run_args(server)) == 0
+
+
 def test_real_thinking_and_natural_stops(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "MIN_WINDOW_S", 0)
     with pytest.raises(SystemExit):

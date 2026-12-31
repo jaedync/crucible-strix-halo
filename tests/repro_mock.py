@@ -40,7 +40,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self.send_json({"status": "ok", "sessions": 16, "context": 16384})
+            counts = {} if self.server.sessions is None else {"sessions": self.server.sessions}
+            self.send_json({"status": "ok", "context": 16384, **counts})
+        elif self.path == "/v1/identity":
+            self.send_json({"model": {"kv_pool": self.server.kv_pool}})
         elif self.path == "/v1/models":
             self.send_json({"data": [{"id": "bench"}]})
         else:
@@ -81,6 +84,7 @@ def local_server(tmp_path, monkeypatch, respond=fixture, watts=120):
     ppt.write_text(str(watts * 1000000))
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.calls, server.respond, server.ppt = [], respond, ppt
+        server.sessions, server.kv_pool = 16, False
         server.args = ["--live", "--port", str(server.server_port), "--model", "bench", "--build", "mock",
                        "--pack", "sample", "--out", str(tmp_path / "run")]
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))

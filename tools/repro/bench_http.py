@@ -132,6 +132,14 @@ class Client:
         self.chat(dict(request, cache_control="bypass"), "warm")
 
 
+def takes_streams(client, health, count):
+    """A paged KV pool has no fixed session count, so its /health leaves the field out and /v1/identity names the pool."""
+    sessions = health.get("sessions")
+    if sessions is None:
+        return client.json("/v1/identity").get("model", {}).get("kv_pool") is True
+    return sessions >= count
+
+
 def add_arguments(parser):
     parser.add_argument("--family", choices=FAMILIES, default="qwen4")
     parser.add_argument("--model", default="crucible", help="served model ID")
@@ -149,7 +157,7 @@ def prepare(args, plan, clients=1):
     meter = bench_power.Meter.from_args(args)
     client = Client(args.port, args.model)
     health = client.json("/health")
-    if health.get("status") != "ok" or health.get("sessions", 0) < clients or health.get("context", 0) < 1:
+    if health.get("status") != "ok" or health.get("context", 0) < 1 or not takes_streams(client, health, clients):
         raise ValueError("Server not ready or too few slots for this matrix")
     if args.model not in [item["id"] for item in client.json("/v1/models")["data"]]:
         raise ValueError("Wrong model ID")

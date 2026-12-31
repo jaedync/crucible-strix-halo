@@ -270,7 +270,7 @@ def sample(client, ids, run, cap, counts=(1, 4)):
 
 def prepare(client, args, length):
     health = client.json("/health")
-    if health.get("status") != "ok" or health.get("sessions", 0) < args.concurrency:
+    if health.get("status") != "ok" or not bench_http.takes_streams(client, health, args.concurrency):
         raise ValueError(f"Start a ready server with at least {args.concurrency} slots")
     if health.get("context", 0) < length + args.decode_tokens:
         raise ValueError("Increase server context to include the prompt and output")
