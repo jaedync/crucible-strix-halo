@@ -114,6 +114,17 @@ proptest! {
     }
 
     #[test]
+    fn the_compact_length_is_the_length_of_the_compact_text(a in tree(), at in 0usize..5) {
+        prop_assert_eq!(compact_len(&a).unwrap(), dumps_compact(&a).unwrap().len());
+        // The first number that JSON cannot hold gives the error.
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
+        let mut items = vec![a.clone(), a];
+        items.extend(bad.iter().cycle().skip(at).take(2).cloned());
+        let list = Value::List(items);
+        prop_assert_eq!(compact_len(&list).unwrap_err(), dumps_compact(&list).unwrap_err());
+    }
+
+    #[test]
     fn exact_numbers(i in integer(), exp in -350i32..350, power in 63..127u32, digits in 4297..4304usize) {
         let f = i as f64;
         prop_assert_eq!(py_eq(&Value::Int(i), &Value::Float(f)), i128::from(i) == f as i128);

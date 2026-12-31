@@ -218,12 +218,12 @@ impl WorkBudget {
                 _ => {}
             }
         }
-        let text = crate::pyjson::dumps_compact(schema).map_err(|e| ToolError::Value(e.to_string()))?;
-        if crate::surrogates::has_surrogate(&text) {
+        let bytes = crate::pyjson::compact_len(schema).map_err(|e| ToolError::Value(e.to_string()))?;
+        if crate::surrogates::active().is_some() && holds_surrogate(schema) {
             // A lone surrogate of the request body: .encode("utf-8") raises UnicodeEncodeError (a ValueError).
             return Err(ToolError::Value("'utf-8' codec can't encode a surrogate: surrogates not allowed".into()));
         }
-        self.bytes += text.len();
+        self.bytes += bytes;
         if self.bytes > MAX_SCHEMA_BYTES {
             return Err(limit_error(&format!("MAX_SCHEMA_BYTES = {MAX_SCHEMA_BYTES} (bytes of compact UTF-8 JSON).")));
         }
@@ -305,6 +305,17 @@ impl WorkBudget {
         let result = result?;
         self.matches_cache.insert(key, (result, frame[1] - depth));
         Ok(result)
+    }
+}
+
+/// True when a text or a key of the value has a lone surrogate.
+fn holds_surrogate(value: &Value) -> bool {
+    use crate::surrogates::has_surrogate;
+    match value {
+        Value::Str(text) => has_surrogate(text),
+        Value::List(items) => items.iter().any(holds_surrogate),
+        Value::Dict(map) => map.iter().any(|(key, item)| has_surrogate(key) || holds_surrogate(item)),
+        _ => false,
     }
 }
 
@@ -1086,5 +1097,28 @@ mod tests {
         }
         let good = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": "string"}, {"type": "integer"}]}"#);
         assert!(check_schema(&good, &good, 0, &mut WorkBudget::new()).is_ok());
+    }
+
+    #[test]
+    fn a_schema_with_a_lone_surrogate_is_refused_and_its_bytes_are_those_of_the_text() {
+        use crate::surrogates;
+        let _scope = surrogates::Scope::request();
+        let base = surrogates::candidates().next().unwrap();
+        let lone = surrogates::stand_in(0xd800, base);
+        let with = |text: &str| pyjson::loads(&format!(r#"{{"enum": [1, -2.5, "é\n"], "description": "{text}"}}"#)).unwrap();
+        let texts = [with("a"), with(&lone.to_string()), Value::Dict([(lone.to_string(), Value::Bool(true))].into_iter().collect())];
+        for active in [None, Some(base)] {
+            surrogates::set(active);
+            for (i, schema) in texts.iter().enumerate() {
+                let mut budget = WorkBudget::new();
+                let result = budget.inspect(schema);
+                if active.is_some() && i > 0 {
+                    assert!(matches!(result, Err(ToolError::Value(m)) if m.contains("surrogates not allowed")));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(budget.counters().2, pyjson::dumps_compact(schema).unwrap().len());
+                }
+            }
+        }
     }
 }
