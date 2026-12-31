@@ -6,7 +6,7 @@ module httpReplyOwnership {
   pure val STRESSED = Set(1) // The requests that a cancel, a client that leaves, a timeout, a refusal, a fault or a panic can hit.
   pure val SLOTS = 1 // --streams
   pure val WAITING = 2 // handler/choices.rs:16-17. The code has 64.
-  pure val GATE = "event" // "event": the code. "accepted": the early-200 design of issue 379.
+  pure val GATE = "rows" // "rows": the code, after the engine opened a job. "event": the code before issue 694. "accepted": the design of issue 379.
   pure val PANICS = true // listener.rs:277-278. A handler thread can unwind.
   pure val HEAD_FAILS = false // true: the connection can break between the status line and the end of the headers.
   pure val PLACE_GUARD = true // true: Tracked::drop cancels jobs and releases ClientPermit on unwind.
@@ -124,32 +124,37 @@ module httpReplyOwnership {
     }
   }
 
+  // handler/waiting.rs, opened. The scheduler shows an admitted job before the engine answers the open, so only prompt rows
+  // or a token count. The model sets the mark with the open. The code sees it at the first rows, which come later.
+  def opened(x: Req): bool = GATE != "event" and CHOICES.exists(i => x.jobs.get(i).accepted)
+
   // response.rs:429-436. The status line went out, and the next write fails. headers_sent stays false.
   action brokenHead(r: int): bool = {
     val x = q.get(r)
     all {
-      HEAD_FAILS, x.pc == "joined", x.stream, x.grammar != "explicit", not(x.here),
+      HEAD_FAILS, x.stream, not(x.head), not(x.here),
+      (x.pc == "joined" and x.grammar != "explicit") or (x.pc == "wait" and opened(x) and not(seen(x))),
       become(r, fails(status(x, 200), "gone")),
     }
   }
 
-  // handler.rs:621-626,643-651. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
+  // handler/waiting.rs, idle and keepalive. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
   action keepalive(r: int): bool = {
     val x = q.get(r)
     val allowed = x.head
     all { Set("wait", "relay").contains(x.pc), not(seen(x)), allowed, not(x.body), become(r, say(x)) }
   }
 
-  // Design only (issue 379): the idle poll opens the stream when the scheduler marked the grammar as accepted.
+  // handler/waiting.rs, keepalive. The idle poll opens the stream with a comment when the engine took the grammar.
   action openAccepted(r: int): bool = {
     val x = q.get(r)
     all {
-      GATE == "accepted", Set("wait", "relay").contains(x.pc), x.stream, not(x.head), x.jobs.get(0).accepted,
-      become(r, startStream(x)),
+      Set("wait", "relay").contains(x.pc), not(seen(x)), x.stream, not(x.head), opened(x),
+      become(r, say(startStream(x))),
     }
   }
 
-  // handler.rs:621-627 between two events: an API cancel, or a client that left. After relay() the receiver is closed.
+  // handler/waiting.rs, idle, between two events: an API cancel, or a client that left. After relay() the receiver is closed.
   action poll(r: int): bool = {
     val x = q.get(r)
     all {
@@ -343,7 +348,7 @@ module httpReplyOwnership {
         else if (answer == "busy") (if (hard) { ...j, st: "over", events: j.events.append("e503") } else bare)
         else if (j.grammar and not(x.valid)) (if (hard) { ...j, st: "over", events: j.events.append("e400") } else bare)
         else if (answer == "pool") { ...j, st: "queued", accepted: true }
-        else { ...j, st: "leased", accepted: GATE == "accepted" })),
+        else { ...j, st: "leased", accepted: GATE != "event" })),
     }
   }
 
@@ -450,7 +455,7 @@ module httpReplyOwnership {
   val noOrphanJob = each(x => over(x) implies CHOICES.forall(i => not(live(x.jobs.get(i))) or x.jobs.get(i).cancelled))
   val placeReturned = each(x => over(x) implies not(x.place))
   val fair429 = each(x => not(x.unfair))
-  // A fact about the code, not a promise: a stream with a grammar of the client sends no byte before its first event.
+  // A fact about the code before issue 694, not a promise: a stream with a grammar of the client sends no byte before its first event.
   val silentUntilEvent = each(x => (x.grammar == "explicit" and x.head) implies (x.body and x.jobs.get(0).sent > 0 or N > 1))
 
   // Witnesses for the traces.
@@ -458,6 +463,7 @@ module httpReplyOwnership {
   val witnessBadGrammar = never(x => over(x) and x.status == 400 and x.stream)
   val witnessImplicitDropped = never(x => over(x) and x.full and x.grammar == "implicit" and not(x.valid) and x.stream)
   val witnessConstrained = never(x => over(x) and x.full and x.grammar == "explicit" and x.stream)
+  val witnessEarlyHead = never(x => over(x) and x.grammar == "explicit" and x.head and x.err == "e503" and x.jobs.get(0).sent == 0)
   val witnessCancelQueued = never(x => over(x) and x.status == 499 and x.jobs.get(0).joined and x.jobs.get(0).sent == 0)
   val witnessCancelStream = never(x => over(x) and x.told and x.head and x.jobs.get(0).sent == 2 and x.ends == 1)
   val witnessCancelBeforeJoin = never(x => x.pc == "submitted" and x.told)

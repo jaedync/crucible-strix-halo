@@ -5,8 +5,9 @@ This folder holds a checked model of one HTTP request in `crucible-server`, from
 model on the real `Handler`.
 Parent: [tests/formal/README.md](../README.md).
 
-**State:** The server fixes all three findings below. TLC checked all 17 properties over 5,804,340 states in `code`.
+**State:** The server fixes all three findings below. TLC checked all 17 properties over 6,536,102 states in `code`.
 The model now includes cancellation before headers, choice thread creation and frame writes.
+Since issue 694 it also has the early head: a stream with a grammar of the client gets its 200 after the engine opened its job.
 The replay exercises both sides of the header check: a JSON 499 before the write and a stream error after HTTP 200.
 
 ## Promise
@@ -47,7 +48,7 @@ A request goes through these segments. The names are the values of `pc`.
 | `new` | `service.rs:454-469`, `handler.rs:902-903,949` | Takes a place, or gives 429. Puts the request in the list. |
 | `track` | `handler.rs:1000-1011` | Submits the job. A cancel, a full queue or a closed engine refuses it. |
 | `submitted`, `joined` | `handler.rs:1012-1025` | Gives the job to the entry. Sends the 200 of a stream, if the client asked for no grammar. |
-| `wait` | `handler.rs:621-666`, `1027-1175` | Reads events, looks at the client, sends keepalives and tokens. |
+| `wait` | `handler/waiting.rs`, `handler.rs:1027-1175` | Reads events, looks at the client, sends keepalives and tokens. Sends the 200 of a stream with a grammar of the client after the engine opened its job. |
 | `relay`, `fanin` | `handler/choices.rs:167-243` | Writes the frames of all choices. After an error, waits for each choice thread. |
 | `concluded` | `handler.rs:1183`, `1230` | Takes the entry out of the list. After this, a cancel gives 404. |
 | `deliver` | `response.rs:955-1148` | Sends the last bytes. |
@@ -63,7 +64,7 @@ A request goes through these segments. The names are the values of `pc`.
 | `headFirst` | No body byte goes out before the status line. | `early-keepalive` |
 | `endLast` | No byte goes out after the end. | `frame-after-done` |
 | `answered` | A client that stays gets one status line and one end, unless its thread had a panic. | `no-done`, `json-in-stream` |
-| `noFalse200` | An invalid grammar of the client never gives a 200. | `head-before-grammar`, `design-mark-on-pending` |
+| `noFalse200` | An invalid grammar of the client never gives a 200. | `head-before-grammar`, `head-before-rows`, `design-mark-on-pending` |
 | `only400ForGrammar` | Only an invalid grammar of the client gives a 400. | `implicit-refusal` |
 | `implicitGoesOn` | No refusal of an open ends a job with an implicit grammar before its first token. | `implicit-busy` |
 | `cancelHolds` | A cancel with status 200 and a complete reply exclude each other. | `no-settle`, `entry-stays`, `flag-after-lock` |
@@ -118,37 +119,47 @@ Severity: low (historical). Regression check: `defect-second-status-after-reset`
 
 Fix: `end_cancelled` and `send_api_error` skip JSON output when `wire.response_started` is true. `oneHead` holds in `code-head-fails`, and `a_reset_in_the_head_of_a_cancelled_stream` records `[200]`.
 
-## The early 200 (#379)
+## The early 200 (#694, #379)
 
-At `syncCommit`, a stream with a grammar of the client sends no byte before its first event (`handler.rs:1018`). This prevents a 200 for a
-bad grammar. It also means no status line and no keepalive while the request waits. `today-silent` checks this fact.
+A stream with a grammar of the client holds its 200 back, because the engine can still refuse the grammar with a 400. The head goes out with
+the first token, or in the first idle poll after `KEEPALIVE_SECONDS` when the engine opened a job of the request (`opened` in
+`handler/waiting.rs`). A prompt of many hours thus has a status line and keepalives.
 
-The model also has a design that opens the stream earlier. The scheduler marks a grammar as accepted when the engine refuses the open
-only because the KV pool is full, or when the open succeeds. The next idle poll of the handler then sends the 200.
+The scheduler shows an admitted job as a running prompt before the engine answers its open. So `opened` needs prompt rows or a token. A job
+that ended with rows also counts, and a refused open ends with 0 rows. `GATE = "rows"` sets the mark together with the open. The code sees it
+a little later, at the first rows.
 
-- `design-early-200` and `design-early-200-choices` have one request and assume the fixes of findings 1 and 2. All properties hold.
+- `code`, `code-one`, `code-head-fails` and `code-choices` have the early head. All properties hold.
+- `code-speaks-early` shows that the client gets bytes before its first event.
+- `before-694-silent` (`GATE = "event"`) is the code before issue 694: no byte before the first event.
+- `mutant-head-before-rows` sets the mark for an open that the engine can still refuse. TLC then finds a 200 for an invalid grammar.
+
+The model also has the design of issue 379 (`GATE = "accepted"`). It opens the stream earlier: the scheduler also marks a grammar as accepted
+when the engine refuses the open only because the KV pool is full.
+
+- `design-early-200` and `design-early-200-choices` have one request. All properties hold.
 - `design-speaks-early` shows that the client then gets bytes before its first event.
 - `mutant-design-mark-on-pending` sets the mark when the compile starts. TLC then finds a 200 for an invalid grammar.
 
-The design depends on two rules:
+This design depends on two more rules:
 
 - The engine checks the grammar before the pool.
-- With `GATE = "accepted"`, `waits_for_grammar` also waits on `constraint_busy` after the engine accepted the grammar. At `syncCommit`,
-  a new request gets a 503 there (`sched/batch/command.rs:375-386`).
+- `waits_for_grammar` also waits on `constraint_busy` after the engine accepted the grammar. Today a new request gets a 503 there
+  (`sched/batch/command.rs:375-386`).
 
 ## Bounds and results
 
-Quint 0.33.1 and TLC. The four `code` checks include the cancellation changes of 2026-12-29. The design checks date from 2026-12-28.
+Quint 0.33.1 and TLC. All 37 checks of `fv.json` ran on 2026-12-30 and gave the expected result.
 
 | Check | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
-| `code` | two requests, fixed code, all 17 properties | 5,804,340 | 34 |
-| `code-one` | one request, fixed code, all 17 properties | 146,876 | 22 |
-| `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 151,790 | 22 |
-| `code-choices` | one request with two choices, fixed code | 4,658,064 | 36 |
-| `today-silent` | one request, the fact `silentUntilEvent` | 127,916 | 22 |
-| `design-early-200` | one request, the early-200 design | 140,262 | 22 |
-| `design-early-200-choices` | two choices, the early-200 design | 5,055,770 | 36 |
+| `code` | two requests, fixed code, all 17 properties | 6,536,102 | 34 |
+| `code-one` | one request, fixed code, all 17 properties | 155,276 | 22 |
+| `code-head-fails` | one request with broken headers (`HEAD_FAILS = true`), all 17 properties | 161,456 | 22 |
+| `code-choices` | one request with two choices, fixed code | 5,322,036 | 36 |
+| `before-694-silent` | one request, the code before issue 694, the fact `silentUntilEvent` | 146,876 | 22 |
+| `design-early-200` | one request, the early-200 design | 159,002 | 22 |
+| `design-early-200-choices` | two choices, the early-200 design | 5,641,946 | 36 |
 
 - Two requests of one client address, one engine slot, and one or two places. Request 1 has all choices and disturbances. Request 2 is a
   plain whole reply that competes for the place and the slot.
@@ -156,11 +167,11 @@ Quint 0.33.1 and TLC. The four `code` checks include the cancellation changes of
 - `code-choices` and `design-early-200-choices` have one request with two choices. Their channel holds two frames. The code has 64.
   These checks have no slot limit, no panic, no unexpected failure and no failed reply.
 - `fair429` has content only with two requests and one place, and `siblingsStop` only with two choices.
-- Each invariant has at least one check that breaks it. TLC breaks an invariant with each of the 22 changed models.
+- Each invariant has at least one check that breaks it. TLC breaks an invariant with each of the 23 changed models.
 
 ## Conformance
 
-`rust/crucible-server/tests/http_reply_ownership_model.rs` runs 320 traces of the check `code`: 300 random traces and 20 witnesses, with up
+`rust/crucible-server/tests/http_reply_ownership_model.rs` runs 321 traces of the check `code`: 300 random traces and 21 witnesses, with up
 to 80 steps each. Each request runs the real `Handler::dispatch` on its own thread. The thread stops at its calls into the tokenizer, the
 backend, the job, the log and the connection. The trace says when the thread goes on. After each step the test compares:
 
@@ -169,17 +180,21 @@ backend, the job, the log and the connection. The trace says when the thread goe
 - the cancel state of each job, when no API cancel is between its two steps, and
 - the counter of `client_requests()`.
 
+The job shows its phase and its rows from the model (`Job::progress`). An open that the engine can still refuse shows a prompt with 0 rows.
+
 Before each event of a request with no head, the test also does one idle poll and checks that the handler writes nothing. It does this
-while the client is there and the entry is in the list. The test fails if the traces do not have each of the 19 handler,
-client, API and shutdown actions in its list. The action `poll` is the 20th: a cancel or a lost client ends a silent wait. The simulator
+while the client is there, the entry is in the list, and the engine opened no job of a stream. The test fails if the traces do not have each of the 20 handler,
+client, API and shutdown actions in its list. The action `poll` is the 21st: a cancel or a lost client ends a silent wait. The simulator
 does not select it. The test `a_silent_wait_ends_after_a_cancel_or_a_lost_client` runs it on the real `Handler` in six cases, and TLC has
 all its orders.
 
-`code_mutants.py` changes the handler in a private copy of the tree. The replay catches all 18 changes:
+`code_mutants.py` changes the handler in a private copy of the tree. The replay catches all 20 changes:
 
 | Change | What the replay sees |
 | --- | --- |
 | `head-before-grammar` | a 200 before the first event of a request with a grammar |
+| `head-before-rows` | a 200 while the engine can still refuse the open |
+| `silent-prefill` | no 200 and no comment while the prompt runs |
 | `head-twice`, `last-resort-json` | a second status line |
 | `json-in-stream`, `silent-stream-error` | an open stream that ends with no error event |
 | `early-keepalive` | a comment before the status line |
@@ -190,9 +205,10 @@ all its orders.
 | `late-job-runs-on`, `jobs-run-on` | a job that nobody stops |
 | `place-kept`, `one-place-more` | a wrong counter of the client, or no 429 |
 
-The 20 witnesses make sure that the traces contain the rare cases:
+The 21 witnesses make sure that the traces contain the rare cases:
 
 - a bad grammar, and a dropped implicit grammar,
+- a stream with a grammar of the client that opens before its first token and then ends with an error,
 - a cancel or a lost client while the job still runs,
 - a cancel before the job joins, and a cancel after the last event,
 - a timeout, and a shutdown in the queue or in the stream,
@@ -211,6 +227,7 @@ The 20 witnesses make sure that the traces contain the rare cases:
 
 These parts are outside the model:
 
+- the headers and keepalives of a stream while a remote prefill holds its submission (`handler/tests/prefill_wait.rs` tests them),
 - pro mode and thought continuations,
 - the tool-call retry (see [tool-loop-retry](../tool-loop-retry/README.md)),
 - the frames of the API adapters,

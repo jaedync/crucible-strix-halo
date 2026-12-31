@@ -22,6 +22,7 @@ mod muse_vision;
 mod native_calls;
 mod native_close;
 mod pd;
+mod prefill_wait;
 mod requests;
 mod sec_framing_ratelimit;
 mod sec_json_body_limit;
@@ -51,6 +52,8 @@ struct Trace {
     times: Vec<f64>,
     logs: Vec<String>,
     submissions: Vec<(Vec<i64>, String)>,
+    /// The next end_headers fails after the status line.
+    cut_headers: bool,
 }
 
 impl Trace {
@@ -98,7 +101,10 @@ impl Conn for MemoryConn {
         }
     }
     fn end_headers(&mut self) -> Res<()> {
-        Ok(())
+        match std::mem::take(&mut self.record.0.lock().unwrap().cut_headers) {
+            true => Err(Fail::Gone("TimeoutError")),
+            false => Ok(()),
+        }
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
         let mut trace = self.record.0.lock().unwrap();
@@ -630,7 +636,8 @@ fn a_request_without_events_ends_at_its_deadline() {
     // The seconds that the request waits while the disk makes progress until `until`.
     let waited = |until: f64| {
         let previous = TEST_MONOTONIC.replace(Some(1000.0));
-        let error = next_event(&Nothing, 360.0, Some(&mut || Ok(())), &|| monotonic().min(1000.0 + until));
+        let progress = Progress { disk_at: &|| monotonic().min(1000.0 + until), prompts: &Vec::new };
+        let error = next_event(&Nothing, 360.0, Some(&mut || Ok(())), &progress);
         let seconds = TEST_MONOTONIC.replace(previous).unwrap() - 1000.0;
         assert!(matches!(&error, Err(Fail::Api(e)) if e.status == 503), "{error:?}");
         seconds

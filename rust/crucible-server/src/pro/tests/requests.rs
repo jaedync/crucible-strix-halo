@@ -227,6 +227,28 @@ fn constrained_stream_starts_once_after_successful_grammar_compilation() {
 }
 
 #[test]
+fn a_constrained_stream_stays_alive_while_a_branch_runs_its_own_prompt() {
+    let body = chat(r#", "stream":true, "response_format":{"type":"json_object"}"#);
+    // The rows of either branch show that the engine took the grammar, also when that branch ended.
+    for branch_rows in [[0, 512], [512, 0]] {
+        let previous = TEST_MONOTONIC.replace(Some(0.0));
+        let state = State { agree: true, slow_branch: true, branch_rows, ..Default::default() };
+        let state = http(state, CHAT, body.clone(), true);
+        TEST_MONOTONIC.set(previous);
+        assert_eq!(*state.status.lock().unwrap(), [200]);
+        assert!(state.kept_alive.load(SeqCst), "no byte during the prompt: {branch_rows:?}");
+    }
+}
+
+#[test]
+fn a_refusal_after_a_slow_upload_keeps_its_status() {
+    let previous = TEST_MONOTONIC.replace(Some(0.0));
+    let state = http(State { fail_submit: true, ..Default::default() }, CHAT, chat(r#", "stream":true"#), true);
+    TEST_MONOTONIC.set(previous);
+    assert_eq!(*state.status.lock().unwrap(), [429]);
+}
+
+#[test]
 fn private_strategy_text_stays_out_of_all_followup_prompts() {
     let result = http(State::default(), CHAT, chat(""), true);
     let prompts = result.prompts.lock().unwrap();

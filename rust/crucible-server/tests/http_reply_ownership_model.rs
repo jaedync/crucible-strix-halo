@@ -10,7 +10,7 @@ use crucible_server::handler::{Handler, Incoming};
 use crucible_server::listener::Server;
 use crucible_server::request::Request;
 use crucible_server::service::{Log, Service, ServiceOptions};
-use crucible_server::traits::{Backend, Job, JobRef, StreamState, Tokenizer};
+use crucible_server::traits::{Backend, Job, JobPhase, JobProgress, JobRef, StreamState, Tokenizer};
 use crucible_server::wire::Wire;
 use crucible_server::{Dict, Value};
 use std::cell::RefCell;
@@ -78,6 +78,8 @@ struct State {
     /// The next write fails.
     broken: bool,
     job: Option<Arc<Probe>>,
+    /// What the scheduler shows of the job.
+    progress: Option<JobProgress>,
     statuses: Vec<u16>,
     writes: Vec<String>,
 }
@@ -163,6 +165,9 @@ impl Job for Probe {
     fn bounded_at(&self) -> Value {
         stop_at(Gate::Concluded);
         Value::Null
+    }
+    fn progress(&self) -> Option<JobProgress> {
+        pad()?.state(|s| s.progress)
     }
 }
 
@@ -355,6 +360,19 @@ impl Step {
     }
 }
 
+/// JobProgress for a job of the model. The scheduler shows an admitted job before the engine answers its open, so a job
+/// that the engine can still refuse has the phase of a prompt and no rows.
+fn progress(job: &Value) -> Option<JobProgress> {
+    let phase = match text(job, "st") {
+        "none" => return None,
+        "queued" => JobPhase::Waiting,
+        "leased" if number(get(job, "sent")) > 0 => JobPhase::Decoding,
+        "over" => JobPhase::Ended,
+        _ => JobPhase::Prefilling,
+    };
+    Some(JobProgress { phase, prefilled: i64::from(yes(job, "accepted")) })
+}
+
 /// The error that each code of the model gives to the client, in JSON or in the open stream.
 const ERRORS: [(&str, &str); 6] = [
     ("e400", "The grammar is not valid."),
@@ -454,6 +472,9 @@ impl Replay {
         if matches!(action, "openJob" | "emitToken" | "endJob" | "reap" | "sweep" | "step" | "") {
             return; // The fake scheduler has no state of its own: take() reads its events from the trace.
         }
+        for (r, run) in (1..).zip(&self.runs) {
+            run.pad.state(|s| s.progress = progress(before.job(r)));
+        }
         if action == "shutdown" {
             for (r, run) in (1..).zip(&self.runs) {
                 // sched/backend/shared.rs:458-466. Only the jobs that the scheduler still owns.
@@ -485,7 +506,8 @@ impl Replay {
             assert!(self.service.active_requests.cancel(r as u64), "the entry is in the list");
             return;
         }
-        if action == "take" && yes(last, "here") && !yes(last, "head") && text(last, "reg") == "listed" {
+        let opens = yes(last, "stream") && yes(before.job(r), "accepted");
+        if action == "take" && yes(last, "here") && !yes(last, "head") && !opens && text(last, "reg") == "listed" {
             // An idle poll that the model does not show: before the head, the handler writes nothing.
             assert_eq!(self.runs[r - 1].pad.go(Go::Event(None)), Gate::Event);
             self.compare(before);
@@ -510,7 +532,7 @@ impl Replay {
                 run.held = Some(Go::On);
             }
             "openHead" => go(Go::On, Gate::Event),
-            "keepalive" => go(Go::Event(None), Gate::Event),
+            "keepalive" | "openAccepted" => go(Go::Event(None), Gate::Event),
             "leave" => {}
             "poll" => {
                 pad.state(|s| s.noticed = !yes(next, "here"));
@@ -673,7 +695,7 @@ fn the_handler_follows_the_reply_ownership_model() {
     println!("{traces} traces: {actions:?}");
     assert!(traces >= 300, "{traces} traces");
     let driven =
-        "admit submit join openHead cancelBeforeHead keepalive timeout take settle deliver failSettle reply cancelJobs release \
+        "admit submit join openHead cancelBeforeHead openAccepted keepalive timeout take settle deliver failSettle reply cancelJobs release \
                   lastResort panic apiCancel leave shutdown";
     let absent: Vec<&str> = driven.split_whitespace().filter(|action| !actions.contains_key(*action)).collect();
     assert!(absent.is_empty(), "no trace has {absent:?}");

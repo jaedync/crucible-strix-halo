@@ -4,12 +4,13 @@ use crate::conn::{Conn, Headers};
 use crate::dict;
 use crate::handler::{Handler, Incoming};
 use crate::service::{Log, ServiceOptions};
-use crate::traits::{Backend, EngineIdentity, Job, JobRef, SamplingLimits, StreamState, Tokenizer};
+use crate::pyval::TEST_MONOTONIC;
+use crate::traits::{Backend, EngineIdentity, Job, JobPhase, JobProgress, JobRef, SamplingLimits, StreamState, Tokenizer};
 use crate::wire::Wire;
 use crucible_chat::pyjson;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 mod requests;
 mod scheduler;
@@ -39,6 +40,14 @@ struct State {
     count_evidence: bool,
     calls: AtomicUsize,
     prompts: Mutex<Vec<String>>,
+    /// The first branch decodes. The second one runs its own prompt until the client gets a byte or the test gives up.
+    slow_branch: bool,
+    /// The prompt rows of the first branch, which ended, and of the second one.
+    branch_rows: [i64; 2],
+    /// Every job. A wave must not keep the jobs of the wave before it.
+    leases: Mutex<Vec<Weak<Trial>>>,
+    kept_alive: AtomicBool,
+    written: Condvar,
 }
 
 struct Fake(Arc<State>);
@@ -54,6 +63,12 @@ impl Job for Trial {
     fn next_event(&self, _: f64) -> Res<Option<Value>> {
         if self.state.disconnect > 0 && self.state.waves.lock().unwrap().len() == self.state.disconnect {
             return Ok(None);
+        }
+        if self.state.slow_branch && self.serial == 1 && !self.state.kept_alive.load(SeqCst) {
+            let replies = self.state.replies.lock().unwrap();
+            let patience = std::time::Duration::from_secs(10);
+            let (replies, _) = self.state.written.wait_timeout_while(replies, patience, |r| r.is_empty()).unwrap();
+            self.state.kept_alive.store(!replies.is_empty(), SeqCst);
         }
         self.state.calls.fetch_add(1, SeqCst);
         if self.state.fail_grammar {
@@ -76,6 +91,11 @@ impl Job for Trial {
     fn session_key(&self) -> Option<u64> {
         Some(self.serial as u64)
     }
+    fn progress(&self) -> Option<JobProgress> {
+        let phase = if self.serial == 0 { JobPhase::Ended } else { JobPhase::Prefilling };
+        let prefilled = self.state.branch_rows[self.serial.min(1)];
+        self.state.slow_branch.then_some(JobProgress { phase, prefilled })
+    }
 }
 
 impl Fake {
@@ -94,7 +114,10 @@ impl Fake {
         "prompt_tokens" => prompt, "completion_tokens" => ids.len()}));
         let serial = self.0.issued.fetch_add(1, SeqCst);
         assert!(self.0.active.fetch_add(1, SeqCst) < 16);
-        Arc::new(Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) })
+        let trial = Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) };
+        let trial = Arc::new(trial);
+        self.0.leases.lock().unwrap().push(Arc::downgrade(&trial));
+        trial
     }
 }
 
@@ -137,6 +160,9 @@ impl Backend for Fake {
         _: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
         assert_eq!(self.0.active.load(SeqCst), 0, "all earlier leases must be cancelled first");
+        // The wire keeps the first job of the request for its log lines.
+        let kept = self.0.leases.lock().unwrap().iter().filter(|job| job.strong_count() > 0).count();
+        assert!(kept <= 1, "{kept} jobs of an earlier wave");
         if self.0.cancel_on_submit.is_some() {
             return Ok(self.cancelled_submission(ids.len(), rows.len()));
         }
@@ -250,6 +276,11 @@ impl Log for State {
     fn stderr(&self, _: &str) {}
 }
 
+/// Only a test with its own clock has this time.
+fn pass_time(seconds: f64) {
+    TEST_MONOTONIC.set(TEST_MONOTONIC.get().map(|now| now + seconds));
+}
+
 struct Client(Arc<State>, Vec<u8>);
 impl Conn for Client {
     fn send_response(&mut self, status: u16) {
@@ -261,12 +292,15 @@ impl Conn for Client {
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
         self.0.replies.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap());
+        self.0.written.notify_all();
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
+        pass_time(5.0);
         self.0.disconnect != 0 && self.0.waves.lock().unwrap().len() >= self.0.disconnect
     }
     fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
+        pass_time(11.0);
         Ok(std::mem::take(&mut self.1))
     }
     fn client_address(&self) -> Option<String> {

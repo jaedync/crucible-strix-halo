@@ -38,6 +38,16 @@ impl Group {
         jobs.push(job.clone());
     }
 
+    pub(super) fn running_prompts(&self) -> Vec<waiting::Prompt> {
+        let jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        jobs.iter().filter_map(waiting::running_prompt).collect()
+    }
+
+    /// The engine opened one of the jobs.
+    pub(super) fn opened(&self) -> bool {
+        self.jobs.lock().unwrap_or_else(PoisonError::into_inner).iter().any(waiting::opened)
+    }
+
     pub(super) fn cancel(&self) {
         let jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         self.gone.store(true, Ordering::SeqCst);
@@ -160,20 +170,22 @@ impl Handler<'_> {
     ) -> Res<()> {
         let service = self.service;
         let requests = request.choices();
-        let jobs =
-            service.backend.submit_choices(shared.prompt_ids, &requests, first_options, &mut || self.caller_gone())?;
-        jobs.iter().for_each(|job| self.tracked.add(job));
-        self.wire.jobs.extend(jobs.iter().cloned());
-        let mut output = CompletionResponse::new(service, request, shared.prompt_ids, None)?;
+        let mut output = CompletionResponse::before_submit(service, request, shared.prompt_ids, None)?;
         output.adapted = adapted;
         let base = output.base.clone();
         self.output = Some(output);
+        self.wire.last_write = monotonic();
+        let submit =
+            service.backend.submit_choices(shared.prompt_ids, &requests, first_options, &mut self.gone_in_submit());
+        let jobs = submit?;
+        jobs.iter().for_each(|job| self.tracked.add(job));
+        self.wire.jobs.extend(jobs.iter().cloned());
+        self.with_output(|o, _, s| o.start_text(s))?;
         self.tracked.check()?;
         if requested(request).is_none() {
             self.with_output(|o, w, _| o.headers(w))?;
         }
         *started = self.out().headers_sent;
-        self.wire.last_write = monotonic();
         let group = Arc::new(Group::default());
         jobs.iter().for_each(|job| group.add(job));
         let tokens = AtomicUsize::new(0);

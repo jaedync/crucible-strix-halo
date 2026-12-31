@@ -1,7 +1,7 @@
 {
   "spec": "httpReplyOwnership.qnt",
   "quint": "0.33.1",
-  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
+  "syncCommit": "0fd02661361be5294fc691e8a777c736133370c7",
   "invariants": [
     "oneHead",
     "oneEnd",
@@ -24,7 +24,11 @@
   "covers": [
     {
       "path": "rust/crucible-server/src/handler.rs",
-      "what": "do_post, post_body, complete, wait_event, idle, keepalive, last_resort, send_api_error"
+      "what": "do_post, post_body, complete, last_resort, send_api_error"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/waiting.rs",
+      "what": "wait_event, idle, keepalive and opened"
     },
     {
       "path": "rust/crucible-server/src/handler/choices.rs",
@@ -227,21 +231,38 @@
       }
     },
     {
-      "name": "today-silent",
-      "why": "Issue 379, ask 3. A stream with a grammar of the client sends no byte before its first event.",
+      "name": "before-694-silent",
+      "why": "The code before issue 694: a stream with a grammar of the client sent no byte before its first event.",
       "base": "code-one",
       "invariants": [
         "silentUntilEvent"
       ],
-      "expect": "pass"
+      "expect": "pass",
+      "replace": [
+        {
+          "from": "pure val GATE = \"rows\"",
+          "to": "pure val GATE = \"event\""
+        }
+      ]
+    },
+    {
+      "name": "code-speaks-early",
+      "base": "code-one",
+      "why": "Issue 694: a stream with a grammar of the client gets its head and keepalives after the engine opened its job.",
+      "invariants": [
+        "silentUntilEvent"
+      ],
+      "expect": {
+        "violates": "silentUntilEvent"
+      }
     },
     {
       "name": "design-early-200",
-      "why": "The design for issue 379: the head goes out when the engine accepts the grammar.",
+      "why": "The design for issue 379: the head also goes out when a full KV pool delays the open of an accepted grammar.",
       "base": "code-one",
       "replace": [
         {
-          "from": "pure val GATE = \"event\"",
+          "from": "pure val GATE = \"rows\"",
           "to": "pure val GATE = \"accepted\""
         }
       ],
@@ -326,7 +347,7 @@
     {
       "name": "mutant-early-keepalive",
       "base": "code-one",
-      "mirrors": "rust/crucible-server/src/handler.rs:645 without `o.headers_sent`",
+      "mirrors": "rust/crucible-server/src/handler/waiting.rs, keepalive, without `output.headers_sent`",
       "replace": [
         {
           "from": "val allowed = x.head",
@@ -335,6 +356,20 @@
       ],
       "expect": {
         "violates": "headFirst"
+      }
+    },
+    {
+      "name": "mutant-head-before-rows",
+      "base": "code-one",
+      "mirrors": "rust/crucible-server/src/handler/waiting.rs, opened, without `at.prefilled > 0`: an open that the engine can still refuse",
+      "replace": [
+        {
+          "from": "if (answer == \"pending\") { ...j, st: \"compiling\" }",
+          "to": "if (answer == \"pending\") { ...j, st: \"compiling\", accepted: true }"
+        }
+      ],
+      "expect": {
+        "violates": "noFalse200"
       }
     },
     {
@@ -594,6 +629,7 @@
       "witnessBadGrammar",
       "witnessImplicitDropped",
       "witnessConstrained",
+      "witnessEarlyHead",
       "witnessCancelQueued",
       "witnessCancelStream",
       "witnessCancelBeforeJoin",

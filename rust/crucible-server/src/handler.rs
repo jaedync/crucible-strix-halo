@@ -7,7 +7,6 @@ use crate::metrics;
 use crate::pyval::{ints, monotonic};
 use crate::request::Request;
 use crate::response::{CompletionResponse, KEPT_REASONING, KEPT_TOOL_CALL};
-use crate::sched::engine_wait::deadline;
 use crate::service::Service;
 use crate::structured::implicit::requested;
 use crate::traits::JobRef;
@@ -27,11 +26,13 @@ mod retry;
 #[cfg(test)]
 mod tests;
 mod tool_loop;
+mod waiting;
 
 pub use query::{identity_full_digest, trace_since};
 pub(crate) use requests::logged_path;
 pub use requests::{REQUESTS_PATH, REQUEST_CANCEL_PATH};
 pub use retry::RETRY_ROOM_FLOOR;
+pub use waiting::{next_event, Progress};
 
 pub const END_OF_TURN_KEPT: [i64; 2] = [16, 4];
 pub const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
@@ -173,55 +174,6 @@ pub fn adapter_for(route: &str) -> Option<Arc<dyn Adapter>> {
     }
 }
 
-/// Service.next_event (a static method in Python): the job's next event. idle() runs between polls while none comes;
-/// it may fail to end the wait. `disk_progress_at` moves the deadline while a silent engine reads the disk.
-pub fn next_event(
-    job: &dyn crate::traits::Job,
-    timeout: f64,
-    idle: Option<&mut dyn FnMut() -> Res<()>>,
-    disk_progress_at: &dyn Fn() -> f64,
-) -> Res<Dict> {
-    let event = match idle {
-        None => job.next_event(timeout)?,
-        Some(idle) => {
-            let start = monotonic();
-            loop {
-                let remaining = deadline(start, timeout, disk_progress_at()) - monotonic();
-                if remaining <= 0.0 {
-                    break None;
-                }
-                match job.next_event(crate::tunables::get().poll_seconds.min(remaining))? {
-                    Some(e) => break Some(e),
-                    None => idle()?,
-                }
-            }
-        }
-    };
-    let Some(event) = event else {
-        return Err(ApiError::status("The queued request timed out. Try again later.", 503).into());
-    };
-    let Value::Dict(event) = event else {
-        return Err(Fail::unexpected("AttributeError", "http.py:next_event"));
-    };
-    if event.get("event").and_then(Value::as_str) == Some("error") {
-        let message = match event.get("error") {
-            Some(Value::Str(s)) => s.clone(),
-            Some(other) => crate::api::py_str(other),
-            None => "The engine request failed.".into(),
-        };
-        // event.get("status") == 400: an int, a float or a big int of that value.
-        let status = if event.get("status").and_then(|v| crate::pyval::as_f64(Some(v))) == Some(400.0)
-            && !matches!(event.get("status"), Some(Value::Bool(_)))
-        {
-            400
-        } else {
-            503
-        };
-        return Err(ApiError::status(message, status).into());
-    }
-    Ok(event)
-}
-
 pub struct Handler<'s> {
     pub service: &'s Service,
     /// Declared before `wire` so `Tracked::drop` cancels jobs while `wire.jobs` still owns strong `JobRef`s.
@@ -292,6 +244,14 @@ impl<'s> Handler<'s> {
         }
         self.tracked.add(&job);
         self.wire.jobs.push(job);
+    }
+
+    /// Submit the rest of a reply. It can be a remote prefill again.
+    fn resubmit(&mut self, ids: &[i64], request: &Request, options: &Dict) -> Res<()> {
+        let service = self.service;
+        let job = service.backend.submit_checked(ids, request, options, &mut self.gone_in_submit())?;
+        self.push_job(job);
+        Ok(())
     }
 
     fn headers(&self) -> Headers {
@@ -618,53 +578,6 @@ impl<'s> Handler<'s> {
             return Err(ApiError::new("The request body is incomplete.").into());
         }
         crate::api::parse_body(&raw).map_err(Fail::Api)
-    }
-
-    fn idle(&mut self) -> Res<()> {
-        self.tracked.check()?;
-        if self.wire.conn.client_gone() {
-            return Err(Fail::Gone("ConnectionResetError"));
-        }
-        self.keepalive(crate::tunables::get().keepalive_seconds)
-    }
-
-    /// idle() runs only when no event comes. Tokens can come faster than its poll, so read the client here too.
-    fn check_client(&mut self) -> Res<()> {
-        self.tracked.check()?;
-        let now = monotonic();
-        if now - self.client_checked < crate::tunables::get().poll_seconds {
-            return Ok(());
-        }
-        self.client_checked = now;
-        if self.wire.conn.client_gone() {
-            return Err(Fail::Gone("ConnectionResetError"));
-        }
-        Ok(())
-    }
-
-    fn keepalive(&mut self, interval: f64) -> Res<()> {
-        // The choices of one reply share a wire. Their request keeps it alive.
-        if self.output.as_ref().is_some_and(|o| o.headers_sent && !o.is_choice())
-            && monotonic() - self.wire.last_write >= interval {
-            self.wire.write(b": keepalive\n\n")?;
-            self.wire.last_write = monotonic();
-        }
-        Ok(())
-    }
-
-    /// Service.next_event with idle polls.
-    fn wait_event(&mut self, job: &JobRef, first: bool) -> Res<Dict> {
-        let t = crate::tunables::get();
-        let timeout = if first { t.first_event_seconds } else { t.next_event_seconds };
-        // The first event already has an hour. A later one shares the engine with a prompt that waits for the disk.
-        let backend = &self.service.backend;
-        let disk_progress_at = || if first { 0.0 } else { backend.disk_progress_at() };
-        let mut idle = || self.idle();
-        let event = next_event(job.as_ref(), timeout, Some(&mut idle), &disk_progress_at)?;
-        self.check_client()?;
-        // A busy queue can still leave the wire silent while the tool parser buffers arguments.
-        self.keepalive(t.keepalive_seconds)?;
-        Ok(event)
     }
 
     fn count_tokens(&mut self) -> Res<()> {
@@ -1013,15 +926,16 @@ impl<'s> Handler<'s> {
             let shared = choices::Shared { prompt_ids: &prompt_ids, options: &options, cap: &cap };
             return self.serve_choices(&request, &first_options, shared, adapted, started);
         }
-        let job = service
-            .backend
-            .submit_checked(&prompt_ids, &request, &first_options, &mut || self.caller_gone())?;
-        self.push_job(job);
         let sink = self.adapter.as_ref().map(|a| a.sink(&request, &self.api_body));
         self.api_body = Value::Null;
-        let mut output = CompletionResponse::new(service, &request, &prompt_ids, sink)?;
+        let mut output = CompletionResponse::before_submit(service, &request, &prompt_ids, sink)?;
         output.adapted = adapted;
         self.output = Some(output);
+        self.wire.last_write = monotonic();
+        let job =
+            service.backend.submit_checked(&prompt_ids, &request, &first_options, &mut self.gone_in_submit())?;
+        self.push_job(job);
+        self.with_output(|o, _, s| o.start_text(s))?;
         // Entry::add cancels a late job. Check again after output setup, before the stream can start.
         self.tracked.check()?;
         if requested(&request).is_none() {
@@ -1031,7 +945,6 @@ impl<'s> Handler<'s> {
             r?;
         }
         *started = request.stream && self.output.as_ref().unwrap().headers_sent;
-        self.wire.last_write = monotonic();
         let job = self.wire.jobs.last().unwrap().clone();
         let first = self.wait_event(&job, true)?;
         self.complete(&request, &prompt_ids, first, &options, cap)?;
@@ -1229,12 +1142,7 @@ impl<'s> Handler<'s> {
         let mut opts = options.clone();
         opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
-        let next = self.service.backend.submit(
-            &continuation,
-            &continuation_request(request, room, prompt_ids, Some(false)),
-            &opts,
-        )?;
-        self.push_job(next);
+        self.resubmit(&continuation, &continuation_request(request, room, prompt_ids, Some(false)), &opts)?;
         Ok(Some(continuation))
     }
 
@@ -1325,8 +1233,7 @@ impl<'s> Handler<'s> {
         }
         constraint_start(request, prompt_ids, &mut opts);
         let ids = concat(prompt_ids, &self.out().ids);
-        let next = service.backend.submit(&ids, &follow, &opts)?;
-        self.push_job(next);
+        self.resubmit(&ids, &follow, &opts)?;
         Ok(Some(Outcome::Continued))
     }
 

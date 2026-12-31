@@ -3,7 +3,7 @@ use super::*;
 use crucible_chat::pyjson;
 use std::collections::BTreeMap;
 
-const SLOTS: (&str, &str) = ("FAKE_SLOT_CONTEXTS", "128,128,128,128");
+pub(super) const SLOTS: (&str, &str) = ("FAKE_SLOT_CONTEXTS", "128,128,128,128");
 
 fn body(n: usize, max_tokens: i64, stream: bool) -> String {
     format!(
@@ -19,16 +19,16 @@ fn head(port: u16, body: &str) -> String {
     )
 }
 
-struct Rig {
+pub(super) struct Rig {
     _guard: EnvGuard,
     backend: Arc<BatchedEngineBackend>,
-    port: u16,
+    pub(super) port: u16,
     server: Arc<Server>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Rig {
-    fn new(env: &[(&str, &str)]) -> Rig {
+    pub(super) fn new(env: &[(&str, &str)]) -> Rig {
         let (guard, backend) = start_relay_backend(env);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().unwrap().port();
