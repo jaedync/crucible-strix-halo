@@ -322,8 +322,8 @@ __global__ void __launch_bounds__(256) ScatterEmbedOverridesKernel(
 }
 
 
-// Packed-BF16 Vision producers (W6-43) and 256/128/64-row channel-staggered BF16 WMMA
-// DensePanel (W7-02 + Abs3 Rank 2), with fused QKV/W1W3 multi-target dispatch and fused residual add.
+// Packed-BF16 Vision producers and 256/128/64-row channel-staggered BF16 WMMA
+// DensePanel, with fused QKV/W1W3 multi-target dispatch and fused residual add.
 __global__ void __launch_bounds__(256) VisionRmsNormBfKernel(
     const float* __restrict__ x, const uint16_t* __restrict__ w_bf16,
     int dim, uint16_t* __restrict__ out_bf) {

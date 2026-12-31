@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownFastBf16Kernel(InklingA
   }
 }
 
-// Four-rank activation-sharing BF16 message gate down projection (W19-28): cuts h and m reads 4x on prefill
+// Four-rank activation-sharing BF16 message gate down projection: cuts h and m reads 4x on prefill
 // while keeping the exact i-loop, expression order, WaveSum, and s_red tree per rank.
 template <int Rows, int Ranks, bool NT = false>
 __global__ void __launch_bounds__(128) InklingMsgGateDownMultiRankBf16Kernel(InklingAttnPrepParams p) {

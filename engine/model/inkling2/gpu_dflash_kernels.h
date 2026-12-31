@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnKernel(const float* __restr
   }
 }
 
-// Cooperative row + GQA KV-shared bidirectional sliding-window attention (W5-20).
+// Cooperative row + GQA KV-shared bidirectional sliding-window attention.
 // Block: 256 threads (8 waves = 8 query rows sharing 16-key BF16 ring tiles and 8-row FP32 block tiles in 8 KiB LDS).
 // Each wave owns HeadsPerWave adjacent query heads of the same KV head, matching DFlashBlockAttnKernel bit-for-bit.
 template <int HeadsPerWave>

@@ -273,7 +273,7 @@ __global__ void __launch_bounds__(256) InklingMtpBidirGqaKernel(
   }
 }
 
-// Cooperative 8-split KV-shared bidirectional GQA attention for MTP drafting (W5-19).
+// Cooperative 8-split KV-shared bidirectional GQA attention for MTP drafting.
 // Grid: (kv_heads, kMtpAttnSplits=8), Block: 256 (8 waves x 32 lanes).
 // Wave j owns draft row j and all Gqa query heads of kvh, sharing each 8-key LDS tile across
 // all block_size rows and Gqa heads while matching InklingMtpBidirGqaKernel bit-for-bit.
