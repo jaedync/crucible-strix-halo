@@ -48,6 +48,57 @@ StateTenant MakeTenant(uint8_t tag) {
   return t;
 }
 
+// The block hashes name pages on disk, so their bytes are a format. The values come from Python hashlib.
+void TestPersistedBlockHashes() {
+  const auto hex = [](const BlockDigest& digest) {
+    std::string out;
+    char pair[3];
+    for (const uint8_t byte : digest) std::snprintf(pair, sizeof pair, "%02x", byte), out += pair;
+    return out;
+  };
+  StateTenant tenant{};
+  BlockDigest parent{}, image{};
+  for (size_t i = 0; i < 32; ++i) tenant[i] = uint8_t(i), parent[i] = uint8_t(200 - i), image[i] = uint8_t(i * 3);
+  std::vector<int32_t> tokens(64);
+  for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = int32_t((i * 2654435761ULL + 7) & 0x7fffffff);
+  CHECK(hex(ComputePrefixBlockHash(tenant, parent, tokens, image)) ==
+        "79a325821bdddda88b31b1234f918d9b29d5f53c6ab5a4433d07e6615291b2b0");
+  CHECK(hex(ComputePrefixBlockHash(tenant, parent, std::span(tokens).first(5), image)) ==
+        "bfa15c37c839a0f88c7d85b7c956d6350df84b3ca418476e71570874762e7ec6");
+}
+
+// A queued page is offered when it is cold, and again after a refusal. Calls while the pages are active change nothing.
+void TestProvenWritesWaitForColdPages() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  const PoolClock clk{10.0, 1, 45.0};
+  const auto tokens = MakeTokens(100, 3 * kKvPageTokens);
+  std::vector<int32_t> offered;
+  bool take = true;
+  const auto drain = [&] {
+    offered.clear();
+    pool.DrainProvenWriteThroughs([&](const EnqueuedSpillDesc& item) {
+      offered.push_back(item.page_id);
+      return take;
+    });
+    pool.CheckInvariants();
+    return offered.size();
+  };
+  const auto open = [&](uint64_t id) { CHECK(pool.OpenSequence(id, kLocalTenant, tokens, {}, clk, id)); };
+  open(1);
+  CHECK(pool.ReleaseSequence(1));
+  CHECK(drain() == 0);  // one use proves nothing
+  open(2);              // the second use of the pages puts them in the queue
+  for (int step = 0; step < 3; ++step) CHECK(drain() == 0);
+  CHECK(pool.ReleaseSequence(2));
+  take = false;
+  CHECK(drain() == 1 && drain() == 1);  // the scan stops at a refusal, and the next call tries again
+  take = true;
+  CHECK(drain() == 3 && std::set<int32_t>(offered.begin(), offered.end()).size() == 3);
+  CHECK(drain() == 0);
+}
+
 // 1. Exact Mistral 5 Nano byte math, PageTableView mapping, and GDP checkpoint attachment.
 void TestGeometryPageTableAndGdpCheckpoints() {
   CHECK(kKvPageTokens == 64);
@@ -2163,6 +2214,8 @@ static void TestSharedAncestorHint() {
 }
 
 int main() {
+  TestPersistedBlockHashes();
+  TestProvenWritesWaitForColdPages();
   TestSharedAncestorHint();
   TestJointCheckpointPrice();
   TestParkedPromptDoesNotProveReuse(200000);

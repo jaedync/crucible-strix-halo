@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -219,8 +220,11 @@ inline BlockDigest ComputePrefixBlockHash(const StateTenant& tenant, const Block
   sha.Update(tenant.data(), tenant.size());
   sha.Update(parent_hash.data(), parent_hash.size());
   HashLittleEndian32(sha, static_cast<uint32_t>(tokens.size()));
-  for (int32_t tok : tokens) {
-    HashLittleEndian32(sha, static_cast<uint32_t>(tok));
+  if constexpr (std::endian::native == std::endian::little) {
+    // The tokens already have the hashed byte order, so whole SHA blocks go in without a copy of each token.
+    sha.Update(reinterpret_cast<const uint8_t*>(tokens.data()), tokens.size_bytes());
+  } else {
+    for (int32_t tok : tokens) HashLittleEndian32(sha, static_cast<uint32_t>(tok));
   }
   sha.Update(image_digest.data(), image_digest.size());
   return sha.Digest();

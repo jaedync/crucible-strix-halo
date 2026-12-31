@@ -946,9 +946,12 @@ class KvPagePool {
   }
 
   // A page and its checkpoint are independent writes. Keep the node queued until both have reservations.
+  // A decode step can call this with thousands of active pages in the queue. A scan offers and drops nothing until a
+  // queued page becomes cold or its node ends (write_through_changes_), so the calls between return at once.
   template<class Enqueue>
   void DrainProvenWriteThroughs(Enqueue enqueue) {
-    if (write_through_nodes_.empty()) return;
+    if (write_through_nodes_.empty() || write_through_scanned_ == write_through_changes_) return;
+    const uint64_t changes = write_through_changes_;
     std::vector<uint32_t> remaining;
     remaining.reserve(write_through_nodes_.size());
     bool stopped = false;
@@ -965,6 +968,7 @@ class KvPagePool {
       remaining.push_back(id);
     }
     write_through_nodes_.swap(remaining);
+    if (!stopped) write_through_scanned_ = changes;
   }
 
   // Completes an async SSD spill for `page_id`, returning the physical page to Free in O(1).
@@ -1103,6 +1107,7 @@ class KvPagePool {
     if (node.write_through_queued) return;
     write_through_nodes_.push_back(node_id);
     node.write_through_queued = true;
+    ++write_through_changes_;
   }
 
   void PromoteNode(uint32_t node_id) {
@@ -1273,6 +1278,7 @@ class KvPagePool {
       hash_index_.erase(it);
     }
     node.alive = false;
+    if (node.write_through_queued) ++write_through_changes_;
     node.gdp_checkpoint.reset();
     node.children.clear();
     free_node_slots_.push_back(node_id);
@@ -1347,6 +1353,7 @@ class KvPagePool {
     if (page.tree_node != kInvalidTreeNode) {
       if (keep_in_cache || !nodes_[page.tree_node].children.empty()) {
         page.state = PageState::ColdCached;
+        if (nodes_[page.tree_node].write_through_queued) ++write_through_changes_;
         nodes_[page.tree_node].last_use = use_clock_;
         --counts_.active_unique_pages;
         ++counts_.cold_cached_pages;
@@ -1426,6 +1433,8 @@ class KvPagePool {
   std::unordered_map<int32_t, SpillingEntry> spilling_;
   std::vector<EnqueuedSpillDesc> enqueued_spills_;
   std::vector<uint32_t> write_through_nodes_;
+  uint64_t write_through_changes_ = 0;  // counts each event that can give DrainProvenWriteThroughs work
+  uint64_t write_through_scanned_ = 0;  // the count at the start of its last scan that offered every cold page
 
   std::vector<TreeNode> nodes_;
   std::vector<uint32_t> free_node_slots_;

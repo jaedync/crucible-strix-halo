@@ -236,6 +236,14 @@ inline void KvPagePool::CheckPrefixTreeInvariants() const {
       last = nodes_[id].last_use;
     }
   }
+  if (write_through_scanned_ == write_through_changes_) {
+    for (const uint32_t id : write_through_nodes_) {
+      if (!nodes_[id].alive || !nodes_[id].write_through_queued ||
+          pages_[static_cast<size_t>(nodes_[id].page_id)].state == PageState::ColdCached) {
+        throw std::logic_error("a page write waits, but the queue has no mark for a scan");
+      }
+    }
+  }
   if (counts_.cold_cached_pages > 0 && probation_leaves_.empty() && protected_leaves_.empty()) {
     throw std::logic_error("ColdCached pages exist with zero evictable cold leaves");
   }
