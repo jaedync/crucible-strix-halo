@@ -60,13 +60,15 @@ hy::Hy4ArenaPlan Plan(const f::Hy4FlashPagedKvOptions& o) {
   request.slots = int(o.max_slots);
   request.context_tokens = 192;
   request.prefill_rows = 8;
+  // Price the whole pool of the fixture. Without a pool budget, the plan prices one context and lets the pool grow.
+  request.pooled_tokens = int(o.max_segments * o.pages_per_segment) * hy::kHy4FlashKvPageTokens;
   request.pages_per_segment = o.pages_per_segment;
   request.kv_tier = o.tier;
   request.exact_mode = o.exact_mode;
   request.vision_bytes = 0;
   request.head_screen = false;
   const auto plan = hy::PlanArena(request);
-  CHECK(plan.fits() && plan.segments == o.max_segments);
+  CHECK(plan.fits() && plan.segments == o.max_segments && plan.max_segments == o.max_segments);
   return plan;
 }
 
