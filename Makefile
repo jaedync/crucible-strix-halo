@@ -132,12 +132,13 @@ CONSTRAINT_HELPER := build/engine/crucible-grammar-helper
 CONSTRAINT_OBJECTS := $(CONSTRAINT_CORE) build/engine/runtime/constraint_helper_image.o build/engine/runtime/constraint_helper_image_data.o
 DEPFILES_CONSTRAINT := $(addsuffix .d,$(CONSTRAINT_OBJECTS))
 # The tree keeps each upstream file as it is (the leak guard pins it). A local patch is a file under
-# third_party/patches/ that tools/vendor_patch.py applies to a copy under build/patched/ (exact context, no fuzz). The
+# third_party/patches/ that tools/vendor_patch.py applies to a copy under build/patched/ (exact context, no fuzz). A file
+# with more than one patch takes them in the order of the list. The
 # copy compiles with the include dir of its upstream folder and the upstream path in __FILE__, so its object is the object
 # of the patched file in place.
 XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc grammar_functor.cc compiled_grammar.cc grammar_parser.cc grammar_compiler.cc)
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
-XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch
+XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch third_party/patches/xgrammar/0007-accepted-mask-in-output.patch third_party/patches/xgrammar/0008-configuration-mask-cache.patch
 XGR_PATCH_grammar_functor := third_party/patches/xgrammar/0003-xml-bounded-repeat-functor.patch
 XGR_PATCH_compiled_grammar := third_party/patches/xgrammar/0004-xml-bounded-repeat-bitsets.patch
 XGR_PATCH_grammar_parser := third_party/patches/xgrammar/0005-repeat-bound-overflow.patch
@@ -145,17 +146,17 @@ XGR_PATCH_grammar_compiler := third_party/patches/xgrammar/0006-compile-dfa-and-
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
-build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
-build/patched/$(XGR_DIR)/cpp/grammar_matcher.cc: $(XGR_DIR)/cpp/grammar_matcher.cc $(XGR_PATCH_grammar_matcher) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/grammar_matcher.cc: $(XGR_DIR)/cpp/grammar_matcher.cc $(XGR_PATCH_grammar_matcher) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_matcher) $@ --path $<
-build/patched/$(XGR_DIR)/cpp/grammar_functor.cc: $(XGR_DIR)/cpp/grammar_functor.cc $(XGR_PATCH_grammar_functor) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/grammar_functor.cc: $(XGR_DIR)/cpp/grammar_functor.cc $(XGR_PATCH_grammar_functor) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_functor) $@ --path $<
-build/patched/$(XGR_DIR)/cpp/compiled_grammar.cc: $(XGR_DIR)/cpp/compiled_grammar.cc $(XGR_PATCH_compiled_grammar) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/compiled_grammar.cc: $(XGR_DIR)/cpp/compiled_grammar.cc $(XGR_PATCH_compiled_grammar) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_compiled_grammar) $@ --path $<
-build/patched/$(XGR_DIR)/cpp/grammar_parser.cc: $(XGR_DIR)/cpp/grammar_parser.cc $(XGR_PATCH_grammar_parser) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/grammar_parser.cc: $(XGR_DIR)/cpp/grammar_parser.cc $(XGR_PATCH_grammar_parser) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_parser) $@ --path $<
-build/patched/$(XGR_DIR)/cpp/grammar_compiler.cc: $(XGR_DIR)/cpp/grammar_compiler.cc $(XGR_PATCH_grammar_compiler) tools/vendor_patch.py
+build/patched/$(XGR_DIR)/cpp/grammar_compiler.cc: $(XGR_DIR)/cpp/grammar_compiler.cc $(XGR_PATCH_grammar_compiler) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_compiler) $@ --path $<
 $(patsubst %.cc,build/%.o,$(XGR_PATCHED)): build/%.o: build/patched/%.cc Makefile
 	@mkdir -p $(@D)
@@ -180,11 +181,11 @@ FORCE:
 $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
-CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
+CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_backport_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
 # Only the NemoChonk tests that include nemochonk_backend.h link the grammar library; the other four run in the sharded cpp matrix.
 CONSTRAINT_TESTS += $(NEMO_CONSTRAINT_TESTS)
-# The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
-build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
+# These tests compare the helper's grammars or the masks with an in-process compile, so they include the library headers.
+build/tests/constraint_guard_test build/tests/constraint_backport_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
 ADDON_LIB := build/engine/runtime/libcrucible_addon.a
 ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Apply one local patch to one vendored upstream file at build time (third_party/README.md).
+"""Apply local patches to one vendored upstream file at build time (third_party/README.md).
 
 The tree keeps the upstream file byte for byte (the leak guard pins it); the change is a unified diff
 in third_party/patches/. This applier is strict: one file, hunks in order at their exact line numbers, every context
 and removed line equal. No offset and no fuzz: a patch that does not fit stops the build. Text before the first `---`
-line is the description of the patch. Standard library only, so the build needs no `patch` program.
+line is the description of the patch. Each patch after the first one applies to the result of the patch before it.
+Standard library only, so the build needs no `patch` program.
 
-    python3 -I tools/vendor_patch.py SOURCE PATCH OUT --path REPO_PATH
+    python3 -I tools/vendor_patch.py SOURCE PATCH... OUT --path REPO_PATH
 """
 
 from __future__ import annotations
@@ -86,15 +87,17 @@ def apply(source: bytes, patch: bytes, path: str) -> bytes:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("source", type=Path)
-    parser.add_argument("patch", type=Path)
+    parser.add_argument("patches", type=Path, nargs="+", metavar="patch")
     parser.add_argument("out", type=Path)
     parser.add_argument("--path", required=True, help="the repo path that the patch names")
     args = parser.parse_args(argv)
-    try:
-        data = apply(args.source.read_bytes(), args.patch.read_bytes(), args.path)
-    except PatchError as error:
-        print(f"vendor_patch: {args.patch}: {error}", file=sys.stderr)
-        return 1
+    data = args.source.read_bytes()
+    for patch in args.patches:
+        try:
+            data = apply(data, patch.read_bytes(), args.path)
+        except PatchError as error:
+            print(f"vendor_patch: {patch}: {error}", file=sys.stderr)
+            return 1
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_name(args.out.name + ".tmp")
     tmp.write_bytes(data)

@@ -393,16 +393,17 @@ file(GLOB XGR_ALL_SRCS CONFIGURE_DEPENDS
   "${XGR_DIR}/cpp/support/*.cc"
   "${XGR_DIR}/cpp/converter_ext/*.cc"
 )
-function(patch_xgrammar source patch)
+# The patches of one source apply in the order of the arguments.
+function(patch_xgrammar source)
   set(rel "third_party/xgrammar/cpp/${source}")
   set(input "${CMAKE_SOURCE_DIR}/${rel}")
-  set(diff "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/${patch}")
+  list(TRANSFORM ARGN PREPEND "${CMAKE_SOURCE_DIR}/third_party/patches/xgrammar/" OUTPUT_VARIABLE diffs)
   set(output "${CMAKE_BINARY_DIR}/patched/${rel}")
   add_custom_command(
     OUTPUT "${output}"
     COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
-            "${input}" "${diff}" "${output}" --path "${rel}"
-    DEPENDS "${input}" "${diff}" "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
+            "${input}" ${diffs} "${output}" --path "${rel}"
+    DEPENDS "${input}" ${diffs} "${CMAKE_SOURCE_DIR}/tools/vendor_patch.py"
     COMMENT "Patching vendored xgrammar ${source}"
     VERBATIM
   )
@@ -414,7 +415,8 @@ function(patch_xgrammar source patch)
   set(XGR_ALL_SRCS "${XGR_ALL_SRCS}" PARENT_SCOPE)
 endfunction()
 patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch)
-patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch)
+patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch 0007-accepted-mask-in-output.patch
+  0008-configuration-mask-cache.patch)
 patch_xgrammar(grammar_functor.cc 0003-xml-bounded-repeat-functor.patch)
 patch_xgrammar(compiled_grammar.cc 0004-xml-bounded-repeat-bitsets.patch)
 patch_xgrammar(grammar_parser.cc 0005-repeat-bound-overflow.patch)

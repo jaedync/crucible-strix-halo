@@ -45,8 +45,8 @@ license and notice are in third_party/xgrammar/. The files there are the upstrea
 The build modifies copies of cpp/json_schema_converter.cc, cpp/grammar_matcher.cc,
 cpp/grammar_functor.cc, cpp/compiled_grammar.cc, cpp/grammar_parser.cc, and
 cpp/grammar_compiler.cc with the patches in third_party/patches/xgrammar/
-(see third_party/README.md; patches 0003 through 0006 backport and adapt upstream
-mlc-ai/xgrammar PRs #1084, #1196, #1199, and #1231 under Apache-2.0).
+(see third_party/README.md; patches 0003 through 0008 backport and adapt upstream
+mlc-ai/xgrammar PRs #1084, #1091, #1136, #1196, #1199, and #1231 under Apache-2.0).
 XGrammar includes PicoJSON (Copyright 2009-2010 Cybozu Labs, Inc.,
 Copyright 2011-2014 Kazuho Oku, BSD-2-Clause, license in the header of
 third_party/xgrammar/3rdparty/picojson/picojson.h) and DLPack (Apache License, Version 2.0,

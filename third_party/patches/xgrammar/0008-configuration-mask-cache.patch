@@ -1,0 +1,172 @@
+Crucible patch 8 for xgrammar v0.2.9: cache at most 32 token masks in each matcher, by parser
+configuration. Applies after patch 7. Adapted from xgrammar PR #1136 (https://github.com/mlc-ai/xgrammar/pull/1136),
+commit 0d77f8293ae6506939f81df4e06bdd683a01f025 (the mask cache) and commit
+3162db38f23b3d3b463f6ea7a6372895b8423723 (SerializeConfiguration, also in PR #1084,
+https://github.com/mlc-ai/xgrammar/pull/1084) (Apache-2.0).
+Crucible change: SerializeConfiguration is in the matcher, so the parser and its header stay as they are.
+Test: tests/constraint_backport_test.cpp.
+
+--- a/third_party/xgrammar/cpp/grammar_matcher.cc
++++ b/third_party/xgrammar/cpp/grammar_matcher.cc
+@@ -792,6 +792,110 @@
+   DynamicBitset tmp_accepted_bitset_;
+   std::vector<int32_t> tmp_rejected_indices_;
+   std::vector<int32_t> tmp_rejected_indices_delta_;
++
++  /*!
++   * \brief Next-token masks that this matcher has already computed, keyed by the parser
++   * configuration (SerializeConfiguration) they were computed in.
++   * \details Equal configurations accept the same continuations, so they have the same mask, and
++   * a matcher often returns to a configuration: after each array element or string character,
++   * for example. The cache belongs to one matcher, so it needs no locking and does not count
++   * towards the compiler's cache limit. Each entry takes vocab_size / 8 bytes plus its key.
++   */
++  struct ContextMaskCache {
++    /*! \brief The cache is cleared when it holds this many masks. */
++    static constexpr size_t kMaxEntries = 32;
++    /*!
++     * \brief Positions with fewer uncertain tokens than this are not cached: checking the tokens
++     * costs less than building the key.
++     */
++    static constexpr size_t kMinUncertainTokens = 64;
++    static constexpr int32_t kMaxConfigurationRows = 16;
++    static constexpr size_t kMaxConfigurationStates = 128;
++
++    ContextMaskCache() = default;
++    // A copy starts empty. Fork() and the trial copies made during mask generation copy the
++    // whole matcher, and the entries are only derived data that can be computed again.
++    ContextMaskCache(const ContextMaskCache&) {}
++    ContextMaskCache& operator=(const ContextMaskCache&) {
++      entries.clear();
++      return *this;
++    }
++
++    std::unordered_map<std::string, std::vector<int32_t>> entries;
++    /*! \brief The key of the current position. Its storage is reused until a new entry takes it. */
++    std::string key;
++  };
++  ContextMaskCache context_mask_cache_;
++
++  /*!
++   * \brief Build the ContextMaskCache key of the current position.
++   * \return False if the mask of this position should not be cached.
++   */
++  bool BuildContextMaskKey(std::string* key);
++
++  /*!
++   * \brief Write the parser configuration: the scannable states and, for each row that they can
++   * return to, the states that wait there. Rows are renamed by first use, so the position in the
++   * input is not part of the key. Two equal keys accept the same bytes from here on.
++   * \return False if the configuration is larger than the limits of ContextMaskCache.
++   */
++  bool SerializeConfiguration(std::string* key) const {
++    const auto latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
++    if (static_cast<size_t>(latest_states.size()) > ContextMaskCache::kMaxConfigurationStates) {
++      return false;
++    }
++    key->clear();
++    key->reserve(512);
++    auto append = [&](int32_t value) {
++      key->append(reinterpret_cast<const char*>(&value), sizeof(value));
++    };
++    int32_t rows[ContextMaskCache::kMaxConfigurationRows];
++    int32_t num_rows = 1;
++    rows[0] = static_cast<int32_t>(scanable_state_history_.size() - 1);
++    bool too_many_rows = false;
++    auto renamed_row = [&](int32_t row) {
++      if (row == ParserState::kNoPrevInputPos) return int32_t{-1};
++      for (int32_t i = 0; i < num_rows; ++i) {
++        if (rows[i] == row) return i;
++      }
++      if (num_rows == ContextMaskCache::kMaxConfigurationRows) {
++        too_many_rows = true;
++        return int32_t{-1};
++      }
++      rows[num_rows] = row;
++      return num_rows++;
++    };
++    auto append_state = [&](const ParserState& state) {
++      const int32_t fields[] = {
++          state.rule_id,
++          state.sequence_id,
++          state.element_id,
++          renamed_row(state.rule_start_pos),
++          state.budget_deadline,
++          state.sub_element_id,
++          state.repeat_count,
++          state.partial_codepoint,
++          state.active_temperature_rule_id,
++          state.char_budget_deadline
++      };
++      key->append(reinterpret_cast<const char*>(fields), sizeof(fields));
++    };
++    append(IsCompleted());
++    append(static_cast<int32_t>(latest_states.size()));
++    for (const auto& state : latest_states) append_state(state);
++    size_t num_states = latest_states.size();
++    for (int32_t i = 0; i < num_rows && !too_many_rows; ++i) {
++      const auto completable_states = rule_id_to_completable_states_[rows[i]];
++      num_states += completable_states.size();
++      if (num_states > ContextMaskCache::kMaxConfigurationStates) return false;
++      append(static_cast<int32_t>(completable_states.size()));
++      for (const auto& [rule_id, state] : completable_states) {
++        append(rule_id);
++        append_state(state);
++      }
++    }
++    return !too_many_rows;
++  }
+ };
+ 
+ class BatchGrammarMatcher::Impl {
+@@ -1757,6 +1861,23 @@
+   return next_token_bitset.All();
+ }
+ 
++bool GrammarMatcher::Impl::BuildContextMaskKey(std::string* key) {
++  // With budgets, token edges or captures, the mask also depends on state that is not part of
++  // the configuration: the token and character counts, the token boundaries and the capture
++  // events.
++  if (has_budget_rules_ || has_char_budget_rules_ || capture_tracking_ ||
++      grammar_->has_token_edges) {
++    return false;
++  }
++  const auto latest_states = scanable_state_history_[scanable_state_history_.size() - 1];
++  size_t num_uncertain_tokens = 0;
++  for (const auto& state : latest_states) {
++    num_uncertain_tokens += compiled_grammar_->GetAdaptiveTokenMask(state).uncertain_indices.size();
++  }
++  if (num_uncertain_tokens < ContextMaskCache::kMinUncertainTokens) return false;
++  return SerializeConfiguration(key);
++}
++
+ bool GrammarMatcher::Impl::FillNextTokenBitmask(
+     DLTensor* next_token_bitmask, int index, bool debug_print
+ ) {
+@@ -1812,7 +1933,26 @@
+     budget_enforce_pending_ = false;
+     budget_force_close_pending_ = false;
+   }
++  std::string& context_key = context_mask_cache_.key;
++  const bool cacheable = !debug_print && BuildContextMaskKey(&context_key);
++  if (cacheable) {
++    const auto it = context_mask_cache_.entries.find(context_key);
++    if (it != context_mask_cache_.entries.end()) {
++      std::copy(it->second.begin(), it->second.end(), bitmask_data_ptr);
++      return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
++    }
++  }
+   FillBitmaskForStates(bitmask_data_ptr, index, /*skip_expired=*/false, debug_print);
++  if (cacheable) {
++    auto& entries = context_mask_cache_.entries;
++    if (entries.size() >= ContextMaskCache::kMaxEntries) entries.clear();
++    entries.emplace(
++        std::move(context_key),
++        std::vector<int32_t>(
++            bitmask_data_ptr, bitmask_data_ptr + GetBitmaskSize(tokenizer_info_.GetVocabSize())
++        )
++    );
++  }
+   return !IsTokenBitmaskAllTrue(bitmask_data_ptr);
+ }
+ 
