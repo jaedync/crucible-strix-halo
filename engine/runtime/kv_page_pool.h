@@ -1082,8 +1082,8 @@ class KvPagePool {
 
   // The place of a leaf that left its eviction list: `at` is the leaf after it in the list of `tier`.
   struct LeafGap {
-    EvictionTier tier;
-    std::list<uint32_t>::iterator at;
+    EvictionTier tier = EvictionTier::None;
+    std::list<uint32_t>::iterator at{};
   };
 
   LeafGap RemoveFromEvictionList(uint32_t node_id) noexcept {
@@ -1108,8 +1108,9 @@ class KvPagePool {
     AddToEvictionListIfColdLeaf(node_id);
   }
 
+  void AddToEvictionListIfColdLeaf(uint32_t node_id) { AddToEvictionListIfColdLeaf(node_id, LeafGap{}); }
   // `near`: where the search for the place starts, when it is in the list of this node. The place does not depend on it.
-  void AddToEvictionListIfColdLeaf(uint32_t node_id, LeafGap near = {}) {
+  void AddToEvictionListIfColdLeaf(uint32_t node_id, LeafGap near) {
     TreeNode& node = nodes_[node_id];
     if (!node.alive || node.in_eviction_list != EvictionTier::None) return;
     const PageDesc& page = pages_[static_cast<size_t>(node.page_id)];

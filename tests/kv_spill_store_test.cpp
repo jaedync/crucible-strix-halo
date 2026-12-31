@@ -699,6 +699,33 @@ void LedgerParkedDays() {
   assert(Ledger(root) == Line(4, 1) && LedgerStaging(root) == 0);
 }
 
+// Day 0 is no day: a charge of it counts for no day, and a stop writes no line and parks no name for it. A name with day 0
+// that is there already leaves with no count.
+void LedgerIgnoresDayZero() {
+  for (const bool started : {false, true}) {
+    for (const bool busy : {false, true}) {
+      const fs::path root = NewRoot("ledger-day-zero");
+      const StateFd folder = LedgerFolder(root);
+      {
+        const StateFd lock = busy ? TakeLedgerLock(root) : StateFd();
+        KvWriteLedger ledger(folder.Get(), Quiet);
+        if (started) assert(ledger.Start(1) == 0);
+        assert(ledger.Charge(0, kPayload).day == 0);
+      }
+      assert(Ledger(root).empty() && LedgerStaging(root) == 0);
+    }
+  }
+  const fs::path root = NewRoot("ledger-park-zero");
+  const StateFd folder = LedgerFolder(root);
+  const std::string name = "write-ledger.tmp.0" + std::string(20, '0') + "00000000000000004096" + "0";
+  assert(StateFd(::openat(folder.Get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)).Valid() && LedgerStaging(root) == 1);
+  { KvWriteLedger(folder.Get(), Quiet).Charge(0, kPayload); }
+  assert(Ledger(root).empty());
+  KvWriteLedger ledger(folder.Get(), Quiet);
+  assert(ledger.Charge(1, kPayload).bytes == kPayload);
+  assert(Ledger(root) == Line(1, 1) && LedgerStaging(root) == 0);
+}
+
 // A log that throws while bytes wait does not end the process at the stop, and the bytes are parked.
 void LedgerStopSurvivesTheLog() {
   const fs::path root = NewRoot("ledger-stop-log");
@@ -1301,7 +1328,7 @@ int main(int argc, char** argv) {
       TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
-      TEST(LedgerStopParksUnderABusyLock), TEST(LedgerStopTakesItsParkedBytes), TEST(LedgerStopSurvivesOom), TEST(LedgerParkedDays),
+      TEST(LedgerStopParksUnderABusyLock), TEST(LedgerStopTakesItsParkedBytes), TEST(LedgerStopSurvivesOom), TEST(LedgerParkedDays), TEST(LedgerIgnoresDayZero),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),

@@ -46,7 +46,7 @@ class KvWriteLedger {
     try {
       Stop();
     } catch (...) {  // no memory, or the log threw: the engine still stops cleanly, and Park() needs no memory
-      if (pending_.bytes) Park();
+      if (pending_.day && pending_.bytes) Park();
     }
   }
 
@@ -76,8 +76,9 @@ class KvWriteLedger {
   }
 
   // Adds the bytes of one write and returns the count of that day for all engines. After an error, or when others keep
-  // the lock busy, the bytes wait for the next charge and the count is empty.
+  // the lock busy, the bytes wait for the next charge and the count is empty. Bytes of day 0 count for no day.
   KvDayWrites Charge(uint64_t day, uint64_t bytes) {
+    if (day == 0) return {};
     std::lock_guard<std::mutex> lock(mu_);
     if (day > pending_.day) pending_ = {day, 0};
     if (day == pending_.day) pending_.bytes = KvSaturatingAdd(pending_.bytes, bytes);
@@ -104,6 +105,7 @@ class KvWriteLedger {
   // that try fails, the holder is an engine that still has to look, and when it succeeds, this engine takes the bytes.
   void Stop() {
     if (pending_.day == 0) pending_.day = start_day_;
+    if (pending_.day == 0) return;  // no start and no charge
     int tries = kStateLockTries;
     // The count of rounds is for a name that cannot be removed.
     for (int rounds = kStateLockTries; rounds && (pending_.bytes || HasParked()); --rounds) {
@@ -151,7 +153,7 @@ class KvWriteLedger {
     const char* const bytes = day + kParkedDigits;
     if (std::from_chars(day, bytes, parked.day).ec != std::errc{} ||
         std::from_chars(bytes, bytes + kParkedDigits, parked.bytes).ec != std::errc{}) return {};
-    return parked;
+    return parked.day ? parked : KvDayWrites{};
   }
 
   // Moves the bytes that wait to a parked name. It takes no memory and no lock. Returns 0 or the errno.
