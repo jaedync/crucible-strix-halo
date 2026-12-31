@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "flash_window.h"
 #include "ops.h"
 #include "flash_schema.h"
 #include "../../gfx1151/cache_hints.h"
@@ -20,24 +21,21 @@ static __global__ void __launch_bounds__(128) HalfProjection(
   if (!lane) y[row] = sum;
 }
 
-// Coalesced 128-bit streaming weight loads (kCacheSlcDlc) with wave-private LDS
-// transpose and shared BF16-rounded input tiles. Preserves the exact lane-strided
-// FP32 FMA and wave32 XOR reduction order of HalfProjection (0-ULP bit-identical).
-template <int R, int kWaves, bool Pair>
-__device__ __forceinline__ void HalfStreamBody(
-    float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
-    const float* x, int rows) {
+// Coalesced 128-bit streaming weight loads (kCacheSlcDlc) with a wave-private LDS transpose and
+// shared BF16-rounded inputs. For wide outputs and at most 8 rows. Keeps the lane-strided FP32 FMA
+// and wave32 XOR reduction order of HalfProjection (0 ULP).
+template <int R, int kWaves>
+static __global__ void __launch_bounds__(kWaves * 32) HalfStreamKernel(
+    float* y0, const float* x0, const __half* w, int out, int rows0) {
   constexpr int kThreads = kWaves * 32;
   constexpr int kTile = 256;
   static_assert(kDim % kTile == 0);
   const int t = threadIdx.x, wave = t >> 5, lane = t & 31;
-  const int col = int(blockIdx.x) * kWaves + wave;
-  const int total_out = Pair ? (out0 + out1) : out0;
-  const bool active = col < total_out;
-  const bool second = Pair && col >= out0;
-  const int local_col = second ? (col - out0) : col;
-  const __half* w_row = (second ? w1 : w0) + size_t(active ? local_col : 0) * kDim;
-  const auto w_rs = StreamRsrc(reinterpret_cast<const uint32_t*>(w_row), uint32_t(kDim * 2));
+  const int col = int(blockIdx.x) * kWaves + wave, row0 = int(blockIdx.y) * R, rows = min(R, rows0 - row0);
+  const float* x = x0 + size_t(row0) * kDim;
+  float* y = y0 + size_t(row0) * out;
+  const bool active = col < out;
+  const auto w_rs = StreamRsrc(reinterpret_cast<const uint32_t*>(w + size_t(active ? col : 0) * kDim), uint32_t(kDim * 2));
 
   __shared__ float sx[R][kTile];
   __shared__ uint16_t sw[kWaves][kTile];
@@ -66,7 +64,7 @@ __device__ __forceinline__ void HalfStreamBody(
       __builtin_amdgcn_wave_barrier();
       __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 #pragma unroll
-      for (int s = 0; s < 8; ++s) {
+      for (int s = 0; s < kTile / 32; ++s) {
         const float wv = __half2float(__ushort_as_half(sw[wave][s * 32 + lane]));
 #pragma unroll
         for (int r = 0; r < R; ++r) acc[r] = fmaf(sx[r][s * 32 + lane], wv, acc[r]);
@@ -86,245 +84,244 @@ __device__ __forceinline__ void HalfStreamBody(
 #pragma unroll
     for (int r = 0; r < R; ++r) acc[r] += __shfl_xor(acc[r], d, 32);
   }
-  if (!lane) {
-    float* y_dst = second ? y1 : y0;
-    const int y_out = second ? out1 : out0;
+  if (lane) return;
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-      if (r < rows) y_dst[size_t(r) * y_out + local_col] = acc[r];
-    }
-  }
+  for (int r = 0; r < R; ++r)
+    if (r < rows) y[size_t(r) * out + col] = acc[r];
 }
 
-template <int R, int kWaves>
-static __global__ void __launch_bounds__(kWaves * 32) HalfStreamKernel(
-    float* y, const float* x, const __half* w, int out, int rows) {
-  const size_t row0 = size_t(blockIdx.y) * R;
-  HalfStreamBody<R, kWaves, false>(
-      y + row0 * out, w, out, nullptr, nullptr, 0, x + row0 * kDim, min(R, rows - int(row0)));
-}
+// Exact tile of 16 rows and 8 outputs. Each wave owns two rows. Few outputs make load latency the
+// limit, so one step covers 256 inputs and the next step loads into registers during the products.
+// The lane-strided FP32 FMA and XOR reduction order is that of HalfProjection (0 ULP).
+inline constexpr int kHalfStep = 256;
 
-template <int R, int kWaves>
-static __global__ void __launch_bounds__(kWaves * 32) HalfPairKernel(
+template <bool Pair>
+static __global__ void __launch_bounds__(256) HalfTileKernel(
     float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
-    const float* x, int rows) {
-  const size_t row0 = size_t(blockIdx.y) * R;
-  HalfStreamBody<R, kWaves, true>(
-      y0 + row0 * out0, w0, out0, y1 + row0 * out1, w1, out1, x + row0 * kDim, min(R, rows - int(row0)));
+    const float* x, int in, int rows) {
+  constexpr int kRowTile = 16, kCols = 8, kWaveRows = 2;
+  __shared__ U32x4 sx[kRowTile][kHalfStep / 4];
+  __shared__ U32x4 sw[kCols][kHalfStep / 8];
+  const int t = int(threadIdx.x), lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
+  const int first = int(blockIdx.y) * kRowTile, total = Pair ? out0 + out1 : out0;
+  const int col0 = int(blockIdx.x) * kCols, wc = col0 + wave;
+  const float* xp = x + size_t(min(first + (t >> 4), rows - 1)) * in + (t & 15) * 16;
+  const bool ok = wc < total, second = Pair && wc >= out0;
+  const __half* wp = (second ? w1 : w0) + (ok ? size_t(second ? wc - out0 : wc) * in : 0);
+  const auto rsrc = StreamRsrc(reinterpret_cast<const uint32_t*>(wp), uint32_t(in * 2));
+  U32x4 nx[4], nw;
+  auto load = [&](int base) {
+    nw = LoadB128<kCacheSlcDlc>(rsrc, uint32_t(lane * 16), uint32_t(base * 2));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) __builtin_memcpy(&nx[i], xp + base + i * 4, 16);
+  };
+  const auto* weights = reinterpret_cast<const __half(*)[kHalfStep]>(sw);
+  const auto* values = reinterpret_cast<const float(*)[kHalfStep]>(sx) + wave * kWaveRows;
+  float acc[kWaveRows][kCols] = {};
+  load(0);
+#pragma unroll 1
+  for (int base = 0; base < in; base += kHalfStep) {
+    sw[wave][lane] = nw;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float v[4];
+      __builtin_memcpy(v, &nx[i], sizeof(v));
+#pragma unroll
+      for (int j = 0; j < 4; ++j) v[j] = RoundBf(v[j]);
+      __builtin_memcpy(&sx[t >> 4][(t & 15) * 4 + i], v, sizeof(v));
+    }
+    if (base + kHalfStep < in) load(base + kHalfStep);
+    window::LocalBarrier();
+#pragma unroll
+    for (int i = lane; i < kHalfStep; i += 32) {
+      float wv[kCols];
+#pragma unroll
+      for (int c = 0; c < kCols; ++c) wv[c] = __half2float(weights[c][i]);
+#pragma unroll
+      for (int r = 0; r < kWaveRows; ++r) {
+        const float xv = values[r][i];
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) acc[r][c] = fmaf(xv, wv[c], acc[r][c]);
+      }
+    }
+    window::LocalBarrier();
+  }
+#pragma unroll
+  for (int r = 0; r < kWaveRows; ++r) {
+    const int row = first + wave * kWaveRows + r;
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      float s = acc[r][c];
+#pragma unroll
+      for (int d = 16; d; d >>= 1) s += __shfl_xor(s, d, 32);
+      const int col = col0 + c;
+      if (lane || row >= rows || col >= total) continue;
+      const bool sec = Pair && col >= out0;
+      (sec ? y1 : y0)[size_t(row) * (sec ? out1 : out0) + (sec ? col - out0 : col)] = s;
+    }
+  }
 }
 
-// Exact 16-row tile: 8 waves (256 threads), 2 outputs per wave (16 cols x 16 rows).
-// Stages 16 BF16-rounded inputs in LDS (2 KiB) so weights are read once per 16 tokens
-// and inputs once per 16 outputs while keeping the exact FP32 FMA and XOR reduction order (0 ULP).
-static __global__ void __launch_bounds__(256) HalfTile16(float* y, const float* x, const __half* w,
-                                                         int in, int out, int rows) {
-  __shared__ float sx[16][32];
-  const int t = int(threadIdx.x), wave = t >> 5, lane = t & 31;
-  const int first = int(blockIdx.y) * 16;
-  const int col = int(blockIdx.x) * 16 + wave * 2;
-  const bool active = col < out;
-  const bool has1 = col + 1 < out;
-  float acc0[16] = {}, acc1[16] = {};
-  for (int base = 0; base < in; base += 32) {
-    const int c = base + lane;
-#pragma unroll
-    for (int r = wave; r < 16; r += 8) {
-      sx[r][lane] = c < in ? RoundBf(x[size_t(min(first + r, rows - 1)) * size_t(in) + c]) : 0.f;
-    }
-    __syncthreads();
-    if (active && c < in) {
-      const float w0 = __half2float(w[size_t(col) * size_t(in) + c]);
-      const float w1 = has1 ? __half2float(w[size_t(col + 1) * size_t(in) + c]) : 0.f;
-#pragma unroll
-      for (int r = 0; r < 16; ++r) {
-        const float xv = sx[r][lane];
-        acc0[r] = fmaf(xv, w0, acc0[r]);
-        if (has1) acc1[r] = fmaf(xv, w1, acc1[r]);
-      }
-    }
-    __syncthreads();
-  }
-  if (!active) return;
-#pragma unroll
-  for (int d = 16; d; d >>= 1) {
-#pragma unroll
-    for (int r = 0; r < 16; ++r) {
-      acc0[r] += __shfl_xor(acc0[r], d, 32);
-      if (has1) acc1[r] += __shfl_xor(acc1[r], d, 32);
-    }
-  }
-  if (!lane) {
-#pragma unroll
-    for (int r = 0; r < 16; ++r) {
-      if (first + r < rows) {
-        y[size_t(first + r) * size_t(out) + col] = acc0[r];
-        if (has1) y[size_t(first + r) * size_t(out) + col + 1] = acc1[r];
-      }
-    }
-  }
+template <bool Pair>
+inline void LaunchHalfTile(float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
+                           const float* x, int in, int rows) {
+  const int total = Pair ? out0 + out1 : out0;
+  HalfTileKernel<Pair><<<dim3((total + 7) / 8, (rows + 15) / 16), 256>>>(y0, w0, out0, y1, w1, out1, x, in, rows);
+  HIP_OK(hipGetLastError());
 }
 
 using Half16Vec = _Float16 __attribute__((ext_vector_type(16)));
 using Float8Vec = float __attribute__((ext_vector_type(8)));
+using Bf16Vec = short __attribute__((ext_vector_type(16)));
 
-// FP16 WMMA tile for prefill (non-exact fast path). Uses v_wmma_f32_16x16x16_f16_w32
-// on BF16-rounded FP32 inputs converted to FP16 and native FP16 weights.
-template <int M, int N, bool Pair>
-static __global__ void __launch_bounds__(256) HalfWmmaKernel(
+__device__ __forceinline__ uint16_t EncodeBf(float x) {
+  const uint32_t u = __float_as_uint(x);
+  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+// WMMA tile of M rows and N outputs for prefill panels (non-exact fast path). One step covers S inputs, and the next step
+// loads into registers during the products. The accumulation order is one 16-input product at a time.
+// FP16 weights use BF16-rounded inputs in FP16. kBf keeps both operands in BF16 (w0 then holds BF16 bits).
+template <int M, int N, int S, bool Pair, bool kBf>
+static __global__ void __launch_bounds__(M == 64 ? 128 : 256) HalfPanelKernel(
     float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
     const float* x, int in, int rows) {
-  static_assert((M == 256 || M == 128) && N == 64);
-  constexpr int kGroups = M / 64;
-  constexpr int kALoads = (M * 4) / 256;
-  constexpr int kBLoads = (N * 4) / 256;
-  __shared__ U32x4 sa[4][M];
-  __shared__ U32x4 sb[4][N];
-
-  const int t = int(threadIdx.x), lane = t & 31, wave = t >> 5;
-  const int rw = wave >> 1, cw = wave & 1;
-  const int r0 = rw * (kGroups * 16), c0 = cw * 32 + (lane & 15);
-  const int row_base = int(blockIdx.y) * M;
-  const int col_base = int(blockIdx.x) * N;
-  const int total_out = Pair ? (out0 + out1) : out0;
-  const int span = min(M, rows - row_base);
-  const int k_sub = (t & 3) * 8;
-
-  const float* a_ptr[kALoads];
+  constexpr int kThreads = M == 64 ? 128 : 256, kRowWaves = kThreads / 64, kSub = S / 8;
+  constexpr int kRowGroups = M / (kRowWaves * 16), kColGroups = N / 32;
+  constexpr int kALoads = M * kSub / kThreads, kBLoads = N * kSub / kThreads;
+  static_assert(kALoads >= 1 && kBLoads >= 1 && kRowGroups >= 1);
+  __shared__ U32x4 sa[kSub][M];
+  __shared__ U32x4 sb[kSub][N];
+  const int t = int(threadIdx.x), lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
+  const int r0 = (wave >> 1) * kRowGroups * 16, c0 = (wave & 1) * kColGroups * 16;
+  const int row_base = int(blockIdx.y) * M, col_base = int(blockIdx.x) * N;
+  const int total = Pair ? out0 + out1 : out0, span = min(M, rows - row_base), sub = (t % kSub) * 8;
+  const float* ap[kALoads];
 #pragma unroll
-  for (int i = 0; i < kALoads; ++i) {
-    const int r = min((t + i * 256) >> 2, span - 1);
-    a_ptr[i] = x + size_t(row_base + r) * size_t(in) + k_sub;
-  }
-  const __half* b_ptr[kBLoads];
-  bool b_ok[kBLoads];
+  for (int i = 0; i < kALoads; ++i)
+    ap[i] = x + size_t(row_base + min((t + i * kThreads) / kSub, span - 1)) * in + sub;
+  const __half* bp[kBLoads];
 #pragma unroll
   for (int i = 0; i < kBLoads; ++i) {
-    const int c = col_base + ((t + i * 256) >> 2);
-    b_ok[i] = c < total_out;
-    const bool sec = Pair && c >= out0;
-    const int lc = b_ok[i] ? (sec ? c - out0 : c) : 0;
-    b_ptr[i] = (sec ? w1 : w0) + size_t(lc) * size_t(in) + k_sub;
+    const int c = min(col_base + (t + i * kThreads) / kSub, total - 1);
+    const bool second = Pair && c >= out0;
+    bp[i] = (second ? w1 : w0) + size_t(second ? c - out0 : c) * in + sub;
   }
-
-  Float8Vec acc[kGroups][2] = {};
+  U32x4 na[kALoads][2], nb[kBLoads];
+  auto load = [&](int base) {
+#pragma unroll
+    for (int i = 0; i < kBLoads; ++i) __builtin_memcpy(&nb[i], bp[i] + base, 16);
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i) __builtin_memcpy(&na[i], ap[i] + base, 32);
+  };
+  Float8Vec acc[kRowGroups][kColGroups] = {};
+  load(0);
 #pragma unroll 1
-  for (int j = 0; j < in; j += 32) {
+  for (int base = 0; base < in; base += S) {
 #pragma unroll
     for (int i = 0; i < kALoads; ++i) {
-      uint16_t h8[8];
+      float v[8];
+      uint16_t h[8];
+      __builtin_memcpy(v, &na[i], sizeof(v));
 #pragma unroll
-      for (int u = 0; u < 8; ++u) {
-        const float v = fminf(fmaxf(RoundBf(a_ptr[i][j + u]), -65504.f), 65504.f);
-        h8[u] = __half_as_ushort(__float2half_rn(v));
+      for (int u = 0; u < 8; ++u)
+        h[u] = kBf ? EncodeBf(v[u]) : __half_as_ushort(__float2half_rn(fminf(fmaxf(RoundBf(v[u]), -65504.f), 65504.f)));
+      __builtin_memcpy(&sa[t % kSub][(t + i * kThreads) / kSub], h, sizeof(h));
+    }
+#pragma unroll
+    for (int i = 0; i < kBLoads; ++i) sb[t % kSub][(t + i * kThreads) / kSub] = nb[i];
+    if (base + S < in) load(base + S);
+    window::LocalBarrier();
+#pragma unroll
+    for (int p = 0; p < kSub; p += 2) {
+      U32x4 b[kColGroups][2];
+#pragma unroll
+      for (int c = 0; c < kColGroups; ++c) {
+        b[c][0] = sb[p][c0 + c * 16 + (lane & 15)];
+        b[c][1] = sb[p + 1][c0 + c * 16 + (lane & 15)];
       }
-      U32x4 pack;
-      __builtin_memcpy(&pack, h8, sizeof(pack));
-      sa[t & 3][(t + i * 256) >> 2] = pack;
-    }
 #pragma unroll
-    for (int i = 0; i < kBLoads; ++i) {
-      U32x4 pack{};
-      if (b_ok[i]) __builtin_memcpy(&pack, b_ptr[i] + j, sizeof(pack));
-      sb[t & 3][(t + i * 256) >> 2] = pack;
-    }
-    __syncthreads();
+      for (int g = 0; g < kRowGroups; ++g) {
+        const int row = r0 + 16 * g + (lane & 15);
+        const U32x4 a[2] = {sa[p][row], sa[p + 1][row]};
 #pragma unroll
-    for (int p = 0; p < 4; p += 2) {
-      const U32x4 pb0[2] = {sb[p][c0], sb[p + 1][c0]};
-      const U32x4 pb1[2] = {sb[p][c0 + 16], sb[p + 1][c0 + 16]};
-      const Half16Vec b0 = __builtin_bit_cast(Half16Vec, pb0);
-      const Half16Vec b1 = __builtin_bit_cast(Half16Vec, pb1);
-#pragma unroll
-      for (int g = 0; g < kGroups; ++g) {
-        const int ar = r0 + 16 * g + (lane & 15);
-        const U32x4 pa[2] = {sa[p][ar], sa[p + 1][ar]};
-        const Half16Vec a = __builtin_bit_cast(Half16Vec, pa);
-        acc[g][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[g][0]);
-        acc[g][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[g][1]);
+        for (int c = 0; c < kColGroups; ++c) {
+          if constexpr (kBf)
+            acc[g][c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                __builtin_bit_cast(Bf16Vec, a), __builtin_bit_cast(Bf16Vec, b[c]), acc[g][c]);
+          else
+            acc[g][c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                __builtin_bit_cast(Half16Vec, a), __builtin_bit_cast(Half16Vec, b[c]), acc[g][c]);
+        }
       }
     }
-    __syncthreads();
+    window::LocalBarrier();
   }
-
 #pragma unroll
-  for (int i = 0; i < kGroups * 8; ++i) {
+  for (int i = 0; i < kRowGroups * 8; ++i) {
     const int r = r0 + 2 * i + (lane >> 4);
     if (r >= span) continue;
     const size_t row = size_t(row_base + r);
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int col = col_base + c0 + h * 16;
-      if (col >= total_out) continue;
+    for (int c = 0; c < kColGroups; ++c) {
+      const int col = col_base + c0 + c * 16 + (lane & 15);
+      if (col >= total) continue;
       const bool sec = Pair && col >= out0;
-      float* dst = sec ? y1 : y0;
-      const int stride = sec ? out1 : out0;
-      const int lc = sec ? (col - out0) : col;
-      dst[row * size_t(stride) + lc] = acc[i >> 3][h][i & 7];
+      (sec ? y1 : y0)[row * (sec ? out1 : out0) + (sec ? col - out0 : col)] = acc[i >> 3][c][i & 7];
     }
   }
+}
+
+template <int M, int N, int S, bool Pair, bool kBf>
+inline void LaunchHalfPanel(float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
+                            const float* x, int in, int rows) {
+  HalfPanelKernel<M, N, S, Pair, kBf><<<dim3((out0 + out1 + N - 1) / N, (rows + M - 1) / M), M == 64 ? 128 : 256>>>(
+      y0, w0, out0, y1, w1, out1, x, in, rows);
+  HIP_OK(hipGetLastError());
+}
+
+// FP16 panel path. Small panels take narrow tiles to fill the GPU. Large ones share each read across more products.
+template <bool Pair>
+inline void ProjectHalfPanel(float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
+                             const float* x, int in, int rows) {
+  if (rows <= 128) LaunchHalfPanel<64, 32, 128, Pair, false>(y0, w0, out0, y1, w1, out1, x, in, rows);
+  else if (rows >= 512 && out0 + out1 >= 1024)
+    LaunchHalfPanel<256, 128, 32, Pair, false>(y0, w0, out0, y1, w1, out1, x, in, rows);
+  else LaunchHalfPanel<64, 64, 128, Pair, false>(y0, w0, out0, y1, w1, out1, x, in, rows);
+}
+
+// Dense BF16 weights for prefill panels (non-exact fast path).
+inline void ProjectBfPanel(float* y, const float* x, const uint16_t* w, int in, int out, int rows) {
+  const auto* bits = reinterpret_cast<const __half*>(w);
+  if (rows > 128 && out >= 1024) LaunchHalfPanel<256, 128, 32, false, true>(y, bits, out, nullptr, nullptr, 0, x, in, rows);
+  else LaunchHalfPanel<128, 64, 64, false, true>(y, bits, out, nullptr, nullptr, 0, x, in, rows);
 }
 
 template <int R>
 inline void LaunchHalfStream(float* y, const float* x, const __half* w, int out, int rows) {
-  const int blocks_y = (rows + R - 1) / R;
-  if (out >= 256) {
-    HalfStreamKernel<R, 8><<<dim3((out + 7) / 8, blocks_y), 256>>>(y, x, w, out, rows);
-  } else {
-    HalfStreamKernel<R, 4><<<dim3((out + 3) / 4, blocks_y), 128>>>(y, x, w, out, rows);
-  }
+  HalfStreamKernel<R, 8><<<dim3((out + 7) / 8, (rows + R - 1) / R), 256>>>(y, x, w, out, rows);
   HIP_OK(hipGetLastError());
 }
 
 inline void ProjectHalf(float* y, const float* x, const __half* w, int in, int out, int rows, bool fast = false) {
-  if (fast && rows >= 32 && in % 32 == 0 && out >= 32) {
-    if (rows > 128) {
-      HalfWmmaKernel<256, 64, false><<<dim3((out + 63) / 64, (rows + 255) / 256), 256>>>(
-          y, w, out, nullptr, nullptr, 0, x, in, rows);
-    } else {
-      HalfWmmaKernel<128, 64, false><<<dim3((out + 63) / 64, (rows + 127) / 128), 256>>>(
-          y, w, out, nullptr, nullptr, 0, x, in, rows);
-    }
-    HIP_OK(hipGetLastError());
-    return;
-  }
-  if (rows >= 16 && out % 2 == 0) {
-    HalfTile16<<<dim3((out + 15) / 16, (rows + 15) / 16), 256>>>(y, x, w, in, out, rows);
-    HIP_OK(hipGetLastError());
-    return;
-  }
-  if (in == kDim) {
+  if (fast && rows >= 32 && in % 128 == 0 && out >= 32) {
+    ProjectHalfPanel<false>(y, w, out, nullptr, nullptr, 0, x, in, rows);
+  } else if (in % kHalfStep == 0 && (rows > 8 || out <= 256)) {
+    LaunchHalfTile<false>(y, w, out, nullptr, nullptr, 0, x, in, rows);
+  } else if (in == kDim) {
     if (rows == 1) LaunchHalfStream<1>(y, x, w, out, rows);
     else if (rows == 2) LaunchHalfStream<2>(y, x, w, out, rows);
     else if (rows <= 4) LaunchHalfStream<4>(y, x, w, out, rows);
     else LaunchHalfStream<8>(y, x, w, out, rows);
-    return;
+  } else {
+    HalfProjection<<<dim3((out + 3) / 4, rows), 128>>>(y, x, w, in, out);
+    HIP_OK(hipGetLastError());
   }
-  HalfProjection<<<dim3((out + 3) / 4, rows), 128>>>(y, x, w, in, out);
-  HIP_OK(hipGetLastError());
 }
 
 inline void ProjectHalfPair(float* y0, const __half* w0, int out0, float* y1, const __half* w1, int out1,
                             const float* x, int rows, bool fast = false) {
-  const int total = out0 + out1;
-  if (fast && rows >= 32) {
-    if (rows > 128) {
-      HalfWmmaKernel<256, 64, true><<<dim3((total + 63) / 64, (rows + 255) / 256), 256>>>(
-          y0, w0, out0, y1, w1, out1, x, kDim, rows);
-    } else {
-      HalfWmmaKernel<128, 64, true><<<dim3((total + 63) / 64, (rows + 127) / 128), 256>>>(
-          y0, w0, out0, y1, w1, out1, x, kDim, rows);
-    }
-    HIP_OK(hipGetLastError());
-    return;
-  }
-  auto launch = [&]<int R>() {
-    const int blocks_y = (rows + R - 1) / R;
-    HalfPairKernel<R, 4><<<dim3((total + 3) / 4, blocks_y), 128>>>(y0, w0, out0, y1, w1, out1, x, rows);
-    HIP_OK(hipGetLastError());
-  };
-  if (rows == 1) launch.template operator()<1>();
-  else if (rows == 2) launch.template operator()<2>();
-  else if (rows <= 4) launch.template operator()<4>();
-  else launch.template operator()<8>();
+  if (fast && rows >= 32) ProjectHalfPanel<true>(y0, w0, out0, y1, w1, out1, x, kDim, rows);
+  else LaunchHalfTile<true>(y0, w0, out0, y1, w1, out1, x, kDim, rows);
 }
 }  // namespace crucible::nemochonk::flash

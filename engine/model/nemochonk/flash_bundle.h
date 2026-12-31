@@ -73,7 +73,7 @@ inline void LaunchMulti(MultiBundle b, int n, int max_in) {
   if constexpr (R > 1) LaunchMulti<K, In, R - 1>(b, n, max_in);
 }
 
-// Packed multi-matrix bundle for rows >= 3 (all inputs share the same width in >= 5632).
+// Packed multi-matrix bundle for rows >= 3 (all inputs share the same width in >= 1536).
 struct PackedBundle {
   ExpertView views[4];
   const float* inputs[4];
@@ -112,7 +112,7 @@ static __global__ void __launch_bounds__(256) PackedBundleProduct(PackedBundle b
   int id = 0;
   while (id + 1 < b.count && col >= b.offsets[id + 1]) ++id;
   const auto w = b.views[id];
-  packed::ProductBlock<K, R, Stride>(b.outputs[id], b.packed[id], w.tiles, w.sv,
+  packed::ProductTile<K, R, Stride>(b.outputs[id], b.packed[id], w.tiles, w.sv,
                                      w.in, w.out, rows, col - b.offsets[id], int(blockIdx.y));
 }
 

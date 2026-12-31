@@ -14,10 +14,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include "../../exl3/exl3.h"
 #include "flash_schema.h"
+#include "flash_window.h"
 #include "ops.h"
 #include "../../exl3/prefill_linear.h"
 #include "../../exl3/kernels/exl3_gemm.h"
@@ -33,9 +35,13 @@ inline constexpr int kThreads = 256;  // one wave for each 16 output columns
 inline constexpr int kMaxRows = 8;
 inline constexpr size_t kLdsBytes = 65536;
 
-// Transformed FP16 input, then FP32 partial sums.
+// Transformed FP16 input, then FP32 partial sums. Three rows use the four-row interleave when it fits.
+constexpr size_t RowBytes(int in) { return size_t(in) * sizeof(uint16_t) + kBlock * sizeof(float); }
+constexpr bool PadsThreeRows(int in) { return 4 * RowBytes(in) <= kLdsBytes; }
 constexpr size_t GroupBytes(int rows, int in) {
-  return size_t(rows) * (size_t(in) * sizeof(uint16_t) + kBlock * sizeof(float));
+  // A bundle can hold a narrower view that uses the padded layout, so three rows reserve space for it.
+  if (rows == 3) return std::max(3 * RowBytes(in), std::min(4 * RowBytes(in), kLdsBytes));
+  return size_t(rows) * RowBytes(in);
 }
 
 inline constexpr int kMaxInputs = (kLdsBytes / sizeof(uint16_t) - 2 * kBlock) / kBlock * kBlock;
@@ -53,6 +59,27 @@ constexpr bool SupportedWidth(int k) {
 inline void CheckShape(int rows, int in, int out, int k) {
   if (rows < 0 || in <= 0 || out <= 0 || in % kBlock || out % kBlock || in > kMaxInputs || !SupportedWidth(k))
     throw std::invalid_argument("Invalid NemoChonk Flash projection dimensions or EXL3 width");
+}
+
+// Write R transformed rows to LDS, one input pair of each row in turn.
+template <int R, int Stride, bool In>
+__device__ __forceinline__ void FillInterleaved(uint32_t* lds, const float* x, const __half* xh, const __half* suh, int in) {
+  const int blocks = in >> 7, lane = int(threadIdx.x) & 31;
+  for (int w = int(threadIdx.x) >> 5; w < R * blocks; w += kThreads / 32) {
+    const int row = w / blocks, c = (w % blocks) * 128 + lane * 4;
+    uint32_t pair[2];
+    if constexpr (In) {
+      const float* src = x + size_t(row) * in + c;
+      float v[4] = {src[0], src[1], src[2], src[3]};
+      uint16_t encoded[4];
+      exl3::TransformIn(v, reinterpret_cast<const uint16_t*>(suh) + c, encoded);
+      __builtin_memcpy(pair, encoded, sizeof(pair));
+    } else {
+      __builtin_memcpy(pair, xh + size_t(row) * in + c, sizeof(pair));
+    }
+    lds[(c / 2) * Stride + row] = pair[0];
+    lds[(c / 2 + 1) * Stride + row] = pair[1];
+  }
 }
 
 template <int K, int R, bool In = true>
@@ -75,10 +102,26 @@ __device__ __forceinline__ void ProjectBlock(float* y, const float* x, const __h
   job.S = 1;
   job.R = R;
   job.epi = kEpiStore;
-  LinGemvBody<K, R, kCacheSlcDlc, false, true, kCbMul1, kThreads / 32, kPrefetch, true>(
-      job, GemvItem{0, 0, 0, kBlock / 16}, lds, In);
-  // LinGemvBody ends with a barrier, so all partial sums are visible here.
-  const int wave = threadIdx.x >> 5;
+  const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 5);
+  bool interleave = false;
+  if constexpr (K == 35 && (R == 1 || R == 3 || R == 4)) {
+    interleave = R != 3 || PadsThreeRows(in);
+    constexpr int kStride = window::StrideOf(R);
+    if (interleave) {
+      job.partial = reinterpret_cast<float*>(lds + size_t(kStride) * in / 2);
+      FillInterleaved<R, kStride, In>(lds, x, xh, suh, in);
+      window::LocalBarrier();
+      window::LdsGemv<K, R, kStride, R == 1 ? 4 : 8>(
+          job.tiles + size_t(wave) * (in / 16) * TileDwords(K), lds, in / 16, wave, int(threadIdx.x) & 31,
+          reinterpret_cast<float(*)[128]>(job.partial));
+      window::LocalBarrier();
+    }
+  }
+  if constexpr (!(K == 35 && (R == 1 || R == 4))) {
+    if (!interleave) LinGemvBody<K, R, kCacheSlcDlc, false, true, kCbMul1, kThreads / 32, kPrefetch, true>(
+        job, GemvItem{0, 0, 0, kBlock / 16}, lds, In);
+  }
+  // Both paths end with a barrier, so all partial sums are visible here.
   if (wave < R) LinWriteBlock(job, wave, 0);
 }
 
@@ -207,6 +250,26 @@ inline void GpuExpertRows(float* y, const float* x, const ExpertView* weights, c
   HIP_OK(hipGetLastError());
 }
 
+// Bucket of an expert bit rate: K in {1, 15, 2, 25}.
+__host__ __device__ constexpr int ExpertKIdx(int k) {
+  return k == 1 ? 0 : (k == 15 ? 1 : (k == 2 ? 2 : 3));
+}
+
+// Store four expert outputs as FP32, or rounded to BF16 as the mix step reads them.
+template <class OutT>
+__device__ __forceinline__ void StoreExpertOut4(OutT* dst, const float v[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if constexpr (std::is_same_v<OutT, uint16_t>) {
+      const uint32_t u = __float_as_uint(v[i]);
+      dst[i] = (u & 0x7fffffffu) > 0x7f800000u ? uint16_t((u >> 16) | 0x0040u)
+                                                : uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+    } else {
+      dst[i] = v[i];
+    }
+  }
+}
+
 struct ExpertR1Plan {
   int n_tasks;
   int order[kMaxRouteK];
@@ -291,8 +354,9 @@ static __global__ void __launch_bounds__(linear_gpu::kThreads) ExpertW1FusedKern
   }
 }
 
+template <class OutT>
 static __global__ void __launch_bounds__(linear_gpu::kThreads) ExpertW2FastKernel(
-    const ExpertR1Plan* __restrict__ plan, float* __restrict__ y, const uint16_t* __restrict__ xh_w2,
+    const ExpertR1Plan* __restrict__ plan, OutT* __restrict__ y, const uint16_t* __restrict__ xh_w2,
     const ExpertView* __restrict__ w2_table, const int* __restrict__ ids) {
   extern __shared__ __attribute__((aligned(16))) uint32_t lds[];
   const int r = plan->order[int(blockIdx.y)], id = ids[r];
@@ -310,9 +374,7 @@ static __global__ void __launch_bounds__(linear_gpu::kThreads) ExpertW2FastKerne
       const int lane = int(threadIdx.x) & 31;
       float v[4];
       LinOutLane<true>(job.partial + lane * 4, reinterpret_cast<const __half*>(w2.sv + col + lane * 4), v);
-      float* dst = y + size_t(r) * kRank + col + lane * 4;
-#pragma unroll
-      for (int i = 0; i < 4; ++i) dst[i] = v[i];
+      StoreExpertOut4(y + size_t(r) * kRank + col + lane * 4, v);
     }
   };
   switch (w2.k) {
@@ -323,7 +385,8 @@ static __global__ void __launch_bounds__(linear_gpu::kThreads) ExpertW2FastKerne
   }
 }
 
-inline void GpuExpertPair(float* y, const float* x, const ExpertView* w1_table,
+template <class OutT>
+inline void GpuExpertPair(OutT* y, const float* x, const ExpertView* w1_table,
                           const ExpertView* w2_table, const int* ids, int count,
                           uint16_t* xh_w2, uint8_t* xh_scratch) {
   if (!count) return;
@@ -358,22 +421,37 @@ template<bool Input> static __global__ void Transform(float* y, const float* x, 
   }
 }
 
-// Pack transformed FP16 activations into [I/16][rows][16] for coalesced 512B WMMA A loads.
+// Coalesced 8-row LDS transpose pack into [I/16][rows][16] (256-byte contiguous writes per a-group, 0 ULP).
 static __global__ void __launch_bounds__(256) PackPanelInKernel(
     const float* __restrict__ x, __half* __restrict__ xh, const uint16_t* __restrict__ suh,
     int rows, int in) {
-  const int w = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
-  const int blocks = in >> 7;
-  const int row = w / blocks;
-  if (row >= rows) return;
-  const int col = (w % blocks) * 128 + (int(threadIdx.x) & 31) * 4;
-  const float* src = x + size_t(row) * in + col;
-  float v[4] = {src[0], src[1], src[2], src[3]};
-  uint16_t encoded[4];
-  exl3::TransformIn(v, suh + col, encoded);
-  __half* dst = xh + PackedIndex(row, col, rows);
+  __shared__ uint32_t tile[8][64];
+  const int t = int(threadIdx.x), wave = t >> 5, lane = t & 31;
+  const int blk = int(blockIdx.x), r0 = int(blockIdx.y) * 8;
+  const int row = r0 + wave;
+  const int col = blk * 128 + lane * 4;
+  if (row < rows) {
+    const float* src = x + size_t(row) * in + col;
+    float v[4] = {src[0], src[1], src[2], src[3]};
+    uint16_t encoded[4];
+    exl3::TransformIn(v, suh + col, encoded);
+    uint32_t w0, w1;
+    __builtin_memcpy(&w0, encoded, 4);
+    __builtin_memcpy(&w1, encoded + 2, 4);
+    tile[wave][lane * 2] = w0;
+    tile[wave][lane * 2 + 1] = w1;
+  }
+  __syncthreads();
+  auto* dst32 = reinterpret_cast<uint32_t*>(xh);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) dst[i] = __ushort_as_half(encoded[i]);
+  for (int pass = 0; pass < 2; ++pass) {
+    const int idx = pass * 256 + t;
+    const int g = idx >> 6, rl = (idx >> 3) & 7, d = idx & 7;
+    const int gr = r0 + rl;
+    if (gr < rows) {
+      dst32[(size_t(blk * 8 + g) * size_t(rows) + size_t(gr)) * 8u + size_t(d)] = tile[rl][g * 8 + d];
+    }
+  }
 }
 
 template <int N>
@@ -385,35 +463,61 @@ template <int N>
 static __global__ void __launch_bounds__(256) PackPanelInMultiKernel(
     const float* __restrict__ x, __half* __restrict__ xh, PanelMultiSu<N> scales,
     int rows, int in) {
-  const int w = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
-  const int blocks = in >> 7;
-  const int row = w / blocks;
-  if (row >= rows) return;
-  const int col = (w % blocks) * 128 + (int(threadIdx.x) & 31) * 4;
-  const float* src = x + size_t(row) * in + col;
-  const float s[4] = {src[0], src[1], src[2], src[3]};
-  const size_t plane = size_t(rows) * in;
-  const size_t idx = PackedIndex(row, col, rows);
+  __shared__ uint32_t tile[8][64];
+  const int t = int(threadIdx.x), wave = t >> 5, lane = t & 31;
+  const int blk = int(blockIdx.x), r0 = int(blockIdx.y) * 8;
+  const int row = r0 + wave;
+  const int col = blk * 128 + lane * 4;
+  float s[4] = {};
+  if (row < rows) {
+    const float* src = x + size_t(row) * in + col;
+    s[0] = src[0]; s[1] = src[1]; s[2] = src[2]; s[3] = src[3];
+  }
+  const size_t plane32 = size_t(rows) * size_t(in) / 2u;
+  auto* base32 = reinterpret_cast<uint32_t*>(xh);
 #pragma unroll
   for (int n = 0; n < N; ++n) {
-    float v[4] = {s[0], s[1], s[2], s[3]};
-    uint16_t encoded[4];
-    exl3::TransformIn(v, scales.su[n] + col, encoded);
-    __half* dst = xh + size_t(n) * plane + idx;
+    if (row < rows) {
+      float v[4] = {s[0], s[1], s[2], s[3]};
+      uint16_t encoded[4];
+      exl3::TransformIn(v, scales.su[n] + col, encoded);
+      uint32_t w0, w1;
+      __builtin_memcpy(&w0, encoded, 4);
+      __builtin_memcpy(&w1, encoded + 2, 4);
+      tile[wave][lane * 2] = w0;
+      tile[wave][lane * 2 + 1] = w1;
+    }
+    __syncthreads();
+    uint32_t* dst32 = base32 + size_t(n) * plane32;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) dst[i] = __ushort_as_half(encoded[i]);
+    for (int pass = 0; pass < 2; ++pass) {
+      const int idx = pass * 256 + t;
+      const int g = idx >> 6, rl = (idx >> 3) & 7, d = idx & 7;
+      const int gr = r0 + rl;
+      if (gr < rows) {
+        dst32[(size_t(blk * 8 + g) * size_t(rows) + size_t(gr)) * 8u + size_t(d)] = tile[rl][g * 8 + d];
+      }
+    }
+    if (n + 1 < N) __syncthreads();
   }
 }
 
 // Fused packed EXL3 prefill GEMM: NB=2 column tiles per wave (128 output cols/WG),
-// early A loads, odd-stride block swizzle, and in-LDS LinOutLane epilogue (0-ULP vs PanelProduct+Transform).
+// early A loads with ORDER=true, 2D MALL-grouped swizzle, and in-LDS LinOutLane epilogue.
 template <int K, int RM>
 static __global__ void __launch_bounds__(128) PanelFusedKernel(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ xh,
     const uint16_t* __restrict__ svh, float* __restrict__ y, int rows, int in, int out) {
-  const int gx = int(gridDim.x);
-  const int bx = (int(blockIdx.x) + int(blockIdx.y) * 7) % gx;
-  const int b0 = bx * 8, first = int(blockIdx.y) * (RM * 16);
+  const int gx = int(gridDim.x), gy = int(gridDim.y);
+  const int linear = int(blockIdx.y) * gx + int(blockIdx.x);
+  constexpr int kColGroup = 8;
+  const int group_blocks = kColGroup * gy;
+  const int grp = linear / group_blocks;
+  const int rem = linear - grp * group_blocks;
+  const int gcols = min(kColGroup, gx - grp * kColGroup);
+  const int bx = grp * kColGroup + (rem % gcols);
+  const int by = rem / gcols;
+  const int b0 = bx * 8, first = by * (RM * 16);
   alignas(16) __shared__ float stage[16 * kFusedPad];
   const Exl3GemmJob job{tiles, xh, nullptr, nullptr, in, out, rows, 1, K, rows, 0};
   const Exl3GemmItem item{0, 0, first, b0};
@@ -441,9 +545,52 @@ static __global__ void __launch_bounds__(128) PanelFusedKernel(
       if (r0 + lr >= rows) break;
       float v[4];
       LinOutLane<true>(stage + lr * kFusedPad + lane * 4, sc, v);
-      float* dst = y + size_t(r0 + lr) * out + col;
+      *reinterpret_cast<float4*>(y + size_t(r0 + lr) * out + col) = make_float4(v[0], v[1], v[2], v[3]);
+    }
+  }
+}
+
+// Fused W1 GEMM + ReLU^2 activation + W2 packed EXL3 input transform (eliminates intermediate a.inner buffer traffic; 0 ULP).
+template <int K, int RM>
+static __global__ void __launch_bounds__(128) PanelFusedActPackKernel(
+    const uint32_t* __restrict__ tiles, const __half* __restrict__ xh,
+    const uint16_t* __restrict__ svh, const uint16_t* __restrict__ w2_su,
+    __half* __restrict__ xh_out, int rows, int in, int out) {
+  const int b0 = int(blockIdx.x) * 8, first = int(blockIdx.y) * (RM * 16);
+  alignas(16) __shared__ float stage[16 * kFusedPad];
+  const Exl3GemmJob job{tiles, xh, nullptr, nullptr, in, out, rows, 1, K, rows, 0};
+  const Exl3GemmItem item{0, 0, first, b0};
+  GemmF8 acc[2 * RM];
+  PrefillWideBody<K, RM, 2, true, false, true>(job, item, reinterpret_cast<uint32_t*>(stage), acc);
+  const int wave = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
+  const int col = b0 * 16 + lane * 4;
+  __half sc[4];
+  LinScaleLane(reinterpret_cast<const __half*>(svh), col, sc);
 #pragma unroll
-      for (int i = 0; i < 4; ++i) dst[i] = v[i];
+  for (int r = 0; r < RM; ++r) {
+    const int r0 = first + r * 16;
+    if (r0 >= rows) break;
+    GemmGroupSync();
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int z = 0; z < 8; ++z)
+        stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * 2 + n) * 16 + (lane & 15)] = acc[n * RM + r][z];
+    }
+    GemmGroupSync();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int lr = wave * 4 + j;
+      if (r0 + lr >= rows) break;
+      float v[4];
+      LinOutLane<true>(stage + lr * kFusedPad + lane * 4, sc, v);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) vector_ops::Activate{v, false}(i);
+      uint16_t enc[4];
+      exl3::TransformIn(v, w2_su + col, enc);
+      uint16_t* dst = reinterpret_cast<uint16_t*>(xh_out) + PackedIndex(r0 + lr, col, rows);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst[i] = enc[i];
     }
   }
 }
@@ -481,10 +628,34 @@ inline void GpuPanel(float* y, const float* x, const uint32_t* tiles, const uint
   if (rows>capacity || !scratch || !x || !y || !tiles || !suh || !svh || out>262144)
     throw std::invalid_argument("invalid Flash prefill panel");
   auto* xh = reinterpret_cast<__half*>(scratch);
-  const int waves = rows * (in / 128);
-  PackPanelInKernel<<<(waves + 7) / 8, 256>>>(x, xh, suh, rows, in);
+  PackPanelInKernel<<<dim3(in / 128, (rows + 7) / 8), 256>>>(x, xh, suh, rows, in);
   HIP_OK(hipGetLastError());
   LaunchPanelFused(y, xh, tiles, svh, rows, in, out, k);
+}
+
+// Fuse W1 GEMM + ReLU^2 + W2 input pack into xh_w2, then run W2 directly on xh_w2 (0 ULP).
+inline void GpuPanelFfnPair(float* y, const float* x, const ExpertView& w1, const ExpertView& w2,
+                            int rows, uint16_t* xh_w1, uint16_t* xh_w2) {
+  linear_gpu::CheckShape(rows, w1.in, w1.out, w1.k);
+  linear_gpu::CheckShape(rows, w2.in, w2.out, w2.k);
+  auto* p1 = reinterpret_cast<__half*>(xh_w1);
+  auto* p2 = reinterpret_cast<__half*>(xh_w2);
+  PackPanelInKernel<<<dim3(w1.in / 128, (rows + 7) / 8), 256>>>(x, p1, w1.su, rows, w1.in);
+  HIP_OK(hipGetLastError());
+  const bool wide_rows = rows > 64 && (w1.k == 35 || w1.k == 5 || w1.k == 6);
+  const int row_tile = wide_rows ? 128 : 64;
+  const dim3 grid(w1.out / 128, (rows + row_tile - 1) / row_tile);
+  if (wide_rows) {
+    if (w1.k == 35) PanelFusedActPackKernel<35, 8><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+    else if (w1.k == 5) PanelFusedActPackKernel<5, 8><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+    else PanelFusedActPackKernel<6, 8><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+  } else {
+    if (w1.k == 35) PanelFusedActPackKernel<35, 4><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+    else if (w1.k == 5) PanelFusedActPackKernel<5, 4><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+    else PanelFusedActPackKernel<6, 4><<<grid, 128>>>(w1.tiles, p1, w1.sv, w2.su, p2, rows, w1.in, w1.out);
+  }
+  HIP_OK(hipGetLastError());
+  LaunchPanelFused(y, p2, w2.tiles, w2.sv, rows, w2.in, w2.out, w2.k);
 }
 
 template <int N>
@@ -498,8 +669,7 @@ inline void GpuPanelMulti(const ExpertView (&views)[N], float* const (&ys)[N], c
     scales.su[i] = views[i].su;
   }
   auto* xh = reinterpret_cast<__half*>(scratch);
-  const int waves = rows * (in / 128);
-  PackPanelInMultiKernel<N><<<(waves + 7) / 8, 256>>>(x, xh, scales, rows, in);
+  PackPanelInMultiKernel<N><<<dim3(in / 128, (rows + 7) / 8), 256>>>(x, xh, scales, rows, in);
   HIP_OK(hipGetLastError());
   const size_t plane = size_t(rows) * in;
   for (int i = 0; i < N; ++i) {

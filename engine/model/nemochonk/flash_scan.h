@@ -253,63 +253,109 @@ struct alignas(16) PreparedHead {
   float retention;
 };
 constexpr int kScanTile = 128;
+constexpr int kPrepChunk = 16;
 
-// Parallel preparation across all (head, token) pairs: conv1d, L2 norm, Swish, beta, retention.
-// Bit-identical to History::Step + Scan preamble (0 ULP), with zero __syncthreads().
+// Parallel sliding-window preparation across (head, 16-token chunk): keeps the 3-tap conv1d
+// history and tap weights in registers so q/k/v are read once per token (0 ULP, zero barriers).
 static __global__ void __launch_bounds__(352) ScanPrep(
     PreparedHead* __restrict__ prep, const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const float* __restrict__ decay, const float* __restrict__ beta,
     const uint16_t* __restrict__ qc, const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias,
     const float* __restrict__ raw, int start, int tile_len) {
-  const int h = int(blockIdx.x), local = int(blockIdx.y), row = start + local;
+  const int h = int(blockIdx.x);
+  const int local0 = int(blockIdx.y) * kPrepChunk;
+  const int local_end = min(local0 + kPrepChunk, tile_len);
   const int t = int(threadIdx.x), lane = t & 31, wave = t >> 5;
-  PreparedHead& dst = prep[size_t(h) * size_t(tile_len) + size_t(local)];
+  PreparedHead* head_dst = prep + size_t(h) * size_t(tile_len);
+  const int row0 = start + local0;
   if (t < kValueBegin) {
     const int vector = (wave == 0 ? h : h * 3 + wave - 1) * 128 + lane;
     const float* src = wave == 0 ? q : k;
     const int width = wave == 0 ? kQWidth : kKWidth;
     const float* raw_base = raw + (wave == 0 ? 0 : kQWidth);
     const uint16_t* conv = wave == 0 ? qc : kc;
-    float vec[4];
+    float a0[4], b0[4], c0[4], tw[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int c = vector + i * 32;
       const uint16_t* taps = conv + 4 * c;
-      const int r0 = row - 3, r1 = row - 2, r2 = row - 1;
-      const float a0 = r0 < 0 ? raw_base[size_t(3 + r0) * kConvChannels + c] : RoundBf(src[size_t(r0) * width + c]);
-      const float b0 = r1 < 0 ? raw_base[size_t(3 + r1) * kConvChannels + c] : RoundBf(src[size_t(r1) * width + c]);
-      const float c0 = r2 < 0 ? raw_base[size_t(3 + r2) * kConvChannels + c] : RoundBf(src[size_t(r2) * width + c]);
-      const float x0 = RoundBf(src[size_t(row) * width + c]);
-      float s = fmaf(b0, UnpackBf(taps[1]), a0 * UnpackBf(taps[0]));
-      s = fmaf(c0, UnpackBf(taps[2]), s);
-      vec[i] = SwishBf(fmaf(x0, UnpackBf(taps[3]), s));
+      tw[i][0] = UnpackBf(taps[0]); tw[i][1] = UnpackBf(taps[1]);
+      tw[i][2] = UnpackBf(taps[2]); tw[i][3] = UnpackBf(taps[3]);
+      const int r0 = row0 - 3, r1 = row0 - 2, r2 = row0 - 1;
+      a0[i] = r0 < 0 ? raw_base[size_t(3 + r0) * kConvChannels + c] : RoundBf(src[size_t(r0) * width + c]);
+      b0[i] = r1 < 0 ? raw_base[size_t(3 + r1) * kConvChannels + c] : RoundBf(src[size_t(r1) * width + c]);
+      c0[i] = r2 < 0 ? raw_base[size_t(3 + r2) * kConvChannels + c] : RoundBf(src[size_t(r2) * width + c]);
     }
-    const float inv = 1.f / sqrtf(Dot(vec, vec) + l2_eps);
+    const float qk_scale = wave == 0 ? q_scale : 1.f;
+    for (int local = local0; local < local_end; ++local) {
+      const int row = start + local;
+      float vec[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) dst.qk[wave][i * 32 + lane] = vec[i] * inv * (wave == 0 ? q_scale : 1.f);
+      for (int i = 0; i < 4; ++i) {
+        const int c = vector + i * 32;
+        const float x0 = RoundBf(src[size_t(row) * width + c]);
+        float s = fmaf(b0[i], tw[i][1], a0[i] * tw[i][0]);
+        s = fmaf(c0[i], tw[i][2], s);
+        vec[i] = SwishBf(fmaf(x0, tw[i][3], s));
+        a0[i] = b0[i]; b0[i] = c0[i]; c0[i] = x0;
+      }
+      const float inv = 1.f / sqrtf(Dot(vec, vec) + l2_eps);
+      PreparedHead& dst = head_dst[local];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dst.qk[wave][i * 32 + lane] = vec[i] * inv * qk_scale;
+    }
   } else if (t < kGateBegin) {
     const int idx = t - kValueBegin;
     const int value = h * 192 + idx;
     const float* raw_base = raw + kQWidth + kKWidth;
     const uint16_t* taps = vc + 4 * value;
-    const int r0 = row - 3, r1 = row - 2, r2 = row - 1;
-    const float a0 = r0 < 0 ? raw_base[size_t(3 + r0) * kConvChannels + value] : RoundBf(v[size_t(r0) * kVWidth + value]);
-    const float b0 = r1 < 0 ? raw_base[size_t(3 + r1) * kConvChannels + value] : RoundBf(v[size_t(r1) * kVWidth + value]);
-    const float c0 = r2 < 0 ? raw_base[size_t(3 + r2) * kConvChannels + value] : RoundBf(v[size_t(r2) * kVWidth + value]);
-    const float x0 = RoundBf(v[size_t(row) * kVWidth + value]);
-    float s = fmaf(b0, UnpackBf(taps[1]), a0 * UnpackBf(taps[0]));
-    s = fmaf(c0, UnpackBf(taps[2]), s);
-    const float out = SwishBf(fmaf(x0, UnpackBf(taps[3]), s));
-    dst.values[idx] = uint16_t(__float_as_uint(out) >> 16);
-  } else if (t < kGateBegin + 3) {
-    const int u = t - kGateBegin;
-    dst.strength[u] = 1.f / (1.f + Exp(-RoundBf(beta[size_t(row) * 120 + h * 3 + u])));
-  } else if (t == kGateBegin + 3) {
-    const float d = RoundBf(decay[size_t(row) * 40 + h]) + UnpackBf(dt_bias[h]);
-    const float softplus = d > 20.f ? d : static_cast<float>(log1p(double(Exp(d))));
-    dst.retention = Exp(fmaxf(-Exp(UnpackBf(a_log[h])) * softplus, -20.f));
+    const float tw0 = UnpackBf(taps[0]), tw1 = UnpackBf(taps[1]), tw2 = UnpackBf(taps[2]), tw3 = UnpackBf(taps[3]);
+    const int r0 = row0 - 3, r1 = row0 - 2, r2 = row0 - 1;
+    float a0 = r0 < 0 ? raw_base[size_t(3 + r0) * kConvChannels + value] : RoundBf(v[size_t(r0) * kVWidth + value]);
+    float b0 = r1 < 0 ? raw_base[size_t(3 + r1) * kConvChannels + value] : RoundBf(v[size_t(r1) * kVWidth + value]);
+    float c0 = r2 < 0 ? raw_base[size_t(3 + r2) * kConvChannels + value] : RoundBf(v[size_t(r2) * kVWidth + value]);
+    for (int local = local0; local < local_end; ++local) {
+      const int row = start + local;
+      const float x0 = RoundBf(v[size_t(row) * kVWidth + value]);
+      float s = fmaf(b0, tw1, a0 * tw0);
+      s = fmaf(c0, tw2, s);
+      const float out = SwishBf(fmaf(x0, tw3, s));
+      head_dst[local].values[idx] = uint16_t(__float_as_uint(out) >> 16);
+      a0 = b0; b0 = c0; c0 = x0;
+    }
+  } else {
+    // FP64 terms: one lane for each token keeps the slow path at one pass for each chunk.
+    const float bias = UnpackBf(dt_bias[h]), scale = -Exp(UnpackBf(a_log[h]));
+#pragma unroll
+    for (int i = lane; i < kPrepChunk * int(updates); i += 32) {
+      const int local = local0 + i / int(updates), u = i % int(updates);
+      if (local < local_end)
+        head_dst[local].strength[u] = 1.f / (1.f + Exp(-RoundBf(beta[size_t(start + local) * 120 + h * 3 + u])));
+    }
+    const int local = local0 + lane;
+    if (local < local_end) {
+      const float d = RoundBf(decay[size_t(start + local) * 40 + h]) + bias;
+      const float softplus = d > 20.f ? d : static_cast<float>(log1p(double(Exp(d))));
+      head_dst[local].retention = Exp(fmaxf(scale * softplus, -20.f));
+    }
   }
+}
+
+// Sum four wave-wide vectors in one XOR tree. The lane bits 16 and 8 select the row, so the
+// result of row RowOf(lane) has the same bits as Sum(d[row]).
+__device__ __forceinline__ int RowOf(int lane) { return (lane >> 4 & 1) | (lane >> 2 & 2); }
+__device__ __forceinline__ float SumRows4(const float (&d)[4], int lane) {
+  const bool hi = lane & 16, up = lane & 8;
+  const float e0 = (hi ? d[1] : d[0]) + XorLaneMov<16>(hi ? d[0] : d[1]);
+  const float e1 = (hi ? d[3] : d[2]) + XorLaneMov<16>(hi ? d[2] : d[3]);
+  float x = (up ? e1 : e0) + XorLaneMov<8>(up ? e0 : e1);
+  x += XorLaneMov<4>(x);
+  x += XorLaneMov<2>(x);
+  return x + XorLaneMov<1>(x);
+}
+__device__ __forceinline__ float RowValue(float x, int row) {
+  return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(x), (row & 1) * 16 + (row >> 1) * 8));
 }
 
 // Pure-FMA recurrence across 4 independent blocks per head (160 blocks total, zero __syncthreads()).
@@ -318,7 +364,7 @@ static __global__ void __launch_bounds__(128) ScanCore(
     float* __restrict__ matrix, int tile_len) {
   const int h = int(blockIdx.x), part = int(blockIdx.y);
   const int lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
-  const int base = h * 64;
+  const int base = h * 64, own = part * 16 + RowOf(lane) * 4 + wave;
   float s[4][4];
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
@@ -340,10 +386,15 @@ static __global__ void __launch_bounds__(128) ScanCore(
       float key[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) key[i] = p.qk[1 + u][i * 32 + lane];
+      float dots[4] = {};
+#pragma unroll
+      for (int r = 0; r < 4; ++r)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) dots[r] = fmaf(s[r][i], key[i], dots[r]);
+      const float step = str * (UnpackBf(p.values[u * 64 + own]) - SumRows4(dots, lane));
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
-        const int row_id = part * 16 + r * 4 + wave;
-        const float delta = str * (UnpackBf(p.values[u * 64 + row_id]) - Dot(s[r], key));
+        const float delta = RowValue(step, r);
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[r][i] = fmaf(delta, key[i], s[r][i]);
       }
@@ -351,11 +402,13 @@ static __global__ void __launch_bounds__(128) ScanCore(
     float query[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) query[i] = p.qk[0][i * 32 + lane];
+    float out_dots[4] = {};
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      const float val = Dot(s[r], query);
-      if (!lane) result[size_t(local) * kGateWidth + base + part * 16 + r * 4 + wave] = RoundBf(val);
-    }
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) out_dots[r] = fmaf(s[r][i], query[i], out_dots[r]);
+    const float out = SumRows4(out_dots, lane);
+    if (!(lane & 7)) result[size_t(local) * kGateWidth + base + own] = RoundBf(out);
   }
 #pragma unroll
   for (int r = 0; r < 4; ++r) {
@@ -411,7 +464,7 @@ inline void Run(float* y,const float* q,const float* k,const float* v,const floa
     float* raw = bank + kGdpHeads * 64 * 128;
     for (int start = 0; start < count; start += kScanTile) {
       const int tile = count - start < kScanTile ? count - start : kScanTile;
-      ScanPrep<<<dim3(kGdpHeads, tile), 352>>>(prep, q, k, v, decay, beta, qc, kc, vc, a_log, dt_bias, raw, start, tile);
+      ScanPrep<<<dim3(kGdpHeads, (tile + kPrepChunk - 1) / kPrepChunk), 352>>>(prep, q, k, v, decay, beta, qc, kc, vc, a_log, dt_bias, raw, start, tile);
       HIP_OK(hipGetLastError());
       ScanCore<<<dim3(kGdpHeads, 4), 128>>>(res, prep, bank, tile);
       HIP_OK(hipGetLastError());
@@ -425,22 +478,17 @@ inline void Run(float* y,const float* q,const float* k,const float* v,const floa
   Scan<<<kGdpHeads,kThreads>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank,count);
   HIP_OK(hipGetLastError());
 }
-// 1024-thread (32-wave) single-row GDP kernel for C=1 AR HIP graph capture (0-ULP bit-identical to gdp_kernel<40>).
-static __global__ void __launch_bounds__(1024) GdpScalar1024(
+// 512-thread (16-wave) single-row GDP kernel with streaming state R/W (0-ULP bit-identical to gdp_kernel<40>).
+static __global__ void __launch_bounds__(512) GdpScalarWide(
     float* __restrict__ y, const float* q, const float* k, const float* v, const float* gate,
     const float* decay, const float* beta, const uint16_t* qc, const uint16_t* kc, const uint16_t* vc,
     const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* norm, float* __restrict__ matrix) {
-  constexpr int kW = 32, kR = 2;
+  constexpr int kW = 16, kR = 4;
   __shared__ float qk[4][128], values[3 * 64], strength[3], retention;
   __shared__ float gates[64], gain[64], result[64];
   const int h = int(blockIdx.x), tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
   const int base = h * 64;
   float* history = matrix + kGdpHeads * 64 * 128;
-  float s[kR][4];
-#pragma unroll
-  for (int r = 0; r < kR; ++r)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) s[r][i] = matrix[(base + r * kW + wave) * 128 + i * 32 + lane];
   auto step_filter = [&](float x, const uint16_t* taps, float* prior) {
     const float x0 = RoundBf(x);
     const float a0 = prior[0], b0 = prior[kConvChannels], c0 = prior[2 * kConvChannels];
@@ -481,31 +529,40 @@ static __global__ void __launch_bounds__(1024) GdpScalar1024(
     retention = Exp(fmaxf(-Exp(UnpackBf(a_log[h])) * softplus, -20.f));
   }
   __syncthreads();
+  const auto mrs = StreamRsrc(reinterpret_cast<const uint32_t*>(matrix + size_t(base) * 128), 64 * 128 * 4);
+  float key0[4], key1[4], key2[4], query[4];
 #pragma unroll
-  for (int r = 0; r < kR; ++r)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) s[r][i] *= retention;
-#pragma unroll
-  for (int u = 0; u < 3; ++u) {
-    float key[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) key[i] = qk[1 + u][i * 32 + lane];
-#pragma unroll
-    for (int r = 0; r < kR; ++r) {
-      const float delta = strength[u] * (values[u * 64 + r * kW + wave] - Dot(s[r], key));
-#pragma unroll
-      for (int i = 0; i < 4; ++i) s[r][i] = fmaf(delta, key[i], s[r][i]);
-    }
+  for (int i = 0; i < 4; ++i) {
+    key0[i] = qk[1][i * 32 + lane];
+    key1[i] = qk[2][i * 32 + lane];
+    key2[i] = qk[3][i * 32 + lane];
+    query[i] = qk[0][i * 32 + lane];
   }
-  float query[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) query[i] = qk[0][i * 32 + lane];
+  const float ret = retention, st0 = strength[0], st1 = strength[1], st2 = strength[2];
 #pragma unroll
   for (int r = 0; r < kR; ++r) {
     const int row = r * kW + wave;
-    const float readout = Dot(s[r], query);
+    float s[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) matrix[(base + row) * 128 + i * 32 + lane] = s[r][i];
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t u = __builtin_amdgcn_raw_buffer_load_b32(
+          mrs, uint32_t((row * 128 + i * 32 + lane) * 4), 0, kCacheStream);
+      s[i] = __uint_as_float(u) * ret;
+    }
+    const float d0 = st0 * (values[row] - Dot(s, key0));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = fmaf(d0, key0[i], s[i]);
+    const float d1 = st1 * (values[64 + row] - Dot(s, key1));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = fmaf(d1, key1[i], s[i]);
+    const float d2 = st2 * (values[128 + row] - Dot(s, key2));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s[i] = fmaf(d2, key2[i], s[i]);
+    const float readout = Dot(s, query);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      __builtin_amdgcn_raw_buffer_store_b32(
+          __float_as_uint(s[i]), mrs, uint32_t((row * 128 + i * 32 + lane) * 4), 0, kCacheStream);
     if (!lane) result[row] = RoundBf(readout);
   }
   __syncthreads();
@@ -517,10 +574,10 @@ static __global__ void __launch_bounds__(1024) GdpScalar1024(
   }
 }
 
-inline void RunScalar1024(float* y,const float* q,const float* k,const float* v,const float* gate,const float* decay,
+inline void RunScalar(float* y,const float* q,const float* k,const float* v,const float* gate,const float* decay,
                           const float* beta,const uint16_t* qc,const uint16_t* kc,const uint16_t* vc,const uint16_t* a_log,
                           const uint16_t* dt_bias,const uint16_t* norm,float* bank) {
-  GdpScalar1024<<<kGdpHeads,1024>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank);
+  GdpScalarWide<<<kGdpHeads,512>>>(y,q,k,v,gate,decay,beta,qc,kc,vc,a_log,dt_bias,norm,bank);
   HIP_OK(hipGetLastError());
 }
 

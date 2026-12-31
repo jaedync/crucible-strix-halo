@@ -594,6 +594,7 @@ engine/model/nemochonk/flash_weights.h	engine/model/nemochonk/flash_weights.h	mo
 engine/model/nemochonk/flash_ops.h	engine/model/nemochonk/flash_ops.h	model/nemochonk	Flash logit routing, EXL3 host projections and sparse attention.	Tests: tests/nemochonk/test_flash_ops.cc.
 engine/model/nemochonk/flash_state.h	engine/model/nemochonk/flash_state.h	model/nemochonk	Flash GDP, rollback, paged KV and checkpoint transfers.	Tests: tests/nemochonk/test_flash_state.cc.
 engine/model/nemochonk/flash_forward.h	engine/model/nemochonk/flash_forward.h	model/nemochonk	Shared Flash target and MTP schedule.	Tests: tests/nemochonk/test_flash_forward.cc.
+engine/model/nemochonk/flash_window.h	engine/model/nemochonk/flash_window.h	model/nemochonk	Shared LDS input windows and lane-strided sums for Flash trellis GEMV.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_linear_gpu.h	engine/model/nemochonk/flash_linear_gpu.h	model/nemochonk	Wave32 Flash mixed-width trellis projection.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_prefill.h	engine/model/nemochonk/flash_prefill.h	model/nemochonk	Flash layer-major WMMA prompts and variable expert groups.	Tests: tests/nemochonk/test_flash_linear.hip.
 engine/model/nemochonk/flash_groups.h	engine/model/nemochonk/flash_groups.h	model/nemochonk	Device dispatch for variable-width experts and ordered routing.	Tests: tests/nemochonk/test_flash_linear.hip.
