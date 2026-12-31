@@ -658,7 +658,7 @@ enum ParserState {
 /// Incremental, chunk-split invariant streaming parser for Muse-Glimmer-1.5 assistant outputs.
 #[derive(Clone, Debug)]
 pub struct MuseGlimmerStreamParser {
-    definitions: Option<std::rc::Rc<Definitions>>,
+    definitions: Option<std::sync::Arc<Definitions>>,
     state: ParserState,
     ignore_eos: bool,
     eos_seen: bool,
@@ -706,7 +706,7 @@ impl MuseGlimmerStreamParser {
         }
     }
 
-    pub fn with_definitions(mut self, definitions: std::rc::Rc<Definitions>) -> Self {
+    pub fn with_definitions(mut self, definitions: std::sync::Arc<Definitions>) -> Self {
         self.definitions = Some(definitions);
         self
     }

@@ -446,8 +446,7 @@ impl Input<'_> {
 
     /// The tools, the messages and the images of a chat body.
     fn read_chat(&self, r: &mut Request) -> Result<(), ApiError> {
-        let tools = self.optional("tools").cloned().unwrap_or(Value::List(vec![]));
-        r.tools = crate::tool_requests::validate_tools(&tools)?;
+        r.tools = self.optional("tools").map(crate::tool_requests::validate_tools).transpose()?.unwrap_or_default();
         let choice = self.optional("tool_choice").cloned().unwrap_or(Value::str("auto"));
         r.tool_choice = crate::tool_requests::validate_choice(&choice, &r.tools)?;
         r.parallel_tool_calls =

@@ -99,7 +99,7 @@ fn push_arg_deltas(deltas: &[Value], out: &mut String) {
 }
 
 fn measure_stream_alloc(flavor: Flavor, input: &str, chunk_size: usize, req: &ToolRequest) -> (String, usize) {
-    let defs = Rc::new(req.definitions().unwrap());
+    let defs = std::sync::Arc::new(req.definitions().unwrap());
     let req = Rc::new(req.clone());
     measure_alloc(|| {
         let mut stream = ToolCallStream::new(flavor, req, defs, false);

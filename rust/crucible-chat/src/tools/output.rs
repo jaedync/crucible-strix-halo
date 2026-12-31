@@ -8,13 +8,14 @@ use super::frame::{
 use super::schema::{json_value, matches, nested_past_limit, resolve, types, whole_numbers, TypeSet, WorkBudget};
 use super::stream::ToolCallStream;
 use super::{dict_get, held_suffix, malformed, new_call_id, ToolError, ToolResult, EMPTY_DICT};
+use crate::exact_cache::{value_bytes, ExactCache};
 use crate::pyjson::{self, Duplicates, LoadOptions};
 use crate::pystr;
 use crate::value::{Dict, Value};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 #[path = "lenient.rs"]
 mod lenient;
@@ -58,6 +59,19 @@ impl ToolRequest {
             definitions.insert(name.to_string(), stated.unwrap_or_else(|| function.clone()));
         }
         Ok(definitions)
+    }
+
+    /// definitions, shared with the earlier requests that had the same tools.
+    pub fn shared_definitions(&self) -> ToolResult<Arc<Definitions>> {
+        static DEFINITIONS: ExactCache<Definitions> = ExactCache::new();
+        if self.tools.is_empty() {
+            return self.definitions().map(Arc::new);
+        }
+        let options = if self.constraint { "constraint" } else { "" };
+        let bytes = |definitions: &Definitions| {
+            definitions.iter().map(|(name, function)| name.len() + value_bytes(function)).sum()
+        };
+        DEFINITIONS.get_or_compute(options, &[&self.tools], bytes, || self.definitions())
     }
 
     pub fn choice_name(&self) -> Option<&str> {
@@ -464,7 +478,7 @@ pub struct ToolOutput {
     pub flavor: Flavor,
     pub request: Rc<ToolRequest>,
     pub whole: bool,
-    pub definitions: Rc<Definitions>,
+    pub definitions: Arc<Definitions>,
     pub pending: String,
     dsml_prose: crate::deepseekv41::dsml::DsmlProse,
     pub content: String,
@@ -500,7 +514,7 @@ pub fn first_start(text: &str, start: usize) -> Option<usize> {
 
 impl ToolOutput {
     pub fn new(flavor: Flavor, request: ToolRequest, stream: bool, whole: bool) -> ToolResult<ToolOutput> {
-        let definitions = Rc::new(request.definitions()?);
+        let definitions = request.shared_definitions()?;
         let request = Rc::new(request);
         let lenient = !request.constraint;
         let stream = stream.then(|| ToolCallStream::new(flavor, request.clone(), definitions.clone(), whole));
