@@ -14,6 +14,7 @@ use crate::{Error, Result};
 use indexmap::IndexMap;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -117,10 +118,34 @@ fn is_high(c: char) -> bool {
     (c as u32) >= SENTINEL_FIRST
 }
 
+/// The text with its sentinels replaced by their strings, or None for a text with no sentinel of the table. Every key
+/// of the table is a sentinel.
+pub fn restore_text(text: &str, restore: &Restore) -> Option<String> {
+    let mut out = String::new();
+    let mut pos = 0;
+    // UTF-8 writes U+100000 and above with the first byte 0xF4, which starts no other character.
+    for (at, _) in text.bytes().enumerate().filter(|&(_, byte)| byte == 0xf4 && !restore.is_empty()) {
+        let Some(c) = text[at..].chars().next() else { continue };
+        let Some(original) = restore.get(&c) else { continue };
+        out.push_str(&text[pos..at]);
+        out.push_str(original);
+        pos = at + c.len_utf8();
+    }
+    (pos != 0).then(|| out + &text[pos..])
+}
+
 impl ContentEncoder {
     /// tokenizer_json: the checkpoint's tokenizer.json text. stop_ids: the family's end-of-turn IDs.
     pub fn new(tokenizer_json: &str, stop_ids: &[u32]) -> Result<ContentEncoder> {
-        let pair = HfPair::from_json(tokenizer_json)?;
+        Self::from_pair(HfPair::from_json(tokenizer_json)?, stop_ids)
+    }
+
+    /// full: the tokenizer that tokenizer_json parses to.
+    pub fn from_parsed(full: Arc<Tokenizer>, tokenizer_json: &str, stop_ids: &[u32]) -> Result<ContentEncoder> {
+        Self::from_pair(HfPair::from_parsed(full, tokenizer_json)?, stop_ids)
+    }
+
+    fn from_pair(pair: HfPair, stop_ids: &[u32]) -> Result<ContentEncoder> {
         let added = pair.full.get_added_tokens_decoder();
         for token in added.values() {
             if token.content.is_empty() {
@@ -172,6 +197,13 @@ impl ContentEncoder {
     /// The same tokenizer with no added tokens: it encodes "<|im_end|>" as the characters it shows.
     pub fn text_tokenizer(&self) -> &Tokenizer {
         &self.pair.plain
+    }
+
+    /// True when the IDs of head + tail are the IDs of head and then the IDs of tail: tail starts with an added token
+    /// (or is empty), and no added token can lie across the cut.
+    pub fn splits_between(&self, head: &str, tail: &str) -> bool {
+        let starts = |pattern: &Regex| pattern.find(tail).is_some_and(|m| m.start() == 0);
+        tail.is_empty() || (self.pattern.as_ref().is_some_and(starts) && !self.edges.ends_with_head(head))
     }
 
     pub fn has_special(&self, text: &str) -> bool {
@@ -398,35 +430,27 @@ impl ContentEncoder {
         restore: &Restore,
         cache: Option<&dyn EncodingCache>,
     ) -> Result<Vec<u32>> {
-        let mut pieces: Vec<String> = Vec::new();
+        let mut pieces: Vec<Cow<'_, str>> = Vec::new();
         let mut tokens = Vec::new();
         let mut pos = 0;
         if let Some(pattern) = &self.pattern {
             for m in pattern.find_iter(text) {
-                pieces.push(text[pos..m.start()].to_string());
+                pieces.push(Cow::Borrowed(&text[pos..m.start()]));
                 tokens.push(self.ids[m.as_str()]);
                 pos = m.end();
             }
         }
-        pieces.push(text[pos..].to_string());
+        pieces.push(Cow::Borrowed(&text[pos..]));
         // A piece with no sentinel holds no control string: both tokenizers give it the same IDs, so requests with and
         // without a restore table share its cache entry.
-        let restored: Vec<bool> =
-            pieces.iter().map(|p| p.chars().any(|c| is_high(c) && restore.contains_key(&c))).collect();
-        if !restore.is_empty() {
-            pieces = pieces
-                .into_iter()
-                .map(|p| {
-                    p.chars().fold(String::new(), |mut out, c| {
-                        match restore.get(&c) {
-                            Some(s) => out.push_str(s),
-                            None => out.push(c),
-                        }
-                        out
-                    })
-                })
-                .collect();
-        }
+        let restored: Vec<bool> = pieces
+            .iter_mut()
+            .map(|p| {
+                let Some(text) = restore_text(p, restore) else { return false };
+                *p = Cow::Owned(text);
+                true
+            })
+            .collect();
         // Each piece between added tokens is encoded on its own, as the tokenizer does inside one encode() call.
         let tokenizer = if restore.is_empty() { &self.pair.full } else { &self.pair.plain };
         // Look up restored text, never the sentinels: the same sentinel can mean a different control
@@ -438,9 +462,10 @@ impl ContentEncoder {
             .iter()
             .enumerate()
             .filter(|(i, p)| !p.is_empty() && hit(*i).is_none())
-            .map(|(_, p)| p.as_str())
+            .map(|(_, p)| p.as_ref())
             .collect();
-        let encoded = tokenizer.encode_batch(missing, false).map_err(|e| Error::Tokenizer(e.to_string()))?;
+        // The IDs of encode_batch, without the token texts and offsets, which this thread would only free again.
+        let encoded = tokenizer.encode_batch_fast(missing, false).map_err(|e| Error::Tokenizer(e.to_string()))?;
         let mut encoded = encoded.into_iter();
         let mut ids = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {

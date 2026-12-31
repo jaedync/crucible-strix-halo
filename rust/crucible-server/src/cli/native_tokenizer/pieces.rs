@@ -103,6 +103,26 @@ impl PieceCache {
         state.ids[usize::from(special)].insert(key, ids);
     }
 
+    /// The IDs of the (text, special) pieces in order. encode gives the IDs of each piece that the cache does not hold.
+    pub(super) fn encode_all(
+        &self,
+        pieces: &[(&str, bool)],
+        encode: impl FnOnce(&[(&str, bool)]) -> crucible_chat::Result<Vec<Vec<u32>>>,
+    ) -> crucible_chat::Result<Vec<i64>> {
+        let hits: Vec<_> = pieces.iter().map(|&(text, special)| self.get(text, special)).collect();
+        let missing: Vec<_> = pieces.iter().zip(&hits).filter(|(_, hit)| hit.is_none()).map(|(p, _)| *p).collect();
+        let encoded = encode(&missing)?;
+        for (&(text, special), ids) in missing.iter().zip(&encoded) {
+            self.insert(text, special, ids);
+        }
+        let mut encoded = encoded.iter();
+        Ok(hits
+            .iter()
+            .flat_map(|hit| hit.as_deref().or_else(|| encoded.next().map(Vec::as_slice)).unwrap_or_default())
+            .map(|&id| i64::from(id))
+            .collect())
+    }
+
     /// Encode Nano Preview chat segments while caching text pieces >= MIN_BYTES.
     /// Rejects surrogate stand-ins before lookup so thread-local PUA markers cannot hit cached entries.
     pub(crate) fn encode_nemochonk(
@@ -111,32 +131,48 @@ impl PieceCache {
         segs: &[nemochonk::Segment],
         has_surrogate: impl Fn(&str) -> bool,
     ) -> crucible_chat::Result<Vec<i64>> {
-        let Some(cache) = cache else {
-            return tokenizer.encode_chat(segs).map(|ids| ids.into_iter().map(i64::from).collect());
-        };
-        let mut ids = Vec::new();
+        // Each control ID, with the count of the pieces before it.
+        let mut controls = Vec::new();
+        let mut pieces = Vec::new();
+        let mut fault = None;
         for seg in segs {
             match seg {
-                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => ids.push(i64::from(*id)),
+                nemochonk::Segment::Control(id) if nemochonk::is_control(*id) => controls.push((pieces.len(), *id)),
                 nemochonk::Segment::Control(_) => {
-                    return Err(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
+                    fault = Some(crucible_chat::Error::Tokenizer("unknown prompt control".into()));
                 }
-                nemochonk::Segment::Text(text) => {
-                    if has_surrogate(text) {
-                        return Err(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
-                    }
-                    for text in nano_pieces(text) {
-                        if let Some(hit) = cache.get(text, false) {
-                            ids.extend(hit.iter().copied().map(i64::from));
-                        } else {
-                            let piece = tokenizer.encode(text)?;
-                            cache.insert(text, false, &piece);
-                            ids.extend(piece.into_iter().map(i64::from));
-                        }
-                    }
+                // The stand-ins of surrogates belong to this thread: check them before another thread gets the text.
+                nemochonk::Segment::Text(text) if has_surrogate(text) => {
+                    fault = Some(crucible_chat::Error::Value("Invalid Unicode in prompt.".into()));
                 }
+                nemochonk::Segment::Text(text) => pieces.extend(nano_pieces(text)),
+            }
+            if fault.is_some() {
+                break;
             }
         }
+        let hits: Vec<_> = pieces.iter().map(|text| cache.and_then(|cache| cache.get(text, false))).collect();
+        let missing: Vec<&str> =
+            pieces.iter().zip(&hits).filter(|(_, hit)| hit.is_none()).map(|(text, _)| *text).collect();
+        let encode = |worker: usize, text: &&str| tokenizer.encode_on(worker, text);
+        let encoded = crucible_chat::parallel::map_ordered(&missing, |text| text.len(), encode)?;
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        for (text, ids) in missing.iter().zip(&encoded).filter(|_| cache.is_some()) {
+            cache.into_iter().for_each(|cache| cache.insert(text, false, ids));
+        }
+        let mut encoded = encoded.iter();
+        let mut controls = controls.into_iter().peekable();
+        let mut ids = Vec::new();
+        for (at, hit) in hits.iter().enumerate() {
+            while let Some((_, id)) = controls.next_if(|&(before, _)| before == at) {
+                ids.push(i64::from(id));
+            }
+            let piece = hit.as_deref().or_else(|| encoded.next().map(Vec::as_slice)).unwrap_or_default();
+            ids.extend(piece.iter().copied().map(i64::from));
+        }
+        ids.extend(controls.map(|(_, id)| i64::from(id)));
         Ok(ids)
     }
 }

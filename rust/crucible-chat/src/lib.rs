@@ -11,6 +11,7 @@ pub mod glm5next;
 pub mod inkling2;
 pub mod muse_glimmer;
 pub mod nemochonk;
+pub mod parallel;
 #[cfg(test)]
 mod properties;
 pub mod pyjson;

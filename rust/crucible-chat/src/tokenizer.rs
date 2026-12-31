@@ -10,8 +10,11 @@ use crate::tiktoken::{load_ranks, Tiktoken};
 use crate::Error;
 use indexmap::IndexMap;
 use std::collections::HashMap;
+mod spec;
+
 use std::path::{Component, Path, PathBuf};
-use tokenizers::Tokenizer;
+use std::sync::Arc;
+use tokenizers::{ModelWrapper, Tokenizer};
 
 pub const QWEN4_PAT_STR: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|",
@@ -68,8 +71,35 @@ pub const REQUIRED_SPECIAL_IDS: [(&str, u32); 7] = [
 
 /// A tokenizer.json with and without its added tokens (the second encodes "<|im_end|>" as its characters).
 pub struct HfPair {
-    pub full: Tokenizer,
+    pub full: Arc<Tokenizer>,
     pub plain: Tokenizer,
+}
+
+/// The fault that a tokenizer.json has before its model is read: it is not JSON, or an added token is empty.
+fn added_token_fault(text: &str) -> Option<Error> {
+    let added = match serde_json::from_str::<spec::Spec>(text) {
+        Ok(spec) => spec.added_tokens,
+        Err(e) => return Some(Error::Tokenizer(format!("tokenizer.json: {e}"))),
+    };
+    added
+        .as_array()
+        .is_some_and(|tokens| tokens.iter().any(|t| t.get("content").and_then(|c| c.as_str()) == Some("")))
+        .then(|| Error::Tokenizer("tokenizer.json contains an empty added token.".into()))
+}
+
+/// The tokenizer of this tokenizer.json with "added_tokens": [].
+fn without_added_tokens(full: &Tokenizer, text: &str) -> Result<Tokenizer, Error> {
+    // Added tokens change only the added vocabulary, so the parsed model serves again. A Unigram model holds float
+    // scores, which a second JSON pass can round: keep that pass for every model but BPE.
+    if matches!(full.get_model(), ModelWrapper::BPE(_)) {
+        let mut plain = full.clone();
+        plain.with_added_vocabulary(Default::default());
+        return Ok(plain);
+    }
+    let mut spec: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
+    spec["added_tokens"] = serde_json::Value::Array(Vec::new());
+    spec.to_string().parse().map_err(|e| Error::Tokenizer(format!("tokenizer.json without added tokens: {e}")))
 }
 
 impl HfPair {
@@ -79,27 +109,88 @@ impl HfPair {
     }
 
     pub fn from_json(text: &str) -> Result<HfPair, Error> {
-        let mut spec: serde_json::Value =
-            serde_json::from_str(text).map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
-        if spec
-            .get("added_tokens")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| arr.iter().any(|entry| entry.get("content").and_then(|c| c.as_str()) == Some("")))
-        {
-            return Err(Error::Tokenizer("tokenizer.json contains an empty added token.".into()));
+        if let Some(fault) = added_token_fault(text) {
+            return Err(fault);
         }
         let full: Tokenizer = text.parse().map_err(|e| Error::Tokenizer(format!("tokenizer.json: {e}")))?;
-        spec["added_tokens"] = serde_json::Value::Array(Vec::new());
-        let plain: Tokenizer = spec
-            .to_string()
-            .parse()
-            .map_err(|e| Error::Tokenizer(format!("tokenizer.json without added tokens: {e}")))?;
+        let plain = without_added_tokens(&full, text)?;
+        Ok(HfPair { full: Arc::new(full), plain })
+    }
+
+    /// full: the tokenizer that this text parses to.
+    pub fn from_parsed(full: Arc<Tokenizer>, text: &str) -> Result<HfPair, Error> {
+        let (fault, plain) = std::thread::scope(|scope| {
+            let plain = std::thread::Builder::new().spawn_scoped(scope, || without_added_tokens(&full, text));
+            (added_token_fault(text), plain.ok().map(|thread| thread.join()))
+        });
+        if let Some(fault) = fault {
+            return Err(fault);
+        }
+        let plain = match plain {
+            Some(Ok(plain)) => plain?,
+            Some(Err(panic)) => std::panic::resume_unwind(panic),
+            // The system gave no thread.
+            None => without_added_tokens(&full, text)?,
+        };
         Ok(HfPair { full, plain })
     }
 
     pub fn encode(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, Error> {
         Ok(tokenizer.encode(text, false).map_err(|e| Error::Tokenizer(e.to_string()))?.get_ids().to_vec())
     }
+
+    /// encode for each text. Not encode_batch: it can pad, and each thread of its pool keeps a merge cache for good.
+    pub fn encode_all(tokenizer: &Tokenizer, texts: &[&str]) -> Result<Vec<Vec<u32>>, Error> {
+        crate::parallel::map_ordered(texts, |text| text.len(), |_, text| Self::encode(tokenizer, text))
+    }
+}
+
+/// The IDs of each (text, allow_special) segment. Every control string of an allow_special segment is its control ID.
+/// The text between controls, and each other segment, is encoded alone with no added tokens.
+pub(crate) fn encode_control_segments(
+    plain: &Tokenizer,
+    controls: Option<(&regex::Regex, &IndexMap<String, u32>)>,
+    segments: &[(&str, bool)],
+) -> Result<Vec<Vec<u32>>, Error> {
+    enum Part {
+        Control(u32),
+        Piece,
+    }
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut layout: Vec<Vec<Part>> = Vec::with_capacity(segments.len());
+    for &(text, allow_special) in segments {
+        let mut parts = Vec::new();
+        let mut pos = 0;
+        if let Some((re, ids)) = controls.filter(|_| allow_special) {
+            for m in re.find_iter(text) {
+                if m.start() > pos {
+                    pieces.push(&text[pos..m.start()]);
+                    parts.push(Part::Piece);
+                }
+                parts.push(Part::Control(ids[m.as_str()]));
+                pos = m.end();
+            }
+        }
+        if pos < text.len() {
+            pieces.push(&text[pos..]);
+            parts.push(Part::Piece);
+        }
+        layout.push(parts);
+    }
+    let mut encoded = HfPair::encode_all(plain, &pieces)?.into_iter();
+    Ok(layout
+        .into_iter()
+        .map(|parts| {
+            let mut ids = Vec::new();
+            for part in parts {
+                match part {
+                    Part::Control(id) => ids.push(id),
+                    Part::Piece => ids.extend(encoded.next().expect("one encoding per piece")),
+                }
+            }
+            ids
+        })
+        .collect())
 }
 
 pub enum Backend {
@@ -194,28 +285,22 @@ impl SegmentTokenizer {
     }
 
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>, Error> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.tokenize_segments(&[(text, allow_special)]).map(|ids| ids.into_iter().flatten().collect())
+    }
+
+    /// tokenize_segment for each (text, allow_special). Segments are independent, so long ones run in parallel.
+    pub fn tokenize_segments(&self, segments: &[(&str, bool)]) -> Result<Vec<Vec<u32>>, Error> {
         match &self.backend {
-            Backend::Tiktoken(enc) => enc.encode(text, allow_special).map_err(|e| Error::Tokenizer(e.0)),
+            Backend::Tiktoken(enc) => crate::parallel::map_ordered(
+                segments,
+                |segment| segment.0.len(),
+                |worker, &(text, allow_special)| {
+                    enc.encode_on(worker, text, allow_special).map_err(|e| Error::Tokenizer(e.0))
+                },
+            ),
             Backend::Hf(pair) => {
-                let Some(re) = self.control_re.as_ref().filter(|_| allow_special) else {
-                    return HfPair::encode(&pair.plain, text);
-                };
-                let mut ids = Vec::new();
-                let mut pos = 0;
-                for m in re.find_iter(text) {
-                    if m.start() > pos {
-                        ids.extend(HfPair::encode(&pair.plain, &text[pos..m.start()])?);
-                    }
-                    ids.push(self.control_ids[m.as_str()]);
-                    pos = m.end();
-                }
-                if pos < text.len() {
-                    ids.extend(HfPair::encode(&pair.plain, &text[pos..])?);
-                }
-                Ok(ids)
+                let controls = self.control_re.as_ref().map(|re| (re, &self.control_ids));
+                encode_control_segments(&pair.plain, controls, segments)
             }
         }
     }

@@ -233,24 +233,32 @@ impl Tekken {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_on(0, text)
+    }
+
+    /// encode on a worker of crate::parallel::map_ordered.
+    pub fn encode_on(&self, worker: usize, text: &str) -> Result<Vec<u32>> {
         if crate::surrogates::has_surrogate(text) {
             return Err(Error::Value("Invalid Unicode in prompt.".into()));
         }
         let mut ids = Vec::new();
-        self.bpe.encode_ordinary(text, &mut ids, true).map_err(|e| Error::Tokenizer(e.to_string()))?;
+        self.bpe.encode_ordinary(worker, text, &mut ids, true).map_err(|e| Error::Tokenizer(e.to_string()))?;
         Ok(ids)
     }
 
     pub fn encode_chat(&self, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for segment in segments {
-            match segment {
-                Segment::Control(id) if control(*id).is_some() => ids.push(*id),
-                Segment::Control(_) => return Err(Error::Tokenizer("unknown prompt control".into())),
-                Segment::Text(s) => ids.extend(self.encode(s)?),
-            }
-        }
-        Ok(ids)
+        let encode = |worker: usize, segment: &Segment| match segment {
+            Segment::Control(id) if control(*id).is_some() => Ok(vec![*id]),
+            Segment::Control(_) => Err(Error::Tokenizer("unknown prompt control".into())),
+            Segment::Text(s) => self.encode_on(worker, s),
+        };
+        // The stand-ins of lone surrogates belong to this thread: another one does not see them.
+        let shared = crate::surrogates::active().is_none();
+        let bytes = |segment: &Segment| match segment {
+            Segment::Text(s) if shared => s.len(),
+            _ => 0,
+        };
+        Ok(crate::parallel::map_ordered(segments, bytes, encode)?.concat())
     }
 
     pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {

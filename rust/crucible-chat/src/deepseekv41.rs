@@ -16,7 +16,7 @@
 pub mod dsml;
 
 use crate::pyjson;
-use crate::tokenizer::{find_tokenizer_json, HfPair};
+use crate::tokenizer::{encode_control_segments, find_tokenizer_json, HfPair};
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use indexmap::IndexMap;
@@ -908,34 +908,19 @@ impl DeepseekV41Tokenizer {
     /// Tokenize a single segment. When `allow_special` is false, tokenizes strictly via `pair.plain`
     /// so literal control-token spellings inside untrusted text never produce control token IDs.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>> {
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(re) = self.control_re.as_ref().filter(|_| allow_special) else {
-            return HfPair::encode(&self.pair.plain, text);
-        };
-        let mut ids = Vec::new();
-        let mut pos = 0;
-        for m in re.find_iter(text) {
-            if m.start() > pos {
-                ids.extend(HfPair::encode(&self.pair.plain, &text[pos..m.start()])?);
-            }
-            ids.push(self.control_ids[m.as_str()]);
-            pos = m.end();
-        }
-        if pos < text.len() {
-            ids.extend(HfPair::encode(&self.pair.plain, &text[pos..])?);
-        }
-        Ok(ids)
+        self.tokenize_segments(&[(text, allow_special)]).map(|ids| ids.into_iter().flatten().collect())
+    }
+
+    /// tokenize_segment for each (text, allow_special), with one batch for the plain text of all segments.
+    pub fn tokenize_segments(&self, segments: &[(&str, bool)]) -> Result<Vec<Vec<u32>>> {
+        let controls = self.control_re.as_ref().map(|re| (re, &self.control_ids));
+        encode_control_segments(&self.pair.plain, controls, segments)
     }
 
     /// Tokenize a sequence of rendered protocol/data segments.
     pub fn encode_segments(&self, segments: &[Segment]) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
-        for seg in segments {
-            ids.extend(self.tokenize_segment(&seg.text, seg.allow_special)?);
-        }
-        Ok(ids)
+        let segments: Vec<(&str, bool)> = segments.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        Ok(self.tokenize_segments(&segments)?.concat())
     }
 
     /// Render and tokenize a chat conversation with safe control-token boundaries.

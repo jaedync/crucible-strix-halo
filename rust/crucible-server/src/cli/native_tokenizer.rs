@@ -2,6 +2,7 @@
 //! (`SegmentTokenizer` + `Qwen4ChatEncoder` for Qwen4, `ChatTemplate` + `ContentEncoder` + HF `Tokenizer` for
 //! Flash-Next), checking `has_surrogate` before tokenization and expanding image pads with `crate::vision::expand_pads`.
 mod breakpoints;
+mod cache_prefix;
 mod head;
 mod system_prompt;
 pub(super) mod pieces;
@@ -25,7 +26,7 @@ use crucible_chat::{inkling2, muse_glimmer, nemochonk};
 use crucible_chat::qwen4::{prepare_chat_inputs, template_effort, EncodeOptions, Qwen4ChatEncoder, Segment};
 use crucible_chat::surrogates::has_surrogate;
 use crucible_chat::template::{model_family, ChatTemplate, RenderOptions};
-use crucible_chat::tokenizer::{Backend as SegBackend, SegmentTokenizer};
+use crucible_chat::tokenizer::{Backend as SegBackend, HfPair, SegmentTokenizer};
 use crucible_chat::tokenizers::Tokenizer as HfTokenizer;
 use crucible_chat::{Dict, Value};
 use pieces::PieceCache;
@@ -84,10 +85,12 @@ enum Kind {
         tokenizer: Box<crucible_chat::deepseekv41::DeepseekV41Tokenizer>,
     },
     Hf {
-        tokenizer: Box<HfTokenizer>,
+        /// Shared with content.
+        tokenizer: Arc<HfTokenizer>,
         template: Box<ChatTemplate>,
         content: Option<Box<ContentEncoder>>,
         plain_fallback: OnceLock<Box<HfTokenizer>>,
+        /// The source of plain_fallback. Empty with content.
         tokenizer_json: String,
         muse_replies: ReplyMemory<muse_glimmer::Recipient>,
     },
@@ -155,6 +158,11 @@ pub struct NativeTokenizer {
     prefix_marks_state: PrefixMarks,
     pieces: Option<PieceCache>,
     system_prompt: Option<String>,
+}
+
+fn parse_hf(tokenizer_json: &str) -> Result<Arc<HfTokenizer>, Raised> {
+    let parsed = tokenizer_json.parse::<HfTokenizer>();
+    parsed.map(Arc::new).map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))
 }
 
 fn segments_have_surrogate(segs: &[Segment]) -> bool {
@@ -331,8 +339,7 @@ impl NativeTokenizer {
         let path = checkpoint.join("tokenizer.json");
         let tokenizer_json = crucible_chat::fs_bounded::read_regular_utf8_bounded(&path, MAX_TOKENIZER_JSON_BYTES)
             .map_err(|e| Raised::native("FileNotFoundError", format!("{}: {e}", path.display())))?;
-        let tokenizer: HfTokenizer =
-            tokenizer_json.parse().map_err(|e| Raised::native("ValueError", format!("tokenizer.json: {e}")))?;
+        let tokenizer = parse_hf(&tokenizer_json)?;
         let template = ChatTemplate::load(checkpoint).map_err(|e| Raised::native("ValueError", e.to_string()))?;
         let inkling = family == "inkling2";
         let muse = family == "muse_glimmer";
@@ -365,7 +372,7 @@ impl NativeTokenizer {
         });
         let content = if content_special_tokens == "text" {
             Some(Box::new(
-                ContentEncoder::new(&tokenizer_json, &to_u32(&stop_ids))
+                ContentEncoder::from_parsed(Arc::clone(&tokenizer), &tokenizer_json, &to_u32(&stop_ids))
                     .map_err(|e| Raised::native("ValueError", e.to_string()))?,
             ))
         } else {
@@ -401,11 +408,11 @@ impl NativeTokenizer {
         }
         Ok(NativeTokenizer {
             kind: Kind::Hf {
-                tokenizer: Box::new(tokenizer),
+                tokenizer,
                 template: Box::new(template),
+                tokenizer_json: if content.is_none() { tokenizer_json } else { String::new() },
                 content,
                 plain_fallback: OnceLock::new(),
-                tokenizer_json,
                 muse_replies: replies::memory(),
             },
             qwen4: false,
@@ -460,17 +467,8 @@ impl NativeTokenizer {
         let Some(cache) = self.chat_cache(request) else {
             return encoder.to_tokens(segment, segs).map(to_i64);
         };
-        let mut ids = Vec::new();
-        for s in segs {
-            if let Some(hit) = cache.get(&s.text, s.allow_special) {
-                ids.extend(hit.iter().copied().map(i64::from));
-            } else {
-                let piece = segment.tokenize_segment(&s.text, s.allow_special)?;
-                cache.insert(&s.text, s.allow_special, &piece);
-                ids.extend(piece.into_iter().map(i64::from));
-            }
-        }
-        Ok(ids)
+        let segs: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        cache.encode_all(&segs, |missing| segment.tokenize_segments(missing))
     }
 
     fn tools_of(request: &Request) -> &[Value] {
@@ -580,17 +578,8 @@ impl NativeTokenizer {
         let Some(cache) = self.chat_cache(request) else {
             return tokenizer.encode_segments(segs).map(to_i64);
         };
-        let mut ids = Vec::new();
-        for s in segs {
-            if let Some(hit) = cache.get(&s.text, s.allow_special) {
-                ids.extend(hit.iter().copied().map(i64::from));
-            } else {
-                let piece = tokenizer.tokenize_segment(&s.text, s.allow_special)?;
-                cache.insert(&s.text, s.allow_special, &piece);
-                ids.extend(piece.into_iter().map(i64::from));
-            }
-        }
-        Ok(ids)
+        let segs: Vec<(&str, bool)> = segs.iter().map(|s| (s.text.as_str(), s.allow_special)).collect();
+        cache.encode_all(&segs, |missing| tokenizer.tokenize_segments(missing))
     }
 
     fn render_prompt_parts(
@@ -681,7 +670,10 @@ impl NativeTokenizer {
             }
             Kind::Hf { tokenizer, content, .. } => match content {
                 Some(c) => c.encode_with_cache(text, restore, cache).map(to_i64).map_err(|e| e.to_string()),
-                None => tokenizer.encode(text, false).map(|e| to_i64(e.get_ids().to_vec())).map_err(|e| e.to_string()),
+                None => HfPair::encode(tokenizer, text).map(to_i64).map_err(|e| match e {
+                    crucible_chat::Error::Tokenizer(text) => text,
+                    other => other.to_string(),
+                }),
             },
         }
     }
@@ -1340,21 +1332,7 @@ impl Tokenizer for NativeTokenizer {
         if self.flag("nemochonk") {
             return Ok(Value::Int(nemochonk_cache_prefix_tokens(ids)));
         }
-        let mut prefix = self.encode_chat_ids(request, false, None)?;
-        if !request.images.is_empty() {
-            prefix = expand_pads(&prefix, &request.images, &self.vision)?.0;
-        }
-        if ids.starts_with(&prefix) {
-            return Ok(Value::Int(prefix.len() as i64));
-        }
-        // Some templates add an EOS only to non-generating history. Keep the complete
-        // preceding turn, but never guess a cut inside a tag or a multibyte character.
-        if let Some((last, history)) = prefix.split_last() {
-            if self.stop_ids.contains(last) && ids.starts_with(history) {
-                return Ok(Value::Int(history.len() as i64));
-            }
-        }
-        self.shared_prefix_tokens(request, ids)
+        self.history_tokens(request, ids).map(Value::Int)
     }
 
     fn shared_prefix_tokens(&self, request: &Request, ids: &[i64]) -> Res<Value> {
@@ -1493,14 +1471,14 @@ impl Tokenizer for NativeTokenizer {
                     None => plain_fallback
                         .get_or_init(|| {
                             Box::new(
-                                crucible_chat::tokenizer::HfPair::from_json(tokenizer_json)
+                                HfPair::from_parsed(Arc::clone(tokenizer), tokenizer_json)
                                     .map(|p| p.plain)
                                     .unwrap_or_else(|_| (**tokenizer).clone()),
                             )
                         })
                         .as_ref(),
                 };
-                text_tok.encode(name.as_str(), false).map(|e| to_i64(e.get_ids().to_vec())).unwrap_or_default()
+                HfPair::encode(text_tok, &name).map(to_i64).unwrap_or_default()
             }
         };
         self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());

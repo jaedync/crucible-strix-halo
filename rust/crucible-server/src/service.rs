@@ -227,6 +227,24 @@ pub fn fail_kind(fail: &Fail) -> String {
 /// The plan of a request: (request, prompt IDs, image offsets).
 pub type Plan = (Request, Vec<i64>, Vec<i64>);
 
+/// The text with each character that is a key of restore replaced by its string. The last of two equal keys counts.
+fn restore_spans(text: &str, restore: &[(String, String)]) -> String {
+    let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let lowest = restore.iter().filter_map(|(k, _)| k.chars().next()).min();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, c) in text.char_indices().filter(|&(_, c)| lowest.is_some_and(|lowest| c >= lowest)) {
+        let end = at + c.len_utf8();
+        if let Some(original) = map.get(&text[at..end]) {
+            out.push_str(&text[copied..at]);
+            out.push_str(original);
+            copied = end;
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 impl Service {
     pub fn new(
         backend: Arc<dyn Backend>,
@@ -518,17 +536,7 @@ impl Service {
         }
         match self.tokenizer.render_prompt(request)? {
             None => self.tokenizer.render_chat(request),
-            Some((text, restore)) if !restore.is_empty() => {
-                let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                Ok(text
-                    .chars()
-                    .map(|c| {
-                        let mut buf = [0u8; 4];
-                        let key: &str = c.encode_utf8(&mut buf);
-                        map.get(key).map(|s| s.to_string()).unwrap_or_else(|| c.to_string())
-                    })
-                    .collect())
-            }
+            Some((text, restore)) if !restore.is_empty() => Ok(restore_spans(&text, &restore)),
             Some((text, _)) => Ok(text),
         }
     }
@@ -795,5 +803,24 @@ impl Service {
 
     pub fn context(&self) -> Option<i64> {
         self.context_int()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn restored_spans_match_a_character_loop(
+            text in "[a-c\u{100000}-\u{100003}\u{2063}雪]{0,24}",
+            restore in prop::collection::vec(("[b\u{100000}-\u{100003}\u{2063}]{0,2}", ".{0,3}"), 0..5),
+        ) {
+            let map: HashMap<&str, &str> = restore.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let slow: String =
+                text.chars().map(|c| c.to_string()).map(|c| map.get(c.as_str()).map_or(c.clone(), |s| s.to_string())).collect();
+            prop_assert_eq!(restore_spans(&text, &restore), slow);
+        }
     }
 }
