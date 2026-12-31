@@ -144,6 +144,13 @@ impl crucible_chat::content::EncodingCache for PieceCache {
     }
 }
 
+#[derive(Default)]
+struct TokenIdCache {
+    think_close: OnceLock<Result<Vec<i64>, String>>,
+    end_of_turn: Mutex<HashMap<i64, Vec<i64>>>,
+    generation: [OnceLock<Option<Vec<i64>>>; 2],
+}
+
 pub struct NativeTokenizer {
     kind: Kind,
     qwen4: bool,
@@ -156,8 +163,7 @@ pub struct NativeTokenizer {
     tool_seqs: [Option<Vec<i64>>; 2],
     turn_start: &'static str,
     vision: VisionFamily,
-    think_close: OnceLock<Result<Vec<i64>, String>>,
-    end_of_turn_cache: Mutex<HashMap<i64, Vec<i64>>>,
+    token_ids: TokenIdCache,
     prefix_marks_state: PrefixMarks,
     pieces: Option<PieceCaches>,
     system_prompt: Option<String>,
@@ -246,8 +252,7 @@ impl NativeTokenizer {
                 tool_seqs: [None, None],
                 turn_start: "[INST]",
                 vision: NEMOCHONK_VISION,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
                 system_prompt: None,
@@ -269,8 +274,7 @@ impl NativeTokenizer {
                 think_end_id: Some(QWEN4_THINK_CLOSE_ID),
                 turn_start: QWEN4_IM_START,
                 vision: QWEN_VISION,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
                 system_prompt: None,
@@ -332,8 +336,7 @@ impl NativeTokenizer {
                 think_end_id,
                 turn_start: crucible_chat::deepseekv41::USER,
                 vision,
-                think_close: OnceLock::new(),
-                end_of_turn_cache: Mutex::new(HashMap::new()),
+                token_ids: TokenIdCache::default(),
                 prefix_marks_state: PrefixMarks::new(),
                 pieces: None,
                 system_prompt: None,
@@ -438,8 +441,7 @@ impl NativeTokenizer {
                 QWEN4_IM_START
             },
             vision: super::family::VisionTemplate::from_name(family).vision_family(),
-            think_close: OnceLock::new(),
-            end_of_turn_cache: Mutex::new(HashMap::new()),
+            token_ids: TokenIdCache::default(),
             prefix_marks_state: PrefixMarks::new(),
             pieces: None,
             system_prompt: None,
@@ -471,6 +473,11 @@ impl NativeTokenizer {
         request.render_tools.as_deref().unwrap_or(&request.tools)
     }
 
+    fn qwen4_effort(request: &Request) -> &'static str {
+        let word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
+        template_effort(&Value::Bool(request.enable_thinking), &word, &Value::str(&request.reasoning_effort))
+    }
+
     fn qwen4_segments(
         &self,
         request: &Request,
@@ -493,15 +500,9 @@ impl NativeTokenizer {
         let msgs = chat_messages(request, probe, system_prompt);
         let prepared = with_tool_choice_instruction(msgs, &request.tool_choice, Cow::Owned)
             .map_err(|e| map_chat_err(e, request))?;
-        let effort_word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
-        let effort = template_effort(
-            &Value::Bool(request.enable_thinking),
-            &effort_word,
-            &Value::str(&request.reasoning_effort),
-        );
         let opts = EncodeOptions {
             add_generation_prompt,
-            reasoning_effort: Value::str(effort),
+            reasoning_effort: Value::str(Self::qwen4_effort(request)),
             preserve_thinking: request.preserve_thinking.map(Value::Bool).unwrap_or(Value::Null),
             ..EncodeOptions::default()
         };
@@ -1064,7 +1065,7 @@ impl Tokenizer for NativeTokenizer {
                 .map(|id| vec![id])
                 .ok_or_else(|| Fail::unexpected("ValueError", "The tokenizer has no </think> token."));
         }
-        let res = self.think_close.get_or_init(|| match &self.kind {
+        let res = self.token_ids.think_close.get_or_init(|| match &self.kind {
             Kind::NemoChonk { tokenizer, .. } => replies::nemochonk_close_ids(|s| tokenizer.encode(s)).map_err(|e| e.to_string()),
             Kind::Qwen4 { segment, .. } => crucible_chat::thinking::close_ids(
                 |s| segment.tokenize_segment(s, false),
@@ -1332,7 +1333,7 @@ impl Tokenizer for NativeTokenizer {
     }
 
     fn end_of_turn_text_ids(&self, token: i64) -> Res<Option<Vec<i64>>> {
-        if let Some(hit) = self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
+        if let Some(hit) = self.token_ids.end_of_turn.lock().unwrap_or_else(|e| e.into_inner()).get(&token) {
             return Ok(Some(hit.clone()));
         }
         let Ok(id) = u32::try_from(token) else { return Ok(Some(vec![])) };
@@ -1371,7 +1372,7 @@ impl Tokenizer for NativeTokenizer {
                 HfPair::encode(text_tok, &name).map(to_i64).unwrap_or_default()
             }
         };
-        self.end_of_turn_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
+        self.token_ids.end_of_turn.lock().unwrap_or_else(|e| e.into_inner()).insert(token, encoded.clone());
         Ok(Some(encoded))
     }
 
