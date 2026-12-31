@@ -467,6 +467,9 @@ class StateSiblings {
   // false: a live engine holds the folder, or it cannot be read.
   bool ScanFolder(int at, Folder& folder, bool reuse) {
     // Read before the lock test and the walk: a change after this gives another time than the one that stays with the count.
+    // That holds only for a directory that had settled before the fstat, so the clock comes first. A walk can take longer
+    // than the settle time.
+    const int64_t clock_ns = Walk::ClockNs();
     struct stat directory{};
     const bool known = ::fstat(at, &directory) == 0;
     struct stat info{};
@@ -495,8 +498,13 @@ class StateSiblings {
       if (!gone) WalkFailed(folder.name, error);
       return false;
     }
+    bool all_read = true;
     for (const auto& name : names) {
-      if (!TierFile(folder.kind, at, name, info)) continue;
+      errno = 0;
+      if (!TierFile(folder.kind, at, name, info)) {
+        all_read &= errno == 0 || errno == ENOENT;
+        continue;
+      }
       folder.bytes += uint64_t(std::max<off_t>(0, info.st_size));
       ++folder.files;
       folder.used_ns = std::max(folder.used_ns, ModifiedNs(info));
@@ -505,7 +513,8 @@ class StateSiblings {
     // A store gives a file its name with a rename and never writes to it again, so each change of the tier files changes
     // the directory. The clock of a file system can have steps of some milliseconds: a change just before the walk could
     // have the time of a change just after it, so the count of a folder that changed lately does not stay.
-    if (known && !folder.Empty() && Walk::Settled(directory))
+    // The next scan also walks again when a file gave no size (for example EIO).
+    if (known && all_read && !folder.Empty() && Walk::Settled(directory, clock_ns))
       walks_[folder.name] = {directory.st_dev, directory.st_ino, ModifiedNs(directory), ChangedNs(directory),
                              folder.bytes, folder.files, folder.used_ns};
     return true;
@@ -523,12 +532,14 @@ class StateSiblings {
     bool Same(const struct stat& now) const {
       return device == now.st_dev && inode == now.st_ino && modified_ns == ModifiedNs(now) && changed_ns == ChangedNs(now);
     }
-    static bool Settled(const struct stat& directory) {
-      constexpr int64_t kSettleNs = 2 * kSecondNs;
+    // 0 without a clock: then no directory is settled.
+    static int64_t ClockNs() {
       struct timespec now{};
-      if (::clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
-      const int64_t newest = std::max(ModifiedNs(directory), ChangedNs(directory));
-      return int64_t(now.tv_sec) * kSecondNs + now.tv_nsec - newest > kSettleNs;
+      return ::clock_gettime(CLOCK_REALTIME, &now) == 0 ? int64_t(now.tv_sec) * kSecondNs + now.tv_nsec : 0;
+    }
+    static bool Settled(const struct stat& directory, int64_t clock_ns) {
+      constexpr int64_t kSettleNs = 2 * kSecondNs;
+      return clock_ns - std::max(ModifiedNs(directory), ChangedNs(directory)) > kSettleNs;
     }
   };
 
