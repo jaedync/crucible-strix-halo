@@ -113,7 +113,7 @@ __device__ __forceinline__ void ProductBlock(
   for (int j = 0; j < 4; j++) y[(size_t(row_group) * Stride + wave) * out + col + 4 * lane + j] = v[j];
 }
 
-// W14-28: 16-row packed Product (reads 2 consecutive Pack<8> groups per weight stream,
+// 16-row packed Product (reads 2 consecutive Pack<8> groups per weight stream,
 // halving DRAM weight reads for rows 9..16 and cutting by 1/3 for rows 17..32; 0-ULP bit-exact).
 template <int K>
 __device__ __forceinline__ void ProductBlock16(

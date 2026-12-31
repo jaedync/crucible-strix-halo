@@ -2364,7 +2364,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
       const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[col16 * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
-      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (abs-5 Rank 1, 0-ULP exact).
+      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (0-ULP exact).
       const int col_base = warp * 64 + 4 * col16;
       Bf16x16 b[4];
 #pragma unroll
@@ -2864,7 +2864,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
       const uint4* sp4 = reinterpret_cast<const uint4*>(&s_P[col16 * BC + kb]);
       ap[0] = sp4[0];
       ap[1] = sp4[1];
-      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (abs-5 Rank 1, 0-ULP exact).
+      // Four adjacent V columns share two 64-bit LDS loads + v_perm per key pair (0-ULP exact).
       const int col_base = warp * 64 + 4 * col16;
       Bf16x16 b[4];
 #pragma unroll

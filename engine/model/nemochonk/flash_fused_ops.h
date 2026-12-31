@@ -59,7 +59,7 @@ static __global__ void __launch_bounds__(256) ReadNormKernel(
 }
 
 // Fuse end-of-layer Round(+Routed Add)+Write with start-of-next-layer Read+Norm (and optional shortcut).
-// Keeps updated 3-stream wide values in registers so wide is never re-read (W12-05 + W12-45 + W12-03).
+// Keeps updated 3-stream wide values in registers so wide is never re-read.
 template <bool HasRouted, bool Pair>
 static __global__ void __launch_bounds__(256) StepResidualNormKernel(
     float* __restrict__ wide, const float* __restrict__ upd, const float* __restrict__ routed,
@@ -121,7 +121,7 @@ static __global__ void __launch_bounds__(256) StepResidualNormKernel(
   }
 }
 
-// W12-51: Fuse MoE Mix (kTop=10, width=kRank=1536) + native RMSNorm in registers (0-ULP).
+// Fuse MoE Mix (kTop=10, width=kRank=1536) + native RMSNorm in registers (0-ULP).
 static __global__ void __launch_bounds__(256) MixNormKernel(
     float* __restrict__ dst, const float* __restrict__ experts,
     const float* __restrict__ mix, const uint16_t* __restrict__ norm_w) {

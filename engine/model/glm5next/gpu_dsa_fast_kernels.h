@@ -6,8 +6,8 @@
 
 namespace crucible::glm5next {
 
-// BF16 DSA Lightning Indexer block scoring with persistent grid-stride loop (W2-21) and
-// register-cached query vectors across all kpool blocks when n_heads == 32 && dim == 128 (W5-31).
+// BF16 DSA Lightning Indexer block scoring with persistent grid-stride loop and
+// register-cached query vectors across all kpool blocks when n_heads == 32 && dim == 128.
 // Supports optional causal partial-tail override row, gated overflow flag, and dev pos0 (SCRATCH=0).
 // Grid: min(n_blocks, 80) or n_blocks, Block: 256 threads. 0-ULP bitwise exact.
 __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
 
 
 // ---------------------------------------------------------------------------
-// Exact sampled-threshold persistent DSA decode scoring + filtering (abs-7 Rank 1 + W2-21 + W5-31)
+// Exact sampled-threshold persistent DSA decode scoring + filtering
 // ---------------------------------------------------------------------------
 inline constexpr int kDsaSampleBlocks = 2048;
 inline constexpr int kDsaSampleSinkBlocks = 128;
@@ -576,7 +576,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaTopKOverflowFallbackKernel(
 }
 
 
-// Register-cached persistent DSA verify scorer for qb <= MaxQ (W5-31, index_n_heads == 32 && index_head_dim == 128).
+// Register-cached persistent DSA verify scorer for qb <= MaxQ (index_n_heads == 32 && index_head_dim == 128).
 // Caches all qb query vectors in registers and head weights in LDS once, eliminating per-block query reloads.
 // Grid: min(n_blks, 80) (or 80 for pos0_dev), Block: 256. 0-ULP bitwise identical to Glm5NextDsaScoreBlocksBatchBf16Kernel.
 template <int MaxQ>

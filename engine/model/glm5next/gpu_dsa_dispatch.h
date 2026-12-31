@@ -10,7 +10,7 @@
 
 namespace crucible::glm5next::detail {
 
-// Persistent batched DSA scorer with query register caching for qb <= 8 (W2-21 + W5-31).
+// Persistent batched DSA scorer with query register caching for qb <= 8.
 inline void LaunchDsaScoreBatchPersistent(const float* q_idx, const float* weights, const uint16_t* kpool_ptr,
                                           int qb, int pos0, int kpool, int max_n_blocks, size_t score_stride,
                                           int idx_h, int idx_d, float* out_scores, const int* pos0_dev,
@@ -38,7 +38,7 @@ inline void LaunchDsaScoreBatchPersistent(const float* q_idx, const float* weigh
                      kpool_segs, page_ids, blk_shift);
 }
 
-// Compute 4 KiB bank-cliff-free score pitch inside ws.dsa_block_scores capacity (W5-40).
+// Compute 4 KiB bank-cliff-free score pitch inside ws.dsa_block_scores capacity.
 inline size_t PaddedDsaBatchScoreStride(size_t base_blocks, int qb, size_t ws_stride) {
   const size_t cap = static_cast<size_t>(kGlm5NextDsaScoreBatch) * ws_stride;
   const size_t pitch = DsaScorePitch(base_blocks);
@@ -46,7 +46,7 @@ inline size_t PaddedDsaBatchScoreStride(size_t base_blocks, int qb, size_t ws_st
   return ws_stride;
 }
 
-// Exact sampled-threshold persistent decode scorer + filter (abs-7 Rank 1 + W2-21 + W5-31).
+// Exact sampled-threshold persistent decode scorer + filter.
 // Uses rows 1+ of ws.dsa_block_scores for scratch (disjoint from row 0 dense fallback scores).
 inline void LaunchDsaSampledDecodeRow(const float* q_idx, const float* weights, const uint16_t* kpool_ptr,
                                       uint16_t* const* kpool_segs, const int32_t* page_ids, int blk_shift,
@@ -73,8 +73,8 @@ inline void LaunchDsaSampledDecodeRow(const float* q_idx, const float* weights, 
                      n_blocks, kpool, k_blocks, tail, always_select_tail ? 1 : 0, ws.dsa_radix, ids, count, pos0_dev);
 }
 
-// Decode uses one score row at a time. Uses sampled-threshold filtering at >= 4096 blocks (abs-7 Rank 1)
-// and persistent 80-block register-cached scoring everywhere else (W2-21 + W5-31).
+// Decode uses one score row at a time. Uses sampled-threshold filtering at >= 4096 blocks
+// and persistent 80-block register-cached scoring everywhere else.
 inline void SelectDsaDecodeRow(const Glm5NextGeometry& g, const Glm5NextMlaSlotState& idx, int visible, int indexed,
                                int row, Glm5NextDeviceWorkspace& ws, int* ids, int* count, hipStream_t stream) {
   const auto plan = PlanDsaPools(visible, indexed, g.index_kpool, g.index_topk, g.index_kpool_always_select_tail);

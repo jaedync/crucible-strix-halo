@@ -113,7 +113,7 @@ static __global__ void __launch_bounds__(kWaves * 32) HalfPairKernel(
       y0 + row0 * out0, w0, out0, y1 + row0 * out1, w1, out1, x + row0 * kDim, min(R, rows - int(row0)));
 }
 
-// W11-12 exact 16-row tile: 8 waves (256 threads), 2 outputs per wave (16 cols x 16 rows).
+// Exact 16-row tile: 8 waves (256 threads), 2 outputs per wave (16 cols x 16 rows).
 // Stages 16 BF16-rounded inputs in LDS (2 KiB) so weights are read once per 16 tokens
 // and inputs once per 16 outputs while keeping the exact FP32 FMA and XOR reduction order (0 ULP).
 static __global__ void __launch_bounds__(256) HalfTile16(float* y, const float* x, const __half* w,

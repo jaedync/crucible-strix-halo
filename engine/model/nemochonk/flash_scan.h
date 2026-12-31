@@ -13,7 +13,7 @@ constexpr int kValueBegin=128, kGateBegin=kValueBegin+updates*value_dim, kLogits
 
 __device__ inline float Exp(float x) { return static_cast<float>(exp(double(x))); }
 __device__ inline float Swish(float x) { return x/(1.f+Exp(-x)); }
-// W13-40: Certified float fast path for BF16-rounded Swish (0-ULP bit-exact for all 2^32 floats).
+// Certified float fast path for BF16-rounded Swish (0-ULP bit-exact for all 2^32 floats).
 __device__ __forceinline__ float SwishBf(float x) {
   if (x > -80.f && x < 80.f) {
     const float q = x / (1.f + expf(-x));

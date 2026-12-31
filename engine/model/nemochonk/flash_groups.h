@@ -99,7 +99,7 @@ static __global__ void __launch_bounds__(kExperts) Schedule(
   }
 }
 
-// W12-06: Load each token's input row once and share across all top routes in registers.
+// Load each token's input row once and share across all top routes in registers.
 static __global__ void __launch_bounds__(128) MapIn(
     const Plan* plan, const ExpertView* table, const int* ids, int top,
     const float* x, uint16_t* xh) {

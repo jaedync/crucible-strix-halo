@@ -3,7 +3,8 @@
 
 Enforces repository hygiene directly in the public repo without storing private hostnames or secrets:
 1. Generic structural leak checks across tracked text files (personal home paths, RFC 1918 / RFC 6598
-   private IPv4 addresses, mDNS .local hostnames, and email addresses), skipping verified vendored files.
+   private IPv4 addresses, mDNS .local hostnames, email addresses, internal agent tracker IDs, and
+   unallowlisted copyleft or proprietary repository references), skipping verified vendored files.
 2. Forbidden private path denylist (ops/, report/, results/, docs/findings/, non-public deploy/, private
    ops/night-runner script patterns).
 3. Git root-commit ancestry guard: HEAD must descend from the public root commit and must never contain
@@ -121,6 +122,25 @@ RULES: tuple[Rule, ...] = (
             r")[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
         ),
         "non-example email address",
+    ),
+    Rule(
+        "internal-tracker-id",
+        re.compile(r"(?<![A-Za-z0-9])(?:W(?:0[1-9]|[1-9]\d{0,2})-\d{1,3}[a-z]?|(?i:abs-\d+)|Abs\d+)(?![A-Za-z0-9])"),
+        "internal agent tracker ID",
+    ),
+    Rule(
+        "copyleft-or-proprietary-ref",
+        re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            r"Cheblan/faf(?:[-_]archive)?"
+            r"|Cheblan"
+            r"|faf[-_]archive"
+            r"|peonist[-_]ai(?:/halogen[-_][A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
+            r"|halogen[-_]flash[-_]server"
+            r")(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+        "unallowlisted copyleft or proprietary repository reference",
     ),
 )
 

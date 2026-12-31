@@ -673,8 +673,8 @@ void TestIndexerIu4(hipStream_t stream) {
                 s_pad, m_pad, b_pad);
   }
 
-  // Row-fastest reuse (W2-20, W5-38), hoisted key pack (W5-30), persistent non-finite fallback (W5-29),
-  // candidate-only Level-2 IU4+float scoring, and exact sampled-threshold dense filtering (abs-7 Rank 1).
+  // Row-fastest reuse, hoisted key pack, persistent non-finite fallback,
+  // candidate-only Level-2 IU4+float scoring, and exact sampled-threshold dense filtering.
   {
     constexpr int kRows = 8;
     constexpr int kCols = 16384;
@@ -715,7 +715,7 @@ void TestIndexerIu4(hipStream_t stream) {
     const Dsv41KvBank bank(d_k);
     const float w_scale = 1.0f / std::sqrt(float(kIu4IndexHeadDim * kIu4IndexHeads));
 
-    // (a) W2-20 Dsv41TiledIndexReuseKernel vs scalar Dsv41IndexerScoreKernel (0-ULP).
+    // (a) Dsv41TiledIndexReuseKernel vs scalar Dsv41IndexerScoreKernel (0-ULP).
     hipLaunchKernelGGL(Dsv41IndexerScoreKernel, dim3(kCols, kRows), dim3(256), 0, stream,
                        d_q, d_w, bank, d_lens, nullptr, kRows, kCols, kIu4IndexHeads, kIu4IndexHeadDim, w_scale,
                        d_ref, kCols, 0);
@@ -723,7 +723,7 @@ void TestIndexerIu4(hipStream_t stream) {
                        d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_new, kCols, 0);
     CHECK(SameBits(d_ref, d_new, static_cast<size_t>(kRows) * kCols, stream));
 
-    // (b) W5-30 + W5-38 hoisted IU4 key pack & row-reuse (0-ULP).
+    // (b) Hoisted IU4 key pack & row-reuse (0-ULP).
     RunIu4Index(d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_scr, d_new, stream, kCols, 0,
                 sc_floats, /*pack_keys=*/true, kRows);
     RunIu4Index(d_q, d_w, bank, d_lens, nullptr, kRows, kCols, w_scale, d_scr, d_new2, stream, kCols, 0,
@@ -773,7 +773,7 @@ void TestIndexerIu4(hipStream_t stream) {
       CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(int)) == 0);
     }
 
-    // (d) W5-29 forced non-finite/overflow key fallback in RunIu4Index == exact Dsv41TiledIndexReuseKernel!
+    // (d) Forced non-finite/overflow key fallback in RunIu4Index == exact Dsv41TiledIndexReuseKernel!
     std::vector<uint16_t> hk_nan = hk;
     hk_nan[17 * kIu4IndexHeadDim + 3] = 0x7FC0u;   // BF16 NaN
     hk_nan[1000 * kIu4IndexHeadDim + 5] = 0x7F80u; // BF16 +Inf
@@ -793,7 +793,7 @@ void TestIndexerIu4(hipStream_t stream) {
         CHECK(std::memcmp(&h_nf_ref[idx], &h_nf_new[idx], sizeof(float)) == 0);
       }
     }
-    std::printf("  indexer W2-20/W5-29/W5-30/W5-38/CandOnly (incl. NaN/Inf fallback): 0-ULP PASS\n");
+    std::printf("  indexer reuse/hoist/fallback/CandOnly (incl. NaN/Inf fallback): 0-ULP PASS\n");
   }
 }
 
