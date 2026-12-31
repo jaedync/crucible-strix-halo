@@ -1,0 +1,23 @@
+Crucible patch 9 for xgrammar v0.2.9: a token is in the trie subtree of an earlier token only when it
+starts with that token. v0.2.9 uses a substring test. The mask code skips the subtree of a rejected token, so it
+also refuses a legal token that contains the rejected token at a later position.
+Backported from xgrammar PR #1006 (https://github.com/mlc-ai/xgrammar/pull/1006),
+commit 44bd13795e6209f5ef364034be4b487d5355451d, merged as 1adf8ea699469f624be2a23887de11e5b919178e (Apache-2.0).
+This patch changes masks: they allow more legal tokens. Patches 10 and 11 need it.
+Crucible change: the serialization version stays v18. Crucible sends a compiled grammar only from its helper process
+to the engine of the same build, and it stores no serialized grammar or tokenizer.
+Test: tests/constraint_backport_test.cpp.
+
+--- a/third_party/xgrammar/cpp/tokenizer_info.cc
++++ b/third_party/xgrammar/cpp/tokenizer_info.cc
+@@ -312,7 +312,9 @@
+   std::stack<std::pair<std::string, int32_t>> prefix_stack;
+   for (size_t i = 0; i < sorted_decoded_vocab_.size(); ++i) {
+     const auto& token = sorted_decoded_vocab_[i].second;
+-    while ((!prefix_stack.empty()) && (token.find(prefix_stack.top().first) == std::string::npos)) {
++    // Pop the entries that are not a prefix of the current token.
++    while ((!prefix_stack.empty()) &&
++           (token.compare(0, prefix_stack.top().first.size(), prefix_stack.top().first) != 0)) {
+       const auto& top_pair = prefix_stack.top();
+       trie_subtree_nodes_range_[top_pair.second] = i;
+       prefix_stack.pop();

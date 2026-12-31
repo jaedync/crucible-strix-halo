@@ -347,8 +347,8 @@ void RepeatMasks() {
   }
 }
 
-// The tokenizer's rejection range can include a substring that is not a prefix.
-// A rejected a! can skip a token that consumes the closing quote and part of the next key.
+// A refused a! must not refuse the token a","a!, which closes the string and holds a part of the next key. The tokenizer
+// of xgrammar v0.2.9 puts that token in the subtree of a! (patch 0009 repairs it). The token a$ is not a part of it.
 void SubstringRange() {
   const ConstraintSpec spec{"json_schema",
       R"({"type":"object","properties":{"k":{"type":"string","pattern":"^[ab]{129}$"},)"
@@ -369,7 +369,7 @@ void SubstringRange() {
     std::vector<uint32_t> words;
     c->FillMask(words);
     assert(words == MatcherMask(original, rows));
-    assert(MaskAllows(words, rows - 1) == (neighbor == "a$"));
+    assert(MaskAllows(words, rows - 1));
   }
 }
 

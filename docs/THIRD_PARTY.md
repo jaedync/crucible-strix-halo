@@ -16,14 +16,17 @@ This repository vendors one third-party C++ library under `third_party/` (see [t
 | DLPack (bundled in XGrammar) | `third_party/xgrammar/3rdparty/dlpack/` | Tensor header definitions for XGrammar | Apache-2.0 (`third_party/xgrammar/3rdparty/dlpack/LICENSE`) |
 
 All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
-The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, and `cpp/grammar_compiler.cc`.
+The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, `cpp/grammar_compiler.cc`, `cpp/tokenizer_info.cc`, and `cpp/structural_tag.cc`.
 Patches `0003` through `0006` backport and adapt upstream `mlc-ai/xgrammar` PRs `#1084`, `#1196`, `#1199`, and `#1231` (Apache-2.0).
-Patches `0007` and `0008` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
+Patches `0007` through `0011` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
 
 | Patch | Upstream PR | Commits |
 |---|---|---|
 | `0007` | [`#1091`](https://github.com/mlc-ai/xgrammar/pull/1091) | `57aff571a1a0fc32a9374d89062630e153ffd0cb` |
 | `0008` | [`#1136`](https://github.com/mlc-ai/xgrammar/pull/1136); `SerializeConfiguration` is also in [`#1084`](https://github.com/mlc-ai/xgrammar/pull/1084) | `0d77f8293ae6506939f81df4e06bdd683a01f025`, `3162db38f23b3d3b463f6ea7a6372895b8423723` (`SerializeConfiguration`) |
+| `0009` | [`#1006`](https://github.com/mlc-ai/xgrammar/pull/1006) | `44bd13795e6209f5ef364034be4b487d5355451d`, merged as `1adf8ea699469f624be2a23887de11e5b919178e` |
+| `0010` | [`#1052`](https://github.com/mlc-ai/xgrammar/pull/1052) | `4cc82fa5de9df47c664bc2d58f260aadff85db20`, `3c80206a78edc9c88b42ca5b80e140f8d099f4fc` |
+| `0011` | [`#1069`](https://github.com/mlc-ai/xgrammar/pull/1069) | `1b1a44a63922c685881a8e2caf8775b9114d1b0a`, `466c8a214916c1def47d91ec5da09d9783f9d836`, merged as `d474cbc45c2f6c6212df50ee1b9bf259f9c29539` |
 
 ## Reference implementation
 

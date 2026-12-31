@@ -1,0 +1,77 @@
+Crucible patch 11 for xgrammar v0.2.9: match the shared begin prefix of separated tags once.
+Needs patch 9 for equal masks. Adapted from xgrammar PR #1069 (https://github.com/mlc-ai/xgrammar/pull/1069),
+commits 1b1a44a63922c685881a8e2caf8775b9114d1b0a
+and 466c8a214916c1def47d91ec5da09d9783f9d836 (Apache-2.0),
+merged as d474cbc45c2f6c6212df50ee1b9bf259f9c29539. Crucible changes: the shared prefix does not end at a
+character outside printable ASCII or in the hex digits after it, and a prefix with a NUL byte is not split. The PR
+ends the prefix at any character. Then the printed grammar, which a compile with the cache parses again, is not
+always the same language as in v0.2.9.
+Test: tests/constraint_backport_test.cpp.
+
+--- a/third_party/xgrammar/cpp/structural_tag.cc
++++ b/third_party/xgrammar/cpp/structural_tag.cc
+@@ -2234,10 +2234,48 @@
+   //     root ::= tags_rule tags_rule_sub
+   //   tags_rule_sub ::= sep tags_rule tags_rule_sub | ""
+ 
+-  // Step 1. Construct a rule representing any tag
++  // Step 1. Construct a rule representing any tag.
++  // Match the shared begin prefix of tags before expanding the alternatives,
++  // so text preceding the tags does not predict every tag rule.
++
++  std::string common_prefix;
++  if (format.tags.size() > 1 && std::holds_alternative<std::string>(format.tags[0].begin)) {
++    common_prefix = std::get<std::string>(format.tags[0].begin);
++    for (size_t i = 1; i < format.tags.size() && !common_prefix.empty(); ++i) {
++      if (!std::holds_alternative<std::string>(format.tags[i].begin)) {
++        common_prefix.clear();
++        break;
++      }
++      const auto& begin = std::get<std::string>(format.tags[i].begin);
++      size_t prefix_size = 0;
++      while (prefix_size < common_prefix.size() && prefix_size < begin.size() &&
++             common_prefix[prefix_size] == begin[prefix_size]) {
++        ++prefix_size;
++      }
++      common_prefix.resize(prefix_size);
++    }
++    // A compile with the cache prints the grammar as EBNF and parses it again. The parser ends a literal at a NUL byte.
++    if (common_prefix.find('\0') != std::string::npos) {
++      common_prefix.clear();
++    }
++    // The printer writes a character outside printable ASCII as an escape, and the parser reads all hex digits after \x.
++    // So a split must not come after such a character, or in the hex digits that follow it.
++    while (!common_prefix.empty()) {
++      const size_t end = common_prefix.find_last_not_of("0123456789abcdefABCDEF");
++      if (end == std::string::npos || (common_prefix[end] >= 0x20 && common_prefix[end] <= 0x7E)) break;
++      common_prefix.resize(end);
++    }
++  }
++
+   std::vector<int> choice_ids;
++  choice_ids.reserve(format.tags.size());
+   for (int it_tag = 0; it_tag < static_cast<int>(format.tags.size()); ++it_tag) {
+-    auto tag_rule_id = Visit(format.tags[it_tag]);
++    // Keep the analyzed format intact: its full begin may be used elsewhere in the grammar.
++    auto tag = format.tags[it_tag];
++    if (!common_prefix.empty()) {
++      std::get<std::string>(tag.begin).erase(0, common_prefix.size());
++    }
++    auto tag_rule_id = Visit(std::move(tag));
+     if (tag_rule_id.IsErr()) {
+       return tag_rule_id;
+     }
+@@ -2246,6 +2284,13 @@
+     choice_ids.push_back(sequence_expr_id);
+   }
+   auto choice_expr_id = grammar_builder_.AddChoices(choice_ids);
++  if (!common_prefix.empty()) {
++    auto suffix_rule_id =
++        grammar_builder_.AddRuleWithHint("tags_with_separator_suffixes", choice_expr_id);
++    choice_expr_id = grammar_builder_.AddChoices({grammar_builder_.AddSequence(
++        {grammar_builder_.AddByteString(common_prefix), grammar_builder_.AddRuleRef(suffix_rule_id)}
++    )});
++  }
+   auto all_tags_rule_id =
+       grammar_builder_.AddRuleWithHint("tags_with_separator_tags", choice_expr_id);
+ 
