@@ -343,7 +343,8 @@ void TestPrefillTiles(const Device& gpu, const Hy4DeviceLinear& d, const Rows& i
   run(96, 96);
   run(192, b.rows - 192);
   const auto expected = gpu.Get(gpu.Ptr(dst), b.rows * stride);
-  for (int rows : {145, b.rows}) {
+  // The last block has 2, 3, 5, 7 or 1 live row tiles and reaches every loop.
+  for (int rows : {145, 170, 200, 230, b.rows}) {
     gpu.Poison(dst, b);
     run(0, rows);
     const auto actual = gpu.Get(gpu.Ptr(dst), b.rows * stride);
@@ -402,6 +403,43 @@ void TestAdjacentSplits(const Device& gpu, const Hy4DeviceLinear& w, const Rows&
       Require(!std::memcmp(actual, ref[r].data() + s * w.out_dim, w.out_dim * sizeof(float)), "adjacent K6 splits");
     }
   }
+}
+
+// A launch of at most 32 columns uses the two-tile kernel. Join such slices to
+// check every column of the four-tile kernel, including a partial last block.
+void TestDenseTiles(const Device& gpu) {
+  std::mt19937 rng(2024);
+  std::normal_distribution<float> normal;
+  constexpr int in = 1536, rows = 147;
+  const auto random = [&](int n, float scale) {
+    Vec v(n);
+    for (auto& x : v) x = normal(rng) * scale;
+    return v;
+  };
+  Rows input;
+  for (int r = 0; r < rows; ++r) input.push_back(random(in, 1));
+  const Batch b{rows, 0};
+  gpu.Stage(gpu.w.streams, input, b);
+  for (int out : {33, 64, 100, 192, kExperts}) for (bool bf16 : {false, true}) {
+    Buffers mem;
+    const auto* bits = mem.Put(Encode(random(in * out, .02f), bf16));
+    const auto run = [&](int first, int count) {
+      Hy4DeviceLinear d{in, count, count};
+      (bf16 ? d.weight_bf16 : d.weight_f16) = bits + size_t(first) * in;
+      RunHy4DeviceLinearTu(d, gpu.Ptr(gpu.w.streams), rows, Stride(gpu.w.streams), gpu.Ptr(gpu.w.branch) + first,
+                           Stride(gpu.w.branch), gpu.Scratch(), false, gpu.stream);
+    };
+    const auto get = [&] { return gpu.Get(gpu.Ptr(gpu.w.branch), size_t(rows) * Stride(gpu.w.branch)); };
+    gpu.Poison(gpu.w.branch, b);
+    for (int c = 0; c < out; c += 32) run(c, std::min(32, out - c));
+    const auto expected = get();
+    gpu.Poison(gpu.w.branch, b);
+    run(0, out);
+    const auto actual = get();
+    Require(!std::isnan(expected[out - 1]) && std::isnan(expected[out]), "dense slice extent");
+    Require(!std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)), "dense column tiles");
+  }
+  std::cout << "BF16/F16 dense column tiles passed\n";
 }
 
 void TestLinear(const Device& gpu) {
@@ -679,8 +717,8 @@ void Router(LatentMoE& m, View x) {
 
 // Fix the gate sign by 128-channel block and the up sign by Walsh code.
 // The routed clamp must hit both up limits and only the upper gate limit.
-Mlp Expert(std::mt19937& rng, int down_k, View latent) {
-  Mlp e{Quant(rng, kLatent, kMoeInter, 4, 1, 1), Quant(rng, kLatent, kMoeInter, 4, 1, 1),
+Mlp Expert(std::mt19937& rng, int up_k, int down_k, View latent) {
+  Mlp e{Quant(rng, kLatent, kMoeInter, up_k, 1, 1), Quant(rng, kLatent, kMoeInter, up_k, 1, 1),
         Quant(rng, kMoeInter, kLatent, down_k, 1.f / (100 * std::sqrt(128.f)), .125f)};
   for (Matrix* m : {&e.gate, &e.up}) {
     const auto y = (*m)(latent);
@@ -750,7 +788,7 @@ Vec RoutedBranch(const LatentMoE& cpu, View x) {
   return cpu.expand(sum);
 }
 
-void TestMoe(const Device& gpu, int k) {
+void TestMoe(const Device& gpu, int k, int up_k) {
   Buffers mem;
   const int high = k == 5 ? 8 : 6;
   const auto x = Opposites(31 + k);
@@ -762,7 +800,7 @@ void TestMoe(const Device& gpu, int k) {
   cpu.reduce = Quant(rng, kHidden, kLatent, high, 1, 4);
   cpu.expand = Quant(rng, kLatent, kHidden, high, 1, 1.f / 64);
   cpu.shared = Feed(rng, kMoeInter, 6, x.front());
-  const auto proto = Expert(rng, k, cpu.reduce(x.front()));
+  const auto proto = Expert(rng, up_k, k, cpu.reduce(x.front()));
   // Share trellises but not output weights. A wrong expert permutation or
   // a route weight applied before the rounded down projection changes y.
   cpu.experts.resize(kExperts);
@@ -781,7 +819,7 @@ void TestMoe(const Device& gpu, int k) {
     descriptors[id].down.out_scale = mem.Put(e.down.packed->svh);
   }
   Hy4DeviceMoe moe{F16(mem, cpu.router), Upload(mem, cpu.reduce), Upload(mem, cpu.expand), mem.Put(cpu.bias),
-                   Upload(mem, cpu.shared), mem.Put(descriptors), {4, 4, k}};
+                   Upload(mem, cpu.shared), mem.Put(descriptors), {up_k, up_k, k}};
   const auto norm = Data(rng, kHidden, 1.f / 32, 1);
   const auto* gain = mem.Put(Encode(norm, true));
   Rows streams, post;
@@ -855,6 +893,34 @@ void TestMoe(const Device& gpu, int k) {
       const auto actual = project(moe);
       Require(!std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)), "decode gate and up");
     }
+    // Short passes must not depend on the fusion of the up and down
+    // projections. The FP32 rounding of the product affects about one element
+    // in 20000, so compare many independent rows.
+    Rows random(kHy4SingleRoundRows - 1);
+    std::normal_distribution<float> normal(0, .5f);
+    for (auto& row : random) {
+      row.resize(kHidden);
+      for (auto& v : row) v = normal(rng);
+    }
+    separate = moe;
+    separate.uniform_k[2] = 0;
+    for (int rows : {kHy4FlashMinRows, 200, kHy4SingleRoundRows - 1}) {
+      const Batch b{rows, 0};
+      gpu.Stage(w.normalized, random, b);
+      const auto project = [&](const Hy4DeviceMoe& bank) {
+        gpu.Poison(w.moe_down, {rows * kTopK, 0});
+        RunHy4LatentMoeTu(bank, gpu.Pass(b));
+        return gpu.Get(gpu.Ptr(w.moe_down), size_t(rows) * kTopK * kLatentMoe);
+      };
+      // A bank with mixed up widths also launches every width without fusion.
+      auto mixed_up = moe;
+      mixed_up.uniform_k[1] = 0;
+      const auto reference = project(separate);
+      for (const auto& bank : {moe, mixed_up}) {
+        const auto actual = project(bank);
+        Require(!std::memcmp(reference.data(), actual.data(), actual.size() * sizeof(float)), "fused up and down");
+      }
+    }
     // Expert 52 wins on only one input. Its last tile shares the launch
     // with paired tiles but must still use the front-order fallback.
     descriptors[52].down = Upload(mem, cpu.experts[52].down, 1);
@@ -866,7 +932,18 @@ void TestMoe(const Device& gpu, int k) {
     constexpr int span = kTopK * kLatentMoe;
     const auto check_tiles = [&](const Hy4DeviceMoe& bank) {
       Vec reference;
-      for (Batch b : {Batch{kHy4FlashMinRows, 0}, Batch{kHy4WideRouteRows, 0}, Batch{kHy4WideRouteRows + 1, 0}}) {
+      // The decode kernels are an independent reference for the packed tiles.
+      const Batch verify{kHy4FlashMinRows, 0, true};
+      gpu.Stage(w.normalized, x, verify);
+      gpu.Poison(w.moe_down, {verify.rows * kTopK, 0});
+      RunHy4LatentMoeTu(bank, gpu.Pass(verify));
+      const auto decode = gpu.Get(gpu.Ptr(w.moe_down), x.size() * span);
+      const float peak = std::abs(*std::max_element(decode.begin(), decode.end(), [](float a, float b) {
+        return std::abs(a) < std::abs(b);
+      }));
+      Require(peak > 1e-2f, "nonzero expert output");
+      for (Batch b : {Batch{kHy4FlashMinRows, 0}, Batch{kHy4SingleRoundRows, 0},
+                      Batch{kHy4SingleRoundRows + 1, 0}}) {
         gpu.Stage(w.normalized, x, b);
         gpu.Poison(w.moe_down, {b.rows * kTopK, 0});
         RunHy4LatentMoeTu(bank, gpu.Pass(b));
@@ -875,6 +952,7 @@ void TestMoe(const Device& gpu, int k) {
         const auto* down = gpu.Ptr(w.moe_down);
         if (reference.empty()) {
           reference = gpu.Get(down, x.size() * span);
+          Compare("MoE packed and decode routes", reference, decode, 1e-5f * peak, b.rows);
           continue;
         }
         for (int r : {0, 1, b.rows - 1}) {
@@ -901,7 +979,7 @@ void TestMoe(const Device& gpu, int k) {
     RunHy4LatentMoeTu(moe, gpu.Pass(b));
     tail.Check(gpu, b);
   }
-  std::cout << "LatentMoE K4/K4/K" << k << ", latent K" << high << ", shared K6 passed\n";
+  std::cout << "LatentMoE K" << up_k << "/K" << up_k << "/K" << k << ", latent K" << high << ", shared K6 passed\n";
 }
 
 // For head probes use a Walsh input with one unit coefficient per block.
@@ -1326,12 +1404,13 @@ int main(int argc, char** argv) try {
   TestLinearGuards(gpu);
   test([&] { TestRouterCancellation(gpu); });
   test([&] { TestLinear(gpu); });
+  if (!gpu.exact) test([&] { TestDenseTiles(gpu); });
   for (bool head : {false, true}) test([&] { TestIhc(gpu, head); });
   test([&] { TestEmbed(gpu); });
   test([&] { TestHead(gpu); });
   test([&] { TestEngram(gpu); });
   for (int k : {5, 6}) test([&] { TestDense(gpu, k); });
-  for (int k : {4, 5}) test([&] { TestMoe(gpu, k); });
+  for (auto [k, up_k] : {std::pair{4, 4}, {5, 4}, {3, 3}, {4, 35}}) test([&] { TestMoe(gpu, k, up_k); });
   HIP_OK(hipStreamSynchronize(gpu.stream));
   if (failures) return 1;
   std::cout << "slice1 parity passed\n";

@@ -454,7 +454,7 @@ static void CheckPolicy() {
   for (int rows : {1, 8, 16, 63, 64, 127, 128, 255, 256, 1023, 1024, 4096}) {
     const auto p = hy::PlanPrefill(rows, 2048, true, false);
     assert(p.pass_wait == (rows >= 256) && p.engram_ahead == (rows >= 128 ? 512 : 0));
-    assert(p.route_height == (rows < 1024 ? 32 : 128));
+    assert(p.route_height == (rows < 64 ? 8 : 128));
     assert(p.expanded_flash == (rows >= 64));
     assert(!hy::PlanPrefill(rows, 2049, true, false).expanded_flash);
     assert(hy::PlanPrefill(rows, 2049, false, false).expanded_flash == (rows >= 64));

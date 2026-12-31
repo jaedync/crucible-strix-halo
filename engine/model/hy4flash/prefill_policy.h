@@ -18,7 +18,11 @@ namespace crucible::hy4flash {
 
 inline constexpr int kHy4EngramWorkers = kEngramHeads;
 inline constexpr int kHy4IndexWindow = 16384, kHy4IndexSplits = 40;
-inline constexpr int kHy4FlashMinRows = 64, kHy4WideRouteRows = 1024;
+inline constexpr int kHy4FlashMinRows = 64;
+// The fused up projection converts its SwiGLU product to FP16 in one rounding
+// from this pass size on. Shorter passes round to FP32 first, like the
+// separate pack kernel, so their results do not depend on the fusion.
+inline constexpr int kHy4SingleRoundRows = 1024;
 
 struct Hy4Numerics {
   bool exact_mode, head_screen, draft_confidence, mid_prompt_checkpoints;
@@ -69,7 +73,7 @@ constexpr Hy4PrefillPolicy PlanPrefill(int rows, int context, bool sparse, bool 
   const bool packed = !exact && rows >= kHy4FlashMinRows;
   return {rows >= runtime::kLongPassMinRows,
           engram::IssueHints(engram::PassKind::kPrefill, rows) ? engram::kAheadPerWorker * kHy4EngramWorkers : 0,
-          rows < kHy4WideRouteRows ? 32 : cap_vgpr ? 96 : 128,
+          rows < kHy4FlashMinRows ? kVerifyRows : cap_vgpr ? 96 : 128,
           exact || rows >= kHy4FlashMinRows ? 1 : 4,
           packed, packed && (!sparse || context <= kIdxTokens), !exact};
 }
