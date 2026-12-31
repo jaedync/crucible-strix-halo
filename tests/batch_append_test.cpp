@@ -215,6 +215,8 @@ void TestRandomTurnsEqualAColdPrefill() {
       first.sampling.seed = rng();
     }
     if (pick(0, 2) == 0) first.sampling.presence_penalty = .5;
+    // This penalty reads the prompt too: the append goes on with the history of the held request.
+    if (pick(0, 2) == 0) first.sampling.repetition_penalty = 1.5;
     const bool solo = pick(0, 1);
     const auto opened = rig.session.Open(5, first, true);
     CHECK(opened.size() == 1);

@@ -249,7 +249,8 @@ class BatchPrefixCacheT {
   // The length that Restore would give this request, with no change to the cache (as Lookup).
   size_t Peek(const crucible::ServeRequest& r) const {
     if (r.cache_control != "auto" || r.ids.size() < 2) return 0;
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
     if (session_replay_)
       if (const size_t tail = cache_.PeekTail(key, Policy(r.tenant))) return tail;
     return cache_.PeekFind(key, Policy(r.tenant), size_t(r.cache_prefix_tokens), crucible::BatchRestoreLimit(r), rows_);
@@ -259,8 +260,8 @@ class BatchPrefixCacheT {
   }
   size_t DiskPeek(const crucible::ServeRequest& r) {
     if (!disk_ || r.cache_control != "auto" || r.ids.size() < 2) return 0;
-    const auto key = Key(r, r.ids);
-    return disk_->Peek(Query(r, key));
+    std::vector<int> storage;
+    return disk_->Peek(Query(r, crucible::BatchPromptKey(r, r.ids.size(), storage)));
   }
   // The stage reason when the disk refused a read-ahead point (MakeRoom "spill"): a non-fault budget word of the
   // checker where one fits.
@@ -281,10 +282,12 @@ class BatchPrefixCacheT {
   }
   // MEDIUM-5 (BatchDiskTier::SpillDirect): the host cache refused this slot state, so it goes straight to
   // disk when the disk tier is on and host memory above the reserve holds its new bytes. Else it is lost, as before.
+  // `record`: the lost record of the refused save (BatchConversationCache::NoteRefused).
   // `lazy`: the bytes of the snapshot that `save` leaves on the device (0: all of it is copied to the host).
   template<class Save>
   bool Direct(int slot, std::span<const int> key, const crucible::ConversationPolicy& policy, size_t tokens,
-              bool guarded, size_t bytes, const crucible::SharedSave& share, Save save, size_t lazy = 0) {
+              bool guarded, size_t bytes, const crucible::SharedSave& share, uint64_t record, Save save,
+              size_t lazy = 0) {
     if (!disk_) return false;
     const size_t host = lazy ? bytes - lazy : share.host_bytes ? share.host_bytes : bytes;
     // Shadow mode (CRUCIBLE_LAZY_SHADOW) keeps an eager host copy of the lazy rows too: the room check counts it.
@@ -293,7 +296,7 @@ class BatchPrefixCacheT {
     // the room is MemAvailable above the floor and the direct margin (DirectRoom), no budget cap.
     const auto result = disk_->SpillDirect(key, policy, guarded, refused, bytes, need, cache_.DirectRoom(HostAvailable()), save,
                                        lazy ? host : 0);
-    cache_.NoteSpill(key, policy, result);  // the miss ledger: the record of the refused save learns the disk's answer
+    cache_.NoteSpill(key, policy, result, record);  // the miss ledger: the record of the refused save learns the disk's answer
     if (result.empty()) return false;
     // Numbers and fixed words only (the key and the tenant never go to a log line).
     std::fprintf(stderr, "state_disk direct slot=%d tokens=%zu bytes=%zu need=%zu result=%s reason=%s lazy=%zu host=%zu\n",
@@ -311,7 +314,9 @@ class BatchPrefixCacheT {
   // Whether Resume would restore a host tail instead of the slot's tail (FindTail and HostTailFirst, with no change
   // to the cache): then the open drops the slot's points, and the Frontier points go to the host first.
   bool ResumeHost(const crucible::ServeRequest& r, crucible::BatchResident resident) const {
-    const auto [length, replay] = cache_.PeekTailState(Key(r, r.ids), Policy(r.tenant));
+    std::vector<int> storage;
+    const auto [length, replay] =
+        cache_.PeekTailState(crucible::BatchPromptKey(r, r.ids.size(), storage), Policy(r.tenant));
     return length && crucible::HostTailFirst(length, replay, resident);
   }
   // HIGH-2: the open resumes from the slot's own Frontier point. The slot's tail is the output that the prompt left
@@ -357,7 +362,7 @@ class BatchPrefixCacheT {
   // batch_prefix_restore.h: what an open restores, from the host, the disk, a PD peer or another slot
   crucible::BatchRestore Restore(const crucible::ServeRequest& r,
                                  const std::shared_ptr<crucible::pd::Ready>& item = {});
-  crucible::BatchRestore Lookup(const crucible::ServeRequest& r, const std::vector<int>& key,
+  crucible::BatchRestore Lookup(const crucible::ServeRequest& r, std::span<const int> key,
                                 std::shared_ptr<const Entry>& entry);
   crucible::BatchRestore Resume(const crucible::ServeRequest& r, crucible::BatchResident resident);
   crucible::BatchRestore FrontierCopy(const crucible::ServeRequest& r, int from, int index,

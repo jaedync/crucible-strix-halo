@@ -58,6 +58,22 @@ class PenaltyHistory {
     }
     dry_cache_valid_ = false;
   }
+  // The two steps of a request that goes on with a longer prompt (its old prompt and output, then `suffix`, all of them
+  // prompt now). Prepare checks the new tokens and takes the memory, and it changes no value. ExtendPrompt then cannot
+  // fail. The result equals a new history of all the IDs: the listed order is the first-seen order in both.
+  void PrepareExtend(std::span<const int> suffix) {
+    for (const int token : suffix) Checked(token);
+    listed_.reserve(std::min(listed_.size() + suffix.size(), count_.size()));
+  }
+  void ExtendPrompt(std::span<const int> suffix) noexcept {
+    for (const int token : seq_) {
+      flags_[size_t(token)] |= kPrompt;
+      count_[size_t(token)] = 0;
+    }
+    seq_.clear();
+    for (const int token : suffix) Mark(token, kPrompt);
+    dry_cache_valid_ = false;
+  }
   int Count(int token) const { return count_[size_t(Checked(token))]; }
   bool InPrompt(int token) const { return flags_[size_t(Checked(token))] & kPrompt; }
   std::span<const int> ListedTokens() const { return listed_; }

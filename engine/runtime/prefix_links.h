@@ -28,6 +28,18 @@ inline bool IsTokenPrefix(std::span<const int> prefix, std::span<const int> long
   return true;
 }
 
+// The number of tokens that `a` and `b` share from the start.
+inline size_t CommonPrefix(std::span<const int> a, std::span<const int> b) {
+  const size_t limit = std::min(a.size(), b.size());
+  size_t shared = 0;
+  // Whole blocks go to memcmp. The small blocks then find the place of the first difference in a few steps.
+  for (const size_t block : {size_t(1024), size_t(32)})
+    while (limit - shared >= block && !std::memcmp(a.data() + shared, b.data() + shared, block * sizeof(int)))
+      shared += block;
+  while (shared < limit && a[shared] == b[shared]) ++shared;
+  return shared;
+}
+
 // The link of a state in an index. It belongs to that place: a copy of the state has no link.
 template<class Node>
 class PrefixLink {

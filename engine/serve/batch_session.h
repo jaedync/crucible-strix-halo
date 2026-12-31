@@ -23,6 +23,7 @@
 #include "draft_caps.h"
 #include "draft_tally.h"
 #include "prefill_batch_plan.h"
+#include "prompt_matches.h"
 #include "serve_protocol.h"
 #include <algorithm>
 #include <array>
@@ -306,7 +307,7 @@ class BatchSession {
     uint64_t owner = id;  // the owner of its slot points: an append gets its own, as a new request does
     const int slot;
     const uint64_t generation;
-    const ServeRequest options;
+    ServeRequest options;  // the end of the request moves it to its tail (FinishedTail); no other step changes it
     int last = -1;
     bool forked = false;
     double tok_conf = 0;
@@ -367,11 +368,13 @@ class BatchSession {
     // A native prompt's tenant deliberately omits the decode width. Its partial page must
     // never enter the prefix tree after even one routed row has been written to the tail.
     bool PrivateDecode() const { return options.NativePrompt() || Route(phase) != Route(options.Initial()); }
+    // `penalties`: a history to use in place of a new one of the prompt (Append).
     Request(uint64_t id, int slot, uint64_t generation, const ServeRequest& options,
-            std::shared_ptr<Constraint> grammar = nullptr)
+            std::shared_ptr<Constraint> grammar = nullptr, std::optional<sampling::PenaltyHistory> penalties = {})
         : id(id), slot(slot), generation(generation), options(WithGrammar(options, std::move(grammar))),
           spec(options.spec > 0 && options.max_tokens > 1),
-          penalties(sampling::RequestPenalties(options.ids, options.sampling, options, kVocab)),
+          penalties(penalties ? std::move(*penalties)
+                              : sampling::RequestPenalties(options.ids, options.sampling, options, kVocab)),
           phase(options.Initial()) {}
     static ServeRequest WithGrammar(const ServeRequest& options, std::shared_ptr<Constraint> grammar) {
       ServeRequest copy = options;
@@ -584,6 +587,15 @@ class BatchSession {
   std::vector<int> Key(const ServeRequest& request, std::span<const int> tokens) const {
     return cache_.key ? cache_.key(request, tokens) : RequestCacheKey(request, tokens);
   }
+  // Whether the key of the request's tokens is the tokens themselves.
+  bool TokensAreKey(const ServeRequest& request) const {
+    return request.images.empty() && (!cache_.key || cache_.text_key);
+  }
+  // The whole prompt's key for one decision. `request` and the states of the slots must not change while it lives.
+  PromptMatches Matches(const ServeRequest& request) const {
+    if (TokensAreKey(request)) return PromptMatches(std::span<const int>(request.ids));
+    return PromptMatches(Key(request, request.ids));
+  }
   // a prompt state at `point` resumes a prompt of `length` tokens as a cold prefill does (bulk rows, no
   // small-row head): on a core-part cut (fix1), or off it where the QSA union tiles keep their 4-row grid and more than
   // 8 rows follow (the GDN scan carries its lazy scale; fewer rows run the small-row
@@ -636,8 +648,8 @@ class BatchSession {
   void OpenPagedSlot(uint64_t id, int slot, const ServeRequest& request, PagedOpen& paged);
   BatchCacheHooks::PdRestore ClaimPrompt(uint64_t id, const ServeRequest& submitted, int& slot, OpenPlan& plan,
                                          PagedOpen& paged, std::unique_ptr<ServeRequest>& local);
-  void PlanResume(int slot, const ServeRequest& request, OpenPlan& plan);
-  LedgerTiers NearestTiers(const ServeRequest& request, const AddonSet& addons, const std::vector<int>& key) const;
+  void PlanResume(int slot, const ServeRequest& request, const PromptMatches& prompt, OpenPlan& plan);
+  LedgerTiers NearestTiers(const ServeRequest& request, const AddonSet& addons, const PromptMatches& prompt) const;
   void OpenOnDevice(const ServeRequest& request, const OpenPlan& plan, const PagedOpen& paged,
                     const BatchCacheHooks::PdRestore& pd_restore, std::unique_ptr<Request>& state);
   void LeaveSlotState(int slot, const ServeRequest& request, const OpenPlan& plan);
@@ -659,13 +671,15 @@ class BatchSession {
   size_t PlainStateTokens(const ServeRequest& request) const;
 
   // batch_session_slots.h: the slot of a request and the states that a slot keeps
-  int FreeSlot(const ServeRequest& request) const;
-  bool Resumable(int slot, const ServeRequest& request, const std::vector<int>& key) const;
-  std::tuple<int, size_t, uint64_t> Affinity(int slot, const ServeRequest& request, const std::vector<int>& key) const;
-  std::optional<int> Checkpoint(int slot, const ServeRequest& request, const std::vector<int>& key) const;
+  int FreeSlot(const ServeRequest& request, const PromptMatches& prompt) const;
+  bool Resumable(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  std::tuple<int, size_t, uint64_t> Affinity(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  std::optional<int> Checkpoint(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
   size_t BulkEnd(size_t length) const;
-  std::optional<int> BestPoint(int slot, const ServeRequest& request, std::span<const int> key) const;
-  bool PointFits(const ServeRequest& request, std::span<const int> key, const SlotCheckpoint& point) const;
+  std::optional<int> BestPoint(int slot, const ServeRequest& request, const PromptMatches& prompt) const;
+  template <class Accept>
+  std::optional<int> BestPoint(int slot, const ServeRequest& request, const PromptMatches& prompt, Accept accept) const;
+  bool PointFits(const ServeRequest& request, size_t length, const SlotCheckpoint& point) const;
   bool KeepFrontierAt(Request& state, size_t cursor, bool from_cut);
   void GuardFrontiers(int slot, const ServeRequest& request, const std::optional<BatchResident>& resident,
                       std::optional<int> point);
@@ -675,12 +689,12 @@ class BatchSession {
                       std::shared_ptr<const PromptOutputs> outputs = nullptr, size_t cut = 0);
 
   // batch_session_copies.h: the points that a request copies from another slot
-  std::optional<std::pair<int, int>> HeaderDonor(const Request& state, int own) const;
-  void HeaderCopy(Request& state);
-  std::optional<std::pair<int, int>> TwinDonor(const Request& state) const;
-  bool TwinCopy(Request& state);
-  bool SharedFrontierCopy(Request& state, size_t over);
-  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const std::vector<int>& key,
+  std::optional<std::pair<int, int>> HeaderDonor(const Request& state, int own, const PromptMatches& prompt) const;
+  void HeaderCopy(Request& state, const PromptMatches& prompt);
+  std::optional<std::pair<int, int>> TwinDonor(const Request& state, const PromptMatches& prompt) const;
+  bool TwinCopy(Request& state, std::optional<std::pair<int, int>> donor);
+  bool SharedFrontierCopy(Request& state, size_t over, const PromptMatches& prompt);
+  std::optional<std::pair<int, int>> Donor(int slot, const ServeRequest& request, const PromptMatches& prompt,
                                            std::span<const int> excluded = {}) const;
   BatchRestore CopyFrontier(int slot, const ServeRequest& request, std::pair<int, int> donor);
 

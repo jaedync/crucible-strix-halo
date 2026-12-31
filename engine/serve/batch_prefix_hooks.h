@@ -46,13 +46,17 @@ crucible::BatchCacheHooks BatchPrefixCacheT<E>::Hooks() {
     };
   }
   hooks.key = [](const crucible::ServeRequest& r, std::span<const int> tokens) { return Key(r, tokens); };
+  hooks.text_key = true;
   if (disk_)
     hooks.stage = [this](const crucible::ServeRequest& r, size_t floor, const crucible::BatchStageQueue& queue) {
       return Stage(r, floor, queue);
     };
   hooks.hold = [this](const crucible::ServeRequest* r) {
     if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold();
-    else cache_.Hold(Key(*r, r->ids), r->tenant);
+    else {
+      std::vector<int> storage;
+      cache_.Hold(crucible::BatchPromptKey(*r, r->ids.size(), storage), r->tenant);
+    }
   };
   hooks.request = [this](uint64_t id) { request_ = id; };
   InstallLedgerHooks(hooks);
@@ -152,7 +156,8 @@ void BatchPrefixCacheT<E>::InstallLedgerHooks(crucible::BatchCacheHooks& hooks) 
   // writer wait of the open's release or handover. Counters only; no decision of the cache changes.
   hooks.ledger = [this](const crucible::ServeRequest& r) -> crucible::LedgerTiers {
     if (r.cache_control != "auto" || r.ids.size() < 2) return {};
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
     return disk_ ? disk_->Ledger(cache_, Query(r, key)) : cache_.LedgerOf(key, Policy(r.tenant));
   };
   hooks.drained = [this] {

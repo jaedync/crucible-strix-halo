@@ -1,6 +1,7 @@
 // What a batched serve session asks of its caches and of its speculative decoder: the hook tables and their values.
 #pragma once
 #include "../runtime/batch_spec_contract.h"
+#include "../runtime/prefix_links.h"
 #include "../runtime/slot_checkpoints.h"
 #include "../model/flashnext/prefill_launch.h"
 #include "batch_event.h"
@@ -56,8 +57,7 @@ inline const char* CheckpointKindWord(CheckpointKind kind) {
 }
 // The tokens that two keys share from the start.
 inline size_t CommonTokens(std::span<const int> a, std::span<const int> b) {
-  const size_t limit = std::min(a.size(), b.size());
-  return size_t(std::mismatch(a.begin(), a.begin() + std::ptrdiff_t(limit), b.begin()).first - a.begin());
+  return CommonPrefix(a, b);
 }
 // The disk read for a request (state_disk.h): none (no longer state on disk, or no disk tier), reading, ready, or
 // failed. `tokens`: the length of the disk state.
@@ -177,6 +177,8 @@ struct BatchCacheHooks {
   // checkpoints compare keys, not token IDs. Without the hook the key is RequestCacheKey: two images have the same
   // pad token IDs, so image tokens key by image (text keys equal the tokens).
   std::function<std::vector<int>(const ServeRequest&, std::span<const int> tokens)> key;
+  // `key` returns the tokens of a request without images unchanged, so the session reads the prompt with no copy.
+  bool text_key = false;
   // Optional, the disk tier (state_disk.h): start or report the read of a disk state longer than `floor` (what a
   // slot already holds for the prompt) and longer than the host cache's state. No device work.
   // `queue`: the turn's place in the server's queue and the slots' keys.

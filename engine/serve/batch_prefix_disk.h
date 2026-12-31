@@ -49,7 +49,8 @@ void BatchPrefixCacheT<E>::OpenDisk(crucible::StateDiskOptions options, uint64_t
 template <class E>
 crucible::BatchStage BatchPrefixCacheT<E>::Stage(const crucible::ServeRequest& r, size_t floor,
                                                  const crucible::BatchStageQueue& queue) {
-  const auto key = Key(r, r.ids);
+  std::vector<int> storage;
+  const auto key = crucible::BatchPromptKey(r, r.ids.size(), storage);
   const double now = crucible::GenerationNow();
   read_queue_.Saw(key, r.tenant, queue.position, now);
   const auto room_now = [&] {

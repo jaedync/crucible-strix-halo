@@ -296,6 +296,32 @@ void Handover() {
   // The legacy word stays.
   assert(std::string(cache.Diagnose(prompt, Policy(), prompt.size() - 1, prompt.size() - 1, 8, true).miss) == "not_saved");
 }
+// The record id of NoteRefused only saves NoteSpill a search: each result gives the same ledger with it and without it,
+// also when a second refusal of the state replaced the record.
+void SpillByRecord() {
+  const auto tail = Join(Conversation(2), Tokens(2000000 + 900000, 100));
+  for (const char* result : {"", "queued", "waiting", "present", "daily", "memory", "busy"}) {
+    std::vector<uint8_t> ledgers[2];
+    for (const bool by_record : {false, true}) {
+      Cache cache(kTwo, {}, 1, 1000, false);
+      cache.SetClock([] { return 5.0; });
+      assert(Save(cache, Conversation(1)));
+      const auto refuse = [&] {
+        assert(!cache.CaptureTail(tail, Policy(), 2 * kBytes, uint64_t(64) << 30, [&] { return Make(tail, true, 0); }, true));
+        return cache.NoteRefused(tail, Policy(), Conversation(2).size(), "handover");
+      };
+      const uint64_t replaced = refuse();
+      assert(replaced != 0);
+      cache.NoteSpill(tail, Policy(), result, by_record ? replaced : 0);
+      ledgers[by_record] = cache.LedgerBytes();
+      assert(refuse() != 0);
+      cache.NoteSpill(tail, Policy(), result, by_record ? replaced : 0);
+      const auto twice = cache.LedgerBytes();
+      ledgers[by_record].insert(ledgers[by_record].end(), twice.begin(), twice.end());
+    }
+    assert(!ledgers[0].empty() && ledgers[0] == ledgers[1]);
+  }
+}
 // The engine stops and its flush writes nothing (no time left, batched_serve.h FlushToDisk): the next start reads the
 // ledger from the state root's side folder, and the open reports `stop`.
 void Stop() {
@@ -614,6 +640,7 @@ int main() {
   Spill();
   Durable();
   Handover();
+  SpillByRecord();
   Stop();
   Switch();
   LedgerLink();

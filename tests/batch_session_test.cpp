@@ -60,6 +60,92 @@ std::vector<int> Finish(crucible::BatchSession<Engine>& session, uint64_t id, co
   }
 }
 
+// A key hook that keeps the tokens of a text prompt (text_key): each open resumes as with a call of the hook, and makes
+// no copy of the prompt through it.
+void TextKeyTest() {
+  const auto run = [](bool text_key) {
+    MockEngine engine; engine.prefill_rows = 4;
+    crucible::BatchSession<MockEngine> session(engine, 2);
+    std::vector<std::string> log;
+    int keys = 0;
+    auto request = Request(1, 3, 0, 1);
+    request.ids = {1, 2, 3, 4, 5, 6};
+    crucible::BatchCacheHooks hooks;
+    hooks.restore = [&](const crucible::ServeRequest&) -> crucible::BatchRestore { log.push_back("restore"); return 0; };
+    hooks.peek = [](const crucible::ServeRequest&) { return size_t(0); };
+    hooks.checkpoint_save = [&](int slot, int) { log.push_back("save " + std::to_string(engine.histories[slot].size())); };
+    hooks.checkpoint_load = [&](int slot, int, const crucible::SlotCheckpoint& point) {
+      engine.histories[slot] = point.hist;
+      log.push_back("load " + std::to_string(point.hist.size()));
+    };
+    hooks.key = [&](const crucible::ServeRequest&, std::span<const int> tokens) {
+      keys += tokens.size() == request.ids.size();  // a point that the open saves makes its own shorter key
+      return std::vector<int>(tokens.begin(), tokens.end());
+    };
+    hooks.text_key = text_key;
+    session.SetCacheHooks(hooks);
+    int open_keys = 0;
+    for (uint64_t id = 1; id <= 6; ++id) {
+      const int before = keys;
+      auto events = session.Open(id, request, true);
+      open_keys += keys - before;
+      log.push_back("cached " + std::to_string(events.at(0).cached_tokens));
+      for (bool first = false; session.Active();) {
+        events = first ? session.Step({id}) : session.Prefill(id);
+        for (const auto& event : events) first = first || event.token;
+      }
+      if (id == 4) request.ids[3] = 9;  // an edit: the next open resumes nothing past it
+      request.ids.push_back(int(id) + 6);
+    }
+    assert((open_keys == 0) == text_key);
+    return log;
+  };
+  const auto log = run(true);
+  assert(log == run(false));
+  assert(std::ranges::any_of(log, [](const std::string& line) { return line.starts_with("load "); }));
+}
+
+// A PD request whose state never came runs as an ordinary request: it resumes with the key of that request, not with
+// the key of the ticketed one. Its prefill makes no key: without exact resume no other slot can give it a state.
+void PdFallbackKeyTest() {
+  const auto loaded = [](int first) {
+    MockEngine engine; engine.prefill_rows = 4;
+    crucible::BatchSession<MockEngine> session(engine, 1);
+    size_t loads = 0;
+    bool opening = true;
+    crucible::BatchCacheHooks hooks;
+    hooks.restore = [](const crucible::ServeRequest&) -> crucible::BatchRestore { return 0; };
+    hooks.peek = [](const crucible::ServeRequest&) { return size_t(0); };
+    hooks.pd_claim = [](const crucible::ServeRequest&) -> crucible::BatchCacheHooks::PdRestore { return {}; };
+    hooks.checkpoint_save = [](int, int) {};
+    hooks.checkpoint_load = [&](int slot, int, const crucible::SlotCheckpoint& point) {
+      engine.histories[slot] = point.hist;
+      loads = point.hist.size();
+    };
+    hooks.key = [&](const crucible::ServeRequest& r, std::span<const int> tokens) {
+      assert(opening || tokens.size() < r.ids.size());
+      std::vector<int> key(tokens.begin(), tokens.end());
+      if (!r.pd_ticket.empty()) key[0] ^= 6;
+      return key;
+    };
+    session.SetCacheHooks(hooks);
+    auto request = Request(1, 8);
+    request.ids = {1, 2, 3, 4, 5, 6};
+    session.Open(1, request, true);
+    std::vector<crucible::BatchEvent> events;
+    while (events.empty()) events = session.Prefill(1);
+    session.Close(1);
+    request.ids = {first, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    request.pd_ticket = std::string(64, 'd');
+    session.Open(2, request, true);
+    opening = false;
+    session.Prefill(2);
+    return loads;
+  };
+  assert(loaded(1) == 6);
+  assert(loaded(7) == 0);  // with the ticket, its key would match the saved point
+}
+
 // x4-tail: grid 16, launch 32, join 12, a 74-row speculative prompt with window 6 (warm-up
 // from 68) and its own frontier at 64. Without joins: 32, 32, 10 and a capture at 64 after the second launch. With
 // joins: 32, 42; the second launch passes 64 (its cut), and the frontier at 64 is saved from the cut buffer.
@@ -273,6 +359,8 @@ void PdTransferFailureTest() {
 
 int main() {
   PdTransferFailureTest();
+  TextKeyTest();
+  PdFallbackKeyTest();
   JoinTests();
   ForkPointTests();
   // Boards 364 and 426: the done event carries the cache diagnosis and the per-tier counters as fixed words and
