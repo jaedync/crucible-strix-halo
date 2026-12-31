@@ -87,6 +87,46 @@ ServeRequest MakePromptRequest(std::vector<int> ids, const StateTenant& tenant, 
   return r;
 }
 
+void FrontierKeys() {
+  auto r = MakePromptRequest(SeqTokens(10, 512), kLocalTenant, 256);
+  std::vector<int> storage;
+  for (const size_t n : {128u, 256u, 512u}) {
+    const auto key = BatchPromptKey(r, n, storage);
+    assert(key.data() == r.ids.data() && key.size() == n && storage.empty());
+  }
+  r.images.resize(1);
+  auto& image = r.images.front();
+  image.offset = 126;
+  image.height = image.width = kVisionUnit * 3;
+  image.digest.assign(64, 'b');
+  const auto full = RequestCacheKey(r, r.ids);
+  for (size_t n = 1; n <= r.ids.size(); ++n) {
+    const auto key = BatchPromptKey(r, n, storage);
+    assert(key.size() == n && std::equal(key.begin(), key.end(), full.begin()));
+  }
+
+  FakeEngine engine;
+  PrefixCache cache(engine, kBudget, true, 1, true, true, kReserve);
+  auto hooks = cache.Hooks();
+  assert(hooks.frontier);
+  r.shared_prefix_tokens = 128;
+  for (size_t cursor : {128u, 256u}) {
+    PopulateSequence(engine.ActiveSequence(), std::span<const int>(r.ids).first(cursor));
+    assert(!hooks.frontier(r, cursor, [](const SlotFrontier&) { return false; }));
+    hooks.capture(r, cursor);
+    assert(hooks.status().last.saved);
+  }
+  assert(hooks.frontier(r, 256, [](const SlotFrontier&) { return true; }));
+  auto retry = r;
+  image.digest.assign(64, 'c');
+  assert(hooks.restore(r).tokens == 0);
+  assert(hooks.restore(retry).tokens == 256);
+  assert(engine.ActiveSequence().hist == SeqTokens(10, 256));
+  retry.ids[200]++;
+  assert(hooks.restore(retry).tokens == 128);
+  assert(engine.ActiveSequence().hist == SeqTokens(10, 128));
+}
+
 StateDiskOptions MakeDiskOptions(const std::filesystem::path& root, size_t min_tokens = 128) {
   StateDiskOptions opts;
   opts.root = root;
@@ -662,6 +702,7 @@ int main() {
   EndFreesThePair();
   FailedAllocationFreesTheFirst();
   RefusedDiskFreesThePair();
+  FrontierKeys();
   CrossTenantStageProtectedAndTagIsolation();
   CrossTenantOpenHoldDoesNotPinOtherTenant();
   SaveAdmissionSubtractsUnallocatedReadBytes();

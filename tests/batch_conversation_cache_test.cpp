@@ -1426,6 +1426,68 @@ static void SharedFloorTies() {
   }
 }
 
+// An image key differs from the snapshot tokens. Both must survive the request and read-ahead refusal.
+static void EvictionOwnership() {
+  for (bool image : {true, false}) {
+    Cache c(1, 1);
+    const auto tokens = Tokens(1, 521);
+    auto ids = tokens;
+    if (image) ids[17] = -1000;
+    const auto expected = std::vector<int>(ids.begin(), ids.begin() + 512);
+    const std::span<const int> raw = image ? std::span<const int>(tokens) : std::span<const int>(ids);
+    assert(c.cache.Capture(ids, c.policy, {512, CacheRetention::Session}, 64, uint64_t(9) << 30, [&] {
+      auto snapshot = std::make_shared<Snapshot>();
+      snapshot->hist.assign(raw.begin(), raw.begin() + 512);
+      snapshot->resume = BatchFrontierResume(512, 520);
+      return snapshot;
+    }, raw));
+    std::fill(ids.begin(), ids.end(), 0);
+    const int* stored = nullptr;
+    c.cache.ForEachEntry([&](std::span<const int> key, const auto&, const auto& entry, bool) {
+      assert(std::ranges::equal(key, expected));
+      stored = key.data();
+      assert((stored == entry->snapshot->hist.data()) == !image);
+    });
+    size_t calls = 0;
+    c.cache.SetSpill([&](std::span<const int> key, const auto&, const auto& entry, int, uint64_t) {
+      ++calls;
+      assert(key.data() == stored && std::ranges::equal(key, expected));
+      assert(std::equal(entry->snapshot->hist.begin(), entry->snapshot->hist.end(), tokens.begin()));
+      return false;
+    });
+    for (bool on_disk : {false, true}) {
+      const bool made_room = c.cache.MakeRoom(64, uint64_t(9) << 30, [](auto, const auto&) { return true; },
+          [&](auto key, const auto&, size_t bytes, bool spilled) {
+            assert(!spilled && bytes == 64 && key.data() == stored);
+            return on_disk;
+          });
+      assert(made_room == on_disk);
+    }
+    assert(calls == 2 && c.cache.LostRecords() == 0);
+  }
+}
+
+// Resume the fingerprint after the last compared grid block, including a partial or capped last block.
+static void SavedFingerprint() {
+  for (size_t length : {size_t(256), size_t(1048), size_t(524320)}) {
+    Cache c(1, 1, true);
+    auto key = Tokens(1, length + 1);
+    auto other = key;
+    other[length - 1]++;
+    c.cache.NoteStop(std::span<const int>(other).first(length), c.policy, length, 11, false);
+    assert(c.Capture(key, length, CacheRetention::Session));
+    c.cache.ForEachEntry([&](auto, const auto&, const auto& entry, bool) {
+      assert(entry->grid.size() == std::min<size_t>(2048, length / 256));
+    });
+    assert(c.Capture(Tokens(88, 25), 24, CacheRetention::Session));
+    assert(c.cache.LostRecords() == 2);
+    assert(c.cache.LedgerOf(key, c.policy).lost.shared == length);
+    c.cache.NoteStop(std::span<const int>(key).first(length), c.policy, length, 12, false);
+    assert(c.cache.LostRecords() == 2);  // A full recomputation must replace the same record.
+    assert(c.cache.LineageOf(key, c.policy) == 12);
+  }
+}
+
 // Review L4: a state larger than 64 Ki tokens is named too (the record keeps a fingerprint, never the key). The shared
 // length of a lost state is the whole length when the keys are equal, else the last grid point that matched.
 static void LostFingerprint() {
@@ -1722,6 +1784,8 @@ int main() {
   LocalTenantUnchanged();
   Diagnosis();
   LatestRefusal();
+  EvictionOwnership();
+  SavedFingerprint();
   LostFingerprint();
   NearestStatesMatchFullCompare();
   RefusalWords();
