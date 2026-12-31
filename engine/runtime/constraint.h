@@ -145,7 +145,7 @@ class Constraint {
     }
     if (phase_ == Phase::kInThink) {
       if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
-      if (start_ && token == call_start_) return OpenThoughtCall(token);
+      if (start_ && token == call_start_ && AllowsReasoning(token)) return OpenThoughtCall(token);
       if (!AllowsReasoning(token)) return false;
       history_.push_back(kFree);
       return true;

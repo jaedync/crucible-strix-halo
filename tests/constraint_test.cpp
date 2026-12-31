@@ -1061,6 +1061,38 @@ void ImplicitThoughtBounds() {
   std::puts("PASS: an implicit constraint keeps think tokens in the vocabulary, and the stop token ends a thought call");
 }
 
+// A request line can hold implicit and require_answer together. The mask, Allows, Accept and the draft walk then refuse
+// the same tokens: a masked choice cannot take the call start in a thought, so an unmasked choice must not take it.
+void ImplicitCallsWithRequiredAnswer() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  auto text = std::make_shared<std::vector<uint32_t>>((kVocab + 31) / 32, 0u);
+  (*text)[kText / 32] |= 1u << (kText % 32);
+  const auto open = [&](int think_start) {
+    auto c = std::make_unique<Constraint>(std::make_unique<EndsOnStop>(), kVocab, kStopId, true, kThinkClose, think_start,
+                                          0, text);
+    c->OnlyCalls(kCall, [] { return std::make_unique<EndsOnStop>(); });
+    return c;
+  };
+  const auto agrees = [](Constraint& c) {
+    const auto mask = Mask(c);
+    for (int t = 0; t < kVocab; ++t) {
+      const bool legal = MaskAllows(mask, t);
+      assert(c.Allows(t) == legal && c.WalkDrafts(std::vector<int>{t}) == int(legal));
+    }
+  };
+  auto c = open(-1);
+  agrees(*c);
+  assert(!c->Accept(kCall) && !c->Armed() && c->counts.tokens == 0);
+  for (const int id : {kText, kThinkClose, kText}) {
+    assert(c->Accept(id));
+    agrees(*c);
+  }
+  auto pending = open(kThinkOpen);
+  assert(pending->Accept(kThinkOpen));
+  agrees(*pending);
+  std::puts("PASS: a required answer refuses the call start of an implicit constraint in each phase");
+}
+
 // CRU-H8: LoadConstraintVocab and LoadTekkenConstraintVocab must open with O_NONBLOCK, verify S_ISREG,
 // follow valid Hugging Face snapshot symlinks, and enforce the 64 MiB byte cap without hanging or OOM.
 void BoundedTokenizerFileReads() {
@@ -1169,6 +1201,7 @@ int main() {
   Hy4Real();
   HelperAndParentHeapReclaimed();
   ImplicitThoughtBounds();
+  ImplicitCallsWithRequiredAnswer();
   // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
   {
     struct AcceptAny final : GrammarState {
