@@ -413,9 +413,53 @@ static void TestVerifyFront(hipStream_t stream) {
   std::puts("FrontTile verify: QKVGate, output, down and gate/up");
 }
 
+// Page tables that end at an unmapped address: a read past the last entry stops the test with a GPU fault.
+class GuardedPageTables {
+ public:
+  GuardedPageTables() = default;
+  GuardedPageTables(const GuardedPageTables&) = delete;
+  GuardedPageTables& operator=(const GuardedPageTables&) = delete;
+  ~GuardedPageTables() {
+    for (const auto& r : regions_) {
+      HIP_OK(hipMemUnmap(r.base, r.size));
+      HIP_OK(hipMemRelease(r.memory));
+      HIP_OK(hipMemAddressFree(r.base, 2 * r.size));
+    }
+  }
+
+  uint8_t** Upload(const std::vector<uint8_t*>& pages) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    size_t unit = 0;
+    HIP_OK(hipMemGetAllocationGranularity(&unit, &prop, hipMemAllocationGranularityMinimum));
+    const size_t bytes = pages.size() * sizeof(uint8_t*);
+    Region r{.size = (bytes + unit - 1) / unit * unit};
+    HIP_OK(hipMemAddressReserve(&r.base, 2 * r.size, 0, nullptr, 0));
+    HIP_OK(hipMemCreate(&r.memory, r.size, &prop, 0));
+    HIP_OK(hipMemMap(r.base, r.size, 0, r.memory, 0));
+    hipMemAccessDesc access{};
+    access.location = prop.location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_OK(hipMemSetAccess(r.base, r.size, &access, 1));
+    regions_.push_back(r);
+    auto* table = static_cast<uint8_t*>(r.base) + r.size - bytes;
+    HIP_OK(hipMemcpy(table, pages.data(), bytes, hipMemcpyHostToDevice));
+    return reinterpret_cast<uint8_t**>(table);
+  }
+
+ private:
+  struct Region {
+    void* base = nullptr;
+    size_t size = 0;
+    hipMemGenericAllocationHandle_t memory = nullptr;
+  };
+  std::vector<Region> regions_;
+};
+
 // Reverse the pages to expose any assumption that adjacent token blocks share a base.
 template <class Kv>
-static MuseKvView<Kv> PagedCopy(DeviceArena& pool, MuseKvView<Kv> flat, int rows, int dim) {
+static MuseKvView<Kv> PagedCopy(DeviceArena& pool, GuardedPageTables& tables, MuseKvView<Kv> flat, int rows, int dim) {
   const size_t plane = size_t(64) * dim * sizeof(Kv);
   std::vector<uint8_t*> pages((rows + 63) / 64);
   for (int i = int(pages.size()) - 1; i >= 0; --i) {
@@ -425,7 +469,7 @@ static MuseKvView<Kv> PagedCopy(DeviceArena& pool, MuseKvView<Kv> flat, int rows
     HIP_OK(hipMemcpy(pages[i], flat.k + off, bytes, hipMemcpyDeviceToDevice));
     HIP_OK(hipMemcpy(pages[i] + plane, flat.v + off, bytes, hipMemcpyDeviceToDevice));
   }
-  return {nullptr, nullptr, pool.UploadVector(pages), 0};
+  return {nullptr, nullptr, tables.Upload(pages), 0};
 }
 
 template <class Kv>
@@ -441,6 +485,7 @@ static void TestSpecGqa4(hipStream_t stream, int window) {
     const int slots = rows == 16 ? 5 : 4;
     const size_t n = size_t(slots) * rows * Q * D;
     DeviceArena pool(48u << 20);
+    GuardedPageTables tables;
     SlotMeta8 meta{};
     SlotKvViews8<Kv> flat{}, paged{}, stages{};
     std::vector<crucible::dflash::TreePaths> paths;
@@ -453,11 +498,12 @@ static void TestSpecGqa4(hipStream_t stream, int window) {
       return pool.UploadVector(data);
     };
     for (int b = 0; b < slots; ++b) {
-      constexpr int prefix[] = {0, 31, 32, 62, max_pos};
-      meta.pos[b] = prefix[b];
+      // With 16 rows, slots 1 and 2 fill their last page.
+      constexpr int prefix[] = {0, 31, 32, 62, max_pos}, page_end[] = {0, 48, 112, 62, max_pos};
+      meta.pos[b] = rows == 16 ? page_end[b] : prefix[b];
       meta.swa_cap[b] = window;
       flat.slot[b] = {kv(max_pos + rows), kv(max_pos + rows)};
-      paged.slot[b] = PagedCopy(pool, flat.slot[b], max_pos + rows, H * D);
+      paged.slot[b] = PagedCopy(pool, tables, flat.slot[b], (b ? meta.pos[b] : max_pos) + rows, H * D);
       stages.slot[b] = {kv(rows), kv(rows)};
       crucible::dflash::Tree tree;
       for (int i = 1; i < rows - (b & 1); ++i) {
@@ -1300,7 +1346,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       uint16_t* dkk = aa.UploadVector(hkk);
       uint16_t* dkv = aa.UploadVector(hkv);
       const MuseKvView<uint16_t> flat{dkk, dkv};
-      const auto paged = PagedCopy(aa, flat, PRE + R_PF, KVH * HD);
+      GuardedPageTables tables;
+      const auto paged = PagedCopy(aa, tables, flat, PRE + R_PF, KVH * HD);
       float* dout_e = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
       float* dout_f = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
 
@@ -1956,7 +2003,8 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
   MuseKvView<Kv> empty_stage{};
   // The one-head kernels read the flat cache. For full layers the shared kernels read a paged copy.
   DeviceArena pages(16u << 20);
-  const MuseKvView<Kv> paged = PagedCopy(pages, kv, kMaxLen, kKvHeads * kHeadDim);
+  GuardedPageTables tables;
+  const MuseKvView<Kv> paged = PagedCopy(pages, tables, kv, kMaxLen, kKvHeads * kHeadDim);
 
   std::vector<float> href(hq.size()), hnew(hq.size());
 
@@ -1997,7 +2045,8 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
   }
 
   // 2. MuseAttnSplitKvGqa16Kernel<Kv> vs MuseAttnSplitKvKernel<Kv> (combined via MuseAttnSplitKvReduceKernel).
-  for (int seq_len : {64, 321, 513, 1024}) {
+  // With fewer keys than splits, some splits are empty. The first empty split starts at key 0.
+  for (int seq_len : {1, 4, 64, 321, 513, 1024}) {
     const int pos = seq_len - 1;
     HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
     for (int n_splits : {2, 8, 16}) {
@@ -2303,7 +2352,8 @@ int main(int argc, char** argv) {
     kv_view.v = dv;
     const float scale = 1.0f / std::sqrt(float(HD));
     DeviceArena pool(16u << 20);
-    const auto paged = PagedCopy(pool, kv_view, k_total, KVH * HD);
+    GuardedPageTables tables;
+    const auto paged = PagedCopy(pool, tables, kv_view, k_total, KVH * HD);
     // Rows of the current chunk. Any other values than the ring show which source a kernel reads.
     const auto* chunk_k = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
     const auto* chunk_v = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
@@ -2312,7 +2362,10 @@ int main(int argc, char** argv) {
       int window, cap;
     };
     for (const Case c : {Case{true, false, SWA, k_total}, Case{false, false, SWA, k_total}, Case{false, true, SWA, k_total},
-                         Case{false, false, 300, 700}, Case{false, true, 300, 700}}) {
+                         Case{false, false, 300, 700}, Case{false, true, 300, 700},
+                         // The keys of 16 query rows can wrap the ring more than once.
+                         Case{false, false, 300, 300}, Case{false, true, 300, 300}, Case{false, false, 20, 20},
+                         Case{false, false, 7, 7}, Case{false, true, 7, 7}}) {
       for (bool bf16_act : {false, true}) {
         const float* rows_k = c.chunk ? chunk_k : nullptr;
         const float* rows_v = c.chunk ? chunk_v : nullptr;

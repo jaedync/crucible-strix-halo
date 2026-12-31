@@ -34,6 +34,19 @@ struct MuseKvRow {
   Kv* v;
 };
 
+// The keys from first on in one contiguous block: a whole flat cache or ring, or one page of a paged cache.
+template <class Kv>
+struct MuseKvPage {
+  Kv* k;
+  Kv* v;
+  size_t first;
+
+  MUSE_KV_HD MuseKvRow<Kv> At(size_t pos, int dim) const noexcept {
+    const size_t off = (pos - first) * dim;
+    return {k + off, v + off};
+  }
+};
+
 // HIP graphs retain the table address, never a physical page address. The same
 // view also covers flat layers, sliding rings and speculative sliding rows.
 template <class Kv>
@@ -52,13 +65,12 @@ struct MuseKvView {
     return {key, key + plane};
   }
 
-  // The page of key pos as a flat view. At() then finds the keys of that page with no table read, so a kernel can
-  // read the table entry one tile early.
-  MUSE_KV_HD MuseKvView Page(size_t pos, int dim) const noexcept {
-    if (!pages) return *this;
+  // The block of key pos. A kernel can read the table entry of a page one tile early. The cache must hold key pos.
+  MUSE_KV_HD MuseKvPage<Kv> Page(size_t pos, int dim) const noexcept {
+    if (!pages) return {k, v, 0};
     const size_t first = pos - pos % kMuseKvPageTokens;
     const auto row = At(first, dim);
-    return {row.k - first * dim, row.v - first * dim, nullptr, 0};
+    return {row.k, row.v, first};
   }
 
   MUSE_KV_HD MuseKvRow<Kv> Current(int pos, int row, int cap, int dim, bool full,

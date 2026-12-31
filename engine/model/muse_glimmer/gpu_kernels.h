@@ -71,7 +71,9 @@ __device__ __forceinline__ float4 LoadKv4(const Kv* p) {
 // the next tile into registers, works on the current tile, and stages the registers after its last LDS read.
 template <class Kv, int N>
 struct MuseKvRows {
-  using Bits = std::conditional_t<std::is_same_v<Kv, uint16_t>, uint2, float4>;
+  // FP32 rows use a native vector, which stays in registers. The compiler moves an array of float4 to LDS.
+  typedef float F32x4 __attribute__((ext_vector_type(4)));
+  using Bits = std::conditional_t<std::is_same_v<Kv, uint16_t>, uint2, F32x4>;
   Bits k[N], v[N];
 
   __device__ __forceinline__ void Fetch(int i, const Kv* key, const Kv* value) {
@@ -1205,7 +1207,8 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   const size_t kv_off = size_t(kvh) * HD + lane * 4;
   int slot0 = is_full ? 0 : k_min % swa_cap;
   MuseKvRows<Kv, BK / 4> next;
-  auto page = is_full ? cache.Page(0, kv_dim) : cache;  // page of the tile to fetch (a full tile is inside one page)
+  // Block of the prefix tile to fetch. A full tile is inside one page. Without a prefix there is no page to read.
+  auto page = prefix_tiles > 0 ? cache.Page(0, kv_dim) : MuseKvPage<Kv>{};
   auto tile_rows = [&](int tile) { return tile < prefix_tiles ? min(BK, pos0 - k_min - tile * BK) : rows_per_slot; };
   auto fetch = [&](int tile) {
     const int n = tile_rows(tile);
@@ -1218,7 +1221,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
       next.Fetch(i, row.k + kv_off, row.v + kv_off);
     }
     slot0 = MuseRingSlot(slot0, BK, swa_cap);
-    if (is_full && tile < prefix_tiles) page = cache.Page(size_t(tile + 1) * BK, kv_dim);
+    if (is_full && tile + 1 < prefix_tiles) page = cache.Page(size_t(tile + 1) * BK, kv_dim);
   };
   auto stage = [&](int n) {
     const int chunk = lane >> 1, sub = lane & 1;

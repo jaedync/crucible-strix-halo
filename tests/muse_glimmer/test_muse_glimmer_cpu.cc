@@ -1058,7 +1058,9 @@ void TestKvRemap() {
       assert(row.k == pool.data() + base + (pos % rows) * dim);
       assert(row.v == pool.data() + base + (rows + pos % rows) * dim);
       for (const int anchor : {pos / rows * rows, pos / rows * rows + rows - 1}) {
-        const auto same = captured.Page(anchor, dim).At(pos, dim);
+        const auto page = captured.Page(anchor, dim);
+        assert(page.first == size_t(pos / rows * rows) && page.k == pool.data() + base);
+        const auto same = page.At(pos, dim);
         assert(same.k == row.k && same.v == row.v);
       }
     }

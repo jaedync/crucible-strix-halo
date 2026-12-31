@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // GQA-16 grouped decode attention kernels for Meta Muse-Glimmer-1.5-30B (gfx1151).
-// Each 512-thread workgroup stages K/V once per KV head in LDS (16 KiB for BF16) and serves 16 query heads.
+// Each 512-thread workgroup stages K/V once per KV head in 16 KiB LDS and serves 16 query heads.
 #pragma once
 
 #include "gpu_kernels.h"
@@ -17,12 +17,12 @@ struct MuseGqa16Tiles {
   size_t off;
   int dim, wave, lane, end, cap;  // cap is 0 when the cache is not a ring
   int slot;                       // slot of the first key of the tile to fetch
-  const Kv *k0, *v0, *k1, *v1;    // key and value bases of the first and the last page of the tile to fetch
+  const Kv *k0, *v0, *k1, *v1;    // keys and values of the first and the last page of the tile to fetch
   MuseKvRows<Kv, kRows> next;
 
-  // Reads the page table one tile early.
+  // Reads the page table one tile early. A range with no keys has no page.
   __device__ __forceinline__ void Locate() {
-    if (cap) return;
+    if (cap || slot >= end) return;
     const auto head = cache.Page(slot, dim), tail = cache.Page(min(slot + kKeys, end) - 1, dim);
     k0 = head.k;
     v0 = head.v;
@@ -38,14 +38,14 @@ struct MuseGqa16Tiles {
       const int j = i * 16 + wave < n ? i * 16 + wave : 0;
       const int at = cap ? MuseRingSlot(slot, j, cap) : slot + j;
       const bool same_page = at / int(kMuseKvPageTokens) == slot / int(kMuseKvPageTokens);
-      const size_t row = size_t(at) * dim + off;
+      const size_t row = size_t(cache.pages ? at % int(kMuseKvPageTokens) : at) * dim + off;
       // Select between sums, not between members: a selected member address keeps the struct in scratch.
       const Kv* k = cap ? cache.k + row : same_page ? k0 + row : k1 + row;
       const Kv* v = cap ? cache.v + row : same_page ? v0 + row : v1 + row;
       next.Fetch(i, k, v);
     }
     slot = cap ? MuseRingSlot(slot, kKeys, cap) : slot + kKeys;
-    if (slot < end) Locate();
+    Locate();
   }
   __device__ __forceinline__ void Stage(Kv (&k)[kKeys][128], Kv (&v)[kKeys][128]) const {
     using Bits = typename MuseKvRows<Kv, kRows>::Bits;
@@ -58,7 +58,7 @@ struct MuseGqa16Tiles {
 };
 
 // GQA-16 grouped split-KV decode attention: 16 Wave32 warps share one KV head and stage
-// TileK KV rows cooperatively in LDS (16 KiB for BF16 -> 2 WGs/CU, 32 KiB for FP32), cutting global KV reads 16x.
+// TileK KV rows cooperatively in LDS (16 KiB for BF16 and FP32 -> 2 WGs/CU), cutting global KV reads 16x.
 // Preserves exact per-head ascending FMA, MuseWaveSum, __expf, and split boundaries (0-ULP vs MuseAttnSplitKvKernel).
 // Grid: (q_heads / 16, splits), Block: 512 (16 waves).
 template <class Kv>

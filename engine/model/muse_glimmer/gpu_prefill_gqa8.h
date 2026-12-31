@@ -72,6 +72,8 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
   // Rows of the ring hold BF16 or FP32 bits, rows of the current chunk FP32. Keep the bits until the rows are
   // staged, so that no use of a load waits for it before the barrier. Both sources share the registers.
   const size_t kv_off = size_t(kvh) * HD + lane * 4;
+  // The keys of 16 query rows can wrap the ring more than once, so each tile has its own first slot.
+  const bool wide_ring = swa_cap >= BK;
   const int slot0 = is_full ? 0 : k_min % swa_cap;
   using Bits = typename MuseKvRows<Kv, 1>::Bits;
   union Rows {
@@ -79,7 +81,7 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
     Bits ring[4][sizeof(float4) / sizeof(Bits)];
     __device__ Rows() {}
   };
-  auto fetch = [&](const MuseKvView<Kv>& page, int k0, const float* chunk_rows, bool values, Rows& rows) {
+  auto fetch = [&](const MuseKvPage<Kv>& page, int k0, int slot, const float* chunk_rows, bool values, Rows& rows) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int pk = k0 + i * 8 + w;
@@ -87,7 +89,8 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
       if (!is_full && chunk_rows && pk >= pos0) {
         rows.chunk[i] = *reinterpret_cast<const float4*>(chunk_rows + size_t(pk - pos0) * kv_dim + kv_off);
       } else {
-        const auto row = page.At(is_full ? pk : MuseRingSlot(slot0, pk - k_min, swa_cap), kv_dim);
+        const int ring_slot = wide_ring ? MuseRingSlot(slot, i * 8 + w, swa_cap) : pk % swa_cap;
+        const auto row = page.At(is_full ? pk : ring_slot, kv_dim);
         rows.ring[i][0] = *reinterpret_cast<const Bits*>((values ? row.v : row.k) + kv_off);
       }
     }
@@ -100,10 +103,11 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
   };
   Rows keys, values;
   // A tile of a full layer is inside one page. The table entry of the next tile loads one tile early.
-  auto page = is_full ? cache.Page(k_min, kv_dim) : cache;
-  fetch(page, k_min, ws_k, false, keys);
+  auto page = cache.Page(0, kv_dim);
+  fetch(page, k_min, slot0, ws_k, false, keys);
 
-  for (int k0 = k_min; k0 <= k_max; k0 += BK) {
+  for (int k0 = k_min, slot = slot0; k0 <= k_max; k0 += BK) {
+    const int next_slot = MuseRingSlot(slot, BK, swa_cap);
     const auto next_page = is_full && k0 + BK <= k_max ? cache.Page(k0 + BK, kv_dim) : page;
     // Stage 1: Cooperative K stage shared across all 8 Q-heads (only 4 K-rows per warp!). The V loads of the
     // tile overlap the scores, and the K loads of the next tile overlap the softmax.
@@ -112,7 +116,7 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
       const int kk = i * 8 + w;
       *reinterpret_cast<H4*>(&s_kv.k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = half4(k0 + kk, ws_k, keys, i);
     }
-    fetch(page, k0, ws_v, true, values);
+    fetch(page, k0, slot, ws_v, true, values);
     MuseLocalSync();
 
     // Stage 2: Per-wave Q_w * K^T (16x128 @ 128x32 -> sc_acc[0..1]).
@@ -144,8 +148,9 @@ __global__ void __launch_bounds__(256) MuseAttnPrefillGqa8Kernel(
 #pragma unroll
       for (int j = 0; j < 4; ++j) s_kv.v[MuseVtRow(lane * 4 + j)][kk] = vh4[j];
     }
-    if (k0 + BK <= k_max) fetch(next_page, k0 + BK, ws_k, false, keys);
+    if (k0 + BK <= k_max) fetch(next_page, k0 + BK, next_slot, ws_k, false, keys);
     page = next_page;
+    slot = next_slot;
 
     const int pk0 = k0 + row16;
     const int pk1 = k0 + 16 + row16;
