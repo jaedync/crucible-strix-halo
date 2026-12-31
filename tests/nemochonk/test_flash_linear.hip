@@ -9,6 +9,7 @@
 #include <memory>
 #include <numeric>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <string>
 #include <cstdio>
@@ -265,12 +266,16 @@ void GroupedPair() {
   }
   Device<flash::ExpertView> table(views);
   Device<flash::groups::Plan> plan(std::vector<flash::groups::Plan>(1));
-  for (int n : {1,3,4,5,15,16,17,63,64,65,127,128,129,130,143,144,256,257,271,512,1024}) {
+  // A negative count is a decode batch with skewed routes, so tiles of one to eight rows run together.
+  for (int shape : {1,2,3,4,5,6,7,8,9,15,16,17,63,64,65,127,128,129,130,143,144,256,257,271,512,1024,-2,-5,-8,-16,-32}) {
+    const int n=std::abs(shape);
+    const bool skewed=shape<0;
     std::vector<int> ids(n*4);
     for (int row=0;row<n;row++) {
       std::iota(ids.begin()+4*row,ids.begin()+4*row+4,0);
       std::shuffle(ids.begin()+4*row,ids.begin()+4*row+4,rng);
     }
+    if (skewed) for (int& id : ids) id=std::countr_zero(8u|unsigned(rng()));
     std::vector<float> x(n*rank);
     for (auto& v : x) v=std::uniform_real_distribution<float>(-1,1)(rng);
     Device<int> routes(ids);
@@ -279,11 +284,21 @@ void GroupedPair() {
     std::vector<float> got(ids.size()*rank+2*kGuard,-99.f);
     Device<float> output(got),expected(std::vector<float>(n*rank));
     for (bool decode : {false,true}) {
-      if (decode && n>32) continue;
+      if (decode ? n>32 : skewed) continue;
       flash::groups::Run(plan.p,table.p,routes.p,n,4,input.p,mid.p,xh.p,output.p+kGuard,decode);
       Check(hipMemcpy(got.data(),output.p,got.size()*sizeof(float),hipMemcpyDeviceToHost));
       for (int i=0;i<kGuard;i++) if (got[i]!=-99.f || got[got.size()-i-1]!=-99.f)
         throw std::runtime_error("routed output guard");
+      // BF16 outputs, with only the bit rates of this table launched, are the rounded FP32 outputs.
+      uint8_t masks[2]={};
+      for (int i=0;i<4;i++) for (int j=0;j<2;j++)
+        masks[j]|=uint8_t(1u<<flash::ExpertKIdx(views[i+j*kExperts].k));
+      std::vector<uint16_t> bf(ids.size()*rank);
+      Device<uint16_t> rounded(bf);
+      flash::groups::Run(plan.p,table.p,routes.p,n,4,input.p,mid.p,xh.p,rounded.p,decode,false,masks[0],masks[1]);
+      Check(hipMemcpy(bf.data(),rounded.p,bf.size()*sizeof(uint16_t),hipMemcpyDeviceToHost));
+      for (size_t i=0;i<bf.size();i++) if (bf[i]!=exl3_host::F32ToBf16Bits(got[kGuard+i]))
+        throw std::runtime_error("BF16 routed output differs from the rounded FP32 output");
       for (int id=0;id<4;id++) {
         for (int r=0;r<n;r+=kExactChunk) {
           const int count=std::min(n-r,kExactChunk);
@@ -311,7 +326,8 @@ void GroupedPair() {
 void Combined() {
   std::mt19937 rng(786);
   constexpr int in=5632;
-  std::vector<float> values(5*in);
+  constexpr int most=32;
+  std::vector<float> values(most*in);
   for (float& x : values) x=std::uniform_real_distribution<float>(-1,1)(rng);
   Device<float> inputs(values);
   for (int k : {35,5}) {
@@ -322,12 +338,12 @@ void Combined() {
     for (int i=0;i<4;i++) {
       Matrix m(in,widths[i],k,rng);
       auto& w=*matrices.emplace_back(std::make_unique<DeviceMatrix>(m));
-      auto& out=*outputs.emplace_back(std::make_unique<Device<float>>(std::vector<float>(5*widths[i])));
+      auto& out=*outputs.emplace_back(std::make_unique<Device<float>>(std::vector<float>(most*widths[i])));
       bundle.views[i]={w.tiles.p,w.suh.p,w.svh.p,in,widths[i],k};
       bundle.outputs[i]=out.p;
     }
-    Device<uint32_t> scratch(std::vector<uint32_t>(size_t(4) * 8 * (in / 2)));
-    for (int n : {1,2,3,4,5}) {
+    Device<uint32_t> scratch(std::vector<uint32_t>(size_t(4) * most * (in / 2)));
+    for (int n : {1,2,3,4,5,6,8,9,16,21,32}) {
       flash::linear_gpu::RunBundle(bundle,inputs.p,n,scratch.p);
       for (int i=0;i<4;i++) {
         const auto& m=bundle.views[i];
@@ -342,11 +358,46 @@ void Combined() {
   }
 }
 
+// Fused prompt panels against one launch for each projection.
+void PanelPairs() {
+  std::mt19937 rng(517);
+  constexpr int in=1536, width=2560;
+  for (int k : {35,5,6}) {
+    Matrix m1(in,width,k,rng), m2(width,in,k,rng), m3(in,1024,k,rng);
+    DeviceMatrix d1(m1), d2(m2), d3(m3);
+    const flash::ExpertView w1{d1.tiles.p,d1.suh.p,d1.svh.p,in,width,k}, w2{d2.tiles.p,d2.suh.p,d2.svh.p,width,in,k},
+        w3{d3.tiles.p,d3.suh.p,d3.svh.p,in,1024,k};
+    for (int rows : {16,17,64,65,129,256}) {
+      std::vector<float> values(size_t(rows)*in);
+      for (float& v : values) v=std::uniform_real_distribution<float>(-1,1)(rng);
+      Device<float> x(values), mid(std::vector<float>(size_t(rows)*width)), side(std::vector<float>(size_t(rows)*1024));
+      Device<float> want(values), got(values), mid_got(std::vector<float>(size_t(rows)*width)),
+          side_got(std::vector<float>(size_t(rows)*1024));
+      Device<uint16_t> xh1(std::vector<uint16_t>(size_t(rows)*width*2)), xh2(std::vector<uint16_t>(size_t(rows)*width));
+      auto same=[](const Device<float>& a,const Device<float>& b,size_t n) {
+        std::vector<float> u(n),v(n);
+        Check(hipMemcpy(u.data(),a.p,n*sizeof(float),hipMemcpyDeviceToHost));
+        Check(hipMemcpy(v.data(),b.p,n*sizeof(float),hipMemcpyDeviceToHost));
+        return !std::memcmp(u.data(),v.data(),n*sizeof(float));
+      };
+      flash::GpuPanel(mid.p,x.p,w1.tiles,w1.su,w1.sv,rows,in,width,k,xh1.p);
+      flash::GpuPanel(side.p,x.p,w3.tiles,w3.su,w3.sv,rows,in,1024,k,xh1.p);
+      flash::GpuPanelMulti<2>({w1,w3},{mid_got.p,side_got.p},x.p,rows,xh1.p);
+      if (!same(mid,mid_got,size_t(rows)*width) || !same(side,side_got,size_t(rows)*1024))
+        throw std::runtime_error("shared-input panel differs from single panels");
+      GpuOps::Activate(mid.p,rows*width,false);
+      flash::GpuPanel(want.p,mid.p,w2.tiles,w2.su,w2.sv,rows,width,in,k,xh1.p);
+      flash::GpuPanelFfnPair(got.p,x.p,w1,w2,rows,xh1.p,xh2.p);
+      if (!same(want,got,values.size())) throw std::runtime_error("fused FFN panel differs from its separate launches");
+    }
+  }
+}
+
 // The packed schedule must handle partial final groups without reading or
 // writing beyond the rows. Random scales detect indexing errors after WHT.
 void PackedProjection() {
   std::mt19937 rng(739);
-  for (int in : {5632,7168,8192,22528}) for (int k : {35,5,6}) {
+  for (int in : {1536,2560,5632,7168,8192,22528}) for (int k : {35,5,6}) {
     constexpr int out=1536;
     const Matrix m(in,out,k,rng);
     const DeviceMatrix w(m);
@@ -476,6 +527,7 @@ int main() try {
   GroupedFullPanel();
   ProposeTop2Exact();
   Combined();
+  PanelPairs();
   PackedProjection();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {
@@ -492,6 +544,8 @@ int main() try {
     TestShape(5632, 2560, k, {4, 7});
     TestShape(22528, 256, k, {1, 3});
   }
+  // Three rows of 8192 inputs exceed the four-row LDS layout.
+  TestShape(8192, 256, 35, {2, 3});
   TestShape(flash::linear_gpu::kMaxInputs, 128, 5, {1, 2});
   TestShape(5632, 15360, 6, {1});
   std::puts("Flash EXL3 projection: PASS");
