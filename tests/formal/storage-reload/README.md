@@ -43,7 +43,7 @@ Each model has a record (`<model>.fv.json`) with its checks and its trace settin
 | | `scanGivesEachPage` | The short scan gives the same pages as a read of the whole pool |
 | | `onlyColdExpires`, `ageStartsAtZero` | Only a cold page has an age or a mark. A new cold period starts at age 0 |
 
-## The five defects and their fixes
+## Defects found and fixed
 
 The code of commit `6fc8a9e` had five defects. The checks of a defect set the flag of its fix to `false`, and TLC finds the defect
 again. `code_mutants.py` also puts each old line back (the names that start with `before-`), and the replay finds it.

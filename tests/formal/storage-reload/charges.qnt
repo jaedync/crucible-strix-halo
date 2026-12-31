@@ -8,7 +8,7 @@ module charges {
   pure val MAX_FAULTS = 2   // updates that fail or throw
   pure val MAX_OTHERS = 1   // charges of another engine on the same state folder
   pure val LAST_DAY = 1
-  // The two fixes. false is the code of commit 6fc8a9e.
+  // The four fixes. false is the code of commit 6fc8a9e.
   pure val FIX_OWED = true  // bytes of a failed update wait in memory for the next update or the stop
   pure val FIX_STOP = true  // a stopping store still tries the ledger one time
   pure val FIX_LATE = true  // an update leaves the waiting bytes of a later day alone
