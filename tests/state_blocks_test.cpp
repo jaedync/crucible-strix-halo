@@ -1222,6 +1222,38 @@ LazyState MakeLazy(const TestSnapshot& eager, size_t settled, LazySource::Reader
   return state;
 }
 
+// Device rows that change between the hash and the write, with a source that still says valid: the writer checks each chunk
+// of a lazy snapshot again and refuses the spill (digest). A derived spill counts as an eager job in the queue, but its
+// snapshot can hold device rows too, so its new blocks get the same check.
+void LazyRowsChangeAfterHash() {
+  const auto s = Make(Tokens(4 * kRows + 3), 0, 64);
+  for (const bool derived : {false, true}) {
+    LazyState lazy = MakeLazy(*s, 4 * kRows);
+    auto options = Options('o', derived ? "lazy-digest-derived" : "lazy-digest");
+    std::atomic<bool> armed = false;
+    options.before_chunk = [&] { if (armed.exchange(false)) for (auto& byte : lazy.device) byte ^= 0x5a; };
+    options.io_threads = 1;  // the hook runs before the first gather
+    Disk disk(options);
+    if (derived) {
+      // The base shares the first block only: the point writes the others.
+      auto ids = s->hist;
+      ids.push_back(1);
+      SpillOk(disk, Make(ids, 0, 65, [&](int lane, uint64_t index, uint64_t at) {
+        return uint8_t(BlockByte(lane, index, at) + uint8_t(ids[0] * 7) + (index ? 1 : 0));
+      }));
+      armed = true;
+      assert(disk.SpillDerived(s->hist, Policy(), false, false, lazy.snapshot, *lazy.snapshot, ids, 1).empty());
+    } else {
+      armed = true;
+      assert(Spill(disk, lazy.snapshot).empty());
+    }
+    assert(disk.Drain(kDrainS) && !armed);
+    assert(disk.Entries() == size_t(derived) && disk.Stats().refused == 1);
+    assert(Find("state_disk spill").find("result=refused reason=digest") != std::string::npos);
+    assert(disk.Bytes() == DiskBytes(disk.Directory()));
+  }
+}
+
 void LazySpillRoundTrip() {
   for (const size_t rows : {3 * kRows, 3 * kRows + 1, 5 * kRows - 1, 5 * kRows + 77}) {
     const auto s = Make(Tokens(rows, int(rows)), rows - rows / 3, uint8_t(rows));
@@ -2204,6 +2236,7 @@ int main(int argc, char** argv) {
   DamagedBlockAtRead();
   ReadPinsBlocks();
   WriteDigestChecked();
+  LazyRowsChangeAfterHash();
   LazySpillRoundTrip();
   LazySourceLost();
   LazySourceLostInPass1();
