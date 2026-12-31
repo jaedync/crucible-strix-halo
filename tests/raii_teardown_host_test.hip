@@ -1,7 +1,7 @@
 // Host-runnable ASan+UBSan RAII teardown and cleanup unit tests for FlashNext/Qwen4 engine headers.
 // Exercises real production classes directly with a deterministic host-memory HIP runtime mock and
 // fault injection (hipMalloc OOM, hipFree error, hipEventCreate/hipStreamCreate failure,
-// hipHostGetDevicePointer failure, and thread-spawn/worker-OOM failures in DraftQuantHead).
+// hipHostGetDevicePointer failure, and thread-spawn failures in DraftQuantHead).
 //
 // Host ASan+UBSan run (no GPU required):
 //   clang++ -x hip --offload-arch=gfx1151 --rocm-path=$R102 -I$R102/include -std=c++20 -O1 -g \
@@ -781,7 +781,7 @@ void TestPartialAllocationRollback() {
 }
 
 #ifndef CRUCIBLE_SANITIZER_BUILD
-// (d2) CRU-H9: DraftQuantHead::QuantizeAndUpload thread-spawn failure (pthread_create EAGAIN on thread 1)
+// (d2) CRU-H9: DraftQuantHead helper thread-spawn failure in the constructor (pthread_create EAGAIN on thread 1)
 // must join earlier threads cleanly and never invoke std::terminate(), nor leak GPU buffers.
 void TestDraftQuantThreadSpawnSafety() {
   CHECK(EndsCleanly([] {
@@ -798,8 +798,8 @@ void TestDraftQuantThreadSpawnSafety() {
     weights.tiles = head.tiles;
     weights.svh = head.svh;
     const size_t base_allocs = mock_hip::LiveDevCount();
-    // Allow thread 0 to spawn, fail pthread_create with EAGAIN on thread 1 (only when hw_concurrency >= 2).
-    if (std::thread::hardware_concurrency() >= 2) {
+    // Allow thread 0 to spawn, fail pthread_create with EAGAIN on thread 1 (the head starts hw_concurrency - 1).
+    if (std::thread::hardware_concurrency() >= 3) {
       mock_hip::thread_budget.store(1, std::memory_order_relaxed);
       bool threw_sys = false;
       try {

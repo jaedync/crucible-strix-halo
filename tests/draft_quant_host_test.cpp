@@ -1,16 +1,37 @@
 // CPU checks of the low-bit draft head host code (engine/runtime/draft_quant_host.h): the CRUCIBLE_DRAFT_HEAD values,
 // the bit layout, the quantizer error, the reference dot product and the rescoring block order.
-#include "../engine/runtime/draft_quant_host.h"
+#include <dlfcn.h>
+#include <pthread.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
+#include <system_error>
 #include <vector>
 
+#include "../engine/runtime/draft_quant_host.h"
+
 using namespace crucible;
+
+// While threads_left is not negative, that many pthread_create calls succeed and each later call fails with EAGAIN.
+static std::atomic<int> threads_left = -1, threads_started = 0;
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+  static const auto real = reinterpret_cast<int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*)>(
+      ::dlsym(RTLD_NEXT, "pthread_create"));
+  if (threads_left >= 0 && threads_left.fetch_sub(1) == 0) {
+    threads_left = 0;
+    return EAGAIN;
+  }
+  ++threads_started;
+  return real(thread, attr, start, arg);
+}
 
 static void Switch() {
   assert(ResolveDraftHeadBits(nullptr) == 0);
@@ -88,6 +109,149 @@ static void Quantizer(int bits, float bound) {
   assert(rel < bound);
 }
 
+// The definition of the row format: one scale trial after the other, with the words and shifts of DraftQWord and
+// DraftQShift. DraftQuantizer must give these bits on both paths.
+static void ReferenceRow(const float* w, int I, int bits, uint32_t* words, _Float16* scales) {
+  const int levels = 1 << bits, L = DraftQLoads(I, bits), n = 128 / bits;
+  const float c = DraftQCenter(bits);
+  std::fill(words, words + DraftQWords(I, bits), 0u);
+  float x[64];
+  int at[64];
+  for (int g = 0; g < L; ++g) {
+    for (int i = 0; i < n; ++i) at[i] = 2 * ((i / 2) * L + g) + (i & 1), x[i] = w[at[i]];
+    float amax = 0.f;
+    for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+    float best_s = 0.f, best_err = std::numeric_limits<float>::infinity();
+    if (amax > 0.f && std::isfinite(amax)) {
+      for (int k = 0; k < 16; ++k) {
+        const float s = float(_Float16(amax / c * (1.f - 0.03f * k)));
+        if (!(s > 0.f)) continue;
+        float err = 0.f;
+        for (int i = 0; i < n; ++i) {
+          const float q = std::clamp(std::nearbyint(x[i] / s + c), 0.f, float(levels - 1));
+          const float d = x[i] - (q - c) * s;
+          err += d * d;
+        }
+        if (err < best_err) best_err = err, best_s = s;
+      }
+    }
+    scales[g] = _Float16(best_s);
+    for (int i = 0; i < n; ++i) {
+      const uint32_t q = best_s > 0.f ? uint32_t(std::clamp(std::nearbyint(x[i] / best_s + c), 0.f, float(levels - 1)))
+                                      : uint32_t(c + 0.5f);
+      words[DraftQWord(at[i], I, bits)] |= q << DraftQShift(at[i], I, bits);
+    }
+  }
+}
+
+// Row kinds of the parity check: Gaussian, few levels (equal errors and halves), every fp16 pattern (NaN, infinity,
+// subnormals), wide float32 exponents (scales that round to 0 or infinity in fp16), and rows of zeros with one value.
+static float Element(std::mt19937& rng, int kind, int e) {
+  std::normal_distribution<float> normal(0.f, 0.02f);
+  switch (kind) {
+    case 0: return normal(rng);
+    case 1: return float(int(rng() % 9) - 4) * 0.125f;
+    case 2: return float(std::bit_cast<_Float16>(uint16_t(rng())));
+    case 3: return std::ldexp(normal(rng), int(rng() % 60) - 40);
+    case 4: return e % 97 ? 0.f : normal(rng);
+    default: return rng() % 400 ? normal(rng) : rng() % 2 ? NAN : -INFINITY;
+  }
+}
+
+// Both paths give the bits of the reference: words and scales, for the two head widths of the families.
+static void PathsMatchReference(int bits) {
+  std::mt19937 rng(41 + bits);
+  size_t zero_scales = 0;
+  for (const int I : {2048, 2560})
+    for (int row = 0; row < 240; ++row) {
+      std::vector<float> w(I);
+      for (int e = 0; e < I; ++e) w[e] = Element(rng, row % 6, e);
+      const size_t words = size_t(DraftQWords(I, bits)), scales = size_t(DraftQScales(I, bits));
+      std::vector<uint32_t> want(words), got(words, 0xdeadbeefu);
+      std::vector<_Float16> want_scales(scales), got_scales(scales, _Float16(7));
+      ReferenceRow(w.data(), I, bits, want.data(), want_scales.data());
+      for (const auto scale : want_scales) zero_scales += float(scale) == 0.f;
+      for (const bool vector : {false, true}) {
+        DraftQuantizer::UseVector() = vector;
+        std::fill(got.begin(), got.end(), 0xdeadbeefu);
+        DraftQuantRow(w.data(), I, bits, got.data(), got_scales.data());
+        assert(got == want && !std::memcmp(got_scales.data(), want_scales.data(), scales * sizeof(_Float16)));
+      }
+    }
+  assert(zero_scales > 0);  // the rows reached the branch with no usable scale
+  if (!DraftQuantizer::Vectorized()) std::puts("draft_quant_host_test: this CPU has no AVX2, plain path only");
+}
+
+// The fp16 rows of a head through the pool give the bits of a row by row pass, for whole and partial items.
+static void RowsMatchReference(int bits) {
+  const size_t wpr = size_t(DraftQWords(kHidden, bits)), ng = size_t(DraftQScales(kHidden, bits));
+  std::mt19937 rng(5 + bits);
+  for (const int helpers : {0, 3}) {
+    DraftQuantPool pool(helpers);
+    for (const bool vector : {false, true})
+      for (const size_t rows : {size_t(0), size_t(1), size_t(8), size_t(13), size_t(128)}) {
+        DraftQuantizer::UseVector() = vector;
+        std::vector<_Float16> dense(rows * kHidden), want_scales(rows * ng), got_scales(rows * ng);
+        for (size_t e = 0; e < dense.size(); ++e) dense[e] = _Float16(Element(rng, int(e / kHidden % 6), int(e % kHidden)));
+        std::vector<uint32_t> want(rows * wpr), got(rows * wpr);
+        for (size_t row = 0; row < rows; ++row) {
+          std::vector<float> w(dense.begin() + row * kHidden, dense.begin() + (row + 1) * kHidden);
+          ReferenceRow(w.data(), kHidden, bits, want.data() + row * wpr, want_scales.data() + row * ng);
+        }
+        DraftQuantRows(pool, dense.data(), rows, bits, got.data(), got_scales.data());
+        assert(got == want && (!rows || !std::memcmp(got_scales.data(), want_scales.data(), rows * ng * sizeof(_Float16))));
+      }
+  }
+  DraftQuantizer::UseVector() = true;
+}
+
+// Tile pair (tile, gp), lane r16 + 16 * odd holds load gp * 2 + odd of row tile * 16 + r16.
+static void TilePairs() {
+  constexpr size_t rows = 256, L = size_t(DraftQLoads(kHidden, 2));
+  std::vector<uint32_t> words(rows * L * 4), tiles(words.size());
+  std::vector<_Float16> scales(rows * L), tile_scales(scales.size());
+  std::iota(words.begin(), words.end(), 1u);
+  for (size_t i = 0; i < scales.size(); ++i) scales[i] = std::bit_cast<_Float16>(uint16_t(i));
+  DraftQuantPool pool(2);
+  DraftQ2TilePairs(pool, words.data(), scales.data(), rows, tiles.data(), tile_scales.data());
+  for (size_t row = 0; row < rows; ++row)
+    for (size_t load = 0; load < L; ++load) {
+      const size_t at = (row / 16 * (L / 2) + load / 2) * 32 + row % 16 + load % 2 * 16;
+      assert(!std::memcmp(&tiles[at * 4], &words[(row * L + load) * 4], 16));
+      assert(!std::memcmp(&tile_scales[at], &scales[row * L + load], sizeof(_Float16)));
+    }
+}
+
+// Random calls on one pool: each item runs once, no item of a call runs after its return, and no call starts a thread.
+static void PoolRunsEachItemOnce() {
+  std::mt19937 rng(11);
+  for (const int helpers : {0, 1, 7}) {
+    DraftQuantPool pool(helpers);
+    assert(pool.Helpers() == size_t(helpers));
+    const int started = threads_started;
+    for (int call = 0; call < 2000; ++call) {
+      std::vector<int> runs(rng() % 20);  // plain ints: a second call of an item, or a late one, is a data race
+      pool.ForEach(runs.size(), [&](size_t item) noexcept { ++runs[item]; });
+      assert(std::count(runs.begin(), runs.end(), 1) == std::ptrdiff_t(runs.size()));
+    }
+    assert(threads_started == started);
+  }
+}
+
+// A process limit stops the third helper: the constructor throws, and the first two ended (a joinable thread would end
+// the process).
+static void PoolStartFails() {
+  threads_left = 2;
+  bool threw = false;
+  try {
+    DraftQuantPool pool(5);
+  } catch (const std::system_error&) {
+    threw = true;
+  }
+  threads_left = -1;
+  assert(threw);
+}
+
 // Ranks follow a stable sort by maximum (NaN last, ties by index); every rank below the cap is unique.
 static void Order() {
   std::mt19937 rng(3);
@@ -130,6 +294,10 @@ int main() {
   Layout(2);
   Quantizer(4, 0.11f);
   Quantizer(2, 0.37f);
+  for (const int bits : {4, 2}) PathsMatchReference(bits), RowsMatchReference(bits);
+  TilePairs();
+  PoolRunsEachItemOnce();
+  PoolStartFails();
   Order();
   KDispatch();
   std::puts("draft_quant_host_test: ok");
