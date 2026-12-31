@@ -226,17 +226,15 @@ class BatchConversationCache {
     std::lock_guard lock(index_mutex_);
     const Entry* best = nullptr;
     size_t best_common = 0;
+    // Most entries share a system prompt: one token at the end of the best match shows that they are not longer.
     cache_.ForEach(policy, [&](std::span<const int> key, const Entry& entry) {
       if (!entry.snapshot) return;
       const auto& hist = entry.snapshot->hist;
       if (hist.size() < min_tokens || hist.size() != key.size()) return;
       const size_t limit = std::min(hist.size(), ids.size());
-      if (limit <= best_common) return;
-      if (!std::equal(hist.begin(), hist.begin() + min_tokens, ids.begin())) return;
-      const size_t common = size_t(
-          std::mismatch(hist.begin() + min_tokens, hist.begin() + limit, ids.begin() + min_tokens).first -
-          hist.begin());
-      if (common > best_common) {
+      if (limit <= best_common || hist[best_common] != ids[best_common]) return;
+      const size_t common = CommonPrefix(hist, ids);
+      if (common >= min_tokens && common > best_common) {
         best_common = common;
         best = &entry;
       }
@@ -412,7 +410,7 @@ class BatchConversationCache {
   // Whether the entry with exactly this key has left probation.
   bool Proven(std::span<const int> ids, const ConversationPolicy& policy) {
     bool proven = false;
-    cache_.ForEach([&](Item& item) { proven |= item.policy == policy && item.proven && std::ranges::equal(item.ids, ids); });
+    cache_.ForEach([&](Item& item) { proven |= item.policy == policy && item.proven && SameKey(item.ids, ids); });
     return proven;
   }
   // The tail state that slot `slot` holds ("One copy"). A host entry of that state is
@@ -426,7 +424,7 @@ class BatchConversationCache {
     bool held = false;
     cache_.ForEach([&](Item& item) {
       held |= item.policy == policy && !item.snapshot->snapshot->resume.prompt_only &&
-              item.snapshot->snapshot->resume.replay == replay && std::ranges::equal(item.ids, hist);
+              item.snapshot->snapshot->resume.replay == replay && SameKey(item.ids, hist);
     });
     return held;
   }
@@ -536,13 +534,15 @@ class BatchConversationCache {
     ResolveDurable();
     LedgerTiers out;
     cache_.ForEachState(policy, [&](const Item& item) {
-      const size_t shared = CommonPrefix(item.ids, ids);
-      if (shared > out.host.shared) out.host = {shared, item.ids.size(), nullptr, item.snapshot->lineage};
+      const size_t best = out.host.shared;
+      if (std::min(item.ids.size(), ids.size()) <= best || item.ids[best] != ids[best]) return;  // not nearer
+      if (const size_t shared = CommonPrefix(item.ids, ids); shared > best)
+        out.host = {shared, item.ids.size(), nullptr, item.snapshot->lineage};
     });
-    const auto grid = GridHashes(ids);
+    PromptHashes hashes(ids);
     for (const Lost& record : *lost_) {
       if (!(record.policy == policy)) continue;
-      const size_t shared = SharedLostGrid(record, ids, grid);
+      const size_t shared = hashes.Shared(record);
       LedgerNear& near = record.durable != 0 ? out.disk : out.lost;
       if (shared > near.shared) near = {shared, record.length, record.cause, record.lineage};
     }
@@ -702,6 +702,8 @@ class BatchConversationCache {
     const char* rejected = nullptr;
     size_t rejected_key = 0;  // the longest entry whose whole key starts this prompt is the one that Find tried
     cache_.ForEachState(policy, [&](const Item& item) {
+      // It differs before the end of the nearest match so far, so it is neither nearer nor a whole prefix of the prompt.
+      if (live.shared && item.ids.size() >= live.shared && item.ids[live.shared - 1] != ids[live.shared - 1]) return;
       const size_t shared = CommonPrefix(item.ids, ids);
       // An entry whose whole key starts this prompt: Find or FindTail decides it, and their refusal names the miss.
       if (shared == item.ids.size() && item.ids.size() >= rejected_key) {
@@ -713,9 +715,10 @@ class BatchConversationCache {
       const Near near{shared, item.ids.size(), item.snapshot->prompt, item.active_at};
       if (better(near, live)) live = near;
     });
+    PromptHashes hashes(ids);
     for (const Lost& record : *lost_) {
       if (!(record.policy == policy)) continue;
-      const Near near{SharedLost(record, ids), record.length, record.prompt, record.at, true, record.refused};
+      const Near near{hashes.Shared(record), record.length, record.prompt, record.at, true, record.refused};
       if (better(near, lost)) lost = near;
     }
     const Near& win = better(lost, live) ? lost : live;
@@ -778,22 +781,45 @@ class BatchConversationCache {
   }
   // The shared prefix of a lost state: the grid points that match, then the key's own length (exact, also inside a
   // grid block: a state shorter than one grid point is common). The report is at grid resolution above that.
-  static size_t SharedLost(const Lost& lost, std::span<const int> ids) {
-    if (lost.hashes.empty()) return 0;
-    uint64_t hash = kHashSeed;
-    size_t shared = 0;
-    const size_t grid = lost.hashes.size() - 1;  // the last entry is the hash of the whole key
-    for (size_t point = 0; point < std::min(grid, ids.size() / kLostGrid); ++point) {
-      for (size_t i = point * kLostGrid; i < (point + 1) * kLostGrid; ++i) hash = Mix(hash, ids[i]);
-      if (hash != lost.hashes[point]) return shared;  // the grid point below the first mismatch
-      shared = (point + 1) * kLostGrid;
+  // The records of one search ask for the same hashes of the prompt, so each hash is made once, when the first record
+  // needs it: a prompt that no record shares costs one grid block.
+  class PromptHashes {
+   public:
+    explicit PromptHashes(std::span<const int> ids) : ids_(ids) {}
+    size_t Shared(const Lost& lost) {
+      if (lost.hashes.empty()) return 0;
+      const size_t points = std::min(lost.hashes.size() - 1, ids_.size() / kLostGrid);  // the last hash: the whole key
+      size_t point = 0;
+      while (point < points && At(point) == lost.hashes[point]) ++point;
+      const size_t shared = point * kLostGrid;
+      if (point < points) return shared;  // the grid point below the first mismatch
+      if (shared >= lost.length || lost.length > ids_.size()) return shared;
+      const uint64_t whole = Extend(point ? At(point - 1) : kHashSeed, shared, lost.length);
+      return whole == lost.hashes.back() ? lost.length : shared;
     }
-    if (shared < lost.length && lost.length <= ids.size()) {
-      for (size_t i = shared; i < lost.length; ++i) hash = Mix(hash, ids[i]);
-      if (hash == lost.hashes.back()) return lost.length;
+
+   private:
+    uint64_t Extend(uint64_t hash, size_t from, size_t to) const {
+      for (size_t i = from; i < to; ++i) hash = Mix(hash, ids_[i]);
+      return hash;
     }
-    return shared;
-  }
+    // The hash of the first (point + 1) * kLostGrid tokens. Without memory for the list it is made again each time.
+    uint64_t At(size_t point) {
+      if (point < grid_.size()) return grid_[point];
+      uint64_t hash = grid_.empty() ? kHashSeed : grid_.back();
+      for (size_t next = grid_.size(); next <= point; ++next) {
+        hash = Extend(hash, next * kLostGrid, (next + 1) * kLostGrid);
+        try {
+          if (grid_.size() == next) grid_.push_back(hash);
+        } catch (const std::bad_alloc&) {
+          return Extend(hash, (next + 1) * kLostGrid, (point + 1) * kLostGrid);
+        }
+      }
+      return hash;
+    }
+    const std::span<const int> ids_;
+    std::vector<uint64_t> grid_;
+  };
   // Returns the record's id (0: no record).
   uint64_t RememberLost(std::span<const int> key, const ConversationPolicy& policy, size_t prompt, double at, bool refused,
                         const char* cause = "evict", uint64_t lineage = 0, int durable = 0) noexcept {
@@ -819,34 +845,6 @@ class BatchConversationCache {
       lost->clear();
       return 0;
     }
-  }
-  // The prompt's hash at each grid point (as Fingerprint), once for all records.
-  static std::vector<uint64_t> GridHashes(std::span<const int> ids) {
-    std::vector<uint64_t> grid;
-    try {
-      grid.reserve(ids.size() / kLostGrid);
-      uint64_t hash = kHashSeed;
-      for (size_t i = 0; i < ids.size(); ++i)
-        if (hash = Mix(hash, ids[i]); (i + 1) % kLostGrid == 0) grid.push_back(hash);
-    } catch (const std::bad_alloc&) {
-      grid.clear();
-    }
-    return grid;
-  }
-  // SharedLost with the prompt's grid hashes computed once (GridHashes): the same length.
-  static size_t SharedLostGrid(const Lost& lost, std::span<const int> ids, std::span<const uint64_t> grid) {
-    if (lost.hashes.empty()) return 0;
-    const size_t points = std::min(lost.hashes.size() - 1, grid.size());
-    size_t point = 0;
-    while (point < points && grid[point] == lost.hashes[point]) ++point;
-    const size_t shared = point * kLostGrid;
-    if (point < points) return shared;
-    if (shared < lost.length && lost.length <= ids.size()) {
-      uint64_t hash = point ? grid[point - 1] : kHashSeed;
-      for (size_t i = shared; i < lost.length; ++i) hash = Mix(hash, ids[i]);
-      if (hash == lost.hashes.back()) return lost.length;
-    }
-    return shared;
   }
   // The disk's answer for a state that left the host: queued (the writer holds it), on disk, refused by the day budget
   // (`budget`) or by the writer (`spill`). A state that the disk never takes ("short", "off", "policy") keeps its cause.
@@ -901,15 +899,13 @@ class BatchConversationCache {
     size_t best = 0;
     uint64_t lineage = 0;
     cache_.ForEach(policy, [&](std::span<const int> ids, const Entry& entry) {
-      const size_t shared = CommonPrefix(ids, key);
-      if (entry.lineage && shared > best) best = shared, lineage = entry.lineage;
+      if (!entry.lineage || std::min(ids.size(), key.size()) <= best || ids[best] != key[best]) return;
+      if (const size_t shared = CommonPrefix(ids, key); shared > best) best = shared, lineage = entry.lineage;
     });
-    if (!lost_->empty()) {
-      const auto grid = GridHashes(key);
-      for (const Lost& record : *lost_) {
-        if (!(record.policy == policy) || !record.lineage) continue;
-        if (const size_t shared = SharedLostGrid(record, key, grid); shared > best) best = shared, lineage = record.lineage;
-      }
+    PromptHashes hashes(key);
+    for (const Lost& record : *lost_) {
+      if (!(record.policy == policy) || !record.lineage) continue;
+      if (const size_t shared = hashes.Shared(record); shared > best) best = shared, lineage = record.lineage;
     }
     if (lineage && best * 2 >= key.size()) return lineage;
     return assign ? ++lineages_ : 0;
@@ -938,11 +934,15 @@ class BatchConversationCache {
                          tier == kReadAhead ? std::optional<Item>(item) : std::nullopt, lost});
   }
   static size_t CommonPrefix(std::span<const int> a, std::span<const int> b) {
+    constexpr size_t kBlock = 64;
     const size_t limit = std::min(a.size(), b.size());
     size_t i = 0;
+    while (limit - i >= kBlock && !std::memcmp(a.data() + i, b.data() + i, kBlock * sizeof(int))) i += kBlock;
     while (i < limit && a[i] == b[i]) ++i;
     return i;
   }
+  // Equal keys. The last tokens go first (IsTokenPrefix): keys of one length often share a long system prompt.
+  static bool SameKey(std::span<const int> a, std::span<const int> b) { return a.size() == b.size() && IsTokenPrefix(a, b); }
   void Try(size_t tokens) { ++attempts_; last_ = {tokens, false, {}}; }
   // The longest entry that `ids` extends, or null. Its chain holds the other entries that `ids` extends.
   const Item* Below(std::span<const int> ids, const ConversationPolicy& policy) const {
@@ -966,7 +966,7 @@ class BatchConversationCache {
   bool HasSharedKey(std::span<const int> key, const ConversationPolicy& policy) const {
     bool found = false;
     cache_.ForEachState(policy, [&](const Item& item) {
-      if (item.snapshot->retention == CacheRetention::Shared && std::ranges::equal(item.ids, key)) found = true;
+      if (item.snapshot->retention == CacheRetention::Shared && SameKey(item.ids, key)) found = true;
     });
     return found;
   }
@@ -995,7 +995,7 @@ class BatchConversationCache {
     const auto& resume = item.snapshot->snapshot->resume;
     return !resume.prompt_only && std::any_of(resident_.begin(), resident_.end(), [&](const auto& held) {
       return held.second.replay == resume.replay && held.second.policy == item.policy &&
-             std::ranges::equal(held.second.hist, item.ids);
+             SameKey(held.second.hist, item.ids);
     });
   }
   static bool PdLeased(const Item& item) { return item.snapshot->memory.use_count() > 1; }
@@ -1007,7 +1007,7 @@ class BatchConversationCache {
     bool leased = false;
     cache_.ForEachState(policy, [&](const Item& item) {
       if (PdLeased(item) && ((replaced.fallback.tier >= 0 && replaced.fallback.entry == &item) ||
-                             std::ranges::equal(item.ids, key))) leased = true;
+                             SameKey(item.ids, key))) leased = true;
     });
     if (leased) return Unmark(replaced.marked, "protected");
     const bool saved = cache_.Insert(key, policy, bytes, std::move(entry), false, &replaced.fallback);

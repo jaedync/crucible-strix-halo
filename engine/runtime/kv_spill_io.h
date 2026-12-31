@@ -3,6 +3,7 @@
 // runtime-identity scoping, and SHA-256 verification.
 #pragma once
 
+#include "../exl3/run_on_threads.h"
 #include "../switches.h"
 #include "batch_admission.h"
 #include "kv_page_pool.h"
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -779,34 +781,66 @@ class KvPageSpillStore {
            cfg_.checkpoint_decoder_valid(trailer);
   }
 
+  // What the index needs of one file at start. Not usable: another process removed it, or it is not a file of this user.
+  struct ScannedFile {
+    bool usable = false, is_protected = false, mtp_valid = false, decoder_valid = false;
+    uint64_t bytes = 0;
+  };
+  ScannedFile ScanFile(const std::string& name) const {
+    const StateFd fd(::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    struct stat st{};
+    if (!fd.Valid() || ::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != ::geteuid()) return {};
+    ScannedFile file{true};
+    file.bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
+    std::array<uint8_t, 16> prefix{};
+    if (ReadAll(fd.Get(), prefix.data(), prefix.size())) {
+      const uint32_t flags = GetU32(prefix.data() + 12);
+      file.is_protected = (flags & kFlagProtected) != 0;
+      file.mtp_valid = (flags & kFlagMtpValid) != 0;
+      file.decoder_valid = name.ends_with(".gdp") && DecoderValidOnDisk(fd.Get(), file.bytes, flags);
+    }
+    return file;
+  }
+  // A full store has tens of thousands of files, and each one costs a read from the disk. Threads take small runs of the
+  // names; the caller builds the index in the order of the names.
+  void ScanFiles(const std::vector<std::string>& names, std::vector<ScannedFile>& files) const {
+    constexpr size_t kThreads = 8, kRun = 64;
+    std::atomic<size_t> next{0};
+    std::mutex mutex;
+    std::exception_ptr error;
+    const auto run = [&]() noexcept {
+      try {
+        for (size_t at; (at = next.fetch_add(kRun)) < names.size();)
+          for (size_t i = at; i < std::min(at + kRun, names.size()); ++i) files[i] = ScanFile(names[i]);
+      } catch (...) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!error) error = std::current_exception();
+      }
+    };
+    RunOnThreads(std::min(kThreads, (names.size() + kRun - 1) / kRun), run);
+    if (error) std::rethrow_exception(error);
+  }
+
   void ScanExistingFiles() {
     std::vector<std::string> names;
     if (const int error = StateFolderNames(dir_fd_.Get(), names)) {
       cfg_.log("state_disk walk_error dir=" + std::string(kKvPagesFolder) + "/" +
                IdentityDirName(cfg_.runtime_identity) + " errno=" + std::to_string(error));
     }
-    const uid_t my_uid = ::geteuid();
-    for (const std::string& name : names) {
+    std::vector<std::string> pages;
+    for (std::string& name : names) {
       if (name.find(".tmp.") != std::string::npos) {
         ::unlinkat(dir_fd_.Get(), name.c_str(), 0);
         continue;
       }
-      if (!name.ends_with(".kvp") && !name.ends_with(".gdp")) continue;
-      const StateFd fd(::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-      if (!fd.Valid()) continue;
-      struct stat st{};
-      if (::fstat(fd.Get(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != my_uid) {
-        continue;
-      }
-      const uint64_t bytes = static_cast<uint64_t>(std::max<off_t>(0, st.st_size));
-      bool is_protected = false, mtp_valid = false, decoder_valid = false;
-      std::array<uint8_t, 16> prefix{};
-      if (ReadAll(fd.Get(), prefix.data(), prefix.size())) {
-        const uint32_t flags = GetU32(prefix.data() + 12);
-        is_protected = (flags & kFlagProtected) != 0;
-        mtp_valid = (flags & kFlagMtpValid) != 0;
-        decoder_valid = name.ends_with(".gdp") && DecoderValidOnDisk(fd.Get(), bytes, flags);
-      }
+      if (name.ends_with(".kvp") || name.ends_with(".gdp")) pages.push_back(std::move(name));
+    }
+    std::vector<ScannedFile> files(pages.size());
+    ScanFiles(pages, files);
+    for (size_t index = 0; index < pages.size(); ++index) {
+      const std::string& name = pages[index];
+      const auto [usable, is_protected, mtp_valid, decoder_valid, bytes] = files[index];
+      if (!usable) continue;
       if (is_protected) {
         protected_lru_.push_back(DiskEntry{name, bytes, mtp_valid, decoder_valid, ++generations_});
         disk_map_[name] = DiskMapEntry{std::prev(protected_lru_.end()), true};

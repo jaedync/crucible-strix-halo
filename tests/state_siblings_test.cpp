@@ -2,6 +2,7 @@
 // (kv_spill_io.h) and the slot-state store (state_disk.h) count and remove the unused identity folders of both, keep the
 // folders of live engines, and never follow a link or remove a foreign file.
 #undef _FORTIFY_SOURCE  // this file defines openat, which the fortified headers define too
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdarg>
@@ -51,9 +52,14 @@ std::function<void(int fd, int operation)> on_flock;
 std::function<int(const char* name, int flags)> openat_fault;
 std::function<int(const char* name)> mkdirat_fault;
 std::function<void(const char* name)> after_mkdirat, after_unlinkat;
+// The directories look this many seconds older to an fstat (a change time cannot be set), and the fstatat calls so far.
+int directory_age_s = 0;
+std::atomic<uint64_t> file_stats{0};
 extern "C" int fstat(int fd, struct stat* info) noexcept {
   if (before_fstat) std::exchange(before_fstat, nullptr)();
-  return Disown(int(::syscall(SYS_fstat, fd, info)), info);
+  const int result = Disown(int(::syscall(SYS_fstat, fd, info)), info);
+  if (result == 0 && S_ISDIR(info->st_mode)) info->st_mtim.tv_sec -= directory_age_s, info->st_ctim.tv_sec -= directory_age_s;
+  return result;
 }
 extern "C" int flock(int fd, int operation) noexcept {
   struct stat info{};
@@ -91,6 +97,7 @@ extern "C" int unlinkat(int dir, const char* name, int flags) noexcept {
   return result;
 }
 extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) noexcept {
+  ++file_stats;
   return Disown(int(::syscall(SYS_newfstatat, dir, name, info, flags)), info);
 }
 
@@ -995,6 +1002,87 @@ void ScanPeriod() {
   assert(!fs::exists(root / KvFolder("b")) && store.SpilledPagesOnDisk() == 4);
 }
 
+// A scan may take the count of an earlier walk of a folder that did not change. Random changes by other engines never make
+// that count differ from the one of a full walk, a held folder is left out at once, and an unchanged tree needs no fstatat
+// of a tier file.
+void UnchangedFoldersKeepTheirCount() {
+  struct Restore { ~Restore() { directory_age_s = 0; } } restore;
+  const fs::path root = NewRoot("walks");
+  std::mt19937 rng(44);
+  std::vector<fs::path> folders;
+  for (int i = 0; i < 6; ++i)
+    folders.push_back(Unused(root, i % 2 ? SlotFolder(char('1' + i)) : KvFolder("w" + std::to_string(i)), 3 + i, 4000 - i));
+  const auto open_root = [&] { return StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); };
+  StateSiblings kept(open_root(), "none", logs.Sink(), 0), fresh(open_root(), "none", logs.Sink(), 0);
+  const auto text = [](const std::vector<StateSiblings::Folder>& list) {
+    std::string out;
+    for (const auto& f : list)
+      out += f.name + " " + std::to_string(f.bytes) + " " + std::to_string(f.files) + " " + std::to_string(f.used_ns) +
+             (f.lock ? " lock\n" : "\n");
+    return out;
+  };
+  const auto same = [&] { assert(text(kept.Scan(true, true)) == text(fresh.Scan())); };
+  same();
+  // A folder that changed less than 2 seconds ago gets a full walk each time.
+  uint64_t before = file_stats;
+  kept.Scan(true, true);
+  assert(file_stats - before >= 33);
+  directory_age_s = 10;
+  same();
+  before = file_stats;
+  assert(kept.Scan(true, true).size() == 6);
+  const uint64_t reused = file_stats - before;
+  assert(reused <= 12);  // only the names of the .lock files
+  int serial = 0;
+  for (int step = 0; step < 120; ++step) {
+    const fs::path& folder = folders[rng() % folders.size()];
+    const std::string extension = folder.parent_path().filename() == "kv_pages_v1" ? ".kvp" : ".state";
+    std::vector<fs::path> files;
+    if (fs::exists(folder))
+      for (const auto& item : fs::directory_iterator(folder))
+        if (item.path().extension() == extension) files.push_back(item.path());
+    std::optional<StateFd> hold;
+    switch (rng() % 6) {
+      case 0: case 1: {  // a write: a temporary file, then its name
+        fs::create_directories(folder);
+        const fs::path name = folder / (std::to_string(serial++) + std::string(59, 'b') + extension);
+        Put(name.string() + ".tmp.1", 100 + rng() % 5000);
+        fs::rename(name.string() + ".tmp.1", name);
+        break;
+      }
+      case 2: if (!files.empty()) fs::remove(files[rng() % files.size()]); break;
+      case 3: if (fs::exists(folder)) Put(folder / "note.txt", 10); break;
+      case 4: if (rng() % 3 == 0) fs::remove_all(folder); break;
+      default:
+        if (fs::exists(folder / ".lock")) {
+          hold.emplace(::open((folder / ".lock").c_str(), O_RDWR | O_CLOEXEC));
+          assert(::flock(hold->Get(), LOCK_EX | LOCK_NB) == 0);
+          ::futimens(hold->Get(), nullptr);  // a start of an engine marks the use of its folder
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(12));  // more than one clock step of an old kernel
+    same();
+    hold.reset();
+    same();
+  }
+  // The count of a folder that something else removed leaves with the next scan.
+  for (const auto& folder : folders) fs::create_directories(folder), Put(folder / "note.txt", 10);
+  const fs::path removed = Unused(root, SlotFolder('8'), 2, 80);
+  kept.Scan(true, true);
+  const size_t counts = kept.KeptCounts();
+  assert(counts > 0);
+  fs::remove_all(removed);
+  same();
+  assert(kept.KeptCounts() == counts - 1);
+  // A choice to remove always comes from a full walk: a file that changed in place counts with its size of now.
+  const fs::path big = Unused(root, SlotFolder('9'), 2, 90);
+  uint64_t total = 0;
+  for (const auto& folder : kept.Scan(true, true)) total += folder.bytes;
+  fs::resize_file(big / (std::string(63, 'a') + "0.state"), 10 * kSlotFile);
+  kept.Trim(0, 1, total, /*force=*/false);
+  assert(UnheldBytes(root) == kept.Bytes() && kept.Bytes() < total);
+}
+
 // Engines of many identities start, write and stop at the same time on one root with a small cap. Each start gets its
 // folder, each write lands, and a live engine keeps its newest page.
 void ConcurrentEngines() {
@@ -1156,7 +1244,7 @@ int main(int argc, char** argv) {
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
       TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
       TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
-      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(ConcurrentEngines),
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(ConcurrentEngines),
       TEST(NegativeStSizeClampedToZero)};
 #undef TEST
   bool found = argc < 2;

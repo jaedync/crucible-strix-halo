@@ -1445,6 +1445,66 @@ static void LostFingerprint() {
   assert(std::string_view(near.outcome) == "prompt_differs");
 }
 
+// Random keys that share long starts: each search for the nearest state gives what a compare of every token gives, for
+// the states in the cache and for the lost ones (whole grid blocks, or the whole key).
+static void NearestStatesMatchFullCompare() {
+  constexpr size_t kGrid = 256;
+  const auto common = [](const std::vector<int>& a, const std::vector<int>& b) {
+    size_t i = 0;
+    while (i < std::min(a.size(), b.size()) && a[i] == b[i]) ++i;
+    return i;
+  };
+  for (uint32_t seed = 1; seed <= 12; ++seed) {
+    std::mt19937 rng(seed);
+    Cache c(2, 6);
+    std::vector<std::vector<int>> keys = {Tokens(1, 1200)}, saved;
+    const auto next_key = [&] {
+      auto key = keys[rng() % keys.size()];
+      const size_t keep = rng() % 3 ? (rng() % (key.size() / kGrid + 1)) * kGrid : rng() % (key.size() + 1);
+      key.resize(keep);
+      const size_t size = std::max<size_t>(16, rng() % 4 ? keep + rng() % 700 : 800);  // often the same length
+      while (key.size() < size) key.push_back(int(rng() % 5));
+      return key;
+    };
+    for (int step = 0; step < 150; ++step) {
+      auto key = next_key();
+      if (keys.size() < 40) keys.push_back(key);
+      const size_t length = key.size() / 8 * 8;
+      if (rng() % 2) {
+        key.push_back(9);
+        if (c.Capture(key, length, rng() % 4 ? CacheRetention::Session : CacheRetention::Shared))
+          saved.push_back({key.begin(), key.begin() + length});
+      } else if (key.size() >= 16 && c.Tail(key, key.size())) {
+        saved.push_back(key);
+      }
+      const auto prompt = next_key();
+      std::vector<std::vector<int>> live;
+      c.cache.ForEachEntry([&](std::span<const int> ids, const ConversationPolicy&, const auto&, bool) {
+        live.emplace_back(ids.begin(), ids.end());
+      });
+      size_t host = 0;
+      for (const auto& ids : live) host = std::max(host, common(ids, prompt));
+      const auto tiers = c.cache.LedgerOf(prompt, c.policy);
+      assert(tiers.host.shared == host);
+      const auto near = c.cache.FindLongestPrefix(prompt, c.policy, 16);
+      assert((near ? common(near->hist, prompt) : 0) == (host >= 16 ? host : 0));
+      // A lost state is one that was saved and is not in the cache. The 64 newest records stay, so a longer match of the
+      // model is possible only for an older one.
+      size_t lost = 0;
+      for (const auto& ids : saved) {
+        if (std::find(live.begin(), live.end(), ids) != live.end()) continue;
+        const size_t shared = common(ids, prompt);
+        lost = std::max(lost, shared == ids.size() ? shared : shared / kGrid * kGrid);
+      }
+      const auto seen = c.cache.Diagnose(prompt, c.policy, 0, prompt.size(), 8, true);
+      assert(tiers.lost.shared <= lost && seen.shared == std::max(host, tiers.lost.shared));
+      bool held = false;
+      for (const auto& ids : live) held |= ids == prompt;
+      if (!held) assert(!c.cache.Proven(prompt, c.policy) && !c.cache.HoldsTail(prompt, c.policy, 0));
+    }
+  }
+}
+
 // Review L9: only a save that the host had room to keep but did not take is a loss. A refused state of the whole prompt
 // ("policy") or one larger than the cache ("budget") is never recorded as "not_saved".
 static void RefusalWords() {
@@ -1663,6 +1723,7 @@ int main() {
   Diagnosis();
   LatestRefusal();
   LostFingerprint();
+  NearestStatesMatchFullCompare();
   RefusalWords();
   NewestBound();
   SharedPrefixFloor();

@@ -40,6 +40,25 @@ int hipStreamSynchronize(int) { return 0; }
 #include <future>
 #include <thread>
 
+#include <sys/syscall.h>
+
+// A slow disk: each fsync of this process takes this much longer.
+std::atomic<int> sync_delay_ms{0};
+// The sync of the shared ledger that fails, counted down from this number (0: none).
+std::atomic<int> ledger_sync_fault{0};
+extern "C" int fsync(int fd) {
+  if (const int delay = sync_delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+  if (ledger_sync_fault.load() > 0) {
+    std::error_code error;
+    const auto name = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), error).filename().string();
+    if (name.starts_with("write-ledger") && ledger_sync_fault.fetch_sub(1) == 1) {
+      errno = EIO;
+      return -1;
+    }
+  }
+  return int(::syscall(SYS_fsync, fd));
+}
+
 using namespace crucible;
 namespace fs = std::filesystem;
 
@@ -578,6 +597,134 @@ void MissingResumeSection() {
   }
 }
 
+// The checksum of the file format, written out: a change of the stream form would make every stored block unreadable.
+uint64_t PlainChecksum(const uint8_t* p, size_t n) {
+  constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+  uint64_t lane[4] = {0x243F6A8885A308D3ull, 0x13198A2E03707344ull, 0xA4093822299F31D0ull, 0x082EFA98EC4E6C89ull};
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32)
+    for (int k = 0; k < 4; ++k) {
+      uint64_t word;
+      std::memcpy(&word, p + i + 8 * k, 8);
+      lane[k] = (lane[k] ^ word) * kMul;
+      lane[k] ^= lane[k] >> 29;
+    }
+  uint64_t h = uint64_t(n) * kMul;
+  for (const uint64_t v : lane) h = (h ^ v) * kMul, h ^= h >> 31;
+  for (; i < n; ++i) h = (h ^ p[i]) * kMul, h ^= h >> 31;
+  return h;
+}
+// Any split of the bytes gives the checksum of the whole, and one pass over a snapshot gives the digest and the chunk
+// checksums that separate passes give.
+void ChecksumStreams() {
+  std::mt19937 rng(31);
+  std::vector<uint8_t> bytes(5000);
+  for (auto& b : bytes) b = uint8_t(rng());
+  for (size_t n = 0; n < bytes.size(); n = n < 200 ? n + 1 : n * 2 + rng() % 7) {
+    const uint64_t want = PlainChecksum(bytes.data(), n);
+    assert(StateChecksum(bytes.data(), n) == want);
+    StateChecksumStream empty;  // an empty piece can have no address
+    empty.Update(bytes.data(), n);
+    empty.Update(nullptr, 0);
+    assert(empty.Value() == want);
+    for (int round = 0; round < 8; ++round) {
+      StateChecksumStream sum;
+      for (size_t at = 0; at < n;) {
+        const size_t take = std::min<size_t>(n - at, rng() % (round < 4 ? 40 : 900));
+        sum.Update(bytes.data() + at, take);
+        at += take;
+      }
+      assert(sum.Value() == want);
+    }
+  }
+  const auto s = Make(Tokens(3 * kRows + 5), kRows, 77);
+  for (const auto& block : PlanBlocks(Geometry(*s), kRows).blocks) {
+    const uint64_t total = RangeBytes(block.ranges);
+    std::vector<uint8_t> flat(total);
+    GatherRanges(s->bytes, block.ranges, 0, total, flat.data());
+    for (const size_t chunk : {size_t(1), size_t(4096), size_t(100000), size_t(total), size_t(total + 1), SnapshotChunkPool::kChunkBytes}) {
+      if (chunk == 1 && total > (size_t(1) << 16)) continue;
+      std::vector<uint64_t> sums = {1, 2, 3}, want;
+      assert(DigestAndChecksumRanges(s->bytes, block.ranges, chunk, sums) == DigestRanges(s->bytes, block.ranges));
+      for (size_t at = 0; at < total; at += chunk) want.push_back(PlainChecksum(flat.data() + at, std::min<size_t>(chunk, total - at)));
+      assert(sums == want);
+    }
+    bool refused = false;
+    std::vector<uint64_t> sums;
+    try {
+      DigestAndChecksumRanges(s->bytes, block.ranges, 0, sums);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
+  }
+}
+
+// Threads charge a counter that sometimes fails. A caller comes back only after an update that holds its bytes, each byte
+// counts once, one update runs at a time, also after a failure, and the caller of a failed update gets its exception.
+void ChargeGroupCountsOnce() {
+  for (uint32_t seed = 0; seed < 6; ++seed) {
+    ChargeGroup<uint64_t> group;
+    std::atomic<uint64_t> total{0}, accepted{0}, updates{0};
+    std::atomic<int> running{0};
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < 8; ++t)
+      threads.emplace_back([&, t] {
+        std::mt19937 rng(seed * 100 + t);
+        for (int i = 0; i < 300; ++i) {
+          const uint64_t bytes = 1 + rng() % 1000;
+          const bool fails = seed % 2 && rng() % 5 == 0;
+          const std::thread::id caller = std::this_thread::get_id();
+          uint64_t seen = 0;
+          try {
+            const uint64_t result = group.Run(bytes, [&](uint64_t sum) {
+              assert(std::this_thread::get_id() == caller && sum >= bytes);
+              assert(running.fetch_add(1) == 0);
+              ++updates;
+              if (rng() % 8 == 0) std::this_thread::yield();
+              running.fetch_sub(1);
+              if (fails) throw std::bad_alloc();
+              seen = total.fetch_add(sum) + sum;
+              return seen;
+            });
+            accepted += bytes;
+            assert(result >= bytes && result <= total.load() && (!seen || seen == result));
+          } catch (const std::bad_alloc&) {
+            assert(fails);
+          }
+        }
+      });
+    for (auto& thread : threads) thread.join();
+    assert(total == accepted && updates <= 8 * 300 && updates > 0);
+  }
+  // An update can also report a failure (a busy lock, a full disk). Then each other member tries for itself, so a result
+  // with ok always means that the bytes of that caller are in the count.
+  struct Update { bool ok = false; uint64_t total = 0; };
+  ChargeGroup<Update> failing;
+  std::atomic<uint64_t> total{0}, accepted{0}, calls{0}, refused{0}, failed{0};
+  std::atomic<int> running{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 8; ++t)
+    threads.emplace_back([&, t] {
+      for (uint64_t i = 0; i < 300; ++i) {
+        const uint64_t bytes = 1 + t * 1000 + i;
+        const Update result = failing.Run(bytes, [&](uint64_t sum) {
+          assert(running.fetch_add(1) == 0);
+          std::this_thread::yield();
+          running.fetch_sub(1);
+          if (++calls % 4 == 0) return ++failed, Update{false, sum};
+          return Update{true, total.fetch_add(sum) + sum};
+        });
+        if (result.ok) accepted += bytes;
+        else ++refused;
+      }
+    });
+  for (auto& thread : threads) thread.join();
+  assert(total == accepted && refused == failed && failed > 0);
+  ChargeGroup<uint64_t> full;  // the sum of a group stops at the largest value
+  assert(full.Run(UINT64_MAX, [](uint64_t sum) { return sum; }) == UINT64_MAX);
+}
+
 // A state file whose ranges miss or overlap one byte is refused: the parser checks the cover itself.
 void BadCoverRefused() {
   const auto s = Make(Tokens(2 * kRows + 3), kRows, 5);
@@ -885,6 +1032,66 @@ void CrashTornFiles() {
   assert(!fs::exists(dir / (a_blocks[0] + ".tmp.77")) && !fs::exists(dir / "abc.state.tmp.5"));
   assert(!fs::exists(dir / a_blocks[0]) && !fs::exists(dir / a_blocks[1]));
   assert(disk.Bytes() == DiskBytes(dir));
+}
+
+// A start with 8 threads gives what a start with one thread gives, for a folder with good, cut, foreign and temporary
+// files: the same files stay, the same counts, and the same eviction order (the log names each victim).
+void RebuildThreadsSameResult() {
+  const auto options = [](const std::string& name, int threads) {
+    auto o = Options('r', name);
+    o.io_threads = threads;
+    return o;
+  };
+  fs::path dir;
+  {
+    Disk disk(options("rebuild0", 8));
+    for (int k = 0; k < 30; ++k) {
+      const auto ids = Tokens(4 * kRows + size_t(k), (k / 3) * 100 + 1);  // three turns of ten sessions
+      SpillOk(disk, Make(Prefix(ids, (2 + size_t(k) % 3) * kRows + size_t(k)), 0, uint8_t(k)));
+    }
+    dir = disk.Directory();
+  }
+  std::mt19937 rng(5);
+  const auto damage = [&](const char* suffix, size_t step) {
+    const auto files = Files(dir, suffix);
+    for (size_t i = 0; i < files.size(); i += step) {
+      if (i % 2) fs::resize_file(files[i], fs::file_size(files[i]) - 4096);
+      else Corrupt(files[i], 60 + rng() % 200);
+    }
+  };
+  damage(".state", 9);
+  damage(".block", 11);
+  std::ofstream(dir / "a.state.tmp.7") << "partial";
+  std::ofstream(dir / "z.block.tmp.7") << "partial";
+  // Equal times too: the order of the names decides then.
+  const auto states = Files(dir, ".state");
+  const auto when = fs::last_write_time(states[0]);
+  for (size_t i = 0; i < states.size(); ++i) fs::last_write_time(states[i], when + std::chrono::nanoseconds(rng() % 6));
+  std::vector<std::string> results;
+  for (const int threads : {1, 8, 8, 3}) {
+    const std::string name = "rebuild-t" + std::to_string(results.size());
+    fs::create_directories(Root() / ".cache");
+    fs::copy(Root() / ".cache" / "rebuild0", Root() / ".cache" / name, fs::copy_options::recursive);
+    const fs::path copy = Root() / ".cache" / name / dir.filename();
+    for (const auto& file : fs::directory_iterator(dir)) fs::last_write_time(copy / file.path().filename(), fs::last_write_time(file.path()));
+    auto o = options(name, threads);
+    o.max_states = 9;
+    std::string text;
+    o.log = [&](const std::string& line) { text += std::regex_replace(line, std::regex("rebuild_ms=[0-9.]+"), "") + "\n"; };
+    {
+      Disk disk(o);
+      assert(disk.Entries() == 9 && disk.Bytes() == DiskBytes(copy));
+      text += std::to_string(disk.Bytes()) + " " + std::to_string(disk.Blocks()) + "\n";
+      for (const auto& file : fs::directory_iterator(copy)) assert(fs::exists(dir / file.path().filename()));
+      for (const char* suffix : {".state", ".block"})
+        for (const auto& file : Files(copy, suffix)) text += file.filename().string() + "\n";
+    }
+    results.push_back(std::regex_replace(text, std::regex(name), "folder"));
+    assert(results.back().find("broken=0") == std::string::npos && results.back().find("evict") != std::string::npos);
+    assert(results.back() == results.front());
+    fs::remove_all(Root() / ".cache" / name);
+  }
+  fs::remove_all(Root() / ".cache" / "rebuild0");
 }
 
 // A block file of another identity, or a valid block of another size under a listed block's name (a size or count
@@ -1695,6 +1902,41 @@ void LedgerPerBlock() {
   for (const auto& item : fs::directory_iterator(disk.Directory())) assert(item.path().filename() == ".lock");
 }
 
+// Eight block writers on a disk with slow syncs: the lock of the shared ledger has a bounded wait, and a writer that did
+// not get it in time left its bytes out of the ledger.
+void LedgerWithSlowSyncs() {
+  auto options = Options('u', "ledger-slow");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk disk(options);
+  const auto s = Make(Tokens(12 * kRows), 0, 56, nullptr, {{3, 0}});
+  sync_delay_ms = 60;
+  const bool written = Spill(disk, s).empty() && disk.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(written && disk.Blocks() == 12);
+  std::string day;
+  uint64_t total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(day == "2026-12-30" && total == disk.DayWritten() && total == disk.Stats().written_bytes);
+  // One sync of the ledger fails while a group waits for it. The bytes of that one caller are missing. The others of its
+  // group charge again, one at a time: at the same time they would wait for one lock until the limit.
+  options = Options('u', "ledger-slow-fault");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk faulty(options);
+  sync_delay_ms = 60;
+  ledger_sync_fault = 2;
+  const bool again = Spill(faulty, s).empty() && faulty.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(again && faulty.Blocks() == 12 && ledger_sync_fault == 0);
+  uint64_t block_file = 0;
+  for (const auto& item : fs::directory_iterator(faulty.Directory()))
+    if (item.path().extension() == ".block") block_file = item.file_size();
+  total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(block_file && faulty.DayWritten() == disk.DayWritten() && total == faulty.DayWritten() - block_file);
+}
+
 // The queue-time daily check subtracts the full blocks of the longest state on disk that the new state extends
 // with a budget below B's whole size, B still queues and writes.
 void QueueEstimate() {
@@ -1832,6 +2074,8 @@ int main(int argc, char** argv) {
   Sha256Paths();
   Sha256NullptrZeroAndConcurrentUseExtensions();
   ComposedDigestEqualsFlat();
+  ChecksumStreams();
+  ChargeGroupCountsOnce();
   BadCoverRefused();
   BlocksRoundTrip();
   BlocksEqualWholeFile();
@@ -1844,6 +2088,7 @@ int main(int argc, char** argv) {
   CrashOrphanBlocks();
   CrashMissingBlock();
   CrashTornFiles();
+  RebuildThreadsSameResult();
   ForeignBlockHeader();
   DamagedBlockAtRead();
   ReadPinsBlocks();
@@ -1868,6 +2113,7 @@ int main(int argc, char** argv) {
   StopFinishesState();
   FaultLeavesNoBlock();
   LedgerPerBlock();
+  LedgerWithSlowSyncs();
   QueueEstimate();
   ChargeOrder();
   OnlyTrain22NamesStay();

@@ -33,6 +33,15 @@ void SlotRules() {
   // The slot in this test binary is not stamped.
   stamped = true;
   assert(StateEpoch(binary, &stamped) == binary && !stamped);
+  // The lazy form gives the same epoch and mark. It hashes the binary only when the slot has no stamp.
+  int hashes = 0;
+  const auto hash = [&] { ++hashes; return binary; };
+  assert(StateEpochOrHash(epoch, hash, &stamped) == epoch && stamped && hashes == 0);
+  for (const std::string& bad : {zeros, epoch.substr(0, 63), std::string(64, 'G')}) {
+    hashes = 0, stamped = true;
+    assert(StateEpochOrHash(bad, hash, &stamped) == binary && !stamped && hashes == 1);
+  }
+  assert(StateEpochSlotDigits() == zeros);
 }
 
 // Every switch of kind kExactSpeed or kDiagnostic has exactly one rule with a reason, so a new switch must be
