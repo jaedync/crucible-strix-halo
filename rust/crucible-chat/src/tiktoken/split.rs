@@ -1,6 +1,9 @@
 //! The two split patterns of the served vocabularies as direct character scans. The regex engine takes most of the
 //! encode time, because the `\s+(?!\S)` lookahead puts the whole alternation on the backtracking path. A scan gives the
 //! same pieces: the tests compare it with the regex. Any other pattern keeps the regex.
+//!
+//! The patterns and the split step are those of openai/tiktoken (MIT, https://github.com/openai/tiktoken), with the
+//! changes that the Qwen4 and Tekken vocabularies make to the patterns.
 use crate::tokenizer::QWEN4_PAT_STR;
 use regex::Regex;
 use std::cell::Cell;

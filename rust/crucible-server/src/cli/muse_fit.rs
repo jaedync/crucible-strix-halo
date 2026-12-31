@@ -409,6 +409,8 @@ mod tests {
     #[test]
     fn charge_all_adds_the_shards_that_it_can_read() {
         let dir = std::env::temp_dir().join(format!("crucible-muse-shards-{}", std::process::id()));
+        // A run that stopped early can leave a folder with this process ID.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut expected = (0, 0);
         let paths: Vec<_> = (0..12u64)

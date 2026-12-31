@@ -1,6 +1,9 @@
 //! Cache only complete, independently tokenized pieces. A byte prefix inside a piece can change
 //! its last BPE merge when a turn appends text. The tokenizer and its vocabulary are immutable
 //! for the lifetime of this cache.
+//!
+//! The reuse of the pieces of a completion prompt has the same pattern as the tokenizer cache in the router of
+//! sgl-project/sglang (Apache-2.0, https://github.com/sgl-project/sglang/pull/11688).
 use super::{has_surrogate, Kind, NativeTokenizer};
 use crate::cli::startup::{Call, A};
 use crate::request::Request;

@@ -5,8 +5,8 @@
 use crate::fold_hasher::FoldHasher;
 use crate::Value;
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 const MAX_ENTRIES: usize = 16;
 /// The most bytes of one input with its result, and of all entries.
@@ -21,6 +21,10 @@ struct Entry<V> {
     bytes: usize,
     result: Arc<V>,
 }
+
+/// A client chooses the inputs, so the hash starts at a secret random value: a client cannot prepare inputs that share
+/// one hash.
+static HASH_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0u8));
 
 struct State<V> {
     /// The least recently used entry first.
@@ -50,6 +54,13 @@ pub fn list_bytes(items: &[Value]) -> usize {
     items.iter().map(value_bytes).sum()
 }
 
+/// The length goes first: the hasher fills the last word with zeros, so without it "a" and "a\0" have one hash for
+/// every seed.
+fn hash_text(text: &str, hasher: &mut FoldHasher) {
+    hasher.write_usize(text.len());
+    hasher.write(text.as_bytes());
+}
+
 /// Hash the value, and give its value_bytes: one walk for both.
 fn hash_value(value: &Value, hasher: &mut FoldHasher) -> usize {
     std::mem::discriminant(value).hash(hasher);
@@ -69,14 +80,14 @@ fn hash_value(value: &Value, hasher: &mut FoldHasher) -> usize {
                 0
             }
             Value::Big(text) | Value::Str(text) => {
-                text.hash(hasher);
+                hash_text(text, hasher);
                 text.len()
             }
             Value::List(items) => hash_list(items, hasher),
             Value::Dict(map) => {
                 map.len().hash(hasher);
                 let entry = |(key, item): (&String, &Value)| {
-                    key.hash(hasher);
+                    hash_text(key, hasher);
                     MAP_ENTRY_BYTES + key.len() + hash_value(item, hasher)
                 };
                 map.iter().map(entry).sum()
@@ -87,6 +98,14 @@ fn hash_value(value: &Value, hasher: &mut FoldHasher) -> usize {
 fn hash_list(items: &[Value], hasher: &mut FoldHasher) -> usize {
     items.len().hash(hasher);
     items.iter().map(|item| hash_value(item, hasher)).sum()
+}
+
+/// The hash of an input, and its bytes.
+fn hash_input(seed: u64, options: &str, lists: &[&[Value]]) -> (u64, usize) {
+    let mut hasher = FoldHasher::with_seed(seed);
+    hash_text(options, &mut hasher);
+    let bytes = options.len() + lists.iter().map(|list| hash_list(list, &mut hasher)).sum::<usize>();
+    (hasher.finish(), bytes)
 }
 
 /// True when no code can see a difference: the types, the order of the keys and the bits of a float are equal.
@@ -110,9 +129,8 @@ fn identical_lists(a: &[Value], b: &[Value]) -> bool {
 }
 
 impl<V> Entry<V> {
-    fn has_input(&self, options: &str, lists: &[&[Value]], input_hash: u64) -> bool {
-        self.input_hash == input_hash
-            && self.options == options
+    fn has_input(&self, options: &str, lists: &[&[Value]]) -> bool {
+        self.options == options
             && self.lists.len() == lists.len()
             && self.lists.iter().zip(lists).all(|(a, b)| identical_lists(a, b))
     }
@@ -146,19 +164,15 @@ impl<V> ExactCache<V> {
         if crate::surrogates::active().is_some() {
             return compute().map(Arc::new);
         }
-        // Equal hashes of different inputs cost one comparison with each entry, and at most one early copy.
-        let mut hasher = FoldHasher::default();
-        options.hash(&mut hasher);
-        let input_bytes = options.len() + lists.iter().map(|list| hash_list(list, &mut hasher)).sum::<usize>();
+        let (input_hash, input_bytes) = hash_input(*HASH_SEED, options, lists);
         if input_bytes > MAX_ENTRY_BYTES {
             return compute().map(Arc::new);
         }
-        let input_hash = hasher.finish();
         if let Some(result) = self.find(options, lists, input_hash) {
             return Ok(result);
         }
         let result = Arc::new(compute()?);
-        let bytes = input_bytes + result_bytes(&result);
+        let bytes = input_bytes.saturating_add(result_bytes(&result));
         if bytes <= MAX_ENTRY_BYTES && self.seen_before(input_hash) {
             self.keep(Entry {
                 options: options.to_owned(),
@@ -186,12 +200,13 @@ impl<V> ExactCache<V> {
 
     fn find(&self, options: &str, lists: &[&[Value]], input_hash: u64) -> Option<Arc<V>> {
         // Compare outside the lock: a request with other tools does not wait for it.
-        let same_hash: Vec<_> =
-            self.state().entries.iter().filter(|entry| entry.input_hash == input_hash).cloned().collect();
-        let found = same_hash.iter().find(|entry| entry.has_input(options, lists, input_hash))?;
+        let found = self.state().entries.iter().find(|entry| entry.input_hash == input_hash).cloned()?;
+        if !found.has_input(options, lists) {
+            return None;
+        }
         let entries = &mut self.state().entries;
         if let Some(entry) =
-            entries.iter().position(|entry| Arc::ptr_eq(entry, found)).and_then(|at| entries.remove(at))
+            entries.iter().position(|entry| Arc::ptr_eq(entry, &found)).and_then(|at| entries.remove(at))
         {
             entries.push_back(entry);
         }
@@ -203,9 +218,9 @@ impl<V> ExactCache<V> {
         let mut dropped = Vec::new();
         let mut state = self.state();
         let entries = &mut state.entries;
-        let lists: Vec<&[Value]> = entry.lists.iter().map(Vec::as_slice).collect();
-        // Two requests can compute one result at the same time.
-        if entries.iter().any(|kept| kept.has_input(&entry.options, &lists, entry.input_hash)) {
+        // Two requests can compute one result at the same time. Another input with this hash stays without an entry, so
+        // the lock is never held for a comparison of inputs.
+        if entries.iter().any(|kept| kept.input_hash == entry.input_hash) {
             return;
         }
         let mut bytes = entry.bytes + entries.iter().map(|entry| entry.bytes).sum::<usize>();
@@ -348,6 +363,51 @@ mod tests {
             }
         });
         assert_eq!(kept(&cache).0, 1);
+    }
+
+    #[test]
+    fn the_hash_of_an_input_depends_on_a_random_seed() {
+        let value = json(r#"{"name": "a", "strict": true}"#);
+        let lists: &[&[Value]] = &[std::slice::from_ref(&value)];
+        assert_eq!(hash_input(7, "a", lists), hash_input(7, "a", lists));
+        assert_ne!(hash_input(7, "a", lists).0, hash_input(8, "a", lists).0);
+        let cache = ExactCache::new();
+        lookup(&cache, "a", &value);
+        let seen: Vec<u64> = cache.state().seen.iter().copied().collect();
+        assert_eq!(seen, [hash_input(*HASH_SEED, "a", lists).0]);
+        assert_ne!(seen, [hash_input(0, "a", lists).0], "the cache must not use a fixed seed");
+    }
+
+    /// A seed does not separate two inputs that give the hasher the same words.
+    #[test]
+    fn texts_with_zero_bytes_and_moved_boundaries_have_different_hashes() {
+        let texts = ["a", "a\0", "a\0\0", "a\0\0\0\0\0\0", "a\0\0\0\0\0\0\0", "a\0\0\0\0\0\0\u{1}", "", "\0"];
+        let text = |text: &str| Value::Str(text.into());
+        let mut inputs: Vec<Vec<Value>> = texts.iter().map(|t| vec![text(t)]).collect();
+        inputs.extend(texts.iter().map(|key| vec![Value::Dict(Dict::from_iter([(key.to_string(), Value::Null)]))]));
+        inputs.extend([vec![text("ab"), text("c")], vec![text("a"), text("bc")], vec![text("abc"), text("")]]);
+        for seed in [0, 1, *HASH_SEED] {
+            let hashes: std::collections::HashSet<u64> =
+                inputs.iter().map(|input| hash_input(seed, "", &[input]).0).collect();
+            assert_eq!(hashes.len(), inputs.len(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn an_input_with_the_hash_of_an_entry_gets_its_own_result_and_no_entry() {
+        let cache = ExactCache::new();
+        let entry = |options: &str| Entry {
+            options: options.to_owned(),
+            lists: vec![],
+            input_hash: 5,
+            bytes: options.len(),
+            result: Arc::new(options.to_owned()),
+        };
+        cache.keep(entry("a"));
+        cache.keep(entry("b"));
+        assert_eq!(kept(&cache), (1, 1));
+        assert_eq!(cache.find("a", &[], 5).as_deref().map(String::as_str), Some("a"));
+        assert!(cache.find("b", &[], 5).is_none());
     }
 
     fn values() -> impl Strategy<Value = Value> {
