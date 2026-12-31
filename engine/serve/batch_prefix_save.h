@@ -2,6 +2,16 @@
 #pragma once
 #include "batch_prefix_cache.h"
 
+namespace crucible {
+// Text already has the right key. Only image rows need substitutions in a separate buffer.
+inline std::span<const int> BatchPromptKey(const ServeRequest& request, size_t count, std::vector<int>& storage) {
+  const auto tokens = std::span<const int>(request.ids).first(count);
+  if (request.images.empty()) return tokens;
+  storage = RequestCacheKey(request, tokens);
+  return storage;
+}
+}  // namespace crucible
+
 // The next request on `slot` overwrites its tail ("One copy"). The host saves that
 // state now unless it holds it already. The stream is unchanged since Tail truncated and kept it, so these are the
 // bytes that Tail would have saved. A request that continues from the tail repeats it: the save is trusted.
@@ -93,8 +103,8 @@ bool BatchPrefixCacheT<E>::KeepFrontier(const crucible::ServeRequest& r, size_t 
     if (frontier.retention != crucible::CacheRetention::Session || !crucible::SlotFrontierGrid(cursor, rows_))
       return false;
     if (MtpHistory(r) && mtp_->Live(Slot(), cursor)) return false;
-    const auto key = Key(r, r.ids);
-    const std::span<const int> below(key.data(), cursor);
+    std::vector<int> storage;
+    const auto below = crucible::BatchPromptKey(r, cursor, storage);
     // Asked before the marks below, as Capture asks it before Admit.
     const crucible::SlotFrontier meta{size_t(r.cache_prefix_tokens), frontier.speculative,
                                       cache_.ProvenBelow(below, Policy(r.tenant))};
@@ -176,11 +186,12 @@ void BatchPrefixCacheT<E>::Capture(const crucible::ServeRequest& r, size_t curso
       if (!base.snapshot || base.rows <= cursor) bases_.Hold(slot, snapshot);
       return snapshot;
     };
-    const auto key = Key(r, r.ids);
+    std::vector<int> storage;
+    const auto prefix = crucible::BatchPromptKey(r, cursor, storage);
+    const auto tokens = std::span<const int>(r.ids).first(cursor);
     const auto share = Share(sequence, state, bytes, base);
-    const bool saved = cache_.Capture(key, Policy(r.tenant), frontier, bytes, SaveAvailable(), save, r.ids, share);
+    const bool saved = cache_.Capture(prefix, Policy(r.tenant), frontier, bytes, SaveAvailable(), save, tokens, share);
     if (!saved) {
-      const auto prefix = std::span<const int>(key).first(cursor);
       cache_.NoteRefused(prefix, Policy(r.tenant));
       if (frontier.retention == crucible::CacheRetention::Session && !frontier.speculative)
         Direct(slot, prefix, Policy(r.tenant), cursor, false, bytes, share, save);

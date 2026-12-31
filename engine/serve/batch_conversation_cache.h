@@ -148,6 +148,10 @@ class BatchConversationCache {
     size_t prompt = 0;
     // The miss ledger (start plan B1a): the conversation counter of this state (not a hash of its tokens).
     uint64_t lineage = 0;
+    // The validated history is the text key. Image digests need a separate immutable key.
+    std::vector<int> image_key{};
+    std::vector<uint64_t> grid{};  // The prefix hashes already computed for lineage, up to kLostHashes.
+    std::span<const int> Key() const { return image_key.empty() ? snapshot->hist : image_key; }
   };
   // The eviction hook holds `this`, and a copy would point at the dead original (L7, review): no copies.
   BatchConversationCache(const BatchConversationCache&) = delete;
@@ -163,7 +167,7 @@ class BatchConversationCache {
         probation_(probation), idle_seconds_(idle_seconds) {
     // An earlier change: every eviction is remembered, so a turn that finds nothing can name a state that left the cache,
     // also without a disk tier. The spill hook (the disk tier) is optional and only adds the disk's copy.
-    cache_.SetEvicted([this](const Item& item, int tier) { OnEvicted(item, tier); });
+    cache_.SetEvicted([this](Item& item, int tier) { OnEvicted(item, tier); });
   }
   // Tests set the wall clock (seconds); the default is the steady clock.
   void SetClock(std::function<double()> clock) { clock_now_ = std::move(clock); }
@@ -308,7 +312,8 @@ class BatchConversationCache {
     if (!bytes || bytes > cache_.Budget()) return Refuse("budget");
     if (HasSharedKey(hist, policy)) return Refuse("present");
     const uint64_t parent = Parent(hist, policy);  // before eviction can remove it
-    const uint64_t lineage = LineageFor(hist, policy);  // the miss ledger, also before eviction
+    std::vector<uint64_t> grid;
+    const uint64_t lineage = LineageFor(hist, policy, true, &grid);  // before eviction
     const bool proven = ExtendsProven(hist, policy);  // also before eviction
     auto replaced = trusted ? Supersede(hist, policy, [](const Entry& entry) {
       return entry.retention == CacheRetention::Session;
@@ -328,7 +333,9 @@ class BatchConversationCache {
         throw std::runtime_error("session replay needs a generated tail with target state or full MTP rows");
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), CacheRetention::Session, guarded,
                                                  ++serials_, parent, prompt_tokens, lineage});
-      return Insert(hist, policy, bytes, std::move(entry), replaced, trusted, trusted || proven);
+      entry->grid = std::move(grid);
+      if (hist.data() != tokens.data()) entry->image_key.assign(hist.begin(), hist.end());
+      return Insert(policy, bytes, std::move(entry), replaced, trusted, trusted || proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -358,7 +365,8 @@ class BatchConversationCache {
         });
     // Admit counts older superseded points first and defers the deepest when host memory allows.
     const bool proven = proven_before || ExtendsProven(ids.first(frontier.position), policy);
-    const uint64_t lineage = LineageFor(ids.first(frontier.position), policy);  // the miss ledger, before eviction
+    std::vector<uint64_t> grid;
+    const uint64_t lineage = LineageFor(ids.first(frontier.position), policy, true, &grid);  // before eviction
     if (!Admit(bytes, available, frontier.retention, false, frontier.speculative, share, &replaced.fallback, true,
                ids.first(frontier.position), &policy))
       return Unmark(replaced.marked, refusal_);
@@ -375,7 +383,9 @@ class BatchConversationCache {
       auto entry = std::make_shared<Entry>(Entry{std::move(lease), std::move(snapshot), frontier.retention, false,
                                                  ++serials_, 0, frontier.position, lineage});
       // A prompt frontier holds client tokens, so it is a confirmed resume point; a speculative one is not yet.
-      return Insert(ids.first(frontier.position), policy, bytes, std::move(entry), replaced, !frontier.speculative, proven);
+      entry->grid = std::move(grid);
+      if (ids.data() != tokens.data()) entry->image_key.assign(ids.begin(), ids.begin() + frontier.position);
+      return Insert(policy, bytes, std::move(entry), replaced, !frontier.speculative, proven);
     } catch (const std::bad_alloc&) {
       return Unmark(replaced.marked, "memory");
     }
@@ -736,7 +746,7 @@ class BatchConversationCache {
     return out;
   }
  private:
-  using Cache = PrefixCache<Entry, ConversationPolicy>;
+  using Cache = PrefixCache<Entry, ConversationPolicy, std::span<const int>>;
   using Item = typename Cache::Entry;
   using DeferredEviction = typename Cache::DeferredEviction;
   struct Supersession {
@@ -771,9 +781,11 @@ class BatchConversationCache {
   static constexpr uint64_t kHashSeed = 0xcbf29ce484222325ull;
   // The hash at every grid point and then the hash of the whole key (empty: a key shorter than one grid point, whose
   // whole-key hash is all that a record needs).
-  static void Fingerprint(std::span<const int> key, std::vector<uint64_t>& out) {
-    uint64_t hash = kHashSeed;
-    for (size_t i = 0; i < key.size(); ++i) {
+  static void Fingerprint(std::span<const int> key, std::vector<uint64_t>& out, std::span<const uint64_t> grid = {}) {
+    out.reserve(std::min(key.size() / kLostGrid, kLostHashes) + 1);
+    out.assign(grid.begin(), grid.end());
+    uint64_t hash = grid.empty() ? kHashSeed : grid.back();
+    for (size_t i = grid.size() * kLostGrid; i < key.size(); ++i) {
       hash = Mix(hash, key[i]);
       if ((i + 1) % kLostGrid == 0 && out.size() < kLostHashes) out.push_back(hash);
     }
@@ -786,6 +798,7 @@ class BatchConversationCache {
   class PromptHashes {
    public:
     explicit PromptHashes(std::span<const int> ids) : ids_(ids) {}
+    std::vector<uint64_t> TakeGrid() { return std::move(grid_); }
     size_t Shared(const Lost& lost) {
       if (lost.hashes.empty()) return 0;
       const size_t points = std::min(lost.hashes.size() - 1, ids_.size() / kLostGrid);  // the last hash: the whole key
@@ -822,15 +835,18 @@ class BatchConversationCache {
   };
   // Returns the record's id (0: no record).
   uint64_t RememberLost(std::span<const int> key, const ConversationPolicy& policy, size_t prompt, double at, bool refused,
-                        const char* cause = "evict", uint64_t lineage = 0, int durable = 0) noexcept {
+                        const char* cause = "evict", uint64_t lineage = 0, int durable = 0,
+                        std::span<const uint64_t> grid = {}) noexcept {
     const auto& lost = lost_;
     // A diagnostic must never stop a save or a turn (L8, review): a failed allocation drops the record only.
     try {
       if (key.empty()) return 0;
       std::vector<uint64_t> hashes;
-      Fingerprint(key, hashes);
-      if (hashes.empty()) return 0;
-      std::erase_if(*lost, [&](const Lost& old) { return old.length == key.size() && old.hashes == hashes; });
+      Fingerprint(key, hashes, grid);
+      // The whole-key hash rejects unrelated records before comparing long common prefixes.
+      std::erase_if(*lost, [&](const Lost& old) {
+        return old.length == key.size() && old.hashes.back() == hashes.back() && old.hashes == hashes;
+      });
       // A save that did not name its prompt is a prompt state: `prompt` 0 would report any difference as a reply one.
       const uint64_t id = ++lost_ids_;
       lost->insert(lost->begin(), Lost{std::move(hashes), policy, key.size(), prompt ? prompt : key.size(), at,
@@ -895,7 +911,8 @@ class BatchConversationCache {
   }
   // The lineage number of a new state of `key`: the number of the host entry or lost record that shares the most of
   // it, when that is half of the key or more; else a new number. A counter, never a hash of the tokens.
-  uint64_t LineageFor(std::span<const int> key, const ConversationPolicy& policy, bool assign = true) {
+  uint64_t LineageFor(std::span<const int> key, const ConversationPolicy& policy, bool assign = true,
+                      std::vector<uint64_t>* grid = nullptr) {
     size_t best = 0;
     uint64_t lineage = 0;
     cache_.ForEach(policy, [&](std::span<const int> ids, const Entry& entry) {
@@ -907,6 +924,7 @@ class BatchConversationCache {
       if (!(record.policy == policy) || !record.lineage) continue;
       if (const size_t shared = hashes.Shared(record); shared > best) best = shared, lineage = record.lineage;
     }
+    if (grid) *grid = hashes.TakeGrid();
     if (lineage && best * 2 >= key.size()) return lineage;
     return assign ? ++lineages_ : 0;
   }
@@ -919,19 +937,22 @@ class BatchConversationCache {
   }
   // An entry left the cache: remember it for the miss diagnostic, and hand it to the spill hook when there is one.
   // No device state is kept, only the key (a fixed count of them).
-  void OnEvicted(const Item& item, int tier) {
+  void OnEvicted(Item& item, int tier) {
     // A superseded entry and a copy of a slot's state leave with a successor in place: they cause no miss. A read-ahead
     // point is not lost either: the hook goes back into the cache when the disk state is not ready (L5, review). The
     // record changes only: the spill hook still gets the tiers that it got before, and not those two.
     uint64_t lost = 0;
     if (tier >= kStale && tier != kReadAhead)
       lost = RememberLost(item.ids, item.policy, item.snapshot->prompt, item.active_at, false,
-                          tier == kStale || tier == kIdle ? "idle" : "evict", item.snapshot->lineage);
+                          tier == kStale || tier == kIdle ? "idle" : "evict", item.snapshot->lineage, 0, item.snapshot->grid);
     const bool record_read_ahead = tier == kReadAhead && bool(read_ahead_evicted_);
     if (tier < kStale || (!spill_ && !record_read_ahead))
       return;  // a superseded entry or a copy is not a state that the disk tier keeps
-    victims_->push_back({item.ids, item.policy, item.snapshot, tier, Freed(item, *kept_), item.bytes,
-                         tier == kReadAhead ? std::optional<Item>(item) : std::nullopt, lost});
+    // Allocate the queue slot before moving any data out of the live entry.
+    const size_t freed = Freed(item, *kept_);
+    // Evict still needs the source link to reparent children. PrefixLink is copy-only:
+    // moving this entry leaves item.prefix intact and gives the queued victim an empty link.
+    victims_->emplace_back(std::move(item), tier, freed, lost);
   }
   static size_t CommonPrefix(std::span<const int> a, std::span<const int> b) {
     constexpr size_t kBlock = 64;
@@ -1001,8 +1022,9 @@ class BatchConversationCache {
   static bool PdLeased(const Item& item) { return item.snapshot->memory.use_count() > 1; }
   // Insert can remove an exact match or a deferred victim. A PD reader can take either while create() runs.
   // `proven`: the request itself continued its branch (a trusted tail). A save that extends a proven state is proven.
-  bool Insert(std::span<const int> key, const ConversationPolicy& policy, size_t bytes,
-              std::shared_ptr<const Entry> entry, const Supersession& replaced, bool confirmed, bool proven) {
+  bool Insert(const ConversationPolicy& policy, size_t bytes, std::shared_ptr<const Entry> entry,
+              const Supersession& replaced, bool confirmed, bool proven) {
+    const auto key = entry->Key();
     std::lock_guard lock(index_mutex_);
     bool leased = false;
     cache_.ForEachState(policy, [&](const Item& item) {
@@ -1216,21 +1238,20 @@ class BatchConversationCache {
   // the queue may take (SpillBudgetRoom). A victim leaves the hook's `room` the smaller of the two.
   void HandVictims(uint64_t room, uint64_t budget_room = UINT64_MAX) {
     if (victims_->empty()) return;
-    const auto victims = std::move(*victims_);
+    auto victims = std::move(*victims_);
     victims_->clear();
-    for (const auto& victim : victims) {
-      const bool spilled =
-          spill_ && spill_(victim.key, victim.policy, victim.entry, victim.tier, std::min(room, budget_room));
-      if (spill_ && victim.lost)
-        if (Lost* record = FindLost(victim.lost))
-          ApplySpill(*record, victim.key, victim.policy, spilled ? "queued" : spill_word_ ? spill_word_() : "spill");
+    for (auto& [item, tier, freed, lost] : victims) {
+      const bool spilled = spill_ && spill_(item.ids, item.policy, item.snapshot, tier, std::min(room, budget_room));
+      if (spill_ && lost)
+        if (Lost* record = FindLost(lost))
+          ApplySpill(*record, item.ids, item.policy, spilled ? "queued" : spill_word_ ? spill_word_() : "spill");
       if (spilled) {
-        room -= std::min<uint64_t>(room, victim.freed);
-        if (budget_room != UINT64_MAX) budget_room -= std::min<uint64_t>(budget_room, victim.bytes);
+        room -= std::min<uint64_t>(room, freed);
+        if (budget_room != UINT64_MAX) budget_room -= std::min<uint64_t>(budget_room, item.bytes);
       }
-      if (victim.tier == kReadAhead && read_ahead_evicted_ &&
-          !read_ahead_evicted_(victim.key, victim.policy, victim.bytes, spilled) && victim.item) {
-        cache_.Reinsert(*victim.item);
+      if (tier == kReadAhead && read_ahead_evicted_ &&
+          !read_ahead_evicted_(item.ids, item.policy, item.bytes, spilled)) {
+        cache_.Reinsert(std::move(item));
         read_ahead_kept_ = true;
       }
     }
@@ -1353,13 +1374,9 @@ class BatchConversationCache {
   uint64_t attempts_ = 0, serials_ = 0;
   BatchCacheSave last_;
   struct Victim {
-    std::vector<int> key;
-    ConversationPolicy policy;
-    std::shared_ptr<const Entry> entry;
+    Item item;  // Keep the marks too: the disk can refuse a read-ahead eviction.
     int tier;
     size_t freed;  // the host memory that the eviction frees (Freed, with the chunks that the save keeps)
-    size_t bytes;  // the entry's budget bytes
-    std::optional<Item> item;  // a read-ahead point (kReadAhead) with its marks, to put back when the disk refuses it
     uint64_t lost = 0;  // its lost record (0: none)
   };
   Spill spill_;

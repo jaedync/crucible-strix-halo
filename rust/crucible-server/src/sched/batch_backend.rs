@@ -21,6 +21,7 @@ use crate::error::{ApiError, Fail, Res};
 use crate::request::{Request, MTP_WINDOW};
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -881,7 +882,7 @@ pub fn batch_continue(
 ) -> SchedResult<Arc<SchedJob>> {
     let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
     if job.is_held() && !job.is_cancelled() {
-        let follow = build_job(shared, ids, &batched_request(request)?, &options)?;
+        let follow = build_job(shared, ids, batched_request(request)?.as_ref(), &options)?;
         super::append::enqueue_append(shared, &follow)?;
         return Ok(follow);
     }
@@ -891,8 +892,8 @@ pub fn batch_continue(
 }
 
 /// The speculation settings that the batched engine runs, or a 400 for the ones that only serial mode has.
-fn batched_request(request: &Request) -> SchedResult<Request> {
-    let mut request = request.clone();
+fn batched_request(request: &Request) -> SchedResult<Cow<'_, Request>> {
+    let mut request = Cow::Borrowed(request);
     if request.spec != 0 && request.max_tokens > 1 {
         // G6a: solo speculative steps with one fixed head; serial serve is the reference.
         let serial_only: Vec<(&str, &str)> = [
@@ -912,7 +913,9 @@ fn batched_request(request: &Request) -> SchedResult<Request> {
                 "spec",
             )));
         }
-        request.draft_adapt = Some(0);
+        if request.draft_adapt != Some(0) {
+            request.to_mut().draft_adapt = Some(0);
+        }
     }
     Ok(request)
 }
@@ -1206,6 +1209,87 @@ impl Backend for BatchedEngineBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_request_borrows_unless_it_changes_the_draft_policy() {
+        for (spec, max_tokens, adapt) in [(0, 8, None), (7, 1, Some(1)), (7, 8, Some(0)), (7, 8, None)] {
+            let mut req = Request::new("chat", "crucible", max_tokens, spec);
+            req.draft_adapt = adapt;
+            req.messages.push(Value::Dict(crate::dict! {"role" => "user", "content" => "hello"}));
+            req.tools.push(Value::Dict(crate::dict! {"type" => "function"}));
+            req.images.push(crate::vision::VisionImage {
+                height: 32,
+                width: 32,
+                unit: 32,
+                row_end: false,
+                downsample_ratio: 0,
+                rgb: Arc::from([0; 32 * 32 * 3]),
+                digest: "ab".repeat(32),
+            });
+            let checked = batched_request(&req).unwrap();
+            let changed = spec != 0 && max_tokens > 1 && adapt.is_none();
+            assert_eq!(checked.draft_adapt, if changed { Some(0) } else { adapt });
+            assert_eq!(req.draft_adapt, adapt);
+            if !changed {
+                assert_eq!(checked.messages.as_ptr(), req.messages.as_ptr());
+                assert_eq!(checked.tools.as_ptr(), req.tools.as_ptr());
+                assert_eq!(checked.images.as_ptr(), req.images.as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn batched_request_choices_keep_wire_bytes_turns_and_order() {
+        use crate::sched::testkit::scripted;
+        use crucible_chat::pyjson::dumps;
+
+        let state = scripted();
+        state.clock.set(42.0);
+        let shared = state.batch.shared;
+        let ids = [11, 12, 13];
+        let opts = SubmitOptions::new();
+        for (spec, adapt) in [(0, None), (7, None), (7, Some(0))] {
+            let mut req = Request::new("chat", "crucible", 8, spec);
+            req.draft_adapt = adapt;
+            req.choice_seeds = vec![89, 37, 91];
+            let choices = req.choices();
+            let jobs = batch_submit_choices(&shared, &ids, &choices, &opts, &mut || false).unwrap();
+            assert_eq!(jobs.len(), choices.len());
+            assert!(Arc::ptr_eq(&shared.jobs.get_nowait().unwrap(), &jobs[0]));
+            assert!(shared.jobs.is_empty());
+            for (job, mut expected) in jobs.iter().zip(choices) {
+                if spec != 0 {
+                    expected.draft_adapt = Some(0);
+                }
+                let reference = build_job(&shared, &ids, &expected, &opts).unwrap();
+                let wire = reference.payload.prompt.as_ref().unwrap().line();
+                assert_eq!(job.payload.prompt.as_ref().unwrap().line(), wire);
+                let turn = |j: &SchedJob| dumps(&Value::Dict(lock(&j.turn).clone()));
+                assert_eq!(turn(job), turn(&reference));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_request_checks_each_choice_before_admission() {
+        let shared = crate::sched::testkit::scripted().batch.shared;
+        lock(&shared.admission).limit = 0;
+        let valid = Request::new("chat", "crucible", 8, 7);
+        let invalid = Request { draft_head: "full".into(), draft_q: 0.0, draft_adapt: Some(1), ..valid.clone() };
+        let choices = [valid, invalid];
+        let result = batch_submit_choices(&shared, &[11], &choices, &SubmitOptions::new(), &mut || false);
+        let Err(SchedError::Api(err)) = result else { panic!("expected a speculation error") };
+        assert_eq!((err.status, err.param.as_deref()), (400, Some("spec")));
+        assert_eq!(
+            err.message,
+            concat!(
+                "The batched server does not support draft_head full, draft_adapt 1, draft_q 0. ",
+                "Use draft_head 64k, draft_adapt 0, draft_q above 0, or start the server with --serial (rollback only)."
+            )
+        );
+        assert!(shared.jobs.is_empty());
+        assert_eq!(shared.pending_tokens(), 0);
+    }
 
     #[test]
     fn cancelled_submission_never_enters_the_local_queue() {

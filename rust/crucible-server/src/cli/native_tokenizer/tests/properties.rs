@@ -177,6 +177,55 @@ fn an_image_that_ends_in_the_generation_prompt_keeps_its_error() {
 }
 
 #[test]
+fn cached_generation_suffix_matches_the_full_chat_for_each_thinking_mode() {
+    let qwen = load("qwen4", &flash_added(), FLASH);
+    let deepseek = vision::deepseekv41::dsv41_tokenizer("generation-suffix");
+    for tok in [&qwen, &deepseek] {
+        let mut req = chat("rules", "hello", false);
+        for word in [None, Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")] {
+            req.effort_word = word.map(str::to_owned);
+            for level in ["low", "high", "xhigh"] {
+                req.reasoning_effort = level.into();
+                for (thinking, phase) in [(true, None), (false, None), (true, Some(false)), (true, Some(true))] {
+                    req.enable_thinking = thinking;
+                    req.in_thinking = phase;
+                    let mut ids = tok.encode(&req).unwrap();
+                    let history = tok.encode_chat_ids(&req, false, None).unwrap();
+                    let cut = history.len() as i64;
+                    assert!(ids.starts_with(&history));
+                    assert_eq!(tok.before_generation_prompt(&req, &ids), Some(cut));
+                    assert!(matches!(tok.cache_prefix_tokens(&req, &ids).unwrap(), Value::Int(n) if n == cut));
+                    let suffix = &ids[history.len()..];
+                    let mut cached = tok.token_ids.generation.iter().filter_map(|cell| cell.get()?.as_deref());
+                    assert!(cached.any(|stored| stored == suffix));
+                    *ids.last_mut().unwrap() = -1;
+                    assert_eq!(tok.before_generation_prompt(&req, &ids), None);
+                    assert_eq!(tok.history_tokens(&req, &ids).unwrap(), cut);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_partial_deepseek_control_falls_back_only_for_its_own_suffix() {
+    use crucible_chat::deepseekv41::{ASSISTANT, REQUIRED_CONTROL_TOKENS};
+
+    let mut added: Vec<_> = REQUIRED_CONTROL_TOKENS.into_iter().zip(128_000..).collect();
+    // A longer control takes the first part of <think>, so plain text follows it.
+    let partial = format!("{ASSISTANT}<th");
+    added.push((&partial, 128_900));
+    let tok = load("deepseek_v41", &added, FLASH);
+    for thinking in [true, false, true] {
+        let req = chat("rules", "hello", thinking);
+        let ids = tok.encode(&req).unwrap();
+        let cut = encoded_history(&tok, &req, &ids);
+        assert_eq!(tok.before_generation_prompt(&req, &ids), (!thinking).then_some(cut));
+        assert_eq!(tok.history_tokens(&req, &ids).unwrap(), cut);
+    }
+}
+
+#[test]
 fn random_merges_never_take_the_split() {
     let json = synthetic_hf_tokenizer_json(&flash_added()).replacen(r#""dropout": null"#, r#""dropout": 0.5"#, 1);
     assert!(json.contains("0.5"));
@@ -187,6 +236,7 @@ fn random_merges_never_take_the_split() {
         let req = chat("rules", "hello", true);
         assert!(!tok.is_deterministic_tokenizer());
         assert!(tok.before_generation_prompt(&req, &tok.encode(&req).unwrap()).is_none());
+        assert!(tok.token_ids.generation.iter().all(|cell| cell.get().is_none()));
     }
 }
 

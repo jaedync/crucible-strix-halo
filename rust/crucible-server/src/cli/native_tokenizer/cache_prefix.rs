@@ -3,7 +3,7 @@ use super::{to_i64, Kind, NativeTokenizer};
 use crate::error::Res;
 use crate::request::Request;
 use crate::vision::expand_pads;
-use crucible_chat::qwen4::{template_effort, Qwen4ChatEncoder};
+use crucible_chat::qwen4::Qwen4ChatEncoder;
 use crucible_chat::{deepseekv41, Value};
 
 impl NativeTokenizer {
@@ -42,25 +42,24 @@ impl NativeTokenizer {
         if !self.is_deterministic_tokenizer() {
             return None;
         }
+        let suffixes = &self.token_ids.generation;
         let suffix = match &self.kind {
-            Kind::Qwen4 { segment, encoder } => {
-                let word = request.effort_word.as_deref().map(Value::str).unwrap_or(Value::Null);
-                let thinking = Value::Bool(request.enable_thinking);
-                let effort = template_effort(&thinking, &word, &Value::str(&request.reasoning_effort));
-                encoder.to_tokens(segment, &Qwen4ChatEncoder::generation_segments(effort)).ok()?
-            }
+            // Qwen4's effort word changes the system line. Only thinking on or off changes the suffix.
+            Kind::Qwen4 { segment, encoder } => suffixes[usize::from(request.enable_thinking)].get_or_init(|| {
+                let segments = Qwen4ChatEncoder::generation_segments(Self::qwen4_effort(request));
+                encoder.to_tokens(segment, &segments).ok().map(to_i64)
+            }),
             Kind::DeepseekV41 { tokenizer } => {
                 let thinking = request.enable_thinking && request.in_thinking != Some(false);
-                let suffix = tokenizer.tokenize_segment(deepseekv41::generation_prefix(thinking), true).ok()?;
-                // Plain text could merge with the text before it. A control token never does.
-                if !suffix.iter().all(|&id| tokenizer.id_to_control(id).is_some()) {
-                    return None;
-                }
-                suffix
+                suffixes[usize::from(thinking)].get_or_init(|| {
+                    let ids = tokenizer.tokenize_segment(deepseekv41::generation_prefix(thinking), true).ok()?;
+                    // Plain text could merge with the text before it. A control token never does.
+                    ids.iter().all(|&id| tokenizer.id_to_control(id).is_some()).then(|| to_i64(ids))
+                })
             }
             _ => return None,
         };
-        ids.strip_suffix(to_i64(suffix).as_slice()).map(|history| history.len() as i64)
+        ids.strip_suffix(suffix.as_deref()?).map(|history| history.len() as i64)
     }
 
     /// The chat of request without the generation prompt. A reply that another request records after the encoding of

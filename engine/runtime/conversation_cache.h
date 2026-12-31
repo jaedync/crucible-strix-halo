@@ -12,7 +12,8 @@
 #include <functional>
 
 namespace crucible {
-template <class Snapshot, class Policy = int>
+// A span key must refer to immutable storage owned by the entry's snapshot, never the request.
+template <class Snapshot, class Policy = int, class KeyStorage = std::vector<int>>
 class PrefixCache {
  public:
   explicit PrefixCache(size_t budget) : budget_(budget) {}
@@ -22,7 +23,7 @@ class PrefixCache {
   };
   // Batch retention fields (BatchConversationCache). Serial serve leaves them at zero.
   struct Entry {
-    std::vector<int> ids;
+    KeyStorage ids;
     Policy policy;
     size_t bytes;
     std::shared_ptr<const Snapshot> snapshot;
@@ -96,7 +97,7 @@ class PrefixCache {
     // Staged reads can occupy the entire budget. A failed reservation must preserve a matching entry.
     if (reserve && Outside() > budget_ - bytes) return false;
     std::list<Entry> incoming;
-    incoming.push_front({std::vector<int>(ids.begin(), ids.end()), policy, bytes, std::move(snapshot)});
+    incoming.push_front({KeyStorage(ids.begin(), ids.end()), policy, bytes, std::move(snapshot)});
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
       if (it->policy == policy && it->ids.size() == ids.size() && IsTokenPrefix(it->ids, ids)) {
         bytes_ -= it->bytes;
@@ -204,8 +205,8 @@ class PrefixCache {
   size_t Entries() const { return entries_.size(); }
   size_t Evictions() const { return evictions_; }
   size_t SupersededEvictions() const { return superseded_evictions_; }
-  // Runs for each entry that eviction removes, with its tier, before it leaves (the disk tier, state_disk.h).
-  void SetEvicted(std::function<void(const Entry&, int tier)> evicted) { evicted_ = std::move(evicted); }
+  // The hook may move the key and snapshot. Accounting and the prefix links stay in the list until unlink.
+  void SetEvicted(std::function<void(Entry&, int tier)> evicted) { evicted_ = std::move(evicted); }
  private:
   struct LinkTraits {
     static std::span<const int> Key(const Entry& entry) { return entry.ids; }
@@ -235,7 +236,7 @@ class PrefixCache {
   }
   size_t budget_, bytes_ = 0, evictions_ = 0, superseded_evictions_ = 0;
   std::list<Entry> entries_;
-  std::function<void(const Entry&, int)> evicted_;
+  std::function<void(Entry&, int)> evicted_;
   std::function<size_t()> outside_;
 };
 }  // namespace crucible

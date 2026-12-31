@@ -2,6 +2,7 @@
 // but the serve default and its measurements assume the same drafts at a fraction of the CPU time).
 #include <cassert>
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <vector>
 #include "../engine/runtime/draft_policy.h"
@@ -9,7 +10,45 @@
 using crucible::LookupDraft;
 using crucible::LookupIndex;
 
+// A token at a time keeps the original bucket chains, including expired entries.
+static void CheckWindowAndReuse() {
+  std::mt19937 rng(414);
+  for (int minimum : {2, 4, 8, 19}) {
+    LookupIndex bulk(minimum, 47);
+    for (int trial = 0; trial < 100; ++trial) {
+      bulk.Clear();
+      LookupIndex single(minimum, 47);
+      std::vector<int> prompt(47 + rng() % 300);
+      for (auto& token : prompt) token = int(rng() % 3);
+      bulk.AppendPrompt(prompt, nullptr);
+      for (const int& token : prompt) single.Append({&token, 1});
+      for (int step = 0; step < 50; ++step) {
+        assert(single.Size() == bulk.Size() && single.LiveSize() == bulk.LiveSize());
+        assert(single.StackedMin() == bulk.StackedMin());
+        assert(single.Draft(8) == bulk.Draft(8));
+        assert(single.StackedDraft(8) == bulk.StackedDraft(8));
+        assert(single.Direct(8) == bulk.Direct(8));
+        const int first = int(rng() % 4) - 1;
+        assert(single.Continue(8, first) == bulk.Continue(8, first));
+        if (rng() % 4 == 0) {
+          const size_t keep = single.Size() - std::min(single.Size(), size_t(rng() % 12));
+          bulk.Truncate(keep);
+          single.Truncate(keep);
+        } else {
+          const std::vector<int> more(1 + rng() % 8, int(rng() % 3));
+          bulk.Append(more);
+          single.Append(more);
+        }
+        const int accepted = int(rng() % 9);
+        bulk.ObserveCopy(8, accepted);
+        single.ObserveCopy(8, accepted);
+      }
+    }
+  }
+}
+
 int main() {
+  CheckWindowAndReuse();
   {
     LookupIndex index(3);
     assert(index.Empty() && index.Draft(4).empty());
@@ -75,6 +114,27 @@ int main() {
     // StackedDraft must splice entry 1 (300..305) + closing tag 106!
     const auto d1 = idx.StackedDraft(7);
     assert(d1 == std::vector<int>({300, 301, 302, 303, 304, 305, 106}));
+    // A null owner must be a safe no-op that leaves existing index and splice state unchanged.
+    const auto size = idx.Size();
+    idx.AppendSharedPrompt(nullptr, &cls);
+    assert(idx.Size() == size && idx.StackedDraft(7) == d1);
+    // Keep list lines outside the ring, including when the splice table indexes only a suffix.
+    for (size_t padding : {0u, 270000u}) {
+      std::vector<int> padded(padding, 10);
+      padded.insert(padded.end(), prompt.begin(), prompt.end());
+      auto shared = std::make_shared<const std::vector<int>>(padded);
+      std::weak_ptr<const std::vector<int>> owner = shared;
+      LookupIndex borrowed(4, 32);
+      borrowed.AppendSharedPrompt(shared, &cls);
+      shared.reset();
+      assert(!owner.expired());
+      borrowed.Append(answer);
+      assert(borrowed.StackedDraft(7) == d1);
+      borrowed.Clear();
+      assert(owner.expired());
+      borrowed.Append(answer);
+      assert(borrowed.StackedDraft(7) != d1);
+    }
     // Limit honored: depth=4 returns only 4 tokens.
     assert(idx.StackedDraft(4) == std::vector<int>({300, 301, 302, 303}));
     // Continue(depth, first) with neural first token = 300 also returns spliced entry 1!
