@@ -572,6 +572,15 @@ void TestRecycleAfterLastSpill() {
   assert(payload.Recycle().empty());
   assert(second->front() == 17);
   second.reset();
+  allocations_left = 0;
+  bool refused = false;
+  try {
+    (void)payload.Share();
+  } catch (const std::bad_alloc&) {
+    refused = true;
+  }
+  allocations_left = -1;
+  assert(refused);
   auto bytes = payload.Recycle();
   assert(bytes.data() == original);
 }
