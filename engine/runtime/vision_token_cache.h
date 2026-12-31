@@ -58,12 +58,24 @@ class VisionTokenRows {
   explicit VisionTokenRows(std::vector<uint16_t> words) : bf16_(std::move(words)) {}
   // DeepSeek expands BF16 into host floats. GLM can return unrounded FP32. Never round a cold result to cache it.
   explicit VisionTokenRows(std::vector<float> values) {
-    if (std::any_of(values.begin(), values.end(), [](float x) { return (std::bit_cast<uint32_t>(x) & 0xffff) != 0; })) {
-      fp32_ = std::move(values);
-      return;
+    // One pass over blocks that stay in the L1 cache: each block is tested and packed together.
+    uint16_t words[kBlock];
+    for (size_t at = 0; at < values.size(); at += kBlock) {
+      const size_t count = std::min(kBlock, values.size() - at);
+      uint32_t low = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t bits = std::bit_cast<uint32_t>(values[at + i]);
+        low |= bits & 0xffff;
+        words[i] = uint16_t(bits >> 16);
+      }
+      if (low) {
+        bf16_ = std::vector<uint16_t>();  // {} would keep the storage, which Bytes() counts
+        fp32_ = std::move(values);
+        return;
+      }
+      if (!at) bf16_.reserve(values.size());
+      bf16_.insert(bf16_.end(), words, words + count);
     }
-    bf16_.reserve(values.size());
-    for (float x : values) bf16_.push_back(uint16_t(std::bit_cast<uint32_t>(x) >> 16));
   }
   size_t Size() const { return bf16_.size() + fp32_.size(); }
   size_t Bytes() const { return bf16_.capacity() * sizeof(uint16_t) + fp32_.capacity() * sizeof(float); }
@@ -78,6 +90,7 @@ class VisionTokenRows {
   }
 
  private:
+  static constexpr size_t kBlock = 512;
   std::vector<uint16_t> bf16_;
   std::vector<float> fp32_;
 };
