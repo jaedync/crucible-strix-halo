@@ -85,7 +85,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
       return crucible::BatchDraftCounts{s.proposed, s.accepted, s.steps};
     };
     hooks.close = [this](uint64_t id) {
-      const State& s = states_.at(id);
+      State& s = states_.at(id);
       PublishSuffix(s);
       // The tail save (Settle) runs after the close and reads these pending pairs.
       closed_.at(size_t(s.slot)) = Closed{s.mpos, s.ctoks, s.Full()};
@@ -105,6 +105,10 @@ class BatchSpecDecoderT : public BatchMtpSlots {
                      s.resumed_steps, s.resumed_proposed, s.resumed_accepted);
       Zero(carry_[s.slot], kWide);
       restored_carry_.at(size_t(s.slot)) = false;
+      if (s.lookup) {
+        s.history.Clear();
+        spare_history_.at(size_t(s.slot)).emplace(std::move(s.history));
+      }
       states_.erase(id);
     };
     hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
@@ -244,7 +248,8 @@ class BatchSpecDecoderT : public BatchMtpSlots {
     // The prompt and the emitted tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
     crucible::sampling::PenaltyHistory penalties;
     Proposal proposal;
-    std::vector<int> ids, ctoks;
+    std::shared_ptr<const std::vector<int>> ids;
+    std::vector<int> ctoks;
     std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
     crucible::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
     crucible::SuffixTree::Owner suffix_owner;  // zero wire key disables cross-request copies
@@ -367,7 +372,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   void PublishSuffix(const State& s) {
     if (s.suffix_owner.wire == crucible::kLocalTenant) return;
     std::array<int, crucible::SuffixTree::kTokens> scratch;
-    const auto output = s.history.Tail(scratch, s.ids.size());
+    const auto output = s.history.Tail(scratch, s.ids->size());
     const auto stop = std::find_first_of(output.begin(), output.end(), s.stops.begin(), s.stops.end());
     suffixes_.Publish(s.suffix_owner, output.first(size_t(stop - output.begin())));
   }
@@ -564,6 +569,7 @@ class BatchSpecDecoderT : public BatchMtpSlots {
   // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
   std::array<std::optional<crucible::MtpHeld>, kMaxStreams> held_{};
   std::array<std::optional<Closed>, kMaxStreams> closed_{};
+  std::array<std::optional<crucible::LookupIndex>, kMaxStreams> spare_history_{};
   std::array<bool, kMaxStreams> restored_carry_{};
   crucible::SuffixTree suffixes_;
   std::map<uint64_t, State> states_;

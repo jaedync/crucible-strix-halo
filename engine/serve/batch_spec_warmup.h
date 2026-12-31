@@ -23,7 +23,9 @@ template <class E>
 void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequest& r, size_t cached,
                                 const std::optional<Kept>& kept, bool extending, bool same_tenant) {
   State state;
-  state.slot = slot; state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows())); state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
+  state.slot = slot; state.spec = crucible::SpanDraftDepth(r.spec, crucible::NeuralSpanRows(engine_.SpanRows())); state.draft_q = float(r.draft_q);
+  state.ids = std::make_shared<const std::vector<int>>(r.ids);
+  state.stops = r.stop_ids;
   state.sampling = r.sampling; state.phases = r; state.phase = r.Initial();
   state.penalties = crucible::sampling::RequestPenalties(r.ids, r.sampling, r, kVocab);
   // The serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1 tokens in a solo step.
@@ -34,9 +36,12 @@ void BatchSpecDecoderT<E>::Open(uint64_t id, int slot, const crucible::ServeRequ
   if (r.lookup) {
     // A mode can derive a nonzero tenant from an omitted wire key. Require both partitions.
     if (r.cache_control == "auto" && r.cache_tail == "auto") state.suffix_owner = {r.wire_tenant, r.tenant};
-    state.history = crucible::LookupIndex(r.lookup_min);
+    // A closed request leaves empty tables in its slot. The minimum sets the table layout.
+    auto& spare = spare_history_.at(size_t(slot));
+    state.history = spare && spare->MinMatch() == r.lookup_min ? std::move(*spare) : crucible::LookupIndex(r.lookup_min);
+    spare.reset();
     if constexpr (requires { engine_.TokenClasses(); }) {
-      state.history.AppendPrompt(r.ids, &engine_.TokenClasses());
+      state.history.AppendSharedPrompt(state.ids, &engine_.TokenClasses());
     } else {
       state.history.Append(r.ids);
     }
@@ -127,7 +132,7 @@ void BatchSpecDecoderT<E>::ChunkRows(State& s, size_t start, int rows, bool bulk
   if (pairs > 0) FitMtp(s, pairs, 1);
   // A long warm-up (a large or full MTP window) runs in one bulk pass (mtp_bulk.h); the 8-row loop is skipped.
   const bool warmed = bulk && pairs > 0 &&
-      engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids.data() + start + start_row + (s.have_carry ? 0 : 1),
+      engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids->data() + start + start_row + (s.have_carry ? 0 : 1),
                       pairs, s.mpos);
   if (warmed) s.mpos += pairs;
   for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
@@ -137,7 +142,7 @@ void BatchSpecDecoderT<E>::ChunkRows(State& s, size_t start, int rows, bool bulk
     const int source_row = p - int(s.have_carry) + first;
     if (count > first) Copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
     std::vector<int> tokens;
-    for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
+    for (int j = 0; j < count; ++j) tokens.push_back((*s.ids)[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
     if (!bulk) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
     // Prompt warm-up populates only the MTP KV cache; no caller reads draft logits here.
     engine_.Mtp(stk, tokens.data(), count, s.mpos, false);
@@ -172,7 +177,7 @@ void BatchSpecDecoderT<E>::ChunkFromPromptStacks(State& s, size_t start, int row
   const int pairs = warm_rows - 1 + int(s.have_carry);
   if (pairs > 0) FitMtp(s, pairs, 1);
   const bool warmed = pairs > 0 &&
-      engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids.data() + start + start_row + (s.have_carry ? 0 : 1),
+      engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids->data() + start + start_row + (s.have_carry ? 0 : 1),
                       pairs, s.mpos);
   if (warmed) s.mpos += pairs;
   for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
@@ -182,7 +187,7 @@ void BatchSpecDecoderT<E>::ChunkFromPromptStacks(State& s, size_t start, int row
     const int source_row = p - int(s.have_carry) + first;
     if (count > first) Copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
     std::vector<int> tokens;
-    for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
+    for (int j = 0; j < count; ++j) tokens.push_back((*s.ids)[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
     engine_.Mtp(stk, tokens.data(), count, s.mpos, false);
     s.mpos += count;
   }
