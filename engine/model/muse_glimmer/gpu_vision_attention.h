@@ -5,6 +5,7 @@
 #include "../../exl3/kernels/exl3_gemm.h"
 #include "../../gfx1151/common.h"
 #include "../../layers/numerics.h"
+#include "gpu_lane_ops.h"
 #include "state.h"
 
 namespace crucible::muse_glimmer::vision {
@@ -122,7 +123,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
         maximum = fmaxf(maximum, scores[j][i]);
       }
     }
-    maximum = fmaxf(maximum, __shfl_xor(maximum, 16));
+    maximum = fmaxf(maximum, LaneXor<16>(maximum));
     // A step can hold no key of this query's window. Then every weight is zero and the state stays.
     const bool none = maximum == -INFINITY;
     const float alpha = none ? 1.f : exp2f((peak - maximum) * kLog2Scale);
@@ -134,7 +135,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
       for (int i = 0; i < 8; ++i) {
         const float p = none ? 0.f : exp2f((scores[j][i] - maximum) * kLog2Scale);
         const unsigned a = __builtin_bit_cast(unsigned short, _Float16(p * kProbabilityScale));
-        const unsigned b = __shfl_xor(a, 16);
+        const unsigned b = LaneXor<16>(a);
         const unsigned pair = odd ? (a << 16) | b : (b << 16) | a;
         __builtin_memcpy(reinterpret_cast<char*>(&prob) + i * sizeof(pair), &pair, sizeof(pair));
         mass += p;
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
         __builtin_amdgcn_sched_barrier(0);
       }
     }
-    denom = denom * alpha + (mass + __shfl_xor(mass, 16));
+    denom = denom * alpha + (mass + LaneXor<16>(mass));
     peak = maximum;
     stage(s ^ 1, next);
   }
@@ -218,7 +219,9 @@ __global__ void __launch_bounds__(128) AttentionFp32(const float* __restrict__ q
         if (index < lo[i] || index >= hi[i]) score[i][j] = -INFINITY;
         maximum = fmaxf(maximum, score[i][j]);
       }
-      for (int x = 4; x; x >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, x));
+      maximum = fmaxf(maximum, LaneXor<4>(maximum));
+      maximum = fmaxf(maximum, LaneXor<2>(maximum));
+      maximum = fmaxf(maximum, LaneXor<1>(maximum));
       // A visible tile of NaNs must reach the encoder's finite check. fmaxf alone can hide it.
       const bool none = !Full && key + kKeys <= lo[i];
       const float alpha = none ? 1.f : exp2f((peak[i] - maximum) * kLog2Scale);
@@ -264,7 +267,9 @@ __global__ void __launch_bounds__(128) AttentionFp32(const float* __restrict__ q
   for (int i = 0; i < 4; ++i) {
     const int t = start + qi * 4 + i;
     float sum = denom[i];
-    for (int x = 4; x; x >>= 1) sum += __shfl_xor(sum, x);
+    sum += LaneXor<4>(sum);
+    sum += LaneXor<2>(sum);
+    sum += LaneXor<1>(sum);
     if (t < n) {
       auto* dst = reinterpret_cast<F4*>(out + (size_t(t) * heads + h) * kDim);
 #pragma unroll

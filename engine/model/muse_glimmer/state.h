@@ -52,6 +52,15 @@ struct MuseKvView {
     return {key, key + plane};
   }
 
+  // The page of key pos as a flat view. At() then finds the keys of that page with no table read, so a kernel can
+  // read the table entry one tile early.
+  MUSE_KV_HD MuseKvView Page(size_t pos, int dim) const noexcept {
+    if (!pages) return *this;
+    const size_t first = pos - pos % kMuseKvPageTokens;
+    const auto row = At(first, dim);
+    return {row.k - first * dim, row.v - first * dim, nullptr, 0};
+  }
+
   MUSE_KV_HD MuseKvRow<Kv> Current(int pos, int row, int cap, int dim, bool full,
                                     const MuseKvView& stage) const noexcept {
     if (full) return At(pos + row, dim);

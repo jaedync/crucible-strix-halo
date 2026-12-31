@@ -1057,6 +1057,10 @@ void TestKvRemap() {
       const int base = physical[pos / rows] * page_size + (visits - 1) * 2 * rows * dim;
       assert(row.k == pool.data() + base + (pos % rows) * dim);
       assert(row.v == pool.data() + base + (rows + pos % rows) * dim);
+      for (const int anchor : {pos / rows * rows, pos / rows * rows + rows - 1}) {
+        const auto same = captured.Page(anchor, dim).At(pos, dim);
+        assert(same.k == row.k && same.v == row.v);
+      }
     }
     // A tree path can copy the last speculative row across a page boundary.
     const int channel = int(rng() % dim);
@@ -1068,6 +1072,7 @@ void TestKvRemap() {
     assert(dst.k[channel] == Kv(10 + turn) && dst.v[channel] == Kv(50 + turn));
   }
   const MuseKvView<Kv> flat{pool.data(), pool.data() + page_size};
+  assert(flat.Page(130, dim).At(64, dim).k == flat.At(64, dim).k);
   assert(flat.At(64, dim).k == pool.data() + 64 * dim);
   assert(flat.At(64, dim).v == pool.data() + page_size + 64 * dim);
   assert(flat.Current(63, 3, 8, dim, false, {}).k == flat.At(2, dim).k);

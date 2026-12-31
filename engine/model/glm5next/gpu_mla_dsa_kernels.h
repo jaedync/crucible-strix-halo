@@ -2,6 +2,8 @@
 // Engineered for SCRATCH=0: all latent accumulators and reductions live in LDS.
 #pragma once
 
+#include "gpu_dsa_topk.h"
+#include "gpu_lane_ops.h"
 #include "kv_pool_layout.h"
 #include "scratch_plan.h"
 
@@ -17,7 +19,6 @@ namespace crucible::glm5next {
 inline constexpr int kMlaMaxLoraRank = 512;
 inline constexpr int kMlaMaxHeadDim = 256;
 inline constexpr int kDsaMaxKpool = 16;
-inline constexpr int kDsaMaxSelectedBlocks = 512;  // 512 * kpool=4 => index_topk up to 2048
 
 // Zero-udiv dynamic paged segment row resolvers (64-token pages, 1024-entry bitshift segment stride).
 __device__ __forceinline__ const uint16_t* Glm5NextResolveKpool(
@@ -51,13 +52,6 @@ __device__ __forceinline__ uint16_t* Glm5NextResolveKpoolMut(
   return segs[seg] + seg_blk * static_cast<size_t>(dim);
 }
 
-__device__ __forceinline__ float MlaWarpReduceSumF(float v) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor(v, offset, 32);
-  }
-  return v;
-}
-
 __device__ __forceinline__ double MlaWarpReduceSumD(double v) {
   for (int offset = 16; offset > 0; offset >>= 1) {
     v += __shfl_xor(v, offset, 32);
@@ -66,11 +60,12 @@ __device__ __forceinline__ double MlaWarpReduceSumD(double v) {
 }
 
 __device__ __forceinline__ float MlaWarpReduceMaxF(float v) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    const float o = __shfl_xor(v, offset, 32);
-    if (o > v) v = o;
-  }
-  return v;
+  const auto larger = [](float a, float b) { return b > a ? b : a; };
+  v = larger(v, LaneXor<16>(v));
+  v = larger(v, LaneXor<8>(v));
+  v = larger(v, LaneXor<4>(v));
+  v = larger(v, LaneXor<2>(v));
+  return larger(v, LaneXor<1>(v));
 }
 
 // Exact IEEE-style FP8 E4M3FN decode matching cpu_ref.h::E4m3FnToF32.
@@ -300,7 +295,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
       cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(row_fp8[tid + 256]) * sc);
       dot = fmaf(qa1, cv1, dot);
     }
-    dot = MlaWarpReduceSumF(dot);
+    dot = LaneSum(dot);
     if (lane == 0) s_red[warp] = dot;
     __syncthreads();
 
@@ -337,7 +332,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeKernel(
     for (int r = lane; r < kv_lora_rank; r += 32) {
       acc = fmaf(s_olat[r], row[r], acc);
     }
-    acc = MlaWarpReduceSumF(acc);
+    acc = LaneSum(acc);
     if (lane == 0) oh[dv] = acc;
   }
 }
@@ -484,18 +479,12 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
       float dot = 0.0f;
 #pragma unroll
       for (int u = 0; u < 16; ++u) dot = fmaf(qa_r[u], cv[u], dot);
-      dot = MlaWarpReduceSumF(dot) * scale;
-      const float score = __shfl(dot, 0, 32);
+      const float score = LaneValue<0>(LaneSum(dot) * scale);
 
-      // Score, m_w, and l_w are warp-uniform; compute expf on lane 0 and broadcast (0-ULP exact; informed by jhinpan/ROCmKernelWiki, Apache-2.0).
+      // The lane read keeps the compiler from fusing this product into score - m_new (a weight other than 1).
       const float m_new = fmaxf(score, m_w);
-      float alpha = 0.0f, p = 0.0f;
-      if (lane == 0) {
-        alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        p = expf(score - m_new);
-      }
-      alpha = __shfl(alpha, 0, 32);
-      p = __shfl(p, 0, 32);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float p = expf(score - m_new);
       m_w = m_new;
       l_w = fmaf(l_w, alpha, p);
 #pragma unroll
@@ -563,7 +552,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
     }
 #pragma unroll
     for (int b = 0; b < B; ++b) {
-      acc[b] = MlaWarpReduceSumF(acc[b]);
+      acc[b] = LaneSum(acc[b]);
       if (lane == 0) {
         out_bxnhxv[static_cast<size_t>(b) * o_row_stride + static_cast<size_t>(h) * static_cast<size_t>(v_dim) + dv] =
             acc[b];
@@ -699,18 +688,12 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
       float dot = 0.0f;
 #pragma unroll
       for (int u = 0; u < 16; ++u) dot = fmaf(qa_r[u], cv[u], dot);
-      dot = MlaWarpReduceSumF(dot) * scale;
-      const float score = __shfl(dot, 0, 32);
+      const float score = LaneValue<0>(LaneSum(dot) * scale);
 
-      // Warp-uniform expf computed on lane 0 and broadcast (0-ULP exact).
+      // See Glm5NextMlaAbsorbedDecodeFastKernel for the lane read.
       const float m_new = fmaxf(score, m_w);
-      float alpha = 0.0f, p = 0.0f;
-      if (lane == 0) {
-        alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        p = expf(score - m_new);
-      }
-      alpha = __shfl(alpha, 0, 32);
-      p = __shfl(p, 0, 32);
+      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+      const float p = expf(score - m_new);
       m_w = m_new;
       l_w = fmaf(l_w, alpha, p);
 #pragma unroll
@@ -780,7 +763,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
     }
 #pragma unroll
     for (int b = 0; b < B_CAP; ++b) {
-      acc[b] = MlaWarpReduceSumF(acc[b]);
+      acc[b] = LaneSum(acc[b]);
       if (lane == 0 && b < B_act) {
         out_bxnhxv[static_cast<size_t>(b) * o_row_stride + static_cast<size_t>(h) * static_cast<size_t>(v_dim) + dv] =
             acc[b];
@@ -869,7 +852,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
       cv1 = c_kv_f32 ? c_kv_f32[base + tid + 256] : (DevE4m3FnToF32(row_fp8[tid + 256]) * sc);
       dot = fmaf(qa1, cv1, dot);
     }
-    dot = MlaWarpReduceSumF(dot);
+    dot = LaneSum(dot);
     if (lane == 0) s_red[warp] = dot;
     __syncthreads();
 
@@ -916,7 +899,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
         acc = fmaf(ov.z, w23.x, acc);
         acc = fmaf(ov.w, w23.y, acc);
       }
-      acc = MlaWarpReduceSumF(acc);
+      acc = LaneSum(acc);
       if (lane == 0) oh[dv] = acc;
     }
   } else {
@@ -926,7 +909,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeF16Kernel(
       for (int r = lane; r < kv_lora_rank; r += 32) {
         acc = fmaf(s_olat[r], __half2float(row[r]), acc);
       }
-      acc = MlaWarpReduceSumF(acc);
+      acc = LaneSum(acc);
       if (lane == 0) oh[dv] = acc;
     }
   }
@@ -1123,7 +1106,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksKernel(
     for (int d = lane; d < dim; d += 32) {
       dot = fmaf(qh[d], s_k[d], dot);
     }
-    dot = MlaWarpReduceSumF(dot);
+    dot = LaneSum(dot);
     if (lane == 0) {
       const float scaled = dot * inv_sqrt_d;
       if (scaled > 0.0f) warp_sum = fmaf(weights_proj_h[h] * inv_sqrt_h, scaled, warp_sum);
@@ -1525,59 +1508,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaRadixGatherGtKernel(
   }
 }
 
-// The single-query and batched selectors both rank complete pools only. Resolve
-// ties by pool ID, sort the winners and append the mandatory suffix in position order.
-__device__ __forceinline__ void DsaExpandTopK(const float* scores, int n_blocks, int k_blocks, int kpool,
-                                              int tail, uint32_t thresh, int gt_count, int* blocks,
-                                              int* dst, int* count) {
-  const int tid = static_cast<int>(threadIdx.x);
-  __shared__ int hits[256];
-  __shared__ int selected;
-  if (tid == 0) selected = gt_count;
-  __syncthreads();
-  for (int base = 0; base < n_blocks && selected < k_blocks; base += 256) {
-    const int b = base + tid;
-    hits[tid] = b < n_blocks && DsaFloatToOrderKey(scores[b]) == thresh;
-    __syncthreads();
-    if (tid == 0) {
-      for (int i = 0; i < 256 && selected < k_blocks; ++i) {
-        if (hits[i]) blocks[selected++] = base + i;
-      }
-    }
-    __syncthreads();
-  }
-
-  // Bitonic sort. Each selected pool contributes exactly kpool consecutive IDs.
-  for (int i = selected + tid; i < kDsaMaxSelectedBlocks; i += 256) blocks[i] = 0x7fffffff;
-  __syncthreads();
-  for (int k = 2; k <= kDsaMaxSelectedBlocks; k <<= 1) {
-    for (int j = k >> 1; j > 0; j >>= 1) {
-      for (int i = tid; i < kDsaMaxSelectedBlocks; i += 256) {
-        const int other = i ^ j;
-        if (other > i) {
-          const int a = blocks[i], b = blocks[other];
-          if ((i & k) == 0 ? a > b : a < b) {
-            blocks[i] = b;
-            blocks[other] = a;
-          }
-        }
-      }
-      __syncthreads();
-    }
-  }
-  for (int i = tid; i < selected; i += 256) {
-    const int first = blocks[i] * kpool;
-    int* out = dst + i * kpool;
-    if (kpool == 4 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-      *reinterpret_cast<int4*>(out) = make_int4(first, first + 1, first + 2, first + 3);
-    } else {
-      for (int p = 0; p < kpool; ++p) out[p] = first + p;
-    }
-  }
-  for (int p = tid; p < tail; p += 256) dst[selected * kpool + p] = n_blocks * kpool + p;
-  if (tid == 0 && count) *count = selected * kpool + tail;
-}
-
 // Single-block pass D: expand the winners or emit a contiguous selection when all pools fit.
 __global__ void __launch_bounds__(256) Glm5NextDsaRadixFinalizeKernel(
     const float* __restrict__ block_scores_b, int n_blocks, int kpool, int k_blocks, int tail,
@@ -1816,7 +1746,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaPrefillCausalLatentKernel(
       cv1 = DevE4m3FnToF32(row_fp8[tid + 256]) * sc;
       dot = fmaf(qa1, cv1, dot);
     }
-    dot = MlaWarpReduceSumF(dot);
+    dot = LaneSum(dot);
     if (lane == 0) s_red[warp] = dot;
     __syncthreads();
 
@@ -1897,7 +1827,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaSparseLatentOneKernel(
       cv1 = DevE4m3FnToF32(row_fp8[tid + 256]) * sc;
       dot = fmaf(qa1, cv1, dot);
     }
-    dot = MlaWarpReduceSumF(dot);
+    dot = LaneSum(dot);
     if (lane == 0) s_red[warp] = dot;
     __syncthreads();
 
@@ -1987,7 +1917,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVBatchF16Kernel(
   }
 
   for (int i = 0; i < nt; ++i) {
-    const float sum = MlaWarpReduceSumF(acc[i]);
+    const float sum = LaneSum(acc[i]);
     if (lane == 0) {
       const size_t dst_off =
           (static_cast<size_t>(t0 + i) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) *
@@ -2321,10 +2251,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
              scale;
       }
       float mx = fmaxf(v0, v1);
-      mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
+      mx = fmaxf(mx, LaneXor<8>(mx));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<1>(mx));
 
       if (r < nt && mx > -1e29f) {
         const float m_prev = s_m[r];
@@ -2335,10 +2265,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashCausalWmmaKernel(
         s_P[r * BC + c0] = DsaF32ToBf16(p0);
         s_P[r * BC + c1] = DsaF32ToBf16(p1);
         float ps = p0 + p1;
-        ps += __shfl_xor(ps, 8, 16);
-        ps += __shfl_xor(ps, 4, 16);
-        ps += __shfl_xor(ps, 2, 16);
-        ps += __shfl_xor(ps, 1, 16);
+        ps += LaneXor<8>(ps);
+        ps += LaneXor<4>(ps);
+        ps += LaneXor<2>(ps);
+        ps += LaneXor<1>(ps);
         if (c0 == 0) {
           s_alpha[r] = alpha;
           s_m[r] = m_new;
@@ -2571,7 +2501,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
           const float* qh = qq + static_cast<size_t>(h) * static_cast<size_t>(index_head_dim);
           float dot = 0.0f;
           for (int d = lane; d < index_head_dim; d += 32) dot = fmaf(qh[d], s_k[d], dot);
-          dot = MlaWarpReduceSumF(dot);
+          dot = LaneSum(dot);
           if (lane == 0) {
             const float scaled = dot * inv_sqrt_d;
             if (scaled > 0.0f) warp_sum = fmaf(ww[h] * inv_sqrt_h, scaled, warp_sum);
@@ -2598,7 +2528,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
           const float* qh = qq + static_cast<size_t>(h) * static_cast<size_t>(index_head_dim);
           float dot = 0.0f;
           for (int d = lane; d < index_head_dim; d += 32) dot = fmaf(qh[d], s_k[d], dot);
-          dot = MlaWarpReduceSumF(dot);
+          dot = LaneSum(dot);
           if (lane == 0) {
             const float scaled = dot * inv_sqrt_d;
             if (scaled > 0.0f) total = fmaf(ww[h] * inv_sqrt_h, scaled, total);
@@ -2609,90 +2539,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchBf16Kernel(
       __syncthreads();
     }
   }
-}
-
-// Single-launch batched 4-pass 8-bit LDS radix top-K for qb queries in parallel (eliminates 10*qb launches!).
-// 100% bit-exact with DsaIndexerSelectTopK for all seq_len, kpool, index_topk, partial tail, and ties!
-// Grid: qb blocks, Block: 256 threads. SCRATCH=0.
-__global__ void __launch_bounds__(256) Glm5NextDsaTopKSelectBatchKernel(
-    const float* __restrict__ block_scores_qxb, size_t score_stride, int qb, int pos0, int kpool,
-    int index_topk, int always_select_tail, int sel_stride,
-    int* __restrict__ out_sel_qxtk, int* __restrict__ out_n_sel_q, const int* __restrict__ pos0_dev = nullptr) {
-  const int q = static_cast<int>(blockIdx.x);
-  if (q >= qb || kpool <= 0 || index_topk <= 0) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int p0 = pos0_dev ? *pos0_dev : pos0;
-  const int seq_len = p0 + q + 1;
-  int* dst_sel = out_sel_qxtk + static_cast<size_t>(q) * static_cast<size_t>(sel_stride);
-  const int n_blocks = seq_len / kpool;
-  const int tail = always_select_tail ? seq_len % kpool : 0;
-  const int k_blocks = min(index_topk / kpool, kDsaMaxSelectedBlocks);
-  if (n_blocks <= k_blocks || k_blocks == 0) {
-    const int start = k_blocks == 0 ? n_blocks * kpool : 0;
-    const int count = n_blocks * kpool + tail - start;
-    for (int i = tid; i < count; i += 256) dst_sel[i] = start + i;
-    if (tid == 0) out_n_sel_q[q] = count;
-    return;
-  }
-
-  const float* scores = block_scores_qxb + static_cast<size_t>(q) * score_stride;
-  __shared__ unsigned s_hist[256];
-  __shared__ int s_blocks[kDsaMaxSelectedBlocks];
-  __shared__ uint32_t s_prefix;
-  __shared__ int s_rem_k;
-  __shared__ int s_gt_count;
-
-  if (tid == 0) {
-    s_prefix = 0u;
-    s_rem_k = k_blocks;
-    s_gt_count = 0;
-  }
-  __syncthreads();
-
-  {
-    const uint32_t masks[4] = {0x00000000u, 0xFF000000u, 0xFFFF0000u, 0xFFFFFF00u};
-    const int shifts[4] = {24, 16, 8, 0};
-    for (int pass = 0; pass < 4; ++pass) {
-      s_hist[tid] = 0u;
-      __syncthreads();
-      const uint32_t pfx = s_prefix;
-      const uint32_t mask = masks[pass];
-      const int shift = shifts[pass];
-      for (int b = tid; b < n_blocks; b += 256) {
-        const uint32_t key = DsaFloatToOrderKey(scores[b]);
-        if ((key & mask) == pfx) atomicAdd(&s_hist[(key >> shift) & 0xFFu], 1u);
-      }
-      __syncthreads();
-      if (tid == 0) {
-        int rem = s_rem_k;
-        uint32_t chosen = 0u;
-        for (int bin = 255; bin >= 0; --bin) {
-          const int c = static_cast<int>(s_hist[bin]);
-          if (rem <= c) {
-            chosen = static_cast<uint32_t>(bin);
-            break;
-          }
-          rem -= c;
-        }
-        s_prefix |= (chosen << shift);
-        s_rem_k = rem;
-      }
-      __syncthreads();
-    }
-
-    const uint32_t thresh = s_prefix;
-    for (int b = tid; b < n_blocks; b += 256) {
-      if (DsaFloatToOrderKey(scores[b]) > thresh) {
-        const int pos = atomicAdd(&s_gt_count, 1);
-        if (pos < k_blocks) s_blocks[pos] = b;
-      }
-    }
-    __syncthreads();
-  }
-
-  DsaExpandTopK(scores, n_blocks, k_blocks, kpool, tail, s_prefix, min(s_gt_count, k_blocks), s_blocks,
-                dst_sel, out_n_sel_q + q);
 }
 
 // FlashMLA Wave32 BF16 WMMA sparse DSA attention (16 heads x Bc=32, bank-conflict-free stride 520, uint4 LDS/FP8
@@ -2827,10 +2673,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
                                     scale)
                                  : -1e30f;
       float mx = fmaxf(v0, v1);
-      mx = fmaxf(mx, __shfl_xor(mx, 8, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 4, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 2, 16));
-      mx = fmaxf(mx, __shfl_xor(mx, 1, 16));
+      mx = fmaxf(mx, LaneXor<8>(mx));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<1>(mx));
 
       const float m_prev = s_m[lh];
       const float m_new = fmaxf(m_prev, mx);
@@ -2840,10 +2686,10 @@ __global__ void __launch_bounds__(256) Glm5NextMlaFlashSparseWmmaKernel(
       s_P[lh * BC + c0] = DsaF32ToBf16(p0);
       s_P[lh * BC + c1] = DsaF32ToBf16(p1);
       float ps = p0 + p1;
-      ps += __shfl_xor(ps, 8, 16);
-      ps += __shfl_xor(ps, 4, 16);
-      ps += __shfl_xor(ps, 2, 16);
-      ps += __shfl_xor(ps, 1, 16);
+      ps += LaneXor<8>(ps);
+      ps += LaneXor<4>(ps);
+      ps += LaneXor<2>(ps);
+      ps += LaneXor<1>(ps);
       if (c0 == 0) {
         s_alpha[lh] = alpha;
         s_m[lh] = m_new;
@@ -3416,7 +3262,7 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           if constexpr (EXPANDED) pt[j] = reinterpret_cast<const uint32_t*>(&q_reg[t + 4])[j];
-          else pt[j] = __shfl_xor(my[j], 16, 32);
+          else pt[j] = LaneXor<16>(my[j]);
         }
 
         // First half: kb = k_begin + t * 16 (from half_w == 0).
@@ -3511,9 +3357,9 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
       const float v3 =
           (c3 < nk) ? ((s_shared.qk.s_part[h][c3] + s_shared.qk.s_part[NH + h][c3]) * scale) : -1e30f;
       float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-      mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-      mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-      mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<1>(mx));
 
       const float m_prev = s_m[h];
       const float m_new = fmaxf(m_prev, mx);
@@ -3527,9 +3373,9 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
       s_P[h][c2] = DsaF32ToBf16(p2);
       s_P[h][c3] = DsaF32ToBf16(p3);
       float ps = (p0 + p1) + (p2 + p3);
-      ps += __shfl_xor(ps, 4, 8);
-      ps += __shfl_xor(ps, 2, 8);
-      ps += __shfl_xor(ps, 1, 8);
+      ps += LaneXor<4>(ps);
+      ps += LaneXor<2>(ps);
+      ps += LaneXor<1>(ps);
       if (c0 == 0) {
         s_alpha[h] = alpha;
         s_m[h] = m_new;
@@ -3642,11 +3488,28 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbQDecodeBf16Kernel(
 #pragma unroll
   for (int b = 0; b < B_CAP; ++b) acc[b] = 0.0f;
 
-  for (int d = 0; d < qk_dim; ++d) {
-    const float wv = __half2float(wuk[static_cast<size_t>(d) * static_cast<size_t>(R)]);
+  // The weight rows of the next step load while the lanes add the rows of this step.
+  constexpr int kStep = 4;
+  __half next[kStep] = {};
+  auto fetch = [&](int d) {
+#pragma unroll
+    for (int i = 0; i < kStep; ++i) {
+      if (d + i < qk_dim) next[i] = wuk[static_cast<size_t>(d + i) * static_cast<size_t>(R)];
+    }
+  };
+  fetch(0);
+  for (int d = 0; d < qk_dim; d += kStep) {
+    float w[kStep];
+#pragma unroll
+    for (int i = 0; i < kStep; ++i) w[i] = __half2float(next[i]);
+    fetch(d + kStep);
 #pragma unroll
     for (int b = 0; b < B_CAP; ++b) {
-      if (b < B_act) acc[b] = fmaf(s_q[b * kMlaMaxHeadDim + d], wv, acc[b]);
+      if (b >= B_act) break;
+#pragma unroll
+      for (int i = 0; i < kStep; ++i) {
+        if (d + i < qk_dim) acc[b] = fmaf(s_q[b * kMlaMaxHeadDim + d + i], w[i], acc[b]);
+      }
     }
   }
 
@@ -3793,7 +3656,7 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
         const uint32_t* my = reinterpret_cast<const uint32_t*>(&q_reg[t]);
         uint32_t pt[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) pt[j] = __shfl_xor(my[j], 16, 32);
+        for (int j = 0; j < 8; ++j) pt[j] = LaneXor<16>(my[j]);
         {
           const int kb = k_begin + t * 16;
           Bf16x16 a, b0, b1;
@@ -3857,9 +3720,9 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
       const float v2 = (c2 < nk) ? ((s_shared.qk.s_part[h][c2] + s_shared.qk.s_part[NH + h][c2]) * scale) : -1e30f;
       const float v3 = (c3 < nk) ? ((s_shared.qk.s_part[h][c3] + s_shared.qk.s_part[NH + h][c3]) * scale) : -1e30f;
       float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-      mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-      mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-      mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<1>(mx));
 
       const float m_prev = s_m[h];
       const float m_new = fmaxf(m_prev, mx);
@@ -3873,9 +3736,9 @@ __global__ void __launch_bounds__(512) Glm5NextMlaFlash64HeadSplitKWmmaKernel(
       s_P[h][c2] = DsaF32ToBf16(p2);
       s_P[h][c3] = DsaF32ToBf16(p3);
       float ps = (p0 + p1) + (p2 + p3);
-      ps += __shfl_xor(ps, 4, 8);
-      ps += __shfl_xor(ps, 2, 8);
-      ps += __shfl_xor(ps, 1, 8);
+      ps += LaneXor<4>(ps);
+      ps += LaneXor<2>(ps);
+      ps += LaneXor<1>(ps);
       if (c0 == 0) {
         s_alpha[h] = alpha;
         s_m[h] = m_new;
@@ -4063,7 +3926,7 @@ __global__ void __launch_bounds__(256) Glm5NextMlaUnabsorbVDecodeF16Kernel(
 #pragma unroll
     for (int b = 0; b < B_CAP; ++b) {
       if (b < B_act) {
-        const float sum = MlaWarpReduceSumF(acc[b]);
+        const float sum = LaneSum(acc[b]);
         if (lane == 0) {
           out_bxnhxv[static_cast<size_t>(b) * o_row_stride + static_cast<size_t>(h) * static_cast<size_t>(v_dim) + dv] =
               sum;
@@ -4248,7 +4111,7 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
         const uint32_t* my = reinterpret_cast<const uint32_t*>(&q_reg[t]);
         uint32_t pt[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) pt[j] = __shfl_xor(my[j], 16, 32);
+        for (int j = 0; j < 8; ++j) pt[j] = LaneXor<16>(my[j]);
 
         {
           const int kb = k_begin + t * 16;
@@ -4345,9 +4208,9 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
               (c3 < nk_q) ? ((s_shared.qk.s_part[h * BC + c3] + s_shared.qk.s_part[(NH + h) * BC + c3]) * scale)
                           : -1e30f;
           float mx = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
-          mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-          mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-          mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+          mx = fmaxf(mx, LaneXor<4>(mx));
+          mx = fmaxf(mx, LaneXor<2>(mx));
+          mx = fmaxf(mx, LaneXor<1>(mx));
 
           const float m_prev = s_m[target_qi][h];
           const float m_new = fmaxf(m_prev, mx);
@@ -4361,9 +4224,9 @@ __global__ void __launch_bounds__(1024) Glm5NextMlaFlash64HeadWmmaF16FastBq2Kern
           s_P[target_qi][h * BC + c2] = DsaF32ToBf16(p2);
           s_P[target_qi][h * BC + c3] = DsaF32ToBf16(p3);
           float ps = (p0 + p1) + (p2 + p3);
-          ps += __shfl_xor(ps, 4, 8);
-          ps += __shfl_xor(ps, 2, 8);
-          ps += __shfl_xor(ps, 1, 8);
+          ps += LaneXor<4>(ps);
+          ps += LaneXor<2>(ps);
+          ps += LaneXor<1>(ps);
           if (c0 == 0) {
             s_alpha[target_qi][h] = alpha;
             s_m[target_qi][h] = m_new;

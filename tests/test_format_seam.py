@@ -95,7 +95,7 @@ ALLOWED = {
     # owns its half-integer EXL3 K=2.5/3.5 mul1 kernels, pack reader, v0.44.10 standalone
     # prefill packing / Q2 coarse draft head / RM=1 WMMA K=6 decode kernels, and v0.44.23
     # channel-staggered b128 K=6 GEMV + cooperative/staggered decode WMMA kernels (+3 wht, +3 scale).
-    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 9, 'scale': 13},
+    'engine/model/glm5next/gpu_exl3_kernels.h': {'wht': 8, 'scale': 13},
     'engine/model/glm5next/pack_reader.h': {'scale': 2},
     # Pillar-3 standalone plugin (libcrucible_inkling2.so, zero link/header coupling to engine/exl3/):
     # v0.44.23 specialized K=4 routed MoE EXL3 kernels (InklingRoutedExl3K4Row1/Grouped).

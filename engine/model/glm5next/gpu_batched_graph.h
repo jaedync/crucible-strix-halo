@@ -83,12 +83,35 @@ inline void SelectDsaRowDevPos(const Glm5NextGeometry& g, const Glm5NextMlaSlotS
                      ws.dsa_sel_stride, sel_dst, nsel_dst, pos_dev);
 }
 
+// Scores each sparse row of a one-token batch, then selects for all rows with one launch.
+inline void SelectDsaRowsDevPos(const Glm5NextGeometry& g, int layer, const std::vector<Glm5NextDeviceState*>& states,
+                                uint16_t sparse_row_mask, Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  Glm5NextDsaRowLens lens{};
+  const int B = static_cast<int>(states.size());
+  for (int b = 0; b < B; ++b) {
+    if (!(sparse_row_mask & (1u << b))) continue;
+    const auto& st = states[static_cast<size_t>(b)]->mla[static_cast<size_t>(layer)];
+    const size_t row = static_cast<size_t>(b);
+    lens.seq_len[b] = 1;
+    LaunchDsaScoreBatchPersistent(ws.dsa_q_idx + row * g.IndexerQWidth(), ws.dsa_weights + row * g.index_n_heads,
+                                  st.idx_kpool_bf16, 1, 0, g.index_kpool, 0, ws.dsa_score_stride, g.index_n_heads,
+                                  g.index_head_dim, ws.dsa_block_scores + row * ws.dsa_score_stride,
+                                  ws.d_positions + b, st.idx_kpool_bf16_segs, st.page_ids, st.pos_shift, stream);
+  }
+  hipLaunchKernelGGL(Glm5NextDsaTopKSelectRowsKernel, dim3(static_cast<unsigned>(B)), dim3(256), 0, stream,
+                     ws.dsa_block_scores, ws.dsa_score_stride, lens, g.index_kpool, g.index_topk,
+                     g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
+                     ws.dsa_n_sel_batch, ws.d_positions);
+}
+
 inline void RunBatchedMlaDevPosSlots(const Glm5NextGeometry& g, const Glm5NextDeviceMlaWeights& mla, int layer,
                                      const std::vector<Glm5NextDeviceState*>& states, uint16_t sparse_row_mask,
                                      uint16_t sampled_row_mask, Glm5NextDeviceWorkspace& ws,
                                      Glm5NextMlaDecodeBatchArgs& bargs, hipStream_t stream) {
   const int B = static_cast<int>(states.size());
   const int R = g.kv_lora_rank, idx_d = g.index_head_dim, kpool = g.index_kpool;
+  // The sampled filter uses the score rows as scratch, so it selects row by row.
+  const bool select_rows = sampled_row_mask == 0u && B > 1 && B <= kGlm5NextDsaSelectRows;
   bargs = {};
   for (int b = 0; b < B; ++b) {
     auto& st = *states[static_cast<size_t>(b)];
@@ -112,8 +135,10 @@ inline void RunBatchedMlaDevPosSlots(const Glm5NextGeometry& g, const Glm5NextDe
     if (sparse_row_mask & (1u << b)) {
       int* sel_dst = ws.dsa_sel_indices_batch + static_cast<size_t>(b) * ws.dsa_sel_stride;
       int* nsel_dst = ws.dsa_n_sel_batch + b;
-      SelectDsaRowDevPos(g, st_mla, b, (sampled_row_mask & (1u << b)) != 0u, ws.d_positions + b, ws, sel_dst,
-                         nsel_dst, stream);
+      if (!select_rows) {
+        SelectDsaRowDevPos(g, st_mla, b, (sampled_row_mask & (1u << b)) != 0u, ws.d_positions + b, ws, sel_dst,
+                           nsel_dst, stream);
+      }
       bargs.sel[b] = sel_dst;
       bargs.n_sel_dev[b] = nsel_dst;
       bargs.fixed_n_sel[b] = 0;
@@ -123,6 +148,7 @@ inline void RunBatchedMlaDevPosSlots(const Glm5NextGeometry& g, const Glm5NextDe
       bargs.fixed_n_sel[b] = 0;
     }
   }
+  if (select_rows && sparse_row_mask != 0u) SelectDsaRowsDevPos(g, layer, states, sparse_row_mask, ws, stream);
 }
 
 }  // namespace crucible::glm5next::detail

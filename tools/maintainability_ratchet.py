@@ -71,7 +71,7 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/model/glm5next/gpu_exl3_kernels.h': 4553,
     'engine/model/glm5next/gpu_kda_kernels.h': 2943,
     'engine/model/glm5next/gpu_mhc_kernels.h': 1604,
-    'engine/model/glm5next/gpu_mla_dsa_kernels.h': 4634,
+    'engine/model/glm5next/gpu_mla_dsa_kernels.h': 4490,
     'engine/model/glm5next/gpu_model.h': 4427,
     'engine/model/muse_glimmer/gpu_kernels.h': 2172,
     'engine/model/nemochonk/dflash2_kernels.hip': 2480,

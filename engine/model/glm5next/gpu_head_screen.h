@@ -96,11 +96,13 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2VecKernel(
 #pragma unroll
   for (int r = 0; r < NR; ++r) {
     if (r < n) {
-      const float val = acc[r] + __shfl_xor(acc[r], 16);
+      const float val = acc[r] + LaneXor<16>(acc[r]);
       if (draft && half == 0) draft[size_t(r) * V + tile * 16 + lane] = val;
       float mx = val;
-#pragma unroll
-      for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+      mx = fmaxf(mx, LaneXor<1>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<8>(mx));
       if (lane == 0) wave_max[wave][r] = mx;
     }
   }
@@ -147,14 +149,14 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
 
   auto split_pair = [&](uint4 qpair, uint4& qa, uint4& qb) {
-    const uint4 peer = make_uint4(__shfl_xor(qpair.x, 16), __shfl_xor(qpair.y, 16),
-                                  __shfl_xor(qpair.z, 16), __shfl_xor(qpair.w, 16));
+    const uint4 peer = make_uint4(LaneXor<16>(qpair.x), LaneXor<16>(qpair.y),
+                                  LaneXor<16>(qpair.z), LaneXor<16>(qpair.w));
     qa = half ? peer : qpair;
     qb = half ? qpair : peer;
   };
   auto split_scale = [&](_Float16 s, _Float16& sa, _Float16& sb) {
     const uint16_t raw = __builtin_bit_cast(uint16_t, s);
-    const uint16_t p = static_cast<uint16_t>(__shfl_xor(static_cast<uint32_t>(raw), 16));
+    const uint16_t p = static_cast<uint16_t>(LaneXor<16>(static_cast<uint32_t>(raw)));
     const _Float16 peer = __builtin_bit_cast(_Float16, p);
     sa = half ? peer : s;
     sb = half ? s : peer;
@@ -220,8 +222,10 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
     if (r < n) {
       if (draft) draft[size_t(r) * V + tile * 16 + row] = acc[z];
       float mx = acc[z];
-#pragma unroll
-      for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o));
+      mx = fmaxf(mx, LaneXor<1>(mx));
+      mx = fmaxf(mx, LaneXor<2>(mx));
+      mx = fmaxf(mx, LaneXor<4>(mx));
+      mx = fmaxf(mx, LaneXor<8>(mx));
       if (row == 0) wave_max[wave * 16 + r] = mx;
     }
   }

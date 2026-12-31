@@ -1064,9 +1064,14 @@ inline void ProposeDFlashBatchBody(
       rings.k[b] = reqs[size_t(b)].state->KRing(l);
       rings.v[b] = reqs[size_t(b)].state->VRing(l);
     }
-    MuseDFlashBlockAttnKernel<<<dim3(g.q_heads, total_bk), 32, 0, stream>>>(
-        ws.q, rings, ws.kb, ws.vb, g.q_heads, g.kv_heads, g.head_dim, Bk, g.sliding_window,
-        meta, ws.att, meta_dev);
+    if (g.head_dim == 128 && g.q_heads % 4 == 0 && g.GqaRatio() % 4 == 0) {
+      MuseDFlashBlockAttnGqa4Kernel<<<dim3(g.q_heads / 4, B * ((Bk + 3) / 4)), 512, 0, stream>>>(
+          ws.q, rings, ws.kb, ws.vb, g.q_heads, g.kv_heads, Bk, g.sliding_window, meta, ws.att, meta_dev);
+    } else {
+      MuseDFlashBlockAttnKernel<<<dim3(g.q_heads, total_bk), 32, 0, stream>>>(
+          ws.q, rings, ws.kb, ws.vb, g.q_heads, g.kv_heads, g.head_dim, Bk, g.sliding_window,
+          meta, ws.att, meta_dev);
+    }
     LaunchDFlashProj(L.o_proj, ws.att, total_bk, ws.m, ws, stream, force_exact);
     MuseDFlashConvFinishAddNormKernel<<<total_bk, 256, 0, stream>>>(
         ws.m, ws.cp, L.attn_conv_base, ws.res, L.post_attn_norm,
@@ -1319,7 +1324,7 @@ __global__ void __launch_bounds__(128) VisionAttentionKernel(const float* q, con
     float dot = 0;
 #pragma unroll
     for (int t = 0; t < Parts; ++t) dot = fmaf(query[t], k[base + t * 32], dot);
-    const float score = crucible::WaveSum(dot) * scale;
+    const float score = MuseWaveSum(dot) * scale;
     const float next = fmaxf(peak, score);
     const float keep = __expf(peak - next), weight = __expf(score - next);
     peak = next;

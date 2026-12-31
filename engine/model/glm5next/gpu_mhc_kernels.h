@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../../gfx1151/fp16_clamp.h"
+#include "gpu_lane_ops.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -14,13 +15,6 @@ namespace crucible::glm5next {
 
 inline constexpr int kMhcMaxMult = 16;
 inline constexpr int kMhcMaxOut = 2 * kMhcMaxMult + kMhcMaxMult * kMhcMaxMult;  // 288
-
-__device__ __forceinline__ float MhcWarpReduceSumF(float v) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor(v, offset, 32);
-  }
-  return v;
-}
 
 __device__ __forceinline__ float MhcSigmoidF(float x) {
   return 1.0f / (1.0f + expf(-x));
@@ -71,7 +65,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsKernel(
       sq = fmaf(v, v, sq);
     }
   }
-  sq = MhcWarpReduceSumF(sq);
+  sq = LaneSum(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
@@ -97,7 +91,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsKernel(
         acc = fmaf(rv.z, xv.z, acc);
         acc = fmaf(rv.w, xv.w, acc);
       }
-      acc = MhcWarpReduceSumF(acc);
+      acc = LaneSum(acc);
       if (lane == 0) s_raw[o] = acc * inv_rms;
     }
   } else {
@@ -107,7 +101,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsKernel(
       for (int i = lane; i < flat_d; i += 32) {
         acc = fmaf(row[i], x[i], acc);
       }
-      acc = MhcWarpReduceSumF(acc);
+      acc = LaneSum(acc);
       if (lane == 0) s_raw[o] = acc * inv_rms;
     }
   }
@@ -304,10 +298,10 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16Kernel(
         if (nt > 3) q3 = fmaf(x3[i], x3[i], q3);
       }
     }
-    q0 = MhcWarpReduceSumF(q0);
-    if (nt > 1) q1 = MhcWarpReduceSumF(q1);
-    if (nt > 2) q2 = MhcWarpReduceSumF(q2);
-    if (nt > 3) q3 = MhcWarpReduceSumF(q3);
+    q0 = LaneSum(q0);
+    if (nt > 1) q1 = LaneSum(q1);
+    if (nt > 2) q2 = LaneSum(q2);
+    if (nt > 3) q3 = LaneSum(q3);
     if (lane == 0) {
       s_red[0][warp] = q0;
       s_red[1][warp] = q1;
@@ -364,10 +358,10 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16Kernel(
       if (nt > 3) a3 = fmaf(rv, x3[i], a3);
     }
   }
-  a0 = MhcWarpReduceSumF(a0);
-  if (nt > 1) a1 = MhcWarpReduceSumF(a1);
-  if (nt > 2) a2 = MhcWarpReduceSumF(a2);
-  if (nt > 3) a3 = MhcWarpReduceSumF(a3);
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     s_red[0][warp] = a0;
     s_red[1][warp] = a1;
@@ -458,13 +452,13 @@ __global__ void __launch_bounds__(128) Glm5NextMhcProjectDotF16FastKernel(
 #pragma unroll
   for (int i = 0; i < NT_CAP; ++i) {
     if (i < nt) {
-      const float tot = MhcWarpReduceSumF(acc[i]);
+      const float tot = LaneSum(acc[i]);
       if (lane == 0) {
         out_part_sxtx24[(static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t0 + i)) * kOutD +
                         static_cast<size_t>(o)] = tot;
       }
       if (track_sq) {
-        const float sq_tot = MhcWarpReduceSumF(sq[i]);
+        const float sq_tot = LaneSum(sq[i]);
         if (lane == 0) {
           out_sq_part_sxt[static_cast<size_t>(s) * static_cast<size_t>(T) + static_cast<size_t>(t0 + i)] = sq_tot;
         }
@@ -515,8 +509,8 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16PrefillKernel(
           if (tb < nt) qb = fmaf(xb[i], xb[i], qb);
         }
       }
-      qa = MhcWarpReduceSumF(qa);
-      if (tb < nt) qb = MhcWarpReduceSumF(qb);
+      qa = LaneSum(qa);
+      if (tb < nt) qb = LaneSum(qb);
       if (lane == 0) {
         out_inv_rms_t[t0 + ta] = rsqrtf(qa / static_cast<float>(flat_d) + rms_eps);
         if (tb < nt) out_inv_rms_t[t0 + tb] = rsqrtf(qb / static_cast<float>(flat_d) + rms_eps);
@@ -565,8 +559,8 @@ __global__ void __launch_bounds__(256) Glm5NextMhcProjectDotF16PrefillKernel(
   }
 
   if (xa) {
-    aa = MhcWarpReduceSumF(aa);
-    if (xb) ab = MhcWarpReduceSumF(ab);
+    aa = LaneSum(aa);
+    if (xb) ab = LaneSum(ab);
     if (lane == 0) {
       out_part_txo[static_cast<size_t>(t0 + ta) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = aa;
       if (xb) {
@@ -654,12 +648,12 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsF16SinglePassKern
   }
 
   if (active) {
-    sq = MhcWarpReduceSumF(sq);
+    sq = LaneSum(sq);
     if (lane == 0) out_inv_rms_t[t] = rsqrtf(sq / static_cast<float>(flat_d) + rms_eps);
 #pragma unroll
     for (int o = 0; o < 24; ++o) {
       if (o < out_d) {
-        const float v = MhcWarpReduceSumF(acc[o]);
+        const float v = LaneSum(acc[o]);
         if (lane == 0) out_part_txo[static_cast<size_t>(t) * static_cast<size_t>(out_d) + static_cast<size_t>(o)] = v;
       }
     }
@@ -728,25 +722,25 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormKernel(
 
       // Lanes 0..15 hold matrix element (r = lane >> 2, c = lane & 3); warp shuffles cover all 32 lanes safely.
       float v = sc_res * raw_res + hc_base[8 + idx16];
-      float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
-      rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+      float rmax = fmaxf(v, LaneXor<1>(v));
+      rmax = fmaxf(rmax, LaneXor<2>(rmax));
       float p = expf(v - rmax);
-      float rsum = p + __shfl_xor(p, 1, 32);
-      rsum = rsum + __shfl_xor(rsum, 2, 32);
+      float rsum = p + LaneXor<1>(p);
+      rsum = rsum + LaneXor<2>(rsum);
       p = p * (1.0f / rsum) + hc_eps;
 
       // Initial col norm.
-      float csum = p + __shfl_xor(p, 4, 32);
-      csum = csum + __shfl_xor(csum, 8, 32);
+      float csum = p + LaneXor<4>(p);
+      csum = csum + LaneXor<8>(csum);
       p *= 1.0f / (csum + hc_eps);
 
       // (sinkhorn_iters - 1) x (row norm, col norm) in registers across 16 parallel lanes!
       for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-        float rs = p + __shfl_xor(p, 1, 32);
-        rs = rs + __shfl_xor(rs, 2, 32);
+        float rs = p + LaneXor<1>(p);
+        rs = rs + LaneXor<2>(rs);
         p *= 1.0f / (rs + hc_eps);
-        float cs = p + __shfl_xor(p, 4, 32);
-        cs = cs + __shfl_xor(cs, 8, 32);
+        float cs = p + LaneXor<4>(p);
+        cs = cs + LaneXor<8>(cs);
         p *= 1.0f / (cs + hc_eps);
       }
       if (lane < 16) dst_res[lane] = p;
@@ -847,7 +841,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormKernel(
         sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, sq))));
       }
     }
-    sq = MhcWarpReduceSumF(sq);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) {
@@ -911,7 +905,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormKernel(
       sq = fmaf(acc, acc, sq);
     }
   }
-  sq = MhcWarpReduceSumF(sq);
+  sq = LaneSum(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
@@ -1251,9 +1245,9 @@ __global__ void __launch_bounds__(256) Glm5NextMhcDynamicCoeffsF16SinglePassStre
   }
 
   if (tid < 128) {
-    my_sq += __shfl_xor(my_sq, 1, 32);
-    my_sq += __shfl_xor(my_sq, 2, 32);
-    my_sq += __shfl_xor(my_sq, 4, 32);
+    my_sq += LaneXor<1>(my_sq);
+    my_sq += LaneXor<2>(my_sq);
+    my_sq += LaneXor<4>(my_sq);
     if ((tid & 7) == 0 && x_tok_valid) {
       out_inv_rms_t[tg_ld] = rsqrtf(my_sq / static_cast<float>(flat_d) + rms_eps);
     }
@@ -1322,21 +1316,21 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormStreamsF16Ke
       dst_post[lane] = 2.0f * MhcSigmoidF(sc_post * raw_post + hc_base[4 + lane]);
     }
     float v = sc_res * raw_res + hc_base[8 + idx16];
-    float rmax = fmaxf(v, __shfl_xor(v, 1, 32));
-    rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+    float rmax = fmaxf(v, LaneXor<1>(v));
+    rmax = fmaxf(rmax, LaneXor<2>(rmax));
     float p = expf(v - rmax);
-    float rsum = p + __shfl_xor(p, 1, 32);
-    rsum = rsum + __shfl_xor(rsum, 2, 32);
+    float rsum = p + LaneXor<1>(p);
+    rsum = rsum + LaneXor<2>(rsum);
     p = p * (1.0f / rsum) + hc_eps;
-    float csum = p + __shfl_xor(p, 4, 32);
-    csum = csum + __shfl_xor(csum, 8, 32);
+    float csum = p + LaneXor<4>(p);
+    csum = csum + LaneXor<8>(csum);
     p *= 1.0f / (csum + hc_eps);
     for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-      float rs = p + __shfl_xor(p, 1, 32);
-      rs = rs + __shfl_xor(rs, 2, 32);
+      float rs = p + LaneXor<1>(p);
+      rs = rs + LaneXor<2>(rs);
       p *= 1.0f / (rs + hc_eps);
-      float cs = p + __shfl_xor(p, 4, 32);
-      cs = cs + __shfl_xor(cs, 8, 32);
+      float cs = p + LaneXor<4>(p);
+      cs = cs + LaneXor<8>(cs);
       p *= 1.0f / (cs + hc_eps);
     }
     if (lane < 16) dst_res[lane] = p;
@@ -1381,7 +1375,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormStreamsF16Ke
       v[j] = acc;
       sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, sq))));
     }
-    sq = MhcWarpReduceSumF(sq);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) {
@@ -1431,7 +1425,7 @@ __global__ void __launch_bounds__(256) Glm5NextMhcSinkhornPreMixNormStreamsF16Ke
     d4[i] = acc;
     sq = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, sq))));
   }
-  sq = MhcWarpReduceSumF(sq);
+  sq = LaneSum(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {

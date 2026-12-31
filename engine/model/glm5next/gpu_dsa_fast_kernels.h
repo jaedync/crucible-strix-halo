@@ -54,7 +54,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
         float dot = 0.0f;
 #pragma unroll
         for (int id = 0; id < 4; ++id) dot = fmaf(qr[ih][id], s_k[id * 32 + lane], dot);
-        dot = MlaWarpReduceSumF(dot);
+        dot = LaneSum(dot);
         if (lane == 0) {
           const float scaled = dot * inv_sqrt_d;
           if (scaled > 0.0f) warp_sum = fmaf(wr[ih], scaled, warp_sum);
@@ -88,7 +88,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBf16Kernel(
       for (int d = lane; d < dim; d += 32) {
         dot = fmaf(qh[d], s_k[d], dot);
       }
-      dot = MlaWarpReduceSumF(dot);
+      dot = LaneSum(dot);
       if (lane == 0) {
         const float scaled = dot * inv_sqrt_d;
         if (scaled > 0.0f) warp_sum = fmaf(weights_proj_h[h] * inv_sqrt_h, scaled, warp_sum);
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaSampleScoreBf16Kernel(
       float dot = 0.0f;
 #pragma unroll
       for (int id = 0; id < 4; ++id) dot = fmaf(qr[ih][id], s_k[id * 32 + lane], dot);
-      dot = MlaWarpReduceSumF(dot);
+      dot = LaneSum(dot);
       if (lane == 0) {
         const float scaled = dot * inv_sqrt_d;
         if (scaled > 0.0f) warp_sum = fmaf(wr[ih], scaled, warp_sum);
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
       float dot = 0.0f;
 #pragma unroll
       for (int id = 0; id < 4; ++id) dot = fmaf(qr[ih][id], s_k[id * 32 + lane], dot);
-      dot = MlaWarpReduceSumF(dot);
+      dot = LaneSum(dot);
       if (lane == 0) {
         const float scaled = dot * inv_sqrt_d;
         if (scaled > 0.0f) warp_sum = fmaf(wr[ih], scaled, warp_sum);
@@ -637,7 +637,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreBlocksBatchRegBf16Kernel(
         float dot = 0.0f;
 #pragma unroll
         for (int id = 0; id < 4; ++id) dot = fmaf(qr[q][ih][id], s_k[id * 32 + lane], dot);
-        dot = MlaWarpReduceSumF(dot);
+        dot = LaneSum(dot);
         if (lane == 0) {
           const float scaled = dot * inv_sqrt_d;
           if (scaled > 0.0f) warp_sum = fmaf(s_w[q][warp + ih * 8], scaled, warp_sum);
