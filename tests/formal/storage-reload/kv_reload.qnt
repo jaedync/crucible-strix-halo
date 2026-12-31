@@ -43,7 +43,7 @@ module kv_reload {
   pure def within(l: List[int], x: int): bool = l.foldl(false, (found, y) => found or y == x)
   pure def has(q: Lru, x: int): bool = within(q.prob, x) or within(q.prot, x)
   pure def drop(q: Lru, x: int): Lru = { prob: q.prob.select(y => y != x), prot: q.prot.select(y => y != x) }
-  // TouchDiskEntry and DemoteProtectedToCapLocked (IO:938-952, IO:862-875): the page goes to the end of the protected part,
+  // TouchDiskEntry and DemoteProtectedToCapLocked (IO:941-955, IO:865-878): the page goes to the end of the protected part,
   // which holds at most half of the cap.
   pure def touch(q: Lru, x: int): Lru = {
     val kept = drop(q, x)
@@ -52,7 +52,7 @@ module kv_reload {
     else if (2 * prot.length() > CAP) { prob: kept.prob.append(prot[0]), prot: prot.tail() }
     else { ...kept, prot: prot }
   }
-  // RecordDiskEntryLocked and EnforceDiskCapLocked (IO:877-932): the oldest file of the probation part leaves first.
+  // RecordDiskEntryLocked and EnforceDiskCapLocked (IO:880-935): the oldest file of the probation part leaves first.
   pure def record(q: Lru, x: int): Lru = {
     val kept = drop(q, x)
     val roomy = if (kept.prob.length() + kept.prot.length() < CAP) kept
@@ -96,7 +96,7 @@ module kv_reload {
     Set("start", "awake").contains(w.get(x).pc), claimOr(x, slots),
     c' = c, taken' = taken, stop' = stop, reads' = reads, keepDisk,
   }
-  // ReadPageAhead with no lock (RA:105, IO:972-980): the file at this time. A wrong or missing file is not read, and stays.
+  // ReadPageAhead with no lock (RA:105, IO:975-983): the file at this time. A wrong or missing file is not read, and stays.
   action read(x: str): bool = {
     val page = w.get(x).item
     val ok = has(lru, page) and not(bad.contains(page))
@@ -141,7 +141,7 @@ module kv_reload {
       claimed' = claimed, taken' = taken, stop' = stop, slots' = slots, w' = w, reads' = reads, keepDisk,
     }
   }
-  // The rest of PageReload::Next (IO:615-621): a page of a thread counts only when the index still has it. Else, and for a page
+  // The rest of PageReload::Next (IO:604-610): a page of a thread counts only when the index still has it. Else, and for a page
   // that no thread read, TryReloadPage reads the file and removes a wrong one.
   action take = {
     val x = c.item
@@ -163,7 +163,7 @@ module kv_reload {
       claimed' = claimed, taken' = taken, stop' = stop, slots' = slots, w' = w, reads' = reads, writes' = writes, damages' = damages,
     }
   }
-  // The spill thread writes a page of the reload again or another page, and the cap evicts a file (IO:1017-1084).
+  // The spill thread writes a page of the reload again or another page, and the cap evicts a file (IO:1020-1087).
   action spill(x: int): bool = {
     val after = record(lru, x)
     all {

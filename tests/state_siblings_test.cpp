@@ -61,7 +61,9 @@ int64_t directory_time_s = 0;
 std::function<void()> before_file_stat;
 int file_stat_error = 0;  // the next fstatat of a store file fails with this
 int64_t clock_ahead_s = 0;
+bool clock_fails = false;
 extern "C" int clock_gettime(clockid_t clock, struct timespec* time) noexcept {
+  if (clock_fails && clock == CLOCK_REALTIME) return errno = EINVAL, -1;
   const int result = int(::syscall(SYS_clock_gettime, clock, time));
   if (result == 0 && clock == CLOCK_REALTIME) time->tv_sec += clock_ahead_s;
   return result;
@@ -1129,6 +1131,23 @@ void UnreadFileKeepsNoCount() {
   directory_age_s = 0;
 }
 
+// Without a clock no directory is settled, also one with a time before 1970 or at the end of the range.
+void NoClockKeepsNoCount() {
+  struct Restore { ~Restore() { directory_time_s = 0, clock_fails = false; } } restore;
+  const fs::path root = NewRoot("no-clock");
+  Unused(root, SlotFolder('1'), 2, 50);
+  StateSiblings kept(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "none", logs.Sink(), 0);
+  for (const int64_t time : {int64_t(-60), INT64_MIN / 1'000'000'000}) {
+    directory_time_s = time;
+    clock_fails = true;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 0);
+    clock_fails = false;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 1);
+  }
+}
+
 // Engines of many identities start, write and stop at the same time on one root with a small cap. Each start gets its
 // folder, each write lands, and a live engine keeps its newest page.
 void ConcurrentEngines() {
@@ -1290,7 +1309,7 @@ int main(int argc, char** argv) {
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
       TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
       TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
-      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(SlowWalkKeepsNoCount), TEST(UnreadFileKeepsNoCount),
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(SlowWalkKeepsNoCount), TEST(UnreadFileKeepsNoCount), TEST(NoClockKeepsNoCount),
       TEST(ConcurrentEngines),
       TEST(NegativeStSizeClampedToZero)};
 #undef TEST

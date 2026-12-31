@@ -592,18 +592,7 @@ class KvPageSpillStore {
   class PageReload {
    public:
     PageReload(KvPageSpillStore& store, std::span<const PageKey> keys, size_t page_bytes)
-        : store_(store), keys_(keys), page_bytes_(page_bytes),
-          readable_(page_bytes == store.cfg_.page_payload_bytes && page_bytes <= std::numeric_limits<uint32_t>::max()) {
-      if (!readable_) return;
-      // A direct read fills whole blocks.
-      const size_t item_bytes = (kHeaderBytes + page_bytes + kDigestBytes + KvReadAhead::kAlign - 1) &
-                                ~(KvReadAhead::kAlign - 1);
-      const auto limits = KvReadAhead::LimitsFor(keys.size(), item_bytes);
-      if (!limits.threads) return;
-      ahead_.emplace(keys.size(), item_bytes, limits, [this](size_t item, std::span<uint8_t> out) {
-        return store_.ReadPageAhead(keys_[item], page_bytes_, out);
-      });
-    }
+        : PageReload(store, keys, page_bytes, KvReadAhead::LimitsFor(keys.size(), ItemBytes(page_bytes))) {}
     PageReload(const PageReload&) = delete;
     PageReload& operator=(const PageReload&) = delete;
 
@@ -622,6 +611,20 @@ class KvPageSpillStore {
     }
 
    private:
+    // The limits are a parameter for the replay of tests/formal/storage-reload.
+    PageReload(KvPageSpillStore& store, std::span<const PageKey> keys, size_t page_bytes, KvReadAhead::Limits limits)
+        : store_(store), keys_(keys), page_bytes_(page_bytes),
+          readable_(page_bytes == store.cfg_.page_payload_bytes && page_bytes <= std::numeric_limits<uint32_t>::max()) {
+      if (!readable_ || !limits.threads) return;
+      ahead_.emplace(keys.size(), ItemBytes(page_bytes), limits, [this](size_t item, std::span<uint8_t> out) {
+        return store_.ReadPageAhead(keys_[item], page_bytes_, out);
+      });
+    }
+    // A direct read fills whole blocks.
+    static size_t ItemBytes(size_t page_bytes) {
+      return (kHeaderBytes + page_bytes + kDigestBytes + KvReadAhead::kAlign - 1) & ~(KvReadAhead::kAlign - 1);
+    }
+
     KvPageSpillStore& store_;
     const std::span<const PageKey> keys_;
     const size_t page_bytes_;

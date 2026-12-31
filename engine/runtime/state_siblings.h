@@ -539,7 +539,7 @@ class StateSiblings {
     }
     static bool Settled(const struct stat& directory, int64_t clock_ns) {
       constexpr int64_t kSettleNs = 2 * kSecondNs;
-      return clock_ns - std::max(ModifiedNs(directory), ChangedNs(directory)) > kSettleNs;
+      return clock_ns > kSettleNs && std::max(ModifiedNs(directory), ChangedNs(directory)) < clock_ns - kSettleNs;
     }
   };
 

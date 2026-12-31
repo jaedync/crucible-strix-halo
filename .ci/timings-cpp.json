@@ -214,6 +214,7 @@
     "build/tests/state_blocks_test": 70.13,
     "build/tests/state_disk_test": 73.43,
     "build/tests/state_epoch_test": 3.61,
+    "build/tests/state_ledger_midnight_test": 18.37,
     "build/tests/state_machine_fuzz_test": 42.79,
     "build/tests/state_private_dir_test": 5.73,
     "build/tests/state_root_test": 6.53,

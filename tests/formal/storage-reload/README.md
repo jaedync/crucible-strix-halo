@@ -60,6 +60,10 @@ The tests are in `tests/state_blocks_test.cpp` (F1, F2, F4) and `tests/state_sib
 The trace replay found F4: the first model read the day in one step with the file, and the code did not. A review of the fixes found
 F5 and the wait at the stop. The sibling model got F5, and each has a test.
 
+A later review found F6 (medium) in the fix of F1. An update took the waiting bytes before midnight, and a charge failed and got its
+count after midnight. When the update ended, it also dropped the bytes of that charge. An update now leaves the waiting bytes of a later
+day alone. The check `faithful-late-failure`, the code mutant `late-failure-lost` and `tests/state_ledger_midnight_test.cpp` cover it.
+
 F3 needs two directory changes with one time stamp. Linux 6.13 and later give fine time stamps on the common file systems after a
 `stat`, so F3 needs an older kernel or a file system with coarse time stamps.
 
@@ -70,7 +74,7 @@ today: a shrink evicts each expired page of the last segment before it moves the
 
 | Model | Bounds of the check `code` | Distinct states |
 | --- | --- | --- |
-| charges | 3 threads, 4 charges, 2 failed updates, 1 charge of another engine, 1 midnight, 1 stop | 4,989,742 |
+| charges | 3 threads, 4 charges, 2 failed updates, 1 charge of another engine, 1 midnight, 1 stop | 5,120,687 |
 | sibling_counts | 1 other folder with 0 to 2 files, a cap of 2 files, 5 clock ticks | 400,846 |
 | kv_reload | 4 pages, 3 slots, 2 threads, 2 writes of the spill thread, 1 damaged file, a cap of 4 files | 3,336,257 |
 | cold_pages | 2 conversations, 3 segments of 2 pages, 1 spill, 2 clock ticks. `three-conversations` has 3 on 2 segments | 31,840 (`code`), 199,072 (`three-conversations`) |
@@ -92,7 +96,7 @@ today: a shrink evicts each expired page of the last segment before it moves the
 
 | Traces | Count | Steps |
 | --- | --- | --- |
-| `charges.itf.jsonl.gz` | 131 (11 witnesses) | 2,730 |
+| `charges.itf.jsonl.gz` | 132 (12 witnesses) | 2,710 |
 | `sibling_counts.itf.jsonl.gz` | 187 (7 witnesses) | 11,015 |
 | `kv_reload.itf.jsonl.gz` | 131 (11 witnesses) | 2,029 |
 | `cold_pages.itf.jsonl.gz` | 126 (6 witnesses) | 7,337 |
@@ -113,7 +117,7 @@ lists and the page states.
 ## The mutants
 
 - **Models:** 36 checks change one guard as a real code mistake can. TLC finds each one.
-- **Code:** `code_mutants.py` makes 61 changes in a copy of the headers, one at a time. The replay finds each one.
+- **Code:** `code_mutants.py` makes 62 changes in a copy of the headers, one at a time. The replay finds each one.
 
 ## How to run it
 

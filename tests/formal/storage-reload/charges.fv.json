@@ -115,6 +115,19 @@
       }
     },
     {
+      "name": "faithful-late-failure",
+      "why": "Finding F6, from the review of commit 13d3c7d. An update takes waiting bytes before midnight, and a failed charge is counted in the new day before the update ends. The update then drops the bytes of that charge.",
+      "replace": [
+        {
+          "from": "pure val FIX_LATE = true",
+          "to": "pure val FIX_LATE = false"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
       "name": "mutant-two-updates",
       "mirrors": "charge_group.h:25 without busy_ in the wait",
       "replace": [
@@ -184,8 +197,8 @@
       "mirrors": "state_disk.h Charge without the subtraction of the bytes that the ledger took",
       "replace": [
         {
-          "from": "owed: e.owed - min(me.owed, e.owed)",
-          "to": "owed: e.owed"
+          "from": "owed: now.owed - min(me.owed, now.owed)",
+          "to": "owed: now.owed"
         }
       ],
       "expect": {
@@ -296,7 +309,8 @@
       "witnessLateDay",
       "witnessNewDayDropsOwed",
       "witnessGroupBesideRetry",
-      "witnessAdmitWithOwed"
+      "witnessAdmitWithOwed",
+      "witnessLateFailure"
     ]
   }
 }

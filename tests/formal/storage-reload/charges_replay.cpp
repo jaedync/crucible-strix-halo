@@ -16,6 +16,7 @@
 namespace {
 constexpr int kNoFault = 0, kFail = 1, kThrow = 2;
 std::atomic<int> fault{kNoFault};
+std::atomic<bool> stop_after_rename{false};
 }  // namespace
 
 extern "C" int openat(int folder, const char* name, int flags, ...) {
@@ -35,6 +36,11 @@ extern "C" int openat(int folder, const char* name, int flags, ...) {
   return int(::syscall(SYS_openat, folder, name, flags, mode));
 }
 extern "C" int fsync(int) { return 0; }
+extern "C" int renameat(int from, const char* name, int to, const char* target) noexcept {
+  const long renamed = ::syscall(SYS_renameat2, from, name, to, target, 0);
+  if (steps::self && stop_after_rename.exchange(false, std::memory_order_relaxed)) steps::self->Stop(steps::kGate);
+  return int(renamed);
+}
 
 #define mutex CrucibleStepMutex
 #define condition_variable CrucibleStepCondition
@@ -68,6 +74,8 @@ struct Charger {
   steps::Thread control;
   std::atomic<uint64_t> bytes{0};
   std::atomic<bool> quit{false};
+  uint64_t owed = 0;     // on the replay: the waiting bytes that the update of this thread took
+  bool paying = false;   // on the replay: that update renamed the file, and did not take these bytes out of memory
   bool charged = false;  // on the replay: the update of this thread ended, and its turn did not
   std::thread thread;
 };
@@ -136,11 +144,11 @@ class World {
       charger.bytes.store(uint64_t(1) << charges_++, std::memory_order_relaxed);
       charger.control.Go();
       ExpectAt(charger, steps::kLock);
-      charger.control.Go();
+      TakeTurn(charger);
     } else if (action == "wake") {
       Charger& charger = chargers_[step.Index("x")];
       ExpectAt(charger, steps::kAwake);
-      charger.control.Go();
+      TakeTurn(charger);
     } else if (action == "ledger") {
       Charger& charger = chargers_[step.Index("x")];
       ExpectAt(charger, steps::kGate);
@@ -148,8 +156,16 @@ class World {
       fault = outcome == "ok" ? kNoFault : outcome == "fail" ? kFail : kThrow;
       // The exception of Run has no hook, so the thread then stops after its last unlock.
       if (outcome == "throw") charger.control.stop_after_unlock.store(true, std::memory_order_relaxed);
+      charger.paying = outcome == "ok" && charger.owed;
+      stop_after_rename = charger.paying;
+      charger.control.Go();
+      ExpectAt(charger, charger.paying ? steps::kGate : steps::kLock);
+      charger.charged = !charger.paying;
+    } else if (action == "pay") {
+      Charger& charger = chargers_[step.Index("x")];
       charger.control.Go();
       ExpectAt(charger, steps::kLock);
+      charger.paying = false;
       charger.charged = true;
     } else if (action == "finish") {
       Charger& charger = chargers_[step.Index("x")];
@@ -200,6 +216,13 @@ class World {
   }
 
  private:
+  // The thread goes on to its wait, its result or its update. An update takes the waiting bytes first.
+  void TakeTurn(Charger& charger) {
+    charger.control.Go();
+    if (charger.control.At() != steps::kGate) return;
+    std::lock_guard lock(disk_->mutex_);
+    charger.owed = disk_->day_owed_;
+  }
   static void ExpectAt(const Charger& charger, steps::Place place) {
     if (charger.control.At() != place)
       wire::Fail("a thread is at place " + std::to_string(charger.control.At()) + ", not " + std::to_string(place));
@@ -209,7 +232,7 @@ class World {
       case steps::kIdle: return "idle";
       case steps::kAsleep: return "asleep";
       case steps::kAwake: return "awake";
-      case steps::kGate: return "charging";
+      case steps::kGate: return charger.paying ? "paying" : "charging";
       case steps::kLock: return charger.charged ? "charged" : "lock";
       case steps::kNotified: case steps::kUnlocked: return "returned";
     }

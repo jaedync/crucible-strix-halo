@@ -149,7 +149,7 @@
     },
     {
       "name": "mutant-evicted-page-counts",
-      "mirrors": "kv_spill_io.h:616 without the result of TouchDiskEntry",
+      "mirrors": "kv_spill_io.h:605 without the result of TouchDiskEntry",
       "replace": [
         {
           "from": "val fromSlot = c.source == \"slot\" and listed",

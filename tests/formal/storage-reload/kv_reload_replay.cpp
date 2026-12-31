@@ -162,15 +162,9 @@ class World {
   }
   void Caller() {
     steps::Control(control_);
-    // PageReload makes its KvReadAhead from the page size. This replay needs three slots and two threads, so it starts
-    // PageReload without threads and gives it the object that its constructor makes (kv_spill_io.h, PageReload).
-    reload_.emplace(*store_, std::span<const PageKey>(keys_).first(1), kPayload);
-    if (reload_->ahead_) wire::Fail("a reload of one page has threads");
-    const_cast<std::span<const PageKey>&>(reload_->keys_) = keys_;
     steps::recruits.store(workers_, std::memory_order_relaxed);
-    reload_->ahead_.emplace(keys_.size(), (kFile + 4095) / 4096 * 4096, KvReadAhead::Limits{kWorkers, kWindow},
-                            [this](size_t item, std::span<uint8_t> out) { return store_->ReadPageAhead(keys_[item], kPayload, out); });
-    if (reload_->ahead_->ThreadsForTest() != kWorkers) wire::Fail("too few threads");
+    reload_.emplace(*store_, keys_, kPayload, KvReadAhead::Limits{kWorkers, kWindow});
+    if (!reload_->ahead_ || reload_->ahead_->ThreadsForTest() != kWorkers) wire::Fail("too few threads");
     control_.stop_after_unlock.store(true, std::memory_order_relaxed);
     for (;;) {
       control_.Stop(steps::kIdle);

@@ -11,6 +11,7 @@ module charges {
   // The two fixes. false is the code of commit 6fc8a9e.
   pure val FIX_OWED = true  // bytes of a failed update wait in memory for the next update or the stop
   pure val FIX_STOP = true  // a stopping store still tries the ledger one time
+  pure val FIX_LATE = true  // an update leaves the waiting bytes of a later day alone
   pure val FIX_DAY = true   // an update reads the day again when it holds the lock of the ledger
 
   // Charge number n has 2^n bytes, so a total names its charges.
@@ -21,9 +22,9 @@ module charges {
 
   // state: none, open, running, done, failed (CG:45). members is a ghost.
   type Group = { state: str, bytes: int, total: int, day: int, members: Set[int] }
-  // pc: idle; asleep and awake in a wait of Run; charging: it has the turn, before the file update; charged: before the end
-  // of the turn; returned: Run gave its result or exception. second: the wait after a failed group (CG:28).
-  type Thread = { pc: str, g: int, second: bool, solo: bool, bytes: int, sum: int, owed: int, ok: bool, threw: bool,
+  // pc: idle; asleep and awake in a wait of Run; charging: it has the turn, before the file update; paying: the file has
+  // the waiting bytes that the update took, and memory still has them too; charged: before the end of the turn; returned: Run gave its result or exception. second: the wait after a failed group (CG:28).
+  type Thread = { pc: str, g: int, second: bool, solo: bool, bytes: int, sum: int, owed: int, owedDay: int, ok: bool, threw: bool,
                   total: int, day: int, joined: int }
   type Engine = { day: int, written: int, mine: int, owed: int }  // day_, day_written_, day_local_written_, day_owed_
   type File = { day: int, total: int }
@@ -50,7 +51,7 @@ module charges {
   var filed: Set[int]
   var closeFailed: bool
 
-  pure val IDLE: Thread = { pc: "idle", g: 0, second: false, solo: false, bytes: 0, sum: 0, owed: 0, ok: false, threw: false,
+  pure val IDLE: Thread = { pc: "idle", g: 0, second: false, solo: false, bytes: 0, sum: 0, owed: 0, owedDay: 0, ok: false, threw: false,
                             total: 0, day: 0, joined: 0 }
   pure val NONE: Group = { state: "none", bytes: 0, total: 0, day: 0, members: Set() }
   pure val GIDS = 1.to(MAX_CHARGES)
@@ -74,7 +75,7 @@ module charges {
     val now = if (FIX_OWED) roll(e, today) else e
     all {
       t' = t.set(x, { ...me, pc: "charging", solo: solo, second: false, day: today, sum: if (solo) me.bytes else g.bytes,
-                      owed: if (FIX_OWED) now.owed else 0 }),
+                      owed: if (FIX_OWED) now.owed else 0, owedDay: today }),
       groups' = groups.set(me.g, if (solo) g else { ...g, state: "running" }),
       open' = if (solo) open else 0,
       busy' = true, e' = now,
@@ -125,13 +126,24 @@ module charges {
     all {
       me.pc == "charging", if (skips) outcome == "fail" else true, good or skips or faults < MAX_FAULTS,
       faults' = if (good or skips) faults else faults + 1,
-      t' = t.set(x, { ...me, pc: "charged", ok: good, threw: outcome == "throw", total: if (good) total else 0, day: day }),
+      t' = t.set(x, { ...me, pc: if (good and me.owed > 0) "paying" else "charged", ok: good, threw: outcome == "throw", total: if (good) total else 0, day: day }),
       file' = if (good) { day: day, total: total } else file,
-      e' = if (good) { ...e, owed: e.owed - min(me.owed, e.owed) } else e,
+      e' = e,
       filed' = if (good) filed.union(if (me.solo) Set(me.bytes) else groups.get(me.g).members) else filed,
       otherSeen' = if (good) otherToday else otherSeen,
       groups' = groups, open' = open, busy' = busy, today' = today, stopping' = stopping, closed' = closed, charges' = charges,
       others' = others, otherToday' = otherToday, entered' = entered, done' = done, closeFailed' = closeFailed,
+    }
+  }
+  // The waiting bytes that the update took leave memory (SD:748-753, ChargeOwed). After midnight, RollDay dropped them already.
+  action pay(x: str): bool = {
+    val me = t.get(x)
+    val now = if (FIX_LATE) roll(e, today) else e
+    all {
+      me.pc == "paying",
+      t' = t.set(x, { ...me, pc: "charged" }),
+      e' = if (FIX_LATE and now.day != me.owedDay) now else { ...now, owed: now.owed - min(me.owed, now.owed) },
+      groups' = groups, open' = open, busy' = busy, charges' = charges, entered' = entered, done' = done, keepOutside,
     }
   }
   // Finish and the end of Turn (CG:60-65, CG:69-74): one critical section.
@@ -147,7 +159,7 @@ module charges {
       e' = e, charges' = charges, entered' = entered, done' = done, keepOutside,
     }
   }
-  // The day count of Charge (SD:776-789). Without the fix, an exception of Run skips it.
+  // The day count of Charge (SD:780-793). Without the fix, an exception of Run skips it.
   action count(x: str): bool = {
     val me = t.get(x)
     val now = roll(e, today)
@@ -161,7 +173,8 @@ module charges {
            else if (not(sameDay)) now
            else if (me.ok) { ...now, mine: mine, written: max(max(now.written, seen), mine) }
            else { ...now, mine: mine, written: now.written + me.bytes, owed: if (FIX_OWED) now.owed + me.bytes else 0 },
-      done' = if (me.joined == today) done + me.bytes else done,
+      // A failed charge from before midnight can be in the count of the new day. Its bytes then wait there.
+      done' = if (me.joined == today or (FIX_OWED and not(me.ok) and sameDay)) done + me.bytes else done,
       groups' = groups, open' = open, busy' = busy, charges' = charges, entered' = entered, keepOutside,
     }
   }
@@ -220,7 +233,7 @@ module charges {
   action threadStep = {
     nondet x = THREADS.oneOf()
     nondet outcome = Set("ok", "fail", "throw").oneOf()
-    any { enter(x), wake(x), ledger(x, outcome), finish(x), count(x) }
+    any { enter(x), wake(x), ledger(x, outcome), pay(x), finish(x), count(x) }
   }
   action step = {
     nondet works = Set(true, false).oneOf()
@@ -232,14 +245,15 @@ module charges {
   val writtenToday = if (e.day == today) e.written else 0
   // Each byte of a charge that ended today is in the file or waits in memory, and the bytes of the other engine stay.
   val everyByteCounts = fileToday + owedToday >= done + otherToday
-  // No byte is in the count of today two times.
-  val noByteTwice = fileToday + owedToday <= entered + otherToday
+  // No byte is in the count of today two times. While an update pays, its waiting bytes are in the file and in memory.
+  val paying = THREADS.fold(0, (s, x) => s + (if (t.get(x).pc == "paying" and t.get(x).owedDay == today) t.get(x).owed else 0))
+  val noByteTwice = fileToday + owedToday - paying <= entered + otherToday
   // DayWritten covers the writes of this engine and the writes of others that it could see. The daily limit uses it.
   val dayCountCoversWrites = allIdle implies writtenToday >= done + otherSeen
   val dayCountNotAhead = allIdle implies writtenToday <= entered + otherToday
   // Run returns with ok only after an update that holds the bytes of the caller.
   val okMeansFiled = THREADS.forall(x => (t.get(x).pc == "returned" and t.get(x).ok) implies filed.contains(t.get(x).bytes))
-  val oneUpdate = THREADS.filter(x => Set("charging", "charged").contains(t.get(x).pc)).size() == (if (busy) 1 else 0)
+  val oneUpdate = THREADS.filter(x => Set("charging", "paying", "charged").contains(t.get(x).pc)).size() == (if (busy) 1 else 0)
   // A thread sleeps only while its condition is false, so the next notify finds it.
   val noLostWakeup = THREADS.forall(x => {
     val me = t.get(x)
@@ -265,6 +279,9 @@ module charges {
   val witnessNewDayDropsOwed = not(e.day == 1 and entered == 2 and charges == 2 and filed == Set() and
                                    THREADS.exists(x => t.get(x).pc == "charging" and t.get(x).bytes == 2))
   val witnessGroupBesideRetry = not(open != 0 and THREADS.exists(x => t.get(x).solo and t.get(x).pc == "charging"))
+  // The update wrote the file before midnight, and a failed charge got its count after midnight, before the update paid.
+  val witnessLateFailure = THREADS.forall(x => not(t.get(x).pc == "charged" and t.get(x).ok and t.get(x).owed > 0 and
+                                                   t.get(x).day == 0 and e.day == 1 and e.mine > 0))
   // Only an admission can have read the other bytes here: a good update adds its own bytes to the file.
   val witnessAdmitWithOwed = not(allIdle and e.owed > 0 and otherSeen == OTHER_BYTES and fileToday == OTHER_BYTES)
 }

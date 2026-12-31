@@ -737,15 +737,19 @@ class StateDisk {
   // One update of the ledger with `sum` and the bytes that wait (day_owed_). One at a time: charges_, or no other thread.
   LedgerResult ChargeOwed(uint64_t sum, bool last = false) {
     uint64_t owed = 0;
+    std::string owed_day;
     {
       std::lock_guard lock(mutex_);
       RollDay();
       owed = day_owed_;
+      owed_day = day_;
     }
     LedgerResult res = LedgerUpdate(StateBytesAdd(sum, owed), last);
     if (res.ok && owed) {
       std::lock_guard lock(mutex_);
-      day_owed_ -= std::min(owed, day_owed_);
+      RollDay();
+      // After midnight day_owed_ has only bytes of failures that the new day counts. This update did not take those.
+      if (day_ == owed_day) day_owed_ -= std::min(owed, day_owed_);
     }
     return res;
   }
