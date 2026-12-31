@@ -321,21 +321,19 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
   struct PrintEvictions {
     const StateDisk& disk;
     std::vector<StateEviction> evicted{};
-    explicit PrintEvictions(const StateDisk& owner) : disk(owner) { state_evictions = &evicted; }
     ~PrintEvictions() {
-      state_evictions = nullptr;
-      for (const auto& gone : evicted) Contain([&] { disk.Log(StateEvictLine(gone, disk.options_.ladder)); });
+      for (const auto& gone : evicted) Contain([&] { disk.LogEviction(gone); });
     }
   };
   {
-    const PrintEvictions print(*this);  // before the lock, so it ends after it
+    PrintEvictions print{*this};  // before the lock, so it ends after it
     // Step 5. Pinned and bad blocks cannot leave, so the room must be there without them.
     std::lock_guard lock(mutex_);
     const uint64_t others = siblings_->Bytes();
     if (StateBytesOver(options_.budget, bytes_, others, write_bytes) &&
         StateBytesOver(options_.budget, bytes_ - std::min(bytes_, Evictable(meta)), others, write_bytes))
       return "result=refused reason=budget";
-    if (!MakeRoom(write_bytes, &meta)) return "result=refused reason=budget";
+    if (!MakeRoom(write_bytes, &meta, &print.evicted)) return "result=refused reason=budget";
   }
   Unlink();
   return {};

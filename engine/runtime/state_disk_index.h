@@ -179,23 +179,13 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
   return counts;
 }
 
-// One eviction of MakeRoom, for its log line.
-struct StateEviction { size_t tokens = 0; uint64_t bytes = 0; bool superseded = false, rung = false; };
-inline std::string StateEvictLine(const StateEviction& gone, bool ladder) {
-  return "state_disk evict tokens=" + std::to_string(gone.tokens) + " bytes=" + std::to_string(gone.bytes) +
-         " superseded=" + (gone.superseded ? "1" : "0") + (ladder ? std::string(" rung=") + (gone.rung ? "1" : "0") : "");
-}
-// While a caller on this thread points this at its list, MakeRoom adds its evictions there and prints nothing: the caller
-// prints them after it gave the index lock back (AdmitWriteSpace). Null: MakeRoom prints each line itself (the start).
-inline thread_local std::vector<StateEviction>* state_evictions = nullptr;
-
 // Disk eviction: a state that a longer state of its own branch extends leaves first (it cannot be the best
 // match any more, unless it is a shared frontier), a rung of the branch ladder next, then the least recently used. A state's blocks leave with it
 // when no other state lists them and no read pins them. `incoming`: the state that needs the room (it counts as a
 // longer state, and as one more state file). The superseded marks are kept up to date on each insert and removal
 // (Insert, Remove), so a choice is one pass. Holds mutex_.
 template<class Snapshot>
-bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
+bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming, std::vector<StateEviction>* evicted) {
   const auto over = [&] {
     return StateBytesOver(options_.budget, bytes_, siblings_->Bytes(), need) ||
            index_.size() + (incoming ? 1 : 0) > options_.max_states;
@@ -215,8 +205,8 @@ bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
     }
     if (!victim) return false;
     const StateEviction gone{victim->key.size(), victim->file_bytes, victim_class < 2, victim_class == 1};
-    if (state_evictions) state_evictions->push_back(gone);  // before the removal: without memory the state stays
-    else Log(StateEvictLine(gone, options_.ladder));
+    if (evicted) evicted->push_back(gone);  // before the removal: without memory the state stays
+    else LogEviction(gone);
     if (victim == below) below = below->prefix.Get();
     Remove(victim->name);
     ++stats_.evicted;

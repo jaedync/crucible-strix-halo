@@ -526,7 +526,7 @@ class DraftQuantHead {
       HIP_OK(hipMalloc(&maxima_, (size_t)kDraftQMaxRows * cap_blocks_ * sizeof(float)));
       HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
       HIP_OK(hipMalloc(&partial_, (size_t)kDraftQMaxRows * kDraftQBlocks * kDraftQSplits * 128 * sizeof(float)));
-      // This thread takes rows too. The helpers stay for AppendBlocks, which runs between decode steps.
+      // This thread takes rows too. The helpers stay for AppendBlocks (between decode steps) until the head is full.
       pool_ = std::make_unique<DraftQuantPool>(std::clamp((int)std::thread::hardware_concurrency(), 1, 16) - 1);
       QuantizeAndUpload(head, blocks.data(), blocks_, 0);
       if (cap_blocks_ == blocks_) pool_.reset();
@@ -537,6 +537,7 @@ class DraftQuantHead {
   }
   ~DraftQuantHead() { Release(); }
   void Release() noexcept {
+    pool_.reset();
     if (uint32_t* p = std::exchange(words_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (__half* p = std::exchange(scales_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (float* p = std::exchange(maxima_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
@@ -553,6 +554,7 @@ class DraftQuantHead {
     QuantizeAndUpload(head, new_blocks, added, blocks_);
     blocks_ += added;
     V_ = blocks_ * 128;
+    if (cap_blocks_ == blocks_) pool_.reset();
     return true;
   }
 

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -818,6 +819,50 @@ void TestDraftQuantThreadSpawnSafety() {
   }));
 }
 #endif
+
+// (d3) DraftQuantHead keeps its helper threads only while it can grow: they end with the append that fills the head, and
+// with Release().
+void TestDraftQuantHelpersEnd() {
+  const FatalScope scope(FatalMode::kThrow);
+  mock_hip::ResetFaults();
+  const auto threads = [] {
+    return std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
+  };
+  // A joined thread can stay in /proc for a moment.
+  const auto settles_at = [&](ptrdiff_t count) {
+    for (int i = 0; i < 1000 && threads() != count; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return threads() == count;
+  };
+  const ptrdiff_t helpers = std::clamp((int)std::thread::hardware_concurrency(), 1, 16) - 1;
+  Lin head{};
+  head.I = kHidden;
+  head.O = 256;
+  head.K = 5;
+  Lin weights = head;
+  weights.O = 128;
+  HIP_OK(hipMalloc(&head.tiles, 1024));
+  HIP_OK(hipMalloc(&head.svh, 512));
+  weights.tiles = head.tiles;
+  weights.svh = head.svh;
+  const ptrdiff_t before = threads();
+  const int block = 1;
+  {
+    DraftQuantHead grows(head, weights, {0}, /*bits=*/2, /*cap_blocks=*/3);
+    CHECK(settles_at(before + helpers));
+    CHECK(grows.AppendBlocks(head, &block, 1) && settles_at(before + helpers));
+    CHECK(grows.AppendBlocks(head, &block, 1) && settles_at(before));
+    CHECK(!grows.AppendBlocks(head, &block, 1) && grows.Vocabulary() == 3 * 128);
+  }
+  {
+    DraftQuantHead released(head, weights, {0}, /*bits=*/2, /*cap_blocks=*/3);
+    CHECK(settles_at(before + helpers));
+    released.Release();
+    CHECK(settles_at(before));
+  }
+  HIP_OK(hipFree(head.tiles));
+  HIP_OK(hipFree(head.svh));
+  CHECK(mock_hip::LiveDevCount() == 0);
+}
 
 // (e) CRU-L3: SpecSteps, DeviceSpansZero, LookaheadRunner, SnapshotChunkPool::Pin.
 void TestSecondaryCleanupEdges() {
@@ -1747,6 +1792,7 @@ void TestPeftSharedFallbackReloadNoUafOrLeak() {
 }
 
 int main() {
+  TestDraftQuantHelpersEnd();  // first: it counts the threads of the process
   TestModelDestructorFreesWeightArenas();
 #ifndef QWEN4_MODEL_TARGET
   TestLoaderLoadPreservesEmbedAndStaticArena();

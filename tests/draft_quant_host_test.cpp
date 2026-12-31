@@ -22,7 +22,7 @@ using namespace crucible;
 
 // While threads_left is not negative, that many pthread_create calls succeed and each later call fails with EAGAIN.
 static std::atomic<int> threads_left = -1, threads_started = 0;
-extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) {
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*start)(void*), void* arg) noexcept {
   static const auto real = reinterpret_cast<int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*)>(
       ::dlsym(RTLD_NEXT, "pthread_create"));
   if (threads_left >= 0 && threads_left.fetch_sub(1) == 0) {
