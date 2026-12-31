@@ -90,54 +90,77 @@ fn quads(out: &mut [u8], input: &[u8], pixels: usize, step: usize, f: impl Fn(&[
     }
 }
 
-/// unpackLA and unpackRGBALA: gray, gray, gray, alpha.
-pub fn la(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 2, |p| [p[0], p[0], p[0], p[1]]);
-}
+/// The source of an output byte that is always 255.
+pub const FULL: i8 = -1;
 
-pub fn la16b(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[0], p[0], p[0], p[2]]);
-}
-
-/// ImagingUnpackRGB: the fourth byte is 255.
-pub fn rgb(out: &mut [u8], input: &[u8], pixels: usize) {
-    let done = rgb_vector(&mut out[..4 * pixels], &input[..3 * pixels]);
-    quads(&mut out[4 * done..], &input[3 * done..], pixels - done, 3, |p| [p[0], p[1], p[2], 255]);
+/// Four output bytes per pixel from STEP input bytes. R, G, B and A name the input byte of each output byte, or FULL.
+pub fn reorder<const STEP: usize, const R: i8, const G: i8, const B: i8, const A: i8>(
+    out: &mut [u8],
+    input: &[u8],
+    pixels: usize,
+) {
+    let (out, input) = (&mut out[..4 * pixels], &input[..STEP * pixels]);
+    let done = reorder_vector::<STEP, R, G, B, A>(out, input);
+    quads(&mut out[4 * done..], &input[STEP * done..], pixels - done, STEP, |p| {
+        [R, G, B, A].map(|from| if from == FULL { 255 } else { p[from as usize] })
+    });
 }
 
 /// The first pixels with vector code when the CPU has it. Returns the number of pixels that it wrote.
-fn rgb_vector(out: &mut [u8], input: &[u8]) -> usize {
+fn reorder_vector<const STEP: usize, const R: i8, const G: i8, const B: i8, const A: i8>(
+    out: &mut [u8],
+    input: &[u8],
+) -> usize {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU has AVX2.
-        return unsafe { rgb_avx2(out, input) };
+        return unsafe { reorder_avx2::<STEP, R, G, B, A>(out, input) };
     }
     let _ = (out, input);
     0
 }
 
+/// The shuffle of the four pixels in each 128-bit lane. A negative index gives 0.
+#[cfg(target_arch = "x86_64")]
+const fn lane_shuffle(step: usize, from: [i8; 4]) -> [i8; 32] {
+    let mut shuffle = [-1; 32];
+    let mut at = 0;
+    while at < 32 {
+        let first = at % 16 / 4 * step;
+        if from[at % 4] != FULL {
+            shuffle[at] = first as i8 + from[at % 4];
+        }
+        at += 1;
+    }
+    shuffle
+}
+
 /// Eight pixels at a time. Returns the number of pixels that it wrote.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn rgb_avx2(out: &mut [u8], input: &[u8]) -> usize {
+fn reorder_avx2<const STEP: usize, const R: i8, const G: i8, const B: i8, const A: i8>(
+    out: &mut [u8],
+    input: &[u8],
+) -> usize {
     use std::arch::x86_64::*;
     const PIXELS: usize = 8;
-    #[rustfmt::skip]
-    let spread = _mm256_setr_epi8(
-        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
-        0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1,
-    );
-    let opaque = _mm256_set1_epi32(0xff00_0000_u32 as i32);
+    const { assert!(STEP <= 4, "four pixels do not fit in one lane") };
+    let shuffle: &[i8; 32] = const { &lane_shuffle(STEP, [R, G, B, A]) };
+    let full = [R, G, B, A].map(|from| if from == FULL { 255 } else { 0 });
+    // SAFETY: the array has 32 bytes and the load needs no alignment.
+    let shuffle = unsafe { _mm256_loadu_si256(shuffle.as_ptr().cast()) };
+    let full = _mm256_set1_epi32(i32::from_le_bytes(full));
     let mut done = 0;
     for quads in out.as_chunks_mut::<{ 4 * PIXELS }>().0 {
-        // Two loads of 16 bytes, 12 bytes apart: the last pixels of a row can be too near the end of the input.
-        let Some(bytes) = input[3 * done..].first_chunk::<28>() else { break };
-        // SAFETY: both loads are inside the 28 bytes, the store is inside the 32 bytes, and none needs alignment.
+        // Two loads of 16 bytes, four pixels apart: the last pixels of a row can be too near the end of the input.
+        let Some(bytes) = input.get(STEP * done..STEP * done + 4 * STEP + 16) else { break };
+        // SAFETY: both loads are inside the 4 * STEP + 16 bytes, the store is inside the 32 bytes, and none needs
+        // alignment.
         unsafe {
             let low = _mm_loadu_si128(bytes.as_ptr().cast());
-            let high = _mm_loadu_si128(bytes.as_ptr().add(12).cast());
+            let high = _mm_loadu_si128(bytes.as_ptr().add(4 * STEP).cast());
             let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high);
-            let pixels = _mm256_or_si256(_mm256_shuffle_epi8(packed, spread), opaque);
+            let pixels = _mm256_or_si256(_mm256_shuffle_epi8(packed, shuffle), full);
             _mm256_storeu_si256(quads.as_mut_ptr().cast(), pixels);
         }
         done += PIXELS;
@@ -145,12 +168,26 @@ fn rgb_avx2(out: &mut [u8], input: &[u8]) -> usize {
     done
 }
 
+/// unpackLA and unpackRGBALA: gray, gray, gray, alpha.
+pub fn la(out: &mut [u8], input: &[u8], pixels: usize) {
+    reorder::<2, 0, 0, 0, 1>(out, input, pixels);
+}
+
+pub fn la16b(out: &mut [u8], input: &[u8], pixels: usize) {
+    reorder::<4, 0, 0, 0, 2>(out, input, pixels);
+}
+
+/// ImagingUnpackRGB: the fourth byte is 255.
+pub fn rgb(out: &mut [u8], input: &[u8], pixels: usize) {
+    reorder::<3, 0, 1, 2, FULL>(out, input, pixels);
+}
+
 pub fn rgb16b(out: &mut [u8], input: &[u8], pixels: usize) {
     quads(out, input, pixels, 6, |p| [p[0], p[2], p[4], 255]);
 }
 
 pub fn bgr(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 3, |p| [p[2], p[1], p[0], 255]);
+    reorder::<3, 2, 1, 0, FULL>(out, input, pixels);
 }
 
 pub fn bgr15(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -174,15 +211,15 @@ pub fn bgr16(out: &mut [u8], input: &[u8], pixels: usize) {
 }
 
 pub fn bgrx(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[2], p[1], p[0], 255]);
+    reorder::<4, 2, 1, 0, FULL>(out, input, pixels);
 }
 
 pub fn bgxr(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[3], p[1], p[0], 255]);
+    reorder::<4, 3, 1, 0, FULL>(out, input, pixels);
 }
 
 pub fn xbgr(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[3], p[2], p[1], 255]);
+    reorder::<4, 3, 2, 1, FULL>(out, input, pixels);
 }
 
 pub fn rgba16b(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -190,15 +227,15 @@ pub fn rgba16b(out: &mut [u8], input: &[u8], pixels: usize) {
 }
 
 pub fn bgra(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[2], p[1], p[0], p[3]]);
+    reorder::<4, 2, 1, 0, 3>(out, input, pixels);
 }
 
 pub fn bgar(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[3], p[1], p[0], p[2]]);
+    reorder::<4, 3, 1, 0, 2>(out, input, pixels);
 }
 
 pub fn abgr(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [p[3], p[2], p[1], p[0]]);
+    reorder::<4, 3, 2, 1, 0>(out, input, pixels);
 }
 
 /// unpackCMYKI: inverted bytes.
@@ -216,15 +253,53 @@ pub fn i16b(out: &mut [u8], input: &[u8], pixels: usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    type Order = fn(&[u8]) -> [u8; 4];
+
+    /// The byte orders of Unpack.c, one pixel at a time.
+    const ORDERS: [(Mode, &str, Order); 11] = [
+        (Mode::Rgb, "RGB", |p| [p[0], p[1], p[2], 255]),
+        (Mode::Rgb, "BGR", |p| [p[2], p[1], p[0], 255]),
+        (Mode::Rgba, "BGR", |p| [p[2], p[1], p[0], 255]),
+        (Mode::Rgb, "BGRX", |p| [p[2], p[1], p[0], 255]),
+        (Mode::Rgb, "BGXR", |p| [p[3], p[1], p[0], 255]),
+        (Mode::Rgb, "XBGR", |p| [p[3], p[2], p[1], 255]),
+        (Mode::Rgba, "BGRA", |p| [p[2], p[1], p[0], p[3]]),
+        (Mode::Rgba, "BGAR", |p| [p[3], p[1], p[0], p[2]]),
+        (Mode::Rgba, "ABGR", |p| [p[3], p[2], p[1], p[0]]),
+        (Mode::LA, "LA", |p| [p[0], p[0], p[0], p[1]]),
+        (Mode::Rgba, "LA;16B", |p| [p[0], p[0], p[0], p[2]]),
+    ];
+
     #[test]
-    fn rgb_equals_the_scalar_code_for_each_width() {
-        for pixels in 0..=70 {
-            // Slices of the exact size: a read past the last pixel has no bytes to find.
-            let input: Vec<u8> = (0..3 * pixels).map(|i| (i * 37 + 11) as u8).collect();
+    fn each_byte_order_equals_the_scalar_code_for_each_width() {
+        for (mode, rawmode, order) in ORDERS {
+            let (bits, unpacker) = find(mode, rawmode).unwrap();
+            for pixels in 0..=70 {
+                // Slices of the exact size: a read past the last pixel has no bytes to find.
+                let input: Vec<u8> = (0..bits / 8 * pixels).map(|i| (i * 37 + i / 256 + 11) as u8).collect();
+                // The bytes after the row stay as they were.
+                let mut out = vec![7; 4 * pixels + 32];
+                unpacker(&mut out, &input, pixels);
+                let expected: Vec<u8> = input.chunks_exact(bits / 8).flat_map(order).collect();
+                assert_eq!(out[..4 * pixels], expected, "{rawmode} {pixels} pixels");
+                assert_eq!(out[4 * pixels..], [7; 32], "{rawmode} {pixels} pixels");
+            }
+        }
+    }
+
+    /// Without AVX2 the scalar code writes the whole row.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_vector_code_leaves_only_the_end_of_a_row() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for (pixels, bgr, bgrx) in [(0, 0, 0), (7, 0, 0), (8, 0, 8), (10, 8, 8), (16, 8, 16), (70, 64, 64)] {
             let mut out = vec![0; 4 * pixels];
-            super::rgb(&mut out, &input, pixels);
-            let expected: Vec<u8> = input.as_chunks().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
-            assert_eq!(out, expected, "{pixels} pixels");
+            assert_eq!(reorder_vector::<3, 2, 1, 0, FULL>(&mut out, &vec![1; 3 * pixels]), bgr);
+            assert_eq!(reorder_vector::<4, 2, 1, 0, FULL>(&mut out, &vec![1; 4 * pixels]), bgrx);
         }
     }
 }

@@ -232,6 +232,57 @@ fn composite_on_white_equals_pillow_for_every_channel_and_alpha() {
     }
 }
 
+/// Bytes with no period that a vector width divides.
+fn sample_bytes(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i * 167 + i / 251 * 13 + 5) as u8).collect()
+}
+
+/// The rows of 0 to 70 pixels end at each place inside a vector. The longer ones end near the end of a part.
+#[test]
+fn conversions_equal_the_scalar_rules_for_each_width() {
+    type Rule = fn(&[u8]) -> [u8; 4];
+    let rules: [(Mode, Mode, Rule); 6] = [
+        (Mode::L, Mode::Rgb, |p| [p[0], p[0], p[0], 255]),
+        (Mode::L, Mode::Rgba, |p| [p[0], p[0], p[0], 255]),
+        (Mode::LA, Mode::Rgb, |p| [p[0], p[0], p[0], p[3]]),
+        (Mode::LA, Mode::Rgba, |p| [p[0], p[0], p[0], p[3]]),
+        (Mode::Rgba, Mode::Rgb, |p| [p[0], p[1], p[2], 255]),
+        (Mode::Rgb, Mode::Rgba, |p| [p[0], p[1], p[2], 255]),
+    ];
+    for width in (0..=70).chain([4095, 4096, 4097, 9001]) {
+        for (from, to, rule) in rules {
+            let mut im = Im::new(from, width, 1).expect("image");
+            im.data = sample_bytes(im.data.len());
+            let expected: Vec<u8> = im.data.chunks_exact(from.pixelsize()).flat_map(rule).collect();
+            assert_eq!(convert::convert(&im, to).expect("convert").data, expected, "{from:?} {to:?} {width}");
+        }
+        let mut im = Im::new(Mode::Rgba, width, 1).expect("image");
+        im.data = sample_bytes(im.data.len());
+        let expected: Vec<u8> = im.data.as_chunks::<4>().0.iter().flat_map(|p| pillow_composite_on_white(*p)).collect();
+        assert_eq!(convert::composite_on_white(&im).expect("composite").data, expected, "{width}");
+    }
+}
+
+/// The image has more than one part, and its indexes do not repeat from part to part.
+#[test]
+fn a_palette_image_gets_the_entry_of_each_index() {
+    let mut im = Im::new(Mode::P, 9001, 1).expect("image");
+    im.data = (0..9001).map(|i| (i * 29 + i / 251) as u8).collect();
+    let entries = sample_bytes(1024);
+    im.palette.as_mut().expect("palette").entries.copy_from_slice(&entries);
+    for (to, opaque) in [(Mode::Rgb, true), (Mode::Rgba, false)] {
+        let expected: Vec<u8> = im
+            .data
+            .iter()
+            .flat_map(|&index| {
+                let entry = &entries[usize::from(index) * 4..][..4];
+                [entry[0], entry[1], entry[2], if opaque { 255 } else { entry[3] }]
+            })
+            .collect();
+        assert_eq!(convert::convert(&im, to).expect("convert").data, expected, "{to:?}");
+    }
+}
+
 /// Builds a 92-byte valid VP8X animated WebP declaring the requested 24-bit canvas dimensions.
 fn vp8x_webp(canvas_width: u32, canvas_height: u32) -> Vec<u8> {
     let wm1 = canvas_width.checked_sub(1).expect("positive width");
@@ -295,6 +346,8 @@ fn webp_vp8x_bomb_is_rejected_before_canvas_allocation() {
 fn fallible_allocations_reject_overflowing_image_dimensions() {
     let bogus = Im { mode: Mode::Rgb, xsize: usize::MAX, ysize: 2, data: Vec::new(), palette: None };
     assert!(matches!(convert::rgb_bytes(&bogus), Err(PilError::Fail(_))));
+    assert!(matches!(convert::convert(&bogus, Mode::Rgba), Err(PilError::Fail(_))));
+    assert!(matches!(convert::composite_on_white(&Im { mode: Mode::Rgba, ..bogus }), Err(PilError::Fail(_))));
 }
 
 /// Builds a spec-compliant 1x1 grayscale progressive JPEG (SOF2) with `num_scans` SOS markers (1..=253).
