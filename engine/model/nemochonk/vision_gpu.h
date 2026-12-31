@@ -34,7 +34,7 @@ __device__ __forceinline__ float WarpMax(float v) {
 }
 
 // RGB uint8 [H, W, 3] -> normalized BF16-rounded (C, dy, dx) patches -> patch_conv [H_vis, 588] -> [N, H_vis].
-// Grid: (ceil(hidden / 8), min(N, 65535)), Block: 256 (8 waves, 1 wave per output channel). SCRATCH=0.
+// Tiles 4 patches per block in BF16 LDS so each weight element is read once per 4 patches (0 ULP). SCRATCH=0.
 __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
     const uint8_t* __restrict__ rgb_hwc, const uint16_t* __restrict__ w_bf16,
     int ph, int pw, int hidden, float* __restrict__ out) {
@@ -44,17 +44,22 @@ __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
   const int o = int(blockIdx.x) * 8 + warp;
 
   constexpr int p = kVisionPatch;
-  constexpr int p2 = p * p;        // 196
+  constexpr int p2 = p * p;          // 196
   constexpr int patch_dim = 3 * p2;  // 588
+  constexpr int kTile = 4;
   const int w_px = pw * p;
   const uint16_t* w_row = o < hidden ? (w_bf16 + size_t(o) * patch_dim) : nullptr;
 
-  __shared__ float s_patch[patch_dim];
+  __shared__ uint16_t s_patch[kTile][patch_dim];
   const int tid = int(threadIdx.x);
-  for (int tok = int(blockIdx.y); tok < n_patches; tok += int(gridDim.y)) {
-    const int gh = tok / pw;
-    const int gw = tok - gh * pw;
-    for (int k = tid; k < patch_dim; k += 256) {
+  for (int base = int(blockIdx.y) * kTile; base < n_patches; base += int(gridDim.y) * kTile) {
+    const int cnt = min(kTile, n_patches - base);
+    for (int idx = tid; idx < cnt * patch_dim; idx += 256) {
+      const int pi = idx / patch_dim;
+      const int k = idx - pi * patch_dim;
+      const int tok = base + pi;
+      const int gh = tok / pw;
+      const int gw = tok - gh * pw;
       const int ch = k / p2;
       const int rem = k - ch * p2;
       const int dy = rem / p;
@@ -65,14 +70,28 @@ __global__ void __launch_bounds__(256) VisionPatchEmbedKernel(
       const float mean = (ch == 0) ? kVisionMean[0] : (ch == 1 ? kVisionMean[1] : kVisionMean[2]);
       const float inv_std = (ch == 0) ? (1.0f / kVisionStd[0])
                                       : (ch == 1 ? (1.0f / kVisionStd[1]) : (1.0f / kVisionStd[2]));
-      s_patch[k] = RoundBf((float(px) / 255.0f - mean) * inv_std);
+      const float v = (float(px) / 255.0f - mean) * inv_std;
+      const uint32_t u = __float_as_uint(v);
+      s_patch[pi][k] = (u & 0x7fffffffu) > 0x7f800000u ? uint16_t((u >> 16) | 0x0040u)
+                                                       : uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
     }
     __syncthreads();
     if (o < hidden) {
-      float acc = 0.0f;
-      for (int k = lane; k < patch_dim; k += 32) acc = fmaf(UnpackBf(w_row[k]), s_patch[k], acc);
-      acc = WarpSum(acc);
-      if (lane == 0) out[size_t(tok) * size_t(hidden) + size_t(o)] = RoundBf(acc);
+      float acc[kTile] = {};
+      for (int k = lane; k < patch_dim; k += 32) {
+        const float wv = UnpackBf(w_row[k]);
+#pragma unroll
+        for (int pi = 0; pi < kTile; ++pi) {
+          if (pi < cnt) acc[pi] = fmaf(wv, UnpackBf(s_patch[pi][k]), acc[pi]);
+        }
+      }
+#pragma unroll
+      for (int pi = 0; pi < kTile; ++pi) {
+        if (pi < cnt) {
+          const float s = WarpSum(acc[pi]);
+          if (lane == 0) out[size_t(base + pi) * size_t(hidden) + size_t(o)] = RoundBf(s);
+        }
+      }
     }
     __syncthreads();
   }
@@ -773,7 +792,7 @@ inline std::vector<float> GpuEncodeVisionImage(
   // 1. Upload RGB u8 and run patch_conv
   Buffer::Upload(ws.rgb_u8, rgb_hwc, size_t(height) * size_t(width) * 3u);
   {
-    const dim3 grid((hidden + 7) / 8, std::min(n_patches, 65535));
+    const dim3 grid((hidden + 7) / 8, std::min((n_patches + 3) / 4, 65535));
     vision_detail::VisionPatchEmbedKernel<<<grid, 256>>>(ws.rgb_u8, w.patch_conv, ph, pw, hidden, ws.x);
     HIP_OK(hipGetLastError());
   }
