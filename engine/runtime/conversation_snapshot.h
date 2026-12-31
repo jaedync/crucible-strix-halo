@@ -104,18 +104,17 @@ struct ConversationStateIO {
     return shared;
   }
   // The bytes of those spans that a save shares (whole host chunks only, SnapshotBytes::Compose).
-  static size_t SharedBytes(const SequenceState& state, size_t n, const SaveBase& base) {
+  static size_t SharedBytes(const SequenceState& state, size_t n, const SaveBase& base,
+                            std::vector<const void*>* owners = nullptr) {
     size_t bytes = 0;
-    for (const auto& span : SharedSpans(state, n, base)) bytes += base.snapshot->bytes.ShareableBytes(span.base_offset, span.bytes);
+    for (const auto& span : SharedSpans(state, n, base))
+      bytes += base.snapshot->bytes.ShareableBytes(span.base_offset, span.bytes, owners);
     return bytes;
   }
   // The chunks of the base that those spans share: the save keeps them, so an eviction of the base does not free them.
   static std::vector<const void*> SharedOwners(const SequenceState& state, size_t n, const SaveBase& base) {
     std::vector<const void*> owners;
-    for (const auto& span : SharedSpans(state, n, base)) {
-      const auto more = base.snapshot->bytes.ShareableOwners(span.base_offset, span.bytes);
-      owners.insert(owners.end(), more.begin(), more.end());
-    }
+    SharedBytes(state, n, base, &owners);
     return owners;
   }
   static void Validate(Engine& e, const SequenceState& state, const ConversationResume& r,
@@ -219,6 +218,37 @@ struct ConversationStateIO {
           span.pointer = source.source;
         }
   }
+  // A frontier can substitute addresses. Keep the first hit for aliases and use the original
+  // search on a collision. An odd divisor spreads the aligned device addresses over the table.
+  static std::vector<SnapshotBytes::Part> SharedParts(std::span<const DeviceSpan> spans,
+                                                      std::span<const SharedSpan> shared,
+                                                      const SnapshotBytes& base) {
+    std::vector<const SharedSpan*> index(shared.size() * 2 + 1);
+    const auto slot = [&](const void* pointer) -> const SharedSpan*& {
+      return index[reinterpret_cast<uintptr_t>(pointer) % index.size()];
+    };
+    for (const auto& item : shared) {
+      auto& first = slot(item.pointer);
+      if (!first) first = &item;
+    }
+    std::vector<SnapshotBytes::Part> parts;
+    parts.reserve(spans.size() + shared.size());
+    for (const auto& span : spans) {
+      const auto* match = slot(span.pointer);
+      if (match && match->pointer != span.pointer) {
+        const auto it = std::ranges::find(shared, span.pointer, &SharedSpan::pointer);
+        match = it == shared.end() ? nullptr : &*it;
+      }
+      if (!match || !match->bytes) {
+        parts.push_back({span.pointer, span.bytes});
+        continue;
+      }
+      parts.push_back({span.pointer, match->bytes, &base, match->base_offset});
+      if (span.bytes > match->bytes)
+        parts.push_back({static_cast<const uint8_t*>(span.pointer) + match->bytes, span.bytes - match->bytes});
+    }
+    return parts;
+  }
   // Save of the first `hist.size()` rows, with the host-side history and counters of that state, and some spans
   // read from `sources` (a Frontier point: SlotCheckpointIO::SaveFrom). The other spans are the stream's own.
   static std::shared_ptr<const ConversationSnapshot> SaveAt(Engine& e, const SequenceState& state,
@@ -243,17 +273,7 @@ struct ConversationStateIO {
       CopySnapshotSpans(spans, snapshot->bytes, true);
       return snapshot;
     }
-    std::vector<SnapshotBytes::Part> parts;
-    for (const auto& span : spans) {
-      const auto found = std::find_if(shared.begin(), shared.end(), [&](const auto& item) { return item.pointer == span.pointer; });
-      if (found == shared.end() || !found->bytes) {
-        parts.push_back({span.pointer, span.bytes});
-        continue;
-      }
-      parts.push_back({span.pointer, found->bytes, &base.snapshot->bytes, found->base_offset});
-      if (span.bytes > found->bytes)
-        parts.push_back({static_cast<const uint8_t*>(span.pointer) + found->bytes, span.bytes - found->bytes});
-    }
+    const auto parts = SharedParts(spans, shared, base.snapshot->bytes);
     std::vector<SnapshotRange> copies;
     snapshot->bytes = SnapshotBytes::Compose(parts, copies);
     CopySnapshotRanges(copies, snapshot->bytes, true);

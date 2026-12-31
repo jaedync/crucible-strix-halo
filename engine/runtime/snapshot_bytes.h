@@ -588,16 +588,16 @@ class SnapshotBytes {
   // The chunks of [offset, offset + bytes) that a Compose part with this snapshot as `from` shares.
   std::vector<const void*> ShareableOwners(size_t offset, size_t bytes) const {
     std::vector<const void*> owners;
-    ForEachExtent(offset, bytes, [&](const Extent& extent, size_t inside, size_t count, size_t) {
-      if (WholeChunk(extent) && inside == 0 && count == extent.bytes) owners.push_back(extent.owner.get());
-    });
+    ShareableBytes(offset, bytes, &owners);
     return owners;
   }
   // The bytes of [offset, offset + bytes) that a Compose part with this snapshot as `from` shares.
-  size_t ShareableBytes(size_t offset, size_t bytes) const {
+  size_t ShareableBytes(size_t offset, size_t bytes, std::vector<const void*>* owners = nullptr) const {
     size_t shared = 0;
     ForEachExtent(offset, bytes, [&](const Extent& extent, size_t inside, size_t count, size_t) {
-      if (WholeChunk(extent) && inside == 0 && count == extent.bytes) shared += count;
+      if (!WholeChunk(extent) || inside || count != extent.bytes) return;
+      shared += count;
+      if (owners) owners->push_back(extent.owner.get());
     });
     return shared;
   }

@@ -280,6 +280,13 @@ void SameAsFullSave(bool compact, bool mtp, int replay) {
   assert(incremental->bytes == full->bytes && incremental->bytes.size() == full->bytes.size());
   const size_t shared = ConversationStateIO::SharedBytes(s, n2, from);
   assert(shared > 0 && copied + shared == full_copied && incremental->bytes.HeldElsewhere() == shared);
+  std::vector<const void*> expected, kept;
+  for (const auto& span : ConversationStateIO::SharedSpans(s, n2, from)) {
+    const auto owners = base->bytes.ShareableOwners(span.base_offset, span.bytes);
+    expected.insert(expected.end(), owners.begin(), owners.end());
+  }
+  assert(ConversationStateIO::SharedBytes(s, n2, from, &kept) == shared);
+  assert(kept == expected && !kept.empty());
   // A restore of it writes the device bytes of the slot, also after the base is gone.
   const auto want = Device(s);
   SequenceState& other = *e.sequences_[1];
@@ -1213,8 +1220,24 @@ void TestConversationSnapshotRestorePagedOom() {
   }
 }
 
+void CheckSharedPartAliases() {
+  // Three addresses in one bucket, plus an alias and an unmatched source after substitution.
+  std::array<uint8_t, 64> bytes{};
+  const std::vector<ConversationStateIO::SharedSpan> shared = {
+      {bytes.data(), 0, 4}, {bytes.data() + 7, 4, 4}, {bytes.data(), 8, 2}};
+  const std::vector<DeviceSpan> spans = {{bytes.data() + 7, 4}, {bytes.data() + 14, 4}, {bytes.data(), 6}};
+  const SnapshotBytes base;
+  const auto parts = ConversationStateIO::SharedParts(spans, shared, base);
+  assert(parts.size() == 4);
+  assert(parts[0].from == &base && parts[0].from_offset == 4 && parts[0].bytes == 4);
+  assert(!parts[1].from && parts[1].device == bytes.data() + 14 && parts[1].bytes == 4);
+  assert(parts[2].from == &base && parts[2].from_offset == 0 && parts[2].bytes == 4);
+  assert(!parts[3].from && parts[3].device == bytes.data() + 4 && parts[3].bytes == 2);
+}
+
 #ifndef TAIL_INCR_TEST_NO_MAIN
 int main() {
+  CheckSharedPartAliases();
   TestConversationSnapshotRestoreOom();
   TestConversationSnapshotRestorePagedOom();
   TestSlotCheckpointBufferMemsetLeakAndCopyPointToOom();
