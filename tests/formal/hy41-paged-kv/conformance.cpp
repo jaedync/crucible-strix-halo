@@ -722,7 +722,8 @@ void RunDirectGuardChecks(const fs::path& scratch_root) {
   }
 }
 
-// Guards 7 to 9: idle contraction, the scan for stranded pages and the choice between the two lists of cold leaves.
+// Guards 7 to 10: idle contraction, the scan for stranded pages, the choice between the two lists of cold leaves, and the
+// price of a leaf after a partial state.
 void RunIdleGuardChecks(const fs::path& scratch_root) {
   g_where = "idle-guards";
   const auto options = [&](uint32_t pages, const std::string& spill) {
@@ -746,8 +747,8 @@ void RunIdleGuardChecks(const fs::path& scratch_root) {
       m.SetHostPressureOverrideForTest(nemochonk::HostPressureSample{95ULL << 30, 0.0, true, {}});
     }
     // Computes a text of one tenant, with or without a checkpoint at its end, and leaves its pages cold.
-    void Save(int tenant, size_t tokens, bool capture) {
-      const Ids ids = MakeTokens(0, 0, tokens);
+    void Save(int tenant, size_t tokens, bool capture, int branch = 0) {
+      const Ids ids = MakeTokens(branch, 0, tokens);
       ++seq;
       const auto open = m.OpenSequence(0, seq, seq, MakeBaseTenant(tenant), "fast", ids);
       CONF_CHECK(open.admitted, "idle guard: open");
@@ -816,6 +817,33 @@ void RunIdleGuardChecks(const fs::path& scratch_root) {
     }
     ExpectEq("guard9.proven_match", size_t(contraction ? 0 : 64), rig.Peek(1, 64));
     ExpectEq("guard9.unproven_match", size_t(contraction ? 64 : 0), rig.Peek(2, 64));
+    rig.m.Pool().CheckInvariants();
+  }
+
+  // Guard 10: tenant 1 has a payload at 192 tokens and a tail at 66. The first page of the text stays for the tail, so the
+  // payload keeps two pages alone. A tail of the same text also shortens the replay to 126 tokens. A tail with other tokens
+  // in the second page, or a tail of tenant 3, does not. Tenant 2 has the payload that costs more, less or the same.
+  struct PriceCase {
+    const char* name;
+    int tail_tenant, tail_branch;
+    size_t other_tokens;
+    bool other_first, evicts_other;
+  };
+  for (const PriceCase& c : {PriceCase{"guard10.same_text", 1, 0, 128, true, false},
+                             PriceCase{"guard10.other_suffix", 1, 1, 128, true, true},
+                             PriceCase{"guard10.exclusive_pages", 1, 1, 192, false, true},
+                             PriceCase{"guard10.other_tenant", 3, 0, 128, true, true}}) {
+    Rig rig(options(16, ""));
+    if (c.other_first) rig.Save(2, c.other_tokens, true);
+    rig.Save(c.tail_tenant, 66, true, c.tail_branch);
+    if (c.tail_tenant != 1) rig.Save(c.tail_tenant, 66, false);  // A second use: an allocation takes this page last.
+    rig.Save(1, 192, true);
+    if (!c.other_first) rig.Save(2, c.other_tokens, true);
+    CONF_CHECK(rig.m.Pool().EvictOneColdLeaf({}, false).evicted, std::string(c.name) + ": no victim");
+    rig.m.Checkpoints().ReclaimEvicted(rig.m.Pool());
+    ExpectEq(c.name, size_t(c.evicts_other ? 0 : c.other_tokens), rig.Peek(2, c.other_tokens));
+    const size_t kept = c.evicts_other ? 192 : 66;
+    ExpectEq(c.name, kept, rig.Peek(1, 192));
     rig.m.Pool().CheckInvariants();
   }
 }
@@ -1377,6 +1405,6 @@ int main(int argc, char** argv) {
   }
   RunStoreGuardChecks();  // last, so that code_mutants.py shows which store mutants the traces catch
   std::cout << "hy41-paged-kv conformance: replayed " << traces << " traces (" << total_steps
-            << " steps) + 14 direct guard suites: ALL MATCHED\n";
+            << " steps) + 15 direct guard suites: ALL MATCHED\n";
   return 0;
 }

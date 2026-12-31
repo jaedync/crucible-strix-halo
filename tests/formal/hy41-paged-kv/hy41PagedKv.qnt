@@ -1232,7 +1232,8 @@ module hy41PagedKv {
   // KvPagePool::RecoveryPrice. All leaves fit in the 32-candidate window in this model.
   // Each off-grid state needs its last full page. Use the page payload and actual tail charges
   // for the conformance replay, and small weights for TLC, as in the host budget model.
-  pure def recoveryPrice(s: State, nid: int): { work: int, bytes: int } = {
+  // partial is false only for the witness of an eviction that depends on a tail before the leaf (evictOneColdLeaf).
+  pure def recoveryPrice(s: State, nid: int, partial: bool): { work: int, bytes: int } = {
     def live(n) = s.gridCkpts.keys().contains(s.nodes.get(n).ckptId)
     val grid = live(nid)
     val deps = s.tailCkpts.foldl({ count: 0, extra: 0, charge: 0 }, (acc, e) =>
@@ -1241,30 +1242,44 @@ module hy41PagedKv {
       else acc)
     if (not(grid) and deps.count == 0) { work: 0, bytes: 1 }
     else {
-      val path = range(0, MAX_NODES).foldl({ at: s.nodes.get(nid).parent, work: 1, pages: 1 }, (p, _) =>
+      val path = range(0, MAX_NODES).foldl({ at: s.nodes.get(nid).parent, nodes: [nid], pages: 1 }, (p, _) =>
         if (p.at < 0 or live(p.at)) p
         else {
           val node = s.nodes.get(p.at)
-          val own = p.pages == p.work and node.children.size() == 1 and s.pages.get(node.pageId).ref == 0
-          { at: node.parent, work: p.work + 1, pages: if (own) p.pages + 1 else p.pages }
+          val own = p.pages == p.nodes.length() and node.children.size() == 1 and s.pages.get(node.pageId).ref == 0
+          { at: node.parent, nodes: p.nodes.append(p.at), pages: if (own) p.pages + 1 else p.pages }
         }
       )
+      // A tail on an earlier page of the path keeps this page and the ones before it. The replay starts after its tokens
+      // when they start the next page of the path (TailState).
+      val near = s.tailCkpts.foldl({ rows: path.nodes.length() * PAGE_TOKENS, pages: path.pages }, (acc, e) => {
+        val back = s.nodes.get(nid).key.depth + 1 - e.tokens / PAGE_TOKENS
+        if (not(partial) or not(e.hasParentKey) or back <= 0 or back >= path.nodes.length()) acc
+        else if (path.nodes.nth(back) != findNode(s, e.parentKey)) acc
+        else {
+          val len = e.tokens % PAGE_TOKENS
+          val page = s.nodes.get(path.nodes.nth(back - 1)).key
+          val resumes = sameTokens(e.branch, e.imgMode, page.tag, page.imgTag, e.tokens - len, len)
+          { rows: if (resumes) minInt(acc.rows, back * PAGE_TOKENS - len) else acc.rows,
+            pages: minInt(acc.pages, back) }
+        }
+      })
       val pageBytes = if (EXACT_BYTES) 983040 else 1
-      { work: path.work * PAGE_TOKENS * (deps.count + (if (grid) 1 else 0)) + deps.extra,
-        bytes: path.pages * pageBytes + deps.charge + (if (grid) GRID_BYTES else 0) }
+      { work: near.rows * (deps.count + (if (grid) 1 else 0)) + deps.extra,
+        bytes: near.pages * pageBytes + deps.charge + (if (grid) GRID_BYTES else 0) }
     }
   }
 
-  pure def cheaperLeaf(s: State, a: int, b: int): bool = {
-    val x = recoveryPrice(s, a)
-    val y = recoveryPrice(s, b)
+  pure def cheaperLeaf(s: State, a: int, b: int, partial: bool): bool = {
+    val x = recoveryPrice(s, a, partial)
+    val y = recoveryPrice(s, b, partial)
     x.work * y.bytes < y.work * x.bytes
   }
 
-  pure def allocationVictim(s: State, leaves: List[int]): int = {
+  pure def allocationVictim(s: State, leaves: List[int], partial: bool): int = {
     val first = leaves.nth(0)
     if (leaves.length() == 1 or s.pages.get(s.nodes.get(first).pageId).expiry != "No") first
-    else leaves.foldl(first, (best, n) => if (cheaperLeaf(s, n, best)) n else best)
+    else leaves.foldl(first, (best, n) => if (cheaperLeaf(s, n, best, partial)) n else best)
   }
 
   // KvPagePool::EvictOneColdLeaf (kv_page_pool.h:901-959)
@@ -1272,9 +1287,10 @@ module hy41PagedKv {
   // NextVictimIsUnproven (kv_page_pool.h:1086-1090): of two equal uses the unproven leaf goes first.
   pure def evictOneColdLeaf(s: State, allowSpill: bool, byUse: bool): { st: State, evicted: bool, pid: int, key: BlockKey, ckptId: int, kv: KvContent } = {
     def useOf(id) = s.nodes.get(id).lastUse
+    def byPrice(partial) = allocationVictim(s, if (s.probationLru.length() > 0) s.probationLru else s.protectedLru, partial)
     val nid =
       if (s.probationLru.length() == 0 and s.protectedLru.length() == 0) -1
-      else if (not(byUse)) allocationVictim(s, if (s.probationLru.length() > 0) s.probationLru else s.protectedLru)
+      else if (not(byUse)) byPrice(true)
       else if (s.probationLru.length() == 0) s.protectedLru.nth(0)
       else if (s.protectedLru.length() == 0) s.probationLru.nth(0)
       else if (not(byUse) or useOf(s.probationLru.nth(0)) <= useOf(s.protectedLru.nth(0))) s.probationLru.nth(0)
@@ -1286,7 +1302,8 @@ module hy41PagedKv {
       val key = n.key
       val kv = s.pages.get(pid).kv
       val det = detachColdLeafNode(s, nid, not(allowSpill))
-      val s1 = { ...det.st, evictedSincePrune: true }
+      val s1 = { ...det.st, evictedSincePrune: true,
+        wit: noteWit(det.st.wit, "price-reads-tail", TRACK_WITNESSES and not(byUse) and byPrice(false) != nid) }
       if (not(allowSpill)) {
         { st: transitionToFree(s1, pid), evicted: true, pid: pid, key: key, ckptId: det.ckptId, kv: kv }
       } else {
@@ -3297,6 +3314,7 @@ module hy41PagedKv {
   val witnessStrandedExpired = not(st.wit.contains("stranded-expired"))
   val witnessStrandedAfterAge = not(st.wit.contains("stranded-after-age"))
   val witnessAgedExpired = not(st.wit.contains("aged-expired"))
+  val witnessPriceReadsTail = not(st.wit.contains("price-reads-tail"))
   // Two pages with equal blocks and different images before them, each in the tree or on the disk
   val witnessImagesOneBlock = {
     val pageKeys = NODE_IDS.filter(i => st.nodes.get(i).alive).map(i => st.nodes.get(i).key).union(st.diskPages.keys())

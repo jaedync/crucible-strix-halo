@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "0cbe6052af62a696a42c3f6b0b68032a93902a1b",
+  "syncCommit": "85281428a38c81b3a8926d529a367c08d0481ab3",
   "invariants": [
     "tenantIsolation",
     "pageConservation",
@@ -823,7 +823,8 @@
       "witnessPressureDeficit",
       "witnessStrandedExpired",
       "witnessStrandedAfterAge",
-      "witnessAgedExpired"
+      "witnessAgedExpired",
+      "witnessPriceReadsTail"
     ]
   }
 }
