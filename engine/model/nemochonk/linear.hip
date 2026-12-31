@@ -106,9 +106,10 @@ __device__ __forceinline__ void tile_barrier() {
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-template <Kind F, int M, int N>
+template <Kind F, int M, int N, bool Gathered = false>
 __device__ __forceinline__ void project(Tile<M, N>& tile, float* y, const float* x,
-    const void* weight, const void* scales, int rows, int n, int k, unsigned mask) {
+    const void* weight, const void* scales, int rows, int n, int k, unsigned mask,
+    const int* slot_map = nullptr) {
   static_assert((N == 16 && (M == 1 || M == 4 || M == 16)) || (N == 32 && M == 32));
   constexpr int threads = 8 * N;
   constexpr int width = M == 1 ? 1 : 4;
@@ -157,8 +158,10 @@ __device__ __forceinline__ void project(Tile<M, N>& tile, float* y, const float*
 #pragma unroll
     for (int j = 0; j < loads; ++j) {
       const int r = ar + j * (threads * width / kStrip);
-      if (r < rows && begin + ak < k)
-        __builtin_memcpy(s.a[j], x + size_t(r) * k + begin + ak, sizeof(s.a[j]));
+      if (r < rows && begin + ak < k) {
+        const size_t sr = Gathered ? size_t(slot_map[r]) : size_t(r);
+        __builtin_memcpy(s.a[j], x + sr * k + begin + ak, sizeof(s.a[j]));
+      }
     }
     return s;
   };
@@ -221,7 +224,8 @@ __device__ __forceinline__ void project(Tile<M, N>& tile, float* y, const float*
     if (r < rows && c < cols && ((mask >> r) & 1)) {
       const float lo = tile.partial[0][i] + tile.partial[1][i];
       const float hi = tile.partial[2][i] + tile.partial[3][i];
-      y[size_t(r) * n + col0 + c] = lo + hi;
+      const size_t dr = Gathered ? size_t(slot_map[r]) : size_t(r);
+      y[dr * n + col0 + c] = lo + hi;
     }
   }
 }
@@ -263,25 +267,51 @@ template <bool Group>
 __global__ void __launch_bounds__(128) experts_kernel(float* y, const float* x,
     const uint8_t* const* w, const uint8_t* const* scales, const int* ids,
     int count, int n, int k, bool broadcast) {
-  const int slot = blockIdx.y, e = ids[slot];
+  const int slot = int(blockIdx.y), e = ids[slot];
   if (unsigned(e) >= 512) {
     // Device IDs cannot be validated on the host without a synchronization.
-    const int col = blockIdx.x * 16 + threadIdx.x;
+    const int col = int(blockIdx.x) * 16 + int(threadIdx.x);
     if (threadIdx.x < 16 && col < n) y[size_t(slot) * n + col] = __uint_as_float(0x7fc00000);
     return;
   }
   if constexpr (Group) {
-    // Reuse the same expert for matching rows in a window. A single
-    // elected block writes all its rows, in the caller's original order.
-    const int first = slot & ~15, rows = min(16, count - first), lane = threadIdx.x & 31;
-    const unsigned same = __ballot(lane < rows && ids[first + lane] == e);
-    if (__popc(same) >= 4) {
-      if (slot - first != __ffs(same) - 1) return;
-      __shared__ Tile<16, 16> batch;
-      project<Kind::MXFP4>(batch, y + size_t(first) * n, x + size_t(first) * k,
-                           w[e], scales[e], rows, n, k, same);
-      return;
+    // Group matching routes for expert e across the full batch (not a 16-slot window,
+    // which misses cross-client matches when top_k = 10). Up to 16 routes share one
+    // expert weight stream per elected block (0-ULP identical K-strip order).
+    __shared__ int matched[16];
+    __shared__ int m_count;
+    __shared__ union {
+      Tile<1, 16> t1;
+      Tile<4, 16> t4;
+      Tile<16, 16> t16;
+    } shared_tile;
+    if (threadIdx.x == 0) {
+      int before = 0;
+      for (int s = 0; s < slot; ++s) {
+        if (ids[s] == e) ++before;
+      }
+      if (before & 15) {
+        m_count = 0;
+      } else {
+        int m = 0;
+        for (int s = slot; s < count && m < 16; ++s) {
+          if (ids[s] == e) matched[m++] = s;
+        }
+        m_count = m;
+      }
     }
+    tile_barrier();
+    const int m = m_count;
+    if (m == 0) return;
+    if (m == 1) {
+      project<Kind::MXFP4, 1, 16, false>(shared_tile.t1, y + size_t(slot) * n, x + size_t(slot) * k,
+                                         w[e], scales[e], 1, n, k, 1);
+    } else if (m <= 4) {
+      project<Kind::MXFP4, 4, 16, true>(shared_tile.t4, y, x, w[e], scales[e], m, n, k, ~0u, matched);
+    } else {
+      project<Kind::MXFP4, 16, 16, true>(shared_tile.t16, y, x, w[e], scales[e], m, n, k, ~0u, matched);
+    }
+    return;
   }
   __shared__ Tile<1, 16> single;
   project<Kind::MXFP4>(single, y + size_t(slot) * n, broadcast ? x : x + size_t(slot) * k,

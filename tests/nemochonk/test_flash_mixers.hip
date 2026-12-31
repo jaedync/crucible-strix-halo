@@ -22,7 +22,7 @@ void CheckHalfPanel() {
     for (auto& v:w) v=crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-1,1)(rng));
     Buffer<uint16_t> weights(w);
     auto* data=reinterpret_cast<const __half*>(weights.ptr);
-    for (int n : {1,4,8,16,17,32,67}) {
+    for (int n : {1,2,3,4,5,8,9,16,17,32,67}) {
       Buffer<float> expected(n*out),actual(n*out);
       flash::HalfProjection<<<dim3((out+3)/4,n),128>>>(expected.ptr,input.ptr,data,in,out);
       NK_CHECK(hipGetLastError());
@@ -37,7 +37,7 @@ void CheckHalfPanel() {
   Buffer<uint16_t> dw0(w0), dw1(w1);
   auto* p0 = reinterpret_cast<const __half*>(dw0.ptr);
   auto* p1 = reinterpret_cast<const __half*>(dw1.ptr);
-  for (int n : {1, 2, 3, 4, 5, 7, 8, 12}) {
+  for (int n : {1, 2, 3, 4, 5, 7, 8, 12, 16, 17, 32, 67}) {
     Buffer<float> e0(n * 40), e1(n * 120), a0(n * 40), a1(n * 120);
     flash::HalfProjection<<<dim3((40 + 3) / 4, n), 128>>>(e0.ptr, input.ptr, p0, in, 40);
     flash::HalfProjection<<<dim3((120 + 3) / 4, n), 128>>>(e1.ptr, input.ptr, p1, in, 120);
@@ -223,26 +223,36 @@ void CheckScanFast() {
 void CheckHalfWmma() {
   std::mt19937 rng(808);
   const int in = flash::kDim;
-  for (int out : {40, 120, 512}) {
-    std::vector<uint16_t> w(size_t(out) * in);
-    for (auto& v : w) v = crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));
+  for (int out : {40, 120, 512, 1024}) {
+    // Seven-bit mantissas are exact in FP16 and BF16, so one reference serves both panel paths.
+    std::vector<uint16_t> w(size_t(out) * in), w_bf(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+      const float value = float(int(rng() % 255) - 127) / 256.f;
+      w[i] = crucible::exl3_host::F32ToHalfBits(value);
+      w_bf[i] = uint16_t(__builtin_bit_cast(uint32_t, value) >> 16);
+    }
+    Buffer<uint16_t> weight_bf(w_bf);
     Buffer<uint16_t> weight(w);
     const auto* data = reinterpret_cast<const __half*>(weight.ptr);
-    for (int n : {32, 140}) {
+    for (int n : {32, 140, 520}) {
       std::vector<float> x(size_t(n) * in);
       for (float& v : x) v = std::uniform_real_distribution<float>(-1.f, 1.f)(rng);
       Buffer<float> input(x), expected(size_t(n) * out), actual(size_t(n) * out);
       flash::HalfProjection<<<dim3((out + 3) / 4, n), 128>>>(expected.ptr, input.ptr, data, in, out);
       HIP_OK(hipGetLastError());
-      flash::ProjectHalf(actual.ptr, input.ptr, data, in, out, n, true);
-      auto e = expected.Get(), a = actual.Get();
-      double err2 = 0, ref2 = 0;
-      for (size_t i = 0; i < e.size(); ++i) {
-        double d = double(e[i]) - double(a[i]);
-        err2 += d * d;
-        ref2 += double(e[i]) * double(e[i]);
+      for (bool dense : {false, true}) {
+        if (dense) flash::ProjectBfPanel(actual.ptr, input.ptr, weight_bf.ptr, in, out, n);
+        else flash::ProjectHalf(actual.ptr, input.ptr, data, in, out, n, true);
+        auto e = expected.Get(), a = actual.Get();
+        double err2 = 0, ref2 = 0;
+        for (size_t i = 0; i < e.size(); ++i) {
+          double d = double(e[i]) - double(a[i]);
+          err2 += d * d;
+          ref2 += double(e[i]) * double(e[i]);
+        }
+        Require(std::sqrt(err2 / (ref2 + 1e-12)) < 5e-4, dense ? "Flash dense panel relative error too high"
+                                                                : "Flash half panel relative error too high");
       }
-      Require(std::sqrt(err2 / (ref2 + 1e-12)) < 5e-4, "Flash HalfWmma relative error too high");
     }
   }
   // Verify ProjectHalfPair(..., fast=true) matches independent HalfProjection calls.
@@ -269,6 +279,26 @@ void CheckHalfWmma() {
       }
       Require(std::sqrt(err2 / (ref2 + 1e-12)) < 5e-4, "Flash ProjectHalfPair fast relative error too high");
     }
+  }
+}
+
+__global__ void DecodeAllCodes(uint4* out) {
+  const uint32_t c = threadIdx.x * 8;
+  const uint32_t low = c | (c + 1) << 8 | (c + 2) << 16 | (c + 3) << 24;
+  out[threadIdx.x] = flash::attention::DecodeCodes({low, low + 0x04040404u});
+}
+
+// WMMA panels decode the stored codes, also the subnormal ones, to the FP16 values of unpack_fp8.
+void CheckCodeDecode() {
+  Buffer<uint4> out(32);
+  DecodeAllCodes<<<1, 32>>>(out.ptr);
+  NK_CHECK(hipGetLastError());
+  const auto got = out.Get();
+  std::vector<uint16_t> bits(256);
+  std::memcpy(bits.data(), got.data(), 512);
+  for (int c = 0; c < 256; ++c) {
+    if ((c & 127) == 127) continue;  // NaN is not a stored code.
+    Require(bits[c] == crucible::exl3_host::F32ToHalfBits(dsa_detail::unpack_fp8(uint8_t(c))), "FP8 code decode differs");
   }
 }
 
@@ -302,6 +332,29 @@ void CheckFusedOps() {
   GpuOps::Norm(d1_ref.ptr, d1_ref.ptr, n1.ptr, nullptr, rows, flash::kDim);
   flash::fused::ReadNormPair(d0_got.ptr, r0.ptr, n0.ptr, d1_got.ptr, r1.ptr, n1.ptr, wide_got.ptr, rows);
   Require(d0_ref.Get() == d0_got.Get() && d1_ref.Get() == d1_got.Get(), "fused ReadNormPair differs");
+
+  // The BF16 residual streams of prompt panels hold the same rounded values.
+  auto to_bf = [](std::vector<float> v) {
+    std::vector<uint16_t> out(v.size());
+    std::transform(v.begin(), v.end(), out.begin(), crucible::exl3_host::F32ToBf16Bits);
+    return out;
+  };
+  Buffer<float> wide_rounded(wide_ref.Get());
+  GpuOps::Round(wide_rounded.ptr, rows * 3 * flash::kDim);
+  const Buffer<uint16_t> wide_bf(to_bf(wide_rounded.Get()));
+  flash::fused::ReadNormPair(d0_ref.ptr, r0.ptr, n0.ptr, d1_ref.ptr, r1.ptr, n1.ptr, wide_rounded.ptr, rows);
+  flash::fused::ReadNormPair<uint16_t>(d0_got.ptr, r0.ptr, n0.ptr, d1_got.ptr, r1.ptr, n1.ptr, wide_bf.ptr, rows);
+  Require(d0_ref.Get() == d0_got.Get() && d1_ref.Get() == d1_got.Get(), "BF16 ReadNormPair differs");
+  {
+    Buffer<float> wf(wide_rounded.Get());
+    Buffer<uint16_t> wb(wide_bf.Get());
+    flash::fused::StepResidualNorm<true, true>(wf.ptr, upd.ptr, routed.ptr, wl.ptr, rl.ptr, d0_ref.ptr, r0.ptr, n0.ptr,
+                                               d1_ref.ptr, r1.ptr, n1.ptr, rows);
+    flash::fused::StepResidualNorm<true, true, uint16_t>(wb.ptr, upd.ptr, routed.ptr, wl.ptr, rl.ptr, d0_got.ptr, r0.ptr,
+                                                         n0.ptr, d1_got.ptr, r1.ptr, n1.ptr, rows);
+    Require(to_bf(wf.Get()) == wb.Get(), "BF16 StepResidualNorm wide differs");
+    Require(d0_ref.Get() == d0_got.Get() && d1_ref.Get() == d1_got.Get(), "BF16 StepResidualNorm output differs");
+  }
 
   // StepResidualNorm across all 4 (HasRouted, Pair) specializations
   auto check_step = [&]<bool HasRouted, bool Pair>() {
@@ -340,6 +393,9 @@ void CheckFusedOps() {
   GpuOps::Norm(m_ref.ptr, m_ref.ptr, rn.ptr, nullptr, rows, flash::kRank, true);
   flash::fused::MixNorm(m_got.ptr, exps.ptr, mix.ptr, rn.ptr, rows);
   Require(m_ref.Get() == m_got.Get(), "fused MixNorm differs");
+  const Buffer<uint16_t> exps_bf(to_bf(exps_ref.Get()));
+  flash::fused::MixNorm<uint16_t>(m_got.ptr, exps_bf.ptr, mix.ptr, rn.ptr, rows);
+  Require(m_ref.Get() == m_got.Get(), "BF16 MixNorm differs");
 
   // RoundQkv
   Buffer<float> qr(rand_f(rows * 8192)), kr(rand_f(rows * 256)), vr(rand_f(rows * 256));
@@ -378,7 +434,7 @@ void CheckFusedOps() {
   }
 }
 
-void CheckGdpScalar1024() {
+void CheckGdpScalar() {
   std::mt19937 rng(913);
   auto rand_f = [&](int n) {
     std::vector<float> v(n);
@@ -397,9 +453,9 @@ void CheckGdpScalar1024() {
   Buffer<uint16_t> al(rand_bf(40)), dt(rand_bf(40)), nm(rand_bf(flash::kGateWidth));
   Buffer<float> s_ref(init), s_got(init), y_ref(flash::kGateWidth), y_got(flash::kGateWidth);
   gpu_flash_gdp(y_ref.ptr, q.ptr, k.ptr, v.ptr, g.ptr, d.ptr, b.ptr, qc.ptr, kc.ptr, vc.ptr, al.ptr, dt.ptr, nm.ptr, s_ref.ptr);
-  flash::scan::RunScalar1024(y_got.ptr, q.ptr, k.ptr, v.ptr, g.ptr, d.ptr, b.ptr, qc.ptr, kc.ptr, vc.ptr, al.ptr, dt.ptr, nm.ptr, s_got.ptr);
-  Require(y_ref.Get() == y_got.Get(), "GdpScalar1024 output differs");
-  Require(s_ref.Get() == s_got.Get(), "GdpScalar1024 state differs");
+  flash::scan::RunScalar(y_got.ptr, q.ptr, k.ptr, v.ptr, g.ptr, d.ptr, b.ptr, qc.ptr, kc.ptr, vc.ptr, al.ptr, dt.ptr, nm.ptr, s_got.ptr);
+  Require(y_ref.Get() == y_got.Get(), "GdpScalar output differs");
+  Require(s_ref.Get() == s_got.Get(), "GdpScalar state differs");
 }
 
 void CheckDecodeBatch() {
@@ -493,9 +549,10 @@ void CheckAttentionPanelFast(int pos, int n) {
 
 int main() {
   CheckGdp();
-  CheckGdpScalar1024();
+  CheckGdpScalar();
   CheckScan();
   CheckScanFast();
+  CheckCodeDecode();
   CheckFusedOps();
   CheckHalfPanel();
   CheckHalfWmma();

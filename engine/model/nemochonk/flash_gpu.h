@@ -33,6 +33,8 @@ static __global__ void __launch_bounds__(256) CopyStreamKernel(
   __builtin_nontemporal_store(v.z, &dst[i].z);
   __builtin_nontemporal_store(v.w, &dst[i].w);
 }
+constexpr int kProposalVocab = kVocab/4;
+
 struct GpuExecution {
   using Ops = GpuOps;
   static const char* Arithmetic() { return NumericsExact() ? "hip-exact-v2" : "hip-panel-v2"; }
@@ -57,8 +59,8 @@ struct GpuExecution {
                                float* dst1, const uint16_t* r1, const uint16_t* n1, int rows) {
     fused::StepResidualNorm<HasRouted, Pair>(wide, upd, routed, wl, rl, dst0, r0, n0, dst1, r1, n1, rows);
   }
-  static void MixNorm(float* dst, const float* experts, const float* mix, const uint16_t* norm_w, int rows) {
-    fused::MixNorm(dst, experts, mix, norm_w, rows);
+  static void MixNormBf(float* dst, const uint16_t* experts, const float* mix, const uint16_t* norm_w, int rows) {
+    fused::MixNorm<uint16_t>(dst, experts, mix, norm_w, rows);
   }
   static void RoundQkv(float* q, float* k, float* v, int rows) {
     fused::RoundQkv(q, k, v, rows);
@@ -81,12 +83,17 @@ struct GpuExecution {
     Buffer::Copy(dst,src,size_t(n)*sizeof(float));
   }
   static constexpr auto Gdp = gpu_flash_gdp;
+  void UploadPagesIfChanged(const int32_t* src, size_t n) {
+    if (last_pages_.size() == n && std::equal(last_pages_.begin(), last_pages_.end(), src)) return;
+    Buffer::Upload(pages.Data(), src, n * sizeof(int32_t));
+    last_pages_.assign(src, src + n);
+  }
   void Begin(const State& state, int end) {
     captured_ = 0;
     const int last = state.HasDraft() ? State::kDraftLayer : State::kDsaLayers-1;
     const size_t n = (end+63)/64;
     Require(n <= state.BoundPageCount(), "Flash attention exceeds the bound page table");
-    Buffer::Upload(pages.Data(),state.PageIds(),n*sizeof(int32_t));
+    UploadPagesIfChanged(state.PageIds(), n);
     for (int l=0; l<=last; ++l) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
     const size_t seg_n = size_t(last+1)*kStride;
     if (last_seg_n_ != seg_n || !std::equal(table.begin(), table.begin()+seg_n, last_table_.begin())) {
@@ -109,7 +116,7 @@ struct GpuExecution {
       w.pages=int(ids.size());
       ids.insert(ids.end(),state.PageIds(),state.PageIds()+n);
     }
-    Buffer::Upload(pages.Data(),ids.data(),ids.size()*sizeof(int32_t));
+    UploadPagesIfChanged(ids.data(), ids.size());
     const int layers=State::kDsaLayers+int(state.HasDraft());
     for (int l=0;l<layers;l++) std::copy_n(state.LayerSegments(l),kStride,table.data()+l*kStride);
     const size_t seg_n = size_t(layers)*kStride;
@@ -120,6 +127,23 @@ struct GpuExecution {
     }
   }
   float* Scores() { return reinterpret_cast<float*>(scores_.Data()); }
+  float* EnsurePinnedScores(size_t count) {
+    if (count > pinned_scores_cap_) {
+      if (pinned_scores_) HIP_OK(hipHostFree(pinned_scores_));
+      pinned_scores_ = nullptr;
+      pinned_scores_cap_ = 0;
+      const size_t alloc = std::max(count, size_t(kPackedRows) * kVocab);
+      HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&pinned_scores_), alloc * sizeof(float)));
+      pinned_scores_cap_ = alloc;
+    }
+    return pinned_scores_;
+  }
+  float* PinnedScoresPtr() const { return pinned_scores_; }
+  ~GpuExecution() {
+    if (pinned_scores_) HIP_OK_CLEANUP(hipHostFree(pinned_scores_));
+  }
+  GpuExecution(const GpuExecution&) = delete;
+  GpuExecution& operator=(const GpuExecution&) = delete;
   void CaptureRows(int n) {
     if (n && !saved_.Data()) saved_.Allocate(3*State::kGdpBankBytes);
     captured_ = n;
@@ -149,13 +173,27 @@ struct GpuExecution {
     gpu_flash_dsa(y,q,k,v,iq,ik,iw,ptr,reinterpret_cast<int32_t*>(pages.Data())+page,dsa.Data(),pos,Draft);
   }
   std::array<void*,(State::kDsaLayers+1)*kStride> table{}, last_table_{};
+  std::vector<int32_t> last_pages_;
   size_t last_seg_n_ = 0;
   Buffer dsa, pages, segments{sizeof(table)}, workspace{sizeof(Scratch)}, indices{kMaxRouteK*sizeof(int)};
   Buffer hidden{size_t(kDim)*groups::kRows*sizeof(float)}, saved_;
-  Buffer scores_{size_t(kPackedRows)*kVocab*sizeof(float)};
+  Buffer scores_{size_t(kMaxSlots)*kProposalVocab*sizeof(float)};  // draft proposals; the verifier writes pinned rows
   Buffer token_ids{size_t(groups::kRows)*sizeof(int)}, override_rows{size_t(groups::kRows)*sizeof(int)};
 
+  float* pinned_scores_ = nullptr;
+  size_t pinned_scores_cap_ = 0;
   int captured_ = 0;
+};
+
+struct PinnedTop2 {
+  propose_head::Top2Result* ptr = nullptr;
+  PinnedTop2() = default;
+  ~PinnedTop2() { if (ptr) HIP_OK_CLEANUP(hipHostFree(ptr)); }
+  PinnedTop2(const PinnedTop2&) = delete;
+  PinnedTop2& operator=(const PinnedTop2&) = delete;
+  void Init() {
+    if (!ptr) HIP_OK(hipHostMalloc(reinterpret_cast<void**>(&ptr), size_t(kMaxSlots) * sizeof(propose_head::Top2Result)));
+  }
 };
 
 // Use large slabs to bound both tail waste and the number of ROCm buffer
@@ -167,6 +205,22 @@ class Gpu : public Host {
     const uint8_t* scales = nullptr;
   };
  public:
+  // Pre-resolved device pointers for one target sublayer (zero string/map lookups on the hot path).
+  struct LayerPlan {
+    char kind = 0;
+    int sub_idx = 0;
+    bool has_shortcut = false;
+    bool idx_wq_b_is_exl = false;
+    const uint16_t *read_logit = nullptr, *norm_w = nullptr;
+    const uint16_t *write_logit = nullptr, *ret_logit = nullptr;
+    const uint16_t *shortcut_read_logit = nullptr, *shortcut_norm_w = nullptr;
+    ExpertView w0{}, w1{}, w2{}, w3{}, w4{};
+    const __half *h0 = nullptr, *h1 = nullptr, *h2 = nullptr;
+    const uint16_t *u0 = nullptr, *u1 = nullptr, *u2 = nullptr, *u3 = nullptr, *u4 = nullptr, *u5 = nullptr;
+    const float* bias = nullptr;
+    const ExpertView* experts = nullptr;
+    uint8_t w1_kmask = 0xf, w2_kmask = 0xf;
+  };
   Gpu(const std::string& root, bool draft, const std::string& mtp, const std::string& tower)
       : Host(root,draft,mtp,tower) {
     for (const auto& [key,v] : Vectors()) vectors_[key] = Store(v,VectorLength(key));
@@ -174,12 +228,19 @@ class Gpu : public Host {
     if (HasVision()) BindVision([&](const std::string& key) { return Vector(key); });
     UploadMatrices();
     ExpertTables(draft);
+    BuildPlans();
     ReleaseMappings();
     if (HasVision()) vision_workspace_.Init(kDim);
     AllocatePanel();
     propose_scratch_.Allocate(size_t(kMaxSlots) * sizeof(propose_head::Top2Result) + 64);
     propose_state_.top2_dev = reinterpret_cast<propose_head::Top2Result*>(propose_scratch_.Data());
+    propose_top2_host_.Init();
   }
+  const LayerPlan& Plan(size_t idx) const { return layer_plans_[idx]; }
+  const uint16_t* TokEmbeddings() const { return tok_emb_; }
+  const uint16_t* ReadoutLogit() const { return readout_logit_; }
+  const uint16_t* FinalNorm() const { return final_norm_; }
+  const ExpertView& OutputView() const { return output_view_; }
   const uint16_t* Vector(const std::string& key) const { return vectors_.at(key); }
   const float* Bias(const std::string& key) const { return biases_.at(key); }
   void Embed(float* x, int token) const {
@@ -188,47 +249,119 @@ class Gpu : public Host {
   std::vector<float> Image(const uint8_t* rgb, int h, int w) {
     return gpu::GpuEncodeVisionImage(vision,vision_workspace_,rgb,h,w,kVisionLayers,kVisionHidden,kVisionHeads,kVisionInner,kDim);
   }
-  void Experts(const std::string& p, const int* ids, int count, const float* x, float* y, bool draft) const {
+  void DraftExpertsShared(const int* ids, int count, const float* x, float* y) const {
     float* mid = reinterpret_cast<float*>(intermediate_.Data());
-    if (draft) {
-      const auto* t = draft_table_;
-      gpu_experts(mid,x,t,t+kExperts,ids,count,kExpert,kRank,true);
-      GpuOps::Activate(mid,count*kExpert,true);
-      gpu_experts(y,mid,t+2*kExperts,t+3*kExperts,ids,count,kRank,kExpert,false);
-    } else {
-      const auto* t = targets_.at(p);
-      GpuExpertPair(y,x,t,t+kExperts,ids,count,reinterpret_cast<uint16_t*>(mid),xh_.Data());
-    }
+    const auto* t = draft_table_;
+    gpu_experts(mid,x,t,t+kExperts,ids,count,kExpert,kRank,true);
+    GpuOps::Activate(mid,count*kExpert,true);
+    gpu_experts(y,mid,t+2*kExperts,t+3*kExperts,ids,count,kRank,kExpert,false);
   }
-  void Grouped(const std::string& key, groups::Plan* plan, const int* ids, int rows,
-               const float* x, float* middle, float* output, bool decode) const {
+  void ExpertsView(const LayerPlan& lp, const int* ids, int count, const float* x, float* y) const {
+    float* mid = reinterpret_cast<float*>(intermediate_.Data());
+    GpuExpertPair(y, x, lp.experts, lp.experts + kExperts, ids, count,
+                         reinterpret_cast<uint16_t*>(mid), xh_.Data());
+  }
+  void ExpertsViewBf(const LayerPlan& lp, const int* ids, int count, const float* x, uint16_t* y) const {
+    float* mid = reinterpret_cast<float*>(intermediate_.Data());
+    GpuExpertPair(y, x, lp.experts, lp.experts + kExperts, ids, count,
+                            reinterpret_cast<uint16_t*>(mid), xh_.Data());
+  }
+  void GroupedBf(const LayerPlan& lp, groups::Plan* plan, const int* ids, int rows,
+                 const float* x, float* middle, uint16_t* output, bool decode) const {
     const bool full_panel = !decode && !NumericsExact() && rows >= 32;
-    groups::Run(plan,targets_.at(key),ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),output,decode,full_panel);
+    groups::Run<uint16_t>(plan,lp.experts,ids,rows,kTop,x,middle,reinterpret_cast<uint16_t*>(xh_.Data()),
+                          output,decode,full_panel,lp.w1_kmask,lp.w2_kmask);
+  }
+  void PanelFfnPairPlan(const LayerPlan& lp, const float* x, float* y, int rows) const {
+    auto* xh1 = reinterpret_cast<uint16_t*>(xh_.Data());
+    auto* xh2 = xh1 + size_t(rows) * size_t(lp.w0.in);
+    GpuPanelFfnPair(y, x, lp.w0, lp.w1, rows, xh1, xh2);
+  }
+  void Half(float* y, const float* x, const __half* w, int in, int out, int rows, bool fast) const {
+    ProjectHalf(y, x, w, in, out, rows, fast);
+  }
+  void HalfPair(float* y0, const __half* w0, int o0, float* y1, const __half* w1, int o1,
+                const float* x, int rows, bool fast) const {
+    ProjectHalfPair(y0, w0, o0, y1, w1, o1, x, rows, fast);
+  }
+  void ApplyExlView(const ExpertView& v, const float* x, float* y, int rows = 1, bool decode = false) const {
+    if (decode && packed::Use(rows, v.in, v.out)) {
+      static_assert(kPackedRows%8==0 && kPackedRows*linear_gpu::kMaxInputs<=groups::kRoutes*kExpert);
+      Require(rows<=kPackedRows,"invalid packed Flash row count");
+      return packed::Linear(y,x,v.tiles,v.su,v.sv,rows,v.in,v.out,v.k,reinterpret_cast<uint32_t*>(xh_.Data()));
+    }
+    const int tail = rows % kExactChunk;
+    const int panel = decode ? 0 : rows - (tail < 16 ? tail : 0);
+    if (panel) GpuPanel(y,x,v.tiles,v.su,v.sv,panel,v.in,v.out,v.k,reinterpret_cast<uint16_t*>(xh_.Data()),groups::kRows);
+    if (rows > panel)
+      GpuLinear(y+size_t(panel)*v.out,x+size_t(panel)*v.in,v.tiles,v.su,v.sv,rows-panel,v.in,v.out,v.k,
+                (rows-panel<=kPackedRows)?xh_.Data():nullptr);
+  }
+  void RecurrentInputsPanelPlan(const LayerPlan& lp, const float* x, float* q, float* k, float* v, float* gate, int rows) const {
+    const ExpertView views[4] = {lp.w0, lp.w1, lp.w2, lp.w3};
+    float* const ys[4] = {q, k, v, gate};
+    GpuPanelMulti<4>(views, ys, x, rows, reinterpret_cast<uint16_t*>(xh_.Data()));
+  }
+  void DsaInputsPanelPlan(const LayerPlan& lp, const float* x, float* q, float* k, float* v, int rows) const {
+    const ExpertView views[3] = {lp.w0, lp.w1, lp.w2};
+    float* const ys[3] = {q, k, v};
+    GpuPanelMulti<3>(views, ys, x, rows, reinterpret_cast<uint16_t*>(xh_.Data()));
+  }
+  void RecurrentInputsPlan(const LayerPlan& lp, const float* x, float* q, float* k, float* v, float* gate, int rows) const {
+    linear_gpu::Bundle bundle{{lp.w0, lp.w1, lp.w2, lp.w3}, {q, k, v, gate}};
+    linear_gpu::RunBundle(bundle, x, rows, reinterpret_cast<uint32_t*>(xh_.Data()));
+  }
+  void DsaInputsPlan(const LayerPlan& lp, const float* x, float* q, float* k, float* v, int rows) const {
+    linear_gpu::MultiBundle mb{};
+    mb.count = 3;
+    mb.views[0] = lp.w0; mb.inputs[0] = x; mb.outputs[0] = q;
+    mb.views[1] = lp.w1; mb.inputs[1] = x; mb.outputs[1] = k;
+    mb.views[2] = lp.w2; mb.inputs[2] = x; mb.outputs[2] = v;
+    linear_gpu::RunMultiBundle(mb, rows, reinterpret_cast<uint32_t*>(xh_.Data()));
+  }
+  void MoePreInputsPlan(const LayerPlan& lp, const float* x_shared, const float* x_routed,
+                        float* shared_mid, float* down, int rows) const {
+    linear_gpu::MultiBundle mb{};
+    mb.count = 2;
+    mb.views[0] = lp.w0; mb.inputs[0] = x_shared; mb.outputs[0] = shared_mid;
+    mb.views[1] = lp.w2; mb.inputs[1] = x_routed; mb.outputs[1] = down;
+    linear_gpu::RunMultiBundle(mb, rows, reinterpret_cast<uint32_t*>(xh_.Data()));
+  }
+  void MoePostInputsPlan(const LayerPlan& lp, const float* shared_mid, const float* mixture,
+                         float* update, float* routed, int rows) const {
+    if (rows <= 2) {
+      linear_gpu::MultiBundle mb{};
+      mb.count = 2;
+      mb.views[0] = lp.w1; mb.inputs[0] = shared_mid; mb.outputs[0] = update;
+      mb.views[1] = lp.w3; mb.inputs[1] = mixture;    mb.outputs[1] = routed;
+      linear_gpu::RunMultiBundle(mb, rows, reinterpret_cast<uint32_t*>(xh_.Data()));
+      return;
+    }
+    ApplyExlView(lp.w1, shared_mid, update, rows, true);
+    ApplyExlView(lp.w3, mixture, routed, rows, true);
   }
   // Proposal IDs only. Whole 128-channel output transforms are independent;
   // the verifier still scores the full vocabulary before any acceptance.
-  static constexpr int kProposalRows=kVocab/4;
+  static constexpr int kProposalRows=kProposalVocab;
   static_assert(kProposalRows%linear_gpu::kBlock==0);
   void ProposeHead(float* y,const float* x,int rows) const {
-    const auto& w=MatrixAt("output");
-    const auto& p=projections_.at(&w);
-    const auto* tiles=reinterpret_cast<const uint32_t*>(p.data);
+    const auto& v = output_view_;
     if (packed::Use(rows,kDim,kProposalRows))
-      packed::Linear(y,x,tiles,p.su,p.sv,rows,kDim,kProposalRows,w.k,reinterpret_cast<uint32_t*>(xh_.Data()));
+      packed::Linear(y,x,v.tiles,v.su,v.sv,rows,kDim,kProposalRows,v.k,reinterpret_cast<uint32_t*>(xh_.Data()));
     else
-      GpuLinear(y,x,tiles,p.su,p.sv,rows,kDim,kProposalRows,w.k,xh_.Data());
+      GpuLinear(y,x,v.tiles,v.su,v.sv,rows,kDim,kProposalRows,v.k,xh_.Data());
   }
   void ProposeTop2(int* tops, float* leads, const float* x, float* scores_buf, int rows) const {
     Require(rows > 0 && rows <= kMaxSlots, "Flash proposal batch out of range");
-    std::array<propose_head::Top2Result, kMaxSlots> out{};
     ProposeHead(scores_buf, x, rows);
     propose_head::ExactTop2Kernel<<<rows, 256>>>(scores_buf, kProposalRows, propose_state_.top2_dev);
     HIP_OK(hipGetLastError());
-    HIP_OK(hipMemcpy(out.data(), propose_state_.top2_dev, size_t(rows) * sizeof(propose_head::Top2Result), hipMemcpyDeviceToHost));
-    for (int i = 0; i < rows; ++i) { tops[i] = out[i].top; leads[i] = out[i].lead; }
+    HIP_OK(hipMemcpy(propose_top2_host_.ptr, propose_state_.top2_dev,
+                     size_t(rows) * sizeof(propose_head::Top2Result), hipMemcpyDeviceToHost));
+    for (int i = 0; i < rows; ++i) { tops[i] = propose_top2_host_.ptr[i].top; leads[i] = propose_top2_host_.ptr[i].lead; }
   }
   void EmbedWide1(float* dst, int token) const {
-    fused::EmbedWide1(dst, Vector("tok_embeddings.weight"), token);
+    fused::EmbedWide1(dst, tok_emb_, token);
   }
 
   void GdpScalar(float* heads, const float* q, const float* k, const float* v, const float* gate,
@@ -237,76 +370,11 @@ class Gpu : public Host {
                  const uint16_t* norm, float* bank) const;
   void DsaScalar(GpuExecution& exec, int layer, int pos, float* heads, const float* q,
                  const float* k, const float* v, const float* ik) const;
-  void RecurrentHalfInputs(const std::string& p,const float* x,float* decay,float* beta,int rows,bool decode) const {
-    const bool fast = !NumericsExact() && !decode && rows >= 32;
-    if (rows < 16 || decode || fast) {
-      const auto& wd = MatrixAt(p+"w_decay");
-      const auto& wb = MatrixAt(p+"w_beta");
-      Require(wd.in==kDim && wd.out==40 && wd.k<0 && wb.in==kDim && wb.out==120 && wb.k<0, "invalid Flash half pair");
-      ProjectHalfPair(decay, reinterpret_cast<const __half*>(projections_.at(&wd).data), 40,
-                      beta, reinterpret_cast<const __half*>(projections_.at(&wb).data), 120, x, rows, fast);
-      return;
-    }
-    Apply(p+"w_decay",x,decay,kDim,40,rows,decode);
-    Apply(p+"w_beta",x,beta,kDim,120,rows,decode);
-  }
   ExpertView ViewAt(const std::string& key, int in, int out) const {
     const auto& w=MatrixAt(key);
     Require(w.in==in && w.out==out && w.k>0, "invalid Flash bundle matrix");
     const auto& a=projections_.at(&w);
     return {reinterpret_cast<const uint32_t*>(a.data),a.su,a.sv,w.in,w.out,w.k};
-  }
-  void RecurrentInputsPanel(const std::string& p,const float* x,float* q,float* k,float* v,float* gate,int rows) const {
-    const ExpertView views[4] = {
-      ViewAt(p+"wq",kDim,kQWidth), ViewAt(p+"wk",kDim,kKWidth),
-      ViewAt(p+"wv",kDim,kVWidth), ViewAt(p+"wo_gate",kDim,kGateWidth)
-    };
-    float* const ys[4] = {q, k, v, gate};
-    GpuPanelMulti<4>(views, ys, x, rows, reinterpret_cast<uint16_t*>(xh_.Data()));
-  }
-  void DsaInputsPanel(const std::string& p,const float* x,float* q,float* k,float* v,int rows) const {
-    const ExpertView views[3] = {
-      ViewAt(p+"wq",kDim,8192), ViewAt(p+"wk",kDim,256), ViewAt(p+"wv",kDim,256)
-    };
-    float* const ys[3] = {q, k, v};
-    GpuPanelMulti<3>(views, ys, x, rows, reinterpret_cast<uint16_t*>(xh_.Data()));
-  }
-  void RecurrentInputs(const std::string& p,const float* x,float* q,float* k,float* v,float* gate,int rows) const {
-    linear_gpu::Bundle bundle{{},{q,k,v,gate}};
-    bundle.views[0]=ViewAt(p+"wq",kDim,kQWidth);
-    bundle.views[1]=ViewAt(p+"wk",kDim,kKWidth);
-    bundle.views[2]=ViewAt(p+"wv",kDim,kVWidth);
-    bundle.views[3]=ViewAt(p+"wo_gate",kDim,kGateWidth);
-    linear_gpu::RunBundle(bundle,x,rows,reinterpret_cast<uint32_t*>(xh_.Data()));
-  }
-  void DsaInputs(const std::string& p,const float* x,float* q,float* k,float* v,int rows) const {
-    linear_gpu::MultiBundle mb{};
-    mb.count=3;
-    mb.views[0]=ViewAt(p+"wq",kDim,8192); mb.inputs[0]=x; mb.outputs[0]=q;
-    mb.views[1]=ViewAt(p+"wk",kDim,256);  mb.inputs[1]=x; mb.outputs[1]=k;
-    mb.views[2]=ViewAt(p+"wv",kDim,256);  mb.inputs[2]=x; mb.outputs[2]=v;
-    linear_gpu::RunMultiBundle(mb,rows,reinterpret_cast<uint32_t*>(xh_.Data()));
-  }
-  void MoePreInputs(const std::string& p,const float* x_shared,const float* x_routed,
-                    float* shared_mid,float* down,int rows) const {
-    linear_gpu::MultiBundle mb{};
-    mb.count=2;
-    mb.views[0]=ViewAt(p+"shared.w1",kDim,kExpert);             mb.inputs[0]=x_shared; mb.outputs[0]=shared_mid;
-    mb.views[1]=ViewAt(p+"routed_expert_down_proj",kDim,kRank); mb.inputs[1]=x_routed; mb.outputs[1]=down;
-    linear_gpu::RunMultiBundle(mb,rows,reinterpret_cast<uint32_t*>(xh_.Data()));
-  }
-  void MoePostInputs(const std::string& p,const float* shared_mid,const float* mixture,
-                     float* update,float* routed,int rows) const {
-    if (rows<=2) {
-      linear_gpu::MultiBundle mb{};
-      mb.count=2;
-      mb.views[0]=ViewAt(p+"shared.w2",kExpert,kDim);           mb.inputs[0]=shared_mid; mb.outputs[0]=update;
-      mb.views[1]=ViewAt(p+"routed_expert_up_proj",kRank,kDim); mb.inputs[1]=mixture;    mb.outputs[1]=routed;
-      linear_gpu::RunMultiBundle(mb,rows,reinterpret_cast<uint32_t*>(xh_.Data()));
-      return;
-    }
-    Apply(p+"shared.w2",shared_mid,update,kExpert,kDim,rows,true);
-    Apply(p+"routed_expert_up_proj",mixture,routed,kRank,kDim,rows,true);
   }
   void PrepareRollback(Batch&);
   void DraftRows(GpuExecution&, State&, const Batch&);
@@ -340,6 +408,8 @@ class Gpu : public Host {
       throw std::logic_error("use routed execution for MXFP4");
     } else if (w.k<0) {
       ProjectHalf(y,x,reinterpret_cast<const __half*>(p.data),in,out,rows,!NumericsExact()&&!decode&&rows>=32);
+    } else if (!NumericsExact() && !decode && rows>=64 && in%64==0 && out>=64) {
+      ProjectBfPanel(y,x,reinterpret_cast<const uint16_t*>(p.data),in,out,rows);
     } else {
       gpu_linear(y,x,reinterpret_cast<const uint16_t*>(p.data),nullptr,rows,out,in);
     }
@@ -371,13 +441,17 @@ class Gpu : public Host {
     for (auto l : Layers()) {
       if (l.kind != 'E') continue;
       auto prefix = l.Prefix(false);
+      uint8_t m1 = 0, m2 = 0;
       for (int i=0;i<2*kExperts;++i) {
         auto key=prefix+"experts."+std::to_string(i%kExperts)+(i<kExperts ? ".w1" : ".w2");
         const auto& w=MatrixAt(key);
         const auto& p=projections_.at(&w);
         table[i]={reinterpret_cast<const uint32_t*>(p.data),p.su,p.sv,w.in,w.out,w.k};
+        if (i < kExperts) m1 |= uint8_t(1u << ExpertKIdx(w.k));
+        else m2 |= uint8_t(1u << ExpertKIdx(w.k));
       }
       targets_[prefix]=Store(table.data(),table.size());
+      expert_kmasks_[prefix] = {m1, m2};
     }
     if (!draft) return;
     std::vector<const uint8_t*> packed(4*kExperts);
@@ -404,15 +478,101 @@ class Gpu : public Host {
   std::deque<Buffer> slabs_;
   WeightSlabs plan_;
   std::unordered_map<std::string,const ExpertView*> targets_;
+  std::unordered_map<std::string,std::pair<uint8_t,uint8_t>> expert_kmasks_;
   const uint8_t* const* draft_table_ = nullptr;
   Buffer intermediate_{size_t(kMaxRouteK)*kExpert*sizeof(float)};
   std::unordered_map<const Matrix*,Projection> projections_;
   std::unordered_map<std::string,const uint16_t*> vectors_;
   std::unordered_map<std::string,const float*> biases_;
   gpu::VisionGpuWorkspace vision_workspace_;
+  const __half* HalfAt(const std::string& key, int in, int out) const {
+    const auto& w = MatrixAt(key);
+    Require(w.in == in && w.out == out && w.k < 0, "invalid Flash half matrix");
+    return reinterpret_cast<const __half*>(projections_.at(&w).data);
+  }
+  void BuildPlans() {
+    tok_emb_ = Vector("tok_embeddings.weight");
+    readout_logit_ = Vector("wide_residual_readout.read_logit");
+    final_norm_ = Vector("norm.weight");
+    output_view_ = ViewAt("output", kDim, kVocab);
+    const auto layers = Layers();
+    int gdp = 0, dsa = 0;
+    for (size_t idx = 0; idx < kLayers.size(); ++idx) {
+      const auto l = layers[idx];
+      const auto p = l.Prefix(false);
+      const auto stem = p + (l.kind == 'E' || l.kind == '-' ? "ffn" : "attention");
+      const auto conn = stem + "_connection.";
+      auto& lp = layer_plans_[idx];
+      lp.kind = l.kind;
+      lp.read_logit = Vector(conn + "reader.read_logit");
+      lp.norm_w = Vector(stem + "_norm.weight");
+      lp.write_logit = Vector(conn + "writer.write_logit");
+      lp.ret_logit = Vector(conn + "writer.retention_logit");
+      lp.has_shortcut = (idx + 1 < kLayers.size() && kLayers[idx + 1] == 'E');
+      if (lp.has_shortcut) {
+        lp.shortcut_read_logit = Vector(p + "shortcut_moe_reader.read_logit");
+        lp.shortcut_norm_w = Vector(p + "shortcut_moe_pre_norm.weight");
+      }
+      if (l.kind == 'M') {
+        lp.sub_idx = gdp++;
+        const auto ap = p + "attention.";
+        lp.w0 = ViewAt(ap + "wq", kDim, kQWidth);
+        lp.w1 = ViewAt(ap + "wk", kDim, kKWidth);
+        lp.w2 = ViewAt(ap + "wv", kDim, kVWidth);
+        lp.w3 = ViewAt(ap + "wo_gate", kDim, kGateWidth);
+        lp.w4 = ViewAt(ap + "wo", kGateWidth, kDim);
+        lp.h0 = HalfAt(ap + "w_decay", kDim, 40);
+        lp.h1 = HalfAt(ap + "w_beta", kDim, 120);
+        lp.u0 = Vector(ap + "qc");
+        lp.u1 = Vector(ap + "kc");
+        lp.u2 = Vector(ap + "vc");
+        lp.u3 = Vector(ap + "A_log");
+        lp.u4 = Vector(ap + "dt_bias");
+        lp.u5 = Vector(ap + "o_norm");
+      } else if (l.kind == '*') {
+        lp.sub_idx = dsa++;
+        const auto ap = p + "attention.";
+        const auto ip = ap + "indexer.";
+        lp.w0 = ViewAt(ap + "wq", kDim, 8192);
+        lp.w1 = ViewAt(ap + "wk", kDim, 256);
+        lp.w2 = ViewAt(ap + "wv", kDim, 256);
+        lp.w3 = ViewAt(ap + "wo", 8192, kDim);
+        lp.h0 = HalfAt(ip + "wk", kDim, 128);
+        lp.h1 = HalfAt(ip + "weights_proj", kDim, 8);
+        const auto& wqb = MatrixAt(ip + "wq_b");
+        lp.idx_wq_b_is_exl = (wqb.k > 0);
+        if (lp.idx_wq_b_is_exl) lp.w4 = ViewAt(ip + "wq_b", kDim, 1024);
+        else lp.h2 = HalfAt(ip + "wq_b", kDim, 1024);
+        lp.u0 = Vector(ip + "k_norm.weight");
+        lp.u1 = Vector(ip + "k_norm.bias");
+        lp.u2 = Vector(ip + "q_input_norm.weight");
+        lp.u3 = Vector(ip + "q_input_norm.bias");
+      } else if (l.kind == '-') {
+        const auto fp = p + "ffn.";
+        lp.w0 = ViewAt(fp + "w1", kDim, kDense);
+        lp.w1 = ViewAt(fp + "w2", kDense, kDim);
+      } else if (l.kind == 'E') {
+        lp.h0 = HalfAt(p + "gate", kDim, kExperts);
+        lp.bias = Bias(p);
+        lp.experts = targets_.at(p);
+        const auto [m1, m2] = expert_kmasks_.at(p);
+        lp.w1_kmask = m1;
+        lp.w2_kmask = m2;
+        lp.w0 = ViewAt(p + "shared.w1", kDim, kExpert);
+        lp.w1 = ViewAt(p + "shared.w2", kExpert, kDim);
+        lp.w2 = ViewAt(p + "routed_expert_down_proj", kDim, kRank);
+        lp.w3 = ViewAt(p + "routed_expert_up_proj", kRank, kDim);
+        lp.u0 = Vector(p + "routed_expert_norm.weight");
+      }
+    }
+  }
+  std::array<LayerPlan, kLayers.size()> layer_plans_{};
+  const uint16_t *tok_emb_ = nullptr, *readout_logit_ = nullptr, *final_norm_ = nullptr;
+  ExpertView output_view_{};
   Buffer panel_, xh_{size_t(groups::kRoutes)*kExpert*2};
   Buffer propose_scratch_;
   propose_head::State propose_state_{};
+  PinnedTop2 propose_top2_host_;
 };
 }  // namespace flash
 }  // namespace crucible::nemochonk

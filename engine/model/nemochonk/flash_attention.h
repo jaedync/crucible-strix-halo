@@ -2,6 +2,7 @@
 #pragma once
 #include "dsa.h"
 #include "flash_schema.h"
+#include "flash_window.h"
 #include "../../gfx1151/common.h"
 
 namespace crucible::nemochonk::flash::attention {
@@ -260,238 +261,244 @@ static __global__ void __launch_bounds__(kThreads) Values(float* y,Cache cache,c
 using AttnHalf16 = _Float16 __attribute__((ext_vector_type(16)));
 using AttnFloat8 = float __attribute__((ext_vector_type(8)));
 
-// FP16 WMMA sparse index scoring: tiles 8 queries (64 index heads) x 64 keys per block,
-// reading each FP8 index key once for 8 queries. Every finite E4M3FN code is exact in FP16.
-static __global__ void __launch_bounds__(kThreads) ScoreWmma(Cache cache, Query* scratch, int pos, int count) {
-  const int r_base = int(blockIdx.y) * 8, k_base = int(blockIdx.x) * 64;
-  const int max_r = min(r_base + 7, count - 1);
-  if (pos + max_r < topk || k_base > pos + max_r) return;
-  const int t = int(threadIdx.x), wave = t >> 5, lane = t & 31, l16 = lane & 15, half_w = lane >> 4;
-  const int rw = wave >> 2, cw = wave & 3;
-  __shared__ uint16_t lut16[256];
-  __shared__ uint16_t sq[64][64];
-  __shared__ uint16_t sk[64][64];
-  __shared__ float k_scale[64];
-  lut16[t] = __half_as_ushort(__float2half_rn(unpack_fp8(uint8_t(t))));
-  __syncthreads();
+// LDS tiles for WMMA hold 16-byte chunks as [chunk][row], so the lanes of one load hit different banks.
+__device__ __forceinline__ void PackHalf(uint4& dst, const float* src, bool live) {
+  uint16_t bits[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    bits[i] = live ? __half_as_ushort(__float2half_rn(fminf(fmaxf(src[i], -65504.f), 65504.f))) : uint16_t(0);
+  __builtin_memcpy(&dst, bits, sizeof(bits));
+}
+template <int Rows>
+__device__ __forceinline__ AttnHalf16 LoadTile(const uint4 (*tile)[Rows], int chunk, int row) {
+  const uint4 parts[2] = {tile[chunk][row], tile[chunk + 1][row]};
+  return __builtin_bit_cast(AttnHalf16, parts);
+}
 
-  AttnFloat8 acc[2] = {};
+// Eight finite E4M3FN codes to FP16, with the bits of unpack_fp8. The codes shift into the FP16 fields, which divides
+// each value by 2^8, also for subnormal codes. The product restores the value. Do not move this factor behind the
+// WMMA product: that changes result bits. A table read for each code would serialize on the LDS banks.
+__device__ __forceinline__ uint4 DecodeCodes(uint2 words) {
+  using H2 = _Float16 __attribute__((ext_vector_type(2)));
+  auto decode = [](uint32_t word, uint32_t select) {
+    const uint32_t pair = __builtin_amdgcn_perm(0u, word, select);
+    const uint32_t fields = ((pair & 0x007f007fu) << 7) | ((pair & 0x00800080u) << 8);
+    return __builtin_bit_cast(uint32_t, __builtin_bit_cast(H2, fields) * H2{256.f, 256.f});
+  };
+  constexpr uint32_t kLow = 0x0c010c00u, kHigh = 0x0c030c02u;
+  return {decode(words.x, kLow), decode(words.x, kHigh), decode(words.y, kLow), decode(words.y, kHigh)};
+}
+
+// FP16 WMMA sparse index scoring: loads 8 queries (64 index heads x 128) ONCE into LDS
+// and sweeps 4 x 64 = 256 keys per block (4x less query traffic; exact FP16 E4M3FN decode).
+static __global__ void __launch_bounds__(kThreads) ScoreWmma(Cache cache, Query* scratch, int pos, int count) {
+  const int r_base = int(blockIdx.y) * 8, k_blk_base = int(blockIdx.x) * 256;
+  const int max_r = min(r_base + 7, count - 1);
+  if (pos + max_r < topk || k_blk_base > pos + max_r) return;
+  const int t = int(threadIdx.x), lane = t & 31, l16 = lane & 15, half_w = lane >> 4;
+  const int wave = __builtin_amdgcn_readfirstlane(t >> 5), rw = wave >> 2, cw = wave & 3;
+  __shared__ uint4 sq[16][64], sk[8][64];
+  __shared__ float k_scale[64], weights[8][8];
+  if (t < 64) weights[t >> 3][t & 7] = (t >> 3) + r_base < count ? scratch[r_base + (t >> 3)].weights[t & 7] : 0.f;
 #pragma unroll
-  for (int half_d = 0; half_d < 2; ++half_d) {
-#pragma unroll
-    for (int i = 0; i < 16; ++i) {
-      const int idx = i * 256 + t;
-      const int qh = idx >> 6, d_loc = idx & 63;
-      const int r_load = r_base + (qh >> 3);
-      const float val = (r_load < count && pos + r_load >= topk) ? scratch[r_load].iq[qh & 7][half_d * 64 + d_loc] : 0.f;
-      sq[qh][d_loc] = __half_as_ushort(__float2half_rn(val));
-    }
-    {
-      const int k_sub = t >> 2, chunk = t & 3, k_idx = k_base + k_sub;
-      if (k_idx <= pos + max_r) {
-        const auto& key = cache[k_idx].index;
-        uint4 raw;
-        __builtin_memcpy(&raw, key.codes + half_d * 64 + chunk * 16, 16);
-        const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          const uint32_t v = words[w];
-          sk[k_sub][chunk * 16 + w * 4 + 0] = lut16[(v >> 0) & 255u];
-          sk[k_sub][chunk * 16 + w * 4 + 1] = lut16[(v >> 8) & 255u];
-          sk[k_sub][chunk * 16 + w * 4 + 2] = lut16[(v >> 16) & 255u];
-          sk[k_sub][chunk * 16 + w * 4 + 3] = lut16[(v >> 24) & 255u];
-        }
-        if (half_d == 0 && chunk == 0) k_scale[k_sub] = key.scale;
-      } else {
-#pragma unroll
-        for (int u = 0; u < 16; ++u) sk[k_sub][chunk * 16 + u] = 0;
-        if (half_d == 0 && chunk == 0) k_scale[k_sub] = 0.f;
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      AttnHalf16 b, a0, a1;
-      __builtin_memcpy(&b, sk[cw * 16 + l16] + j * 16, 32);
-      __builtin_memcpy(&a0, sq[rw * 32 + l16] + j * 16, 32);
-      __builtin_memcpy(&a1, sq[rw * 32 + 16 + l16] + j * 16, 32);
-      acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc[0]);
-      acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc[1]);
-    }
-    __syncthreads();
+  for (int i = 0; i < 4; ++i) {
+    const int item = i * 256 + t, qh = item >> 4, c = item & 15, row = r_base + (qh >> 3);
+    PackHalf(sq[c][qh], scratch[min(row, count - 1)].iq[qh & 7] + c * 8, row < count && pos + row >= topk);
   }
 
-  const int k_sub = cw * 16 + l16, k_idx = k_base + k_sub;
+  // The key codes of the next tile load during the products of this tile.
+  struct Keys { uint2 words[2][2]; float scale; };
+  const int k_load = t >> 2, chunk = t & 3;
+  auto fetch = [&](int kt) {
+    Keys keys{};
+    const int k_idx = k_blk_base + kt * 64 + k_load;
+    if (k_idx <= pos + max_r) {
+      const auto& key = cache[k_idx].index;
 #pragma unroll
-  for (int tq = 0; tq < 2; ++tq) {
+      for (int h = 0; h < 2; ++h) __builtin_memcpy(keys.words[h], key.codes + h * 64 + chunk * 16, 16);
+      if (chunk == 0) keys.scale = key.scale;
+    }
+    return keys;
+  };
+  Keys next = fetch(0);
+  window::LocalBarrier();
+
+  for (int kt = 0; kt < 4; ++kt) {
+    const int k_base = k_blk_base + kt * 64;
+    if (k_base > pos + max_r) break;
+    const Keys cur = next;
+    if (kt < 3) next = fetch(kt + 1);
+    if (chunk == 0) k_scale[k_load] = cur.scale;
+    AttnFloat8 acc[2] = {};
 #pragma unroll
-    for (int qp = 0; qp < 2; ++qp) {
-      const int r = r_base + rw * 4 + tq * 2 + qp;
-      float sum_half = 0.f;
-      if (r < count && pos + r >= topk) {
+    for (int half_d = 0; half_d < 2; ++half_d) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-          sum_half += fmaxf(0.f, acc[tq][qp * 4 + j]) * scratch[r].weights[j * 2 + half_w];
+      for (int i = 0; i < 2; ++i) sk[chunk * 2 + i][k_load] = DecodeCodes(cur.words[half_d][i]);
+      window::LocalBarrier();
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const AttnHalf16 b = LoadTile(sk, j * 2, cw * 16 + l16);
+#pragma unroll
+        for (int tq = 0; tq < 2; ++tq) {
+          const AttnHalf16 a = LoadTile(sq, half_d * 8 + j * 2, rw * 32 + tq * 16 + l16);
+          acc[tq] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[tq]);
         }
       }
-      const float total = sum_half + __shfl_xor(sum_half, 16, 32);
-      if (lane < 16 && r < count && pos + r >= topk && k_idx <= pos + r) {
-        scratch[r].keys[k_idx] = score_key(total * k_scale[k_sub]);
+      window::LocalBarrier();
+    }
+    const int k_sub = cw * 16 + l16, k_idx = k_base + k_sub;
+    const float scale = k_scale[k_sub];
+#pragma unroll
+    for (int tq = 0; tq < 2; ++tq) {
+#pragma unroll
+      for (int qp = 0; qp < 2; ++qp) {
+        const int row = rw * 4 + tq * 2 + qp, r = r_base + row;
+        float sum_half = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum_half += fmaxf(0.f, acc[tq][qp * 4 + j]) * weights[row][j * 2 + half_w];
+        const float total = sum_half + __shfl_xor(sum_half, 16, 32);
+        if (lane < 16 && r < count && pos + r >= topk && k_idx <= pos + r) scratch[r].keys[k_idx] = score_key(total * scale);
       }
     }
+    window::LocalBarrier();
   }
 }
 
-// FP16 WMMA attention logits: one block processes 128 selected keys across all 32 query heads,
+// FP16 WMMA attention logits: one block processes 256 selected keys across all 32 query heads,
 // reading each cached FP8 key once for all 32 heads instead of 8 times.
 static __global__ void __launch_bounds__(kThreads) LogitsWmma(Cache cache, Query* scratch, const float* q, int pos) {
+  constexpr int kKeyGroups = 2;  // 32 keys for each wave, 256 for each block
   const int r = int(blockIdx.y), t = int(threadIdx.x), wave = t >> 5, lane = t & 31, l16 = lane & 15, half_w = lane >> 4;
-  const int first = int(blockIdx.x) * 128 + wave * 16, last = min(pos + r, topk - 1);
-  __shared__ uint16_t lut16[256];
-  __shared__ uint16_t sq[32][256];
-  lut16[t] = __half_as_ushort(__float2half_rn(unpack_fp8(uint8_t(t))));
+  const int first = int(blockIdx.x) * 256 + wave * 16 * kKeyGroups, last = min(pos + r, topk - 1);
+  __shared__ uint4 sq[32][32];
 #pragma unroll
-  for (int i = 0; i < 32; ++i) {
-    const int idx = i * 256 + t;
-    const float val = fminf(fmaxf(q[size_t(r) * 8192 + idx], -65504.f), 65504.f);
-    sq[idx >> 8][idx & 255] = __half_as_ushort(__float2half_rn(val));
+  for (int i = 0; i < 4; ++i) {
+    const int item = i * 256 + t;
+    PackHalf(sq[item & 31][item >> 5], q + size_t(r) * 8192 + item * 8, true);
   }
-  __syncthreads();
+  window::LocalBarrier();
   if (first > last) return;
 
-  const int key_i = first + l16;
-  const Row<false>* kp = &cache[scratch[r].selected[min(key_i, last)]];
-  const float ks0 = kp->scales[0][0] * (1.f / 16.f), ks1 = kp->scales[0][1] * (1.f / 16.f);
-  AttnFloat8 acc0[2] = {}, acc1[2] = {};
+  const Row<false>* kp[kKeyGroups];
+  float ks[kKeyGroups][2];
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    uint4 raw;
-    __builtin_memcpy(&raw, kp->kv[0] + j * 16, 16);
-    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-    uint16_t b16[16];
+  for (int g = 0; g < kKeyGroups; ++g) {
+    kp[g] = &cache[scratch[r].selected[min(first + g * 16 + l16, last)]];
+    ks[g][0] = kp[g]->scales[0][0] * (1.f / 16.f);
+    ks[g][1] = kp[g]->scales[0][1] * (1.f / 16.f);
+  }
+  AttnFloat8 acc[2][kKeyGroups][2] = {};
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const uint32_t v = words[w];
-      b16[w * 4 + 0] = lut16[(v >> 0) & 255u];
-      b16[w * 4 + 1] = lut16[(v >> 8) & 255u];
-      b16[w * 4 + 2] = lut16[(v >> 16) & 255u];
-      b16[w * 4 + 3] = lut16[(v >> 24) & 255u];
+  for (int j = 0; j < 16; ++j) {
+    const AttnHalf16 a[2] = {LoadTile(sq, j * 2, l16), LoadTile(sq, j * 2, 16 + l16)};
+#pragma unroll
+    for (int g = 0; g < kKeyGroups; ++g) {
+      uint2 words[2];
+      __builtin_memcpy(words, kp[g]->kv[0] + j * 16, 16);
+      const uint4 parts[2] = {DecodeCodes(words[0]), DecodeCodes(words[1])};
+      const AttnHalf16 b = __builtin_bit_cast(AttnHalf16, parts);
+#pragma unroll
+      for (int ht = 0; ht < 2; ++ht)
+        acc[j >> 3][g][ht] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[ht], b, acc[j >> 3][g][ht]);
     }
-    const AttnHalf16 b = __builtin_bit_cast(AttnHalf16, b16);
-    AttnHalf16 a0, a1;
-    __builtin_memcpy(&a0, sq[l16] + j * 16, 32);
-    __builtin_memcpy(&a1, sq[16 + l16] + j * 16, 32);
-    acc0[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc0[0]);
-    acc0[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc0[1]);
   }
 #pragma unroll
-  for (int j = 8; j < 16; ++j) {
-    uint4 raw;
-    __builtin_memcpy(&raw, kp->kv[0] + j * 16, 16);
-    const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-    uint16_t b16[16];
+  for (int g = 0; g < kKeyGroups; ++g) {
+    const int key_i = first + g * 16 + l16;
+    if (key_i > last) continue;
 #pragma unroll
-    for (int w = 0; w < 4; ++w) {
-      const uint32_t v = words[w];
-      b16[w * 4 + 0] = lut16[(v >> 0) & 255u];
-      b16[w * 4 + 1] = lut16[(v >> 8) & 255u];
-      b16[w * 4 + 2] = lut16[(v >> 16) & 255u];
-      b16[w * 4 + 3] = lut16[(v >> 24) & 255u];
-    }
-    const AttnHalf16 b = __builtin_bit_cast(AttnHalf16, b16);
-    AttnHalf16 a0, a1;
-    __builtin_memcpy(&a0, sq[l16] + j * 16, 32);
-    __builtin_memcpy(&a1, sq[16 + l16] + j * 16, 32);
-    acc1[0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, acc1[0]);
-    acc1[1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, acc1[1]);
-  }
-  if (key_i <= last) {
+    for (int ht = 0; ht < 2; ++ht)
 #pragma unroll
-    for (int ht = 0; ht < 2; ++ht) {
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        scratch[r].logits[ht * 16 + 2 * i + half_w][key_i] = acc0[ht][i] * ks0 + acc1[ht][i] * ks1;
-      }
-    }
+      for (int i = 0; i < 8; ++i)
+        scratch[r].logits[ht * 16 + 2 * i + half_w][key_i] = acc[0][g][ht][i] * ks[g][0] + acc[1][g][ht][i] * ks[g][1];
   }
 }
 
 // FP16 WMMA attention values: reads each FP8 value half once for all 32 heads,
 // scaling per-tile effective weights by their per-head max to prevent FP16 underflow.
 static __global__ void __launch_bounds__(kThreads) ValuesWmma(float* y, Cache cache, const Query* scratch, int pos) {
-  const int half_d = int(blockIdx.x), r = int(blockIdx.y);
-  const int t = int(threadIdx.x), wave = t >> 5, lane = t & 31, l16 = lane & 15, half_w = lane >> 4;
+  // Waves 0 to 3 own the first 128 value channels and waves 4 to 7 the second, so both halves share the weight reads.
+  const int r = int(blockIdx.x), t = int(threadIdx.x), lane = t & 31, l16 = lane & 15, half_w = lane >> 4;
+  const int wave = __builtin_amdgcn_readfirstlane(t >> 5), half_d = wave >> 2;
   const int n = min(topk, pos + r + 1);
   const auto& query = scratch[r];
-  __shared__ uint16_t lut16[256];
-  __shared__ uint8_t v_tile[16][132];
-  __shared__ float v_scale[16];
-  __shared__ uint16_t p_tile[32][16];
-  __shared__ float p_scale[32];
-  lut16[t] = __half_as_ushort(__float2half_rn(unpack_fp8(uint8_t(t))));
-  __syncthreads();
+  __shared__ uint4 v_tile[16][32];
+  __shared__ float v_scale[2][16];
+  __shared__ uint16_t p_tile[2][2][32][8];  // [half][chunk][head]
+  __shared__ float p_scale[2][32];
 
-  AttnFloat8 acc[2] = {};
-  for (int s0 = 0; s0 < n; s0 += 16) {
-    if (t < 128) {
-      const int ki = t >> 3, chunk = t & 7;
-      if (s0 + ki < n) {
-        const auto& row = cache[query.selected[s0 + ki]];
-        uint4 raw;
-        __builtin_memcpy(&raw, row.kv[1] + half_d * 128 + chunk * 16, 16);
-        __builtin_memcpy(v_tile[ki] + chunk * 16, &raw, 16);
-        if (chunk == 0) v_scale[ki] = row.scales[1][half_d];
-      } else {
-        uint4 zero{};
-        __builtin_memcpy(v_tile[ki] + chunk * 16, &zero, 16);
-        if (chunk == 0) v_scale[ki] = 0.f;
-      }
+  // The values and weights of the next 16 keys load during the products of this step.
+  struct Step { uint2 codes[2]; float scale, logit[2]; };
+  const int ki = t >> 4, chunk = t & 15, hw = t >> 4, pl = t & 15;
+  auto fetch = [&](int s0) {
+    Step s{};
+    if (s0 + ki < n) {
+      const auto& row = cache[query.selected[s0 + ki]];
+      __builtin_memcpy(s.codes, row.kv[1] + chunk * 16, 16);
+      if (chunk < 2) s.scale = row.scales[1][chunk];
     }
-    __syncthreads();
-    {
-      const int hw = t >> 4, pl = t & 15;
-      const float vs = v_scale[pl];
+    if (s0 + pl < n) {
+      s.logit[0] = query.logits[hw][s0 + pl];
+      s.logit[1] = query.logits[16 + hw][s0 + pl];
+    }
+    return s;
+  };
+  Step next = fetch(0);
+  window::LocalBarrier();
+
+  AttnFloat8 acc[2][2] = {};
+  for (int s0 = 0; s0 < n; s0 += 16) {
+    const Step cur = next;
+    if (s0 + 16 < n) next = fetch(s0 + 16);
 #pragma unroll
-      for (int pass = 0; pass < 2; ++pass) {
-        const int h = pass * 16 + hw;
-        const float w_eff = (s0 + pl < n) ? query.logits[h][s0 + pl] * vs : 0.f;
+    for (int i = 0; i < 2; ++i) v_tile[ki][chunk * 2 + i] = DecodeCodes(cur.codes[i]);
+    if (chunk < 2) v_scale[chunk][ki] = cur.scale;
+    window::LocalBarrier();
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int h = pass * 16 + hw;
+#pragma unroll
+      for (int d = 0; d < 2; ++d) {
+        const float w_eff = cur.logit[pass] * v_scale[d][pl];
         float peak = w_eff;
         peak = fmaxf(peak, __shfl_xor(peak, 8, 16));
         peak = fmaxf(peak, __shfl_xor(peak, 4, 16));
         peak = fmaxf(peak, __shfl_xor(peak, 2, 16));
         peak = fmaxf(peak, __shfl_xor(peak, 1, 16));
-        if (pl == 0) p_scale[h] = peak;
-        p_tile[h][pl] = __half_as_ushort(__float2half_rn(peak > 0.f ? w_eff / peak : 0.f));
+        if (pl == 0) p_scale[d][h] = peak;
+        p_tile[d][pl >> 3][h][pl & 7] = __half_as_ushort(__float2half_rn(peak > 0.f ? w_eff / peak : 0.f));
       }
     }
-    __syncthreads();
-    uint16_t b16[16];
-    const int d_loc = wave * 16 + l16;
+    window::LocalBarrier();
+    const auto* codes = reinterpret_cast<const uint16_t(*)[256]>(v_tile);
+    AttnHalf16 a[2];
 #pragma unroll
-    for (int ki = 0; ki < 16; ++ki) b16[ki] = lut16[v_tile[ki][d_loc]];
-    const AttnHalf16 b = __builtin_bit_cast(AttnHalf16, b16);
-    AttnHalf16 a0, a1;
-    __builtin_memcpy(&a0, p_tile[l16], 32);
-    __builtin_memcpy(&a1, p_tile[16 + l16], 32);
-    AttnFloat8 t0 = {}, t1 = {};
-    t0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b, t0);
-    t1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b, t1);
+    for (int ht = 0; ht < 2; ++ht)
+      a[ht] = LoadTile(reinterpret_cast<const uint4(*)[32]>(p_tile[half_d]), 0, ht * 16 + l16);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      acc[0][i] = fmaf(t0[i], p_scale[2 * i + half_w], acc[0][i]);
-      acc[1][i] = fmaf(t1[i], p_scale[16 + 2 * i + half_w], acc[1][i]);
+    for (int g = 0; g < 2; ++g) {
+      uint16_t b16[16];
+#pragma unroll
+      for (int k = 0; k < 16; ++k) b16[k] = codes[k][wave * 32 + g * 16 + l16];
+      const AttnHalf16 b = __builtin_bit_cast(AttnHalf16, b16);
+#pragma unroll
+      for (int ht = 0; ht < 2; ++ht) {
+        const AttnFloat8 sum = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[ht], b, AttnFloat8{});
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[g][ht][i] = fmaf(sum[i], p_scale[half_d][ht * 16 + 2 * i + half_w], acc[g][ht][i]);
+      }
     }
-    __syncthreads();
+    window::LocalBarrier();
   }
-  const int d_out = half_d * 128 + wave * 16 + l16;
 #pragma unroll
-  for (int ht = 0; ht < 2; ++ht) {
+  for (int g = 0; g < 2; ++g)
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int h = ht * 16 + 2 * i + half_w;
-      y[size_t(r) * 8192 + h * 256 + d_out] = acc[ht][i] / query.denom[h];
-    }
-  }
+    for (int ht = 0; ht < 2; ++ht)
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int h = ht * 16 + 2 * i + half_w;
+        y[size_t(r) * 8192 + h * 256 + wave * 32 + g * 16 + l16] = acc[g][ht][i] / query.denom[h];
+      }
 }
 
 inline void Panel(float* y,const float* q,const float* k,const float* v,const float* iq,const float* ik,
@@ -505,16 +512,16 @@ inline void Panel(float* y,const float* q,const float* k,const float* v,const fl
     HIP_OK(hipGetLastError());
     if (fast) {
       if (start+n>topk) {
-        ScoreWmma<<<dim3((start+n+63)/64,(n+7)/8),256>>>(cache,scratch,start,n);
+        ScoreWmma<<<dim3((start+n+255)/256,(n+7)/8),256>>>(cache,scratch,start,n);
         HIP_OK(hipGetLastError());
       }
       Select<<<n,256>>>(scratch,start);
       HIP_OK(hipGetLastError());
-      LogitsWmma<<<dim3((std::min(topk,start+n)+127)/128,n),256>>>(cache,scratch,q+size_t(b)*8192,start);
+      LogitsWmma<<<dim3((std::min(topk,start+n)+255)/256,n),256>>>(cache,scratch,q+size_t(b)*8192,start);
       HIP_OK(hipGetLastError());
       Normalize<<<dim3(kHeads,n),256>>>(scratch,start);
       HIP_OK(hipGetLastError());
-      ValuesWmma<<<dim3(2,n),256>>>(y+size_t(b)*8192,cache,scratch,start);
+      ValuesWmma<<<n,256>>>(y+size_t(b)*8192,cache,scratch,start);
       HIP_OK(hipGetLastError());
     } else {
       if (start+n>topk) {

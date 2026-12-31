@@ -4,7 +4,7 @@
 
 namespace crucible::nemochonk::flash::packed {
 // Interleave transformed input pairs in L1/MALL for R in {2, 3, 4, 8} rows so
-// wide decode matrices stay at <= 4 KiB LDS (2 WG/CU) without duplicating weights
+// wide decode matrices stay at <= 12 KiB LDS (2 WG/CU) without duplicating weights
 // or wasting padded rows on small batches (C=1 MTP-3, C=4 AR).
 template <int Stride>
 static __global__ void __launch_bounds__(Stride * 32) Pack(
@@ -38,7 +38,7 @@ template <int K, int R, int Stride>
 __device__ __forceinline__ void ProductBlock(
     float* y, const uint32_t* x, const uint32_t* tiles, const uint16_t* sv,
     int in, int out, int rows, int col, int row_group) {
-  static_assert((Stride == 2 && R == 2) || (Stride == 4 && (R == 3 || R == 4)) || (Stride == 8 && R == 8));
+  static_assert((Stride == 2 && R == 2) || (Stride == 4 && (R == 3 || R == 4)));
   using U2 = uint32_t __attribute__((ext_vector_type(2)));
   using U4 = uint32_t __attribute__((ext_vector_type(4)));
   constexpr int T = TileDwords(K), PF = 4;
@@ -66,20 +66,11 @@ __device__ __forceinline__ void ProductBlock(
         const U2 v0 = p2[a * 8 + q], v1 = p2[a * 8 + q + 4];
         xa_arr[0] = v0[0]; xa_arr[1] = v0[1];
         xb_arr[0] = v1[0]; xb_arr[1] = v1[1];
-      } else if constexpr (Stride == 4) {
+      } else {
         const auto* p4 = reinterpret_cast<const U4*>(x_base);
         const U4 v0 = p4[a * 8 + q], v1 = p4[a * 8 + q + 4];
 #pragma unroll
         for (int r = 0; r < R; r++) { xa_arr[r] = v0[r]; xb_arr[r] = v1[r]; }
-      } else {
-        const auto* p4 = reinterpret_cast<const U4*>(x_base);
-        const U4 a0 = p4[a * 16 + q * 2], a1 = p4[a * 16 + q * 2 + 1];
-        const U4 b0 = p4[a * 16 + q * 2 + 8], b1 = p4[a * 16 + q * 2 + 9];
-#pragma unroll
-        for (int r = 0; r < 4; r++) {
-          xa_arr[r] = a0[r]; xa_arr[r + 4] = a1[r];
-          xb_arr[r] = b0[r]; xb_arr[r + 4] = b1[r];
-        }
       }
       __half2 p[4];
       DecodeLane<K, kMulMode>(words[f][0], words[f][1], words[f][2], win.shift, p);
@@ -145,14 +136,14 @@ __device__ __forceinline__ void ProductBlock16(
       DecodeLane<K, kMulMode>(words[f][0], words[f][1], words[f][2], win.shift, p);
       load(a + PF, f);
       __builtin_amdgcn_sched_barrier(0);
-      auto accum8 = [&](const U4* pg, int rbase) {
-        const U4 a0 = pg[a * 16 + q * 2], a1 = pg[a * 16 + q * 2 + 1];
-        const U4 b0 = pg[a * 16 + q * 2 + 8], b1 = pg[a * 16 + q * 2 + 9];
+      const int off = a * 16 + q * 2;
+      auto accum8 = [&](const U4* gp, int rbase) {
+        const U4 va0 = gp[off], va1 = gp[off + 1], vb0 = gp[off + 8], vb1 = gp[off + 9];
         uint32_t xa[8], xb[8];
-        __builtin_memcpy(xa, &a0, 16);
-        __builtin_memcpy(xa + 4, &a1, 16);
-        __builtin_memcpy(xb, &b0, 16);
-        __builtin_memcpy(xb + 4, &b1, 16);
+        __builtin_memcpy(xa, &va0, 16);
+        __builtin_memcpy(xa + 4, &va1, 16);
+        __builtin_memcpy(xb, &vb0, 16);
+        __builtin_memcpy(xb + 4, &vb1, 16);
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
           const auto low = __builtin_bit_cast(__half2, xa[r]), high = __builtin_bit_cast(__half2, xb[r]);
@@ -189,10 +180,36 @@ __device__ __forceinline__ void ProductBlock16(
   }
 }
 
+// Five to eight rows: all waves share one input window.
+template <int K>
+__device__ __forceinline__ void ProductBlock8(
+    float* y, const uint32_t* x, const uint32_t* tiles, const uint16_t* sv,
+    int in, int out, int rows, int col, int row_group) {
+  __shared__ __attribute__((aligned(16))) uint32_t input[2][window::kWindowWords];
+  __shared__ float partial[8][128];
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), blocks = in / 16;
+  window::SharedGemv<K, 8, 8, K == 6 ? 4 : 8>(tiles + size_t(col / 16 + wave) * blocks * TileDwords(K),
+                                              x + size_t(row_group) * (in / 2) * 8, blocks, wave, lane, input, partial);
+  window::LocalBarrier();
+  if (row_group * 8 + wave >= rows) return;
+  float v[4];
+  LinOutLane<false>(partial[wave] + 4 * lane, reinterpret_cast<const __half*>(sv + col + 4 * lane), v);
+#pragma unroll
+  for (int j = 0; j < 4; j++) y[(size_t(row_group) * 8 + wave) * out + col + 4 * lane + j] = v[j];
+}
+
+template <int K, int R, int Stride>
+__device__ __forceinline__ void ProductTile(
+    float* y, const uint32_t* x, const uint32_t* tiles, const uint16_t* sv,
+    int in, int out, int rows, int col, int row_group) {
+  if constexpr (R == 8) ProductBlock8<K>(y, x, tiles, sv, in, out, rows, col, row_group);
+  else ProductBlock<K, R, Stride>(y, x, tiles, sv, in, out, rows, col, row_group);
+}
+
 template <int K, int R, int Stride>
 static __global__ void __launch_bounds__(256) Product(
     float* y, const uint32_t* x, const uint32_t* tiles, const uint16_t* sv, int in, int out, int rows) {
-  ProductBlock<K, R, Stride>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
+  ProductTile<K, R, Stride>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
 }
 
 template <int K>
@@ -204,7 +221,7 @@ static __global__ void __launch_bounds__(256) Product16(
 // Use L1/MALL packed rows whenever LDS would overflow RowsPerGroup(in)
 // (rows <= RowsPerGroup stay on zero-Pack LDS GEMV; rows > RowsPerGroup use packed Product/Product16).
 inline bool Use(int rows, int in, int out) {
-  return rows > linear_gpu::RowsPerGroup(in) && in >= 5632 && out >= 128;
+  return rows > linear_gpu::RowsPerGroup(in) && in >= 1536 && out >= 128;
 }
 
 template <int R, int Stride>
