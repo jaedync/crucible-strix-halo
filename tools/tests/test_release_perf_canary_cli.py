@@ -64,6 +64,7 @@ def server(monkeypatch):
     class Mock(BaseHTTPRequestHandler):
         calls: ClassVar[list] = []
         sessions = 4
+        kv_pool = False
         parity_calls: ClassVar[list] = []
         cold_rates = iter([777, 120, 900, 125])
         fault = None
@@ -88,10 +89,12 @@ def server(monkeypatch):
                 if self.fault == "edge-draft" and spec and count > 1:
                     steps.extend(dict(step, request_ids=[i]) for i in range(count) for _ in range(2))
                 return self.reply({"data": steps})
+            counts = {} if self.sessions is None else {"sessions": self.sessions}
             data = {
-                "/health": {"status": "ok", "sessions": self.sessions, "context": 300000},
+                "/health": {"status": "ok", "context": 300000, **counts},
                 "/v1/crucible/version": {"version": "1.2.3", "commit": "a" * 40},
-                "/v1/identity": {"effective_runtime_flags": {"crucible_exact": True, "dflash_enabled": True}},
+                "/v1/identity": {"model": {"kv_pool": self.kv_pool},
+                                 "effective_runtime_flags": {"crucible_exact": True, "dflash_enabled": True}},
                 "/v1/crucible/kv-pool": {"schema_version": 1, "supported": self.fault != "flat", "model": self.model,
                                              "pages": {"page_tokens": 64}, "stats": {"prefix_hits": 4}},
             }
@@ -301,6 +304,19 @@ def test_short_c8_and_legacy_baseline(server, tmp_path):
     row["metrics"].pop("decode_c8_tok_s")
     path.write_text(json.dumps(report))
     assert canary.main(args + ["--baseline", str(path)]) != 0
+
+
+def test_paged_server_without_a_session_count(server, capsys):
+    mock, args = server
+    args += ["--runs", "1"]
+    mock.sessions = None
+    assert canary.main(args) == 2 and not mock.calls
+    assert "at least 4 slots" in capsys.readouterr().err
+    mock.kv_pool = True
+    assert canary.main(args) == 0
+    # A reported count still has to hold the matrix.
+    mock.sessions = 3
+    assert canary.main(args) == 2
 
 
 @pytest.mark.parametrize("family", canary.MODELS)

@@ -96,6 +96,30 @@ static void NonfiniteHeadIds() {
   assert((draft == std::vector<int>{0, 7, 0, 0}));
 }
 
+// A distribution takes the storage of its input and keeps the support in order without the zero weights.
+static void DistributionStorage() {
+  std::vector<int> ids{2, 3, 5, 8, 9, 11};
+  std::vector<double> weights{0, 3, -0.0, 1, std::numeric_limits<double>::denorm_min(), 0};
+  const int* id_data = ids.data();
+  const double* weight_data = weights.data();
+  const Distribution d(std::move(ids), std::move(weights));
+  assert((d.Ids() == std::vector<int>{3, 8}) && (d.Probabilities() == std::vector<double>{0.75, 0.25}));
+  assert(d.Ids().data() == id_data && d.Probabilities().data() == weight_data);
+  const auto invalid = [](std::vector<int> bad_ids, std::vector<double> bad_weights) {
+    return Message([&] { Distribution(std::move(bad_ids), std::move(bad_weights)); });
+  };
+  assert(invalid({}, {}) == "empty or mismatched distribution");
+  assert(invalid({1, 2}, {1}) == "empty or mismatched distribution");
+  // The order check includes the entries with a zero weight.
+  for (const std::vector<int>& bad : {std::vector<int>{-1, 2, 3}, {1, 1, 3}, {4, 5, 5}, {4, 3, 5}})
+    assert(invalid(bad, {0, 0, 1}) == "invalid distribution IDs or weights");
+  for (const double bad : {-1., std::nan(""), std::numeric_limits<double>::infinity()})
+    assert(invalid({1, 2, 3}, {1, bad, 1}) == "invalid distribution IDs or weights");
+  assert(invalid({1, 2}, {0, -0.0}) == "distribution has no finite positive mass");
+  constexpr double kMax = std::numeric_limits<double>::max();
+  assert(invalid({1, 2}, {kMax, kMax}) == "distribution has no finite positive mass");
+}
+
 static void Determinism() {
   Rng first(123), second(123), other(456);
   bool differs = false;
@@ -314,6 +338,7 @@ int main() {
   Filters();
   Invalid();
   NonfiniteHeadIds();
+  DistributionStorage();
   Determinism();
   const Distribution p({0, 1, 2, 3, 4}, {0.05, 0.1, 0.2, 0.3, 0.35});
   Statistics(p, Distribution({0, 1, 2, 3, 4}, {0.3, 0.25, 0.2, 0.15, 0.1}), "MTP");

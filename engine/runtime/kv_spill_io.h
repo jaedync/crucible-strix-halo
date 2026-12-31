@@ -653,13 +653,15 @@ class KvPageSpillStore {
     return ReloadIndexed(name, expected_bytes, [&] {
       std::array<uint8_t, kHeaderBytes> header;
       std::array<uint8_t, kDigestBytes> digest;
-      std::vector<uint8_t> bytes(expected_bytes);
+      std::vector<uint8_t> bytes;
+      bytes.reserve(expected_bytes);
       const auto read = [&](int fd) {
         reload_.buffered.fetch_add(1, std::memory_order_relaxed);
-        return ReadAll(fd, header.data(), header.size()) && ReadAll(fd, bytes.data(), bytes.size()) &&
+        return ReadAll(fd, header.data(), header.size()) && AppendAll(fd, bytes, expected_bytes) &&
                ReadAll(fd, digest.data(), digest.size());
       };
-      const auto state = ReadVerifiedFile(name, kGdpMagic, key, {header, bytes, digest}, read);
+      // The check reads the payload only after a full read, when the vector holds all of it in this same storage.
+      const auto state = ReadVerifiedFile(name, kGdpMagic, key, {header, {bytes.data(), expected_bytes}, digest}, read);
       if (state == FileState::Good) {
         TouchDiskEntry(name);
         out = std::move(bytes);
@@ -789,6 +791,20 @@ class KvPageSpillStore {
         return false;
       }
       off += static_cast<size_t>(n);
+    }
+    return true;
+  }
+
+  // Appends the next `bytes` of the file to `out`, which has room for them. They pass through a buffer that stays in the
+  // CPU cache, because a resize would first clear all pages of a large checkpoint. false: as ReadAll.
+  static bool AppendAll(int fd, std::vector<uint8_t>& out, size_t bytes) {
+    constexpr size_t kChunk = 256u << 10;
+    const auto chunk = std::make_unique_for_overwrite<uint8_t[]>(kChunk);
+    while (bytes) {
+      const size_t take = std::min(bytes, kChunk);
+      if (!ReadAll(fd, chunk.get(), take)) return false;
+      out.insert(out.end(), chunk.get(), chunk.get() + take);
+      bytes -= take;
     }
     return true;
   }

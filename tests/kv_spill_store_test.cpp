@@ -84,6 +84,9 @@ thread_local long allocations_left = -1, allocations_failed = 0;
 thread_local bool allocations_one_shot = false;
 thread_local size_t large_allocations = 0;
 constexpr size_t kLargeCheckpoint = 17u << 20;
+// A new block of at least kLargeCheckpoint bytes has this mark in its last byte.
+constexpr uint8_t kUntouched = 0xa5;
+thread_local const volatile uint8_t* large_block_end = nullptr;
 thread_local uint64_t allocations_epoch = 0;
 [[gnu::noinline]] void* operator new(size_t bytes) {
   if (bytes >= kLargeCheckpoint) ++large_allocations;
@@ -98,7 +101,14 @@ thread_local uint64_t allocations_epoch = 0;
     throw std::bad_alloc();
   }
   if (allocations_left > 0) --allocations_left;
-  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  if (void* p = std::malloc(bytes ? bytes : 1)) {
+    if (bytes >= kLargeCheckpoint) {
+      auto* last = static_cast<uint8_t*>(p) + bytes - 1;
+      *last = kUntouched;
+      large_block_end = last;
+    }
+    return p;
+  }
   throw std::bad_alloc();
 }
 [[gnu::noinline]] void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
@@ -275,9 +285,19 @@ void LargeCheckpointPublishesOnce() {
   source.back() = 1;
   store.EnqueueGdpSpill(Key(1), source, {});
   store.Flush();
+  // The payload is the first write to the block of the result: nothing clears the block before.
+  size_t large_reads = 0;
+  before_read_bytes = [&](size_t bytes) -> ssize_t {
+    if (bytes != 32) {
+      assert(large_block_end && *large_block_end == kUntouched);
+      ++large_reads;
+    }
+    return ssize_t(bytes);
+  };
   large_allocations = 0;
   assert(store.TryReloadGdpCheckpoint(Key(1), dst, source.size()) && dst == source);
-  assert(large_allocations == 1);
+  before_read_bytes = nullptr;
+  assert(large_allocations == 1 && large_reads > 1);
   const auto reload = [&] {
     std::vector<uint8_t> bytes;
     assert(store.TryReloadGdpCheckpoint(Key(1), bytes, source.size()) && bytes == source);
@@ -286,7 +306,12 @@ void LargeCheckpointPublishesOnce() {
   reload();
   other.join();
   const auto path = kCheckpoint.Path(store, 1);
-  before_read_bytes = [](size_t bytes) -> ssize_t { return bytes == kLargeCheckpoint ? -EIO : ssize_t(bytes); };
+  // Short reads give the same bytes. An error in the middle of the payload keeps the old output and the file.
+  before_read_bytes = [](size_t bytes) -> ssize_t { return ssize_t((bytes + 1) / 2); };
+  dst.assign(5, 0x33);
+  assert(store.TryReloadGdpCheckpoint(Key(1), dst, source.size()) && dst == source);
+  int reads = 0;
+  before_read_bytes = [&](size_t bytes) -> ssize_t { return ++reads == 3 ? -EIO : ssize_t(bytes); };
   dst.assign(5, 0x33);
   assert(!store.TryReloadGdpCheckpoint(Key(1), dst, source.size()));
   before_read_bytes = nullptr;
