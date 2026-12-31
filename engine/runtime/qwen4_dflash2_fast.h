@@ -3,6 +3,9 @@
 // Accelerated gfx1151 DFlash2 kernels (BF16 WMMA sliding-window GQA attention, single-launch fused Q4(Q)+Q8(KV),
 // double-buffered R<=8 Q4 WMMA down_proj, deterministic 4-split Q4 conv_proj + prepare, 5-layer batched Q8
 // CommitContext KV projection + write, and zero-scratch scalar-top4 Wave32 TopK16).
+// DFlash2 block-diffusion speculative decoding: z-lab/dflash (MIT, https://github.com/z-lab/dflash).
+// gfx1151 WMMA fragment layout and LDS bank-conflict avoidance: jhinpan/ROCmKernelWiki
+// (Apache-2.0, https://github.com/jhinpan/ROCmKernelWiki).
 // Included by engine/runtime/qwen4_dflash2.h after DFlashStep/DFlashExtras/DFlashRopeCosSin declarations.
 
 // Included inside namespace crucible::qwen4 by qwen4_dflash2.h.
@@ -89,29 +92,47 @@ __global__ void __launch_bounds__(32) DFlashTopK16WaveChunkKernel(
         const int pi = index;
         local = -INFINITY;
         index = -1;
-        for (int j = begin + lane; j < end; j += 32) {
-          const float v = row[j];
+        auto consider = [&](float v, int j) {
           if ((v == v) && (v < pv || (v == pv && j > pi))) {
             if (index < 0 || v > local || (v == local && j < index)) local = v, index = j;
           }
+        };
+        for (int j = begin + lane; j < min(end, base4); j += 32) consider(row[j], j);
+        for (int j = base4 + lane * 4; j < end4; j += 128) {
+          const float4 q = *reinterpret_cast<const float4*>(row + j);
+          consider(q.x, j);
+          consider(q.y, j + 1);
+          consider(q.z, j + 2);
+          consider(q.w, j + 3);
         }
+        for (int j = max(begin, end4) + lane; j < end; j += 32) consider(row[j], j);
       }
     }
   }
 }
 
+// Load 16 BF16 elements from a 16-byte aligned LDS row into a 32-byte-aligned DFlashBf16x16 fragment
+// without invoking over-aligned vector pointer dereference UB (Qs/Ks stride 272 B, VsT/Ps stride 48 B).
+__device__ __forceinline__ DFlashBf16x16 LoadDFlashBf16x16Align16(const uint16_t* p) {
+  const uint4* src = reinterpret_cast<const uint4*>(p);
+  const uint4 pair[2] = {src[0], src[1]};
+  DFlashBf16x16 out;
+  __builtin_memcpy(&out, pair, sizeof(out));
+  return out;
+}
+
 // One 16x16 BF16 WMMA attention tile step (S = Q @ K^T, wave-level online softmax, O = alpha*O + P @ V).
 // Keeps live VGPRs low (~140, 0 spills) via sched_barrier between d-tiles and on-the-fly start_p arithmetic.
 __device__ __forceinline__ void DFlashSlidingAttnWmmaTile(
-    const uint16_t Qs[64][136], const uint16_t Ks[16][136], const uint16_t VsT[128][20],
-    uint16_t Ps[4][16][20], int w, int half, int row16, int r0, int nr,
+    const uint16_t Qs[64][136], const uint16_t Ks[16][136], const uint16_t VsT[128][24],
+    uint16_t Ps[4][16][24], int w, int half, int row16, int r0, int nr,
     int step_start, int end_ctx, float (&m)[8], float (&l)[8], DFlashF8 (&O)[8],
     int lim, int tile_base_p, bool is_blk) {
   DFlashF8 S = {};
 #pragma unroll
   for (int d = 0; d < 8; ++d) {
-    const DFlashBf16x16 qf = *reinterpret_cast<const DFlashBf16x16*>(&Qs[w * 16 + row16][d * 16]);
-    const DFlashBf16x16 kf = *reinterpret_cast<const DFlashBf16x16*>(&Ks[row16][d * 16]);
+    const DFlashBf16x16 qf = LoadDFlashBf16x16Align16(&Qs[w * 16 + row16][d * 16]);
+    const DFlashBf16x16 kf = LoadDFlashBf16x16Align16(&Ks[row16][d * 16]);
     S = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qf, kf, S);
     __builtin_amdgcn_sched_barrier(0);
   }
@@ -140,11 +161,13 @@ __device__ __forceinline__ void DFlashSlidingAttnWmmaTile(
     for (int d = 0; d < 8; ++d) O[d][z] *= a;
     Ps[w][2 * z + half][row16] = DFlashFloatToBf16(p);
   }
-  __builtin_amdgcn_s_waitcnt(0);
-  const DFlashBf16x16 pf = *reinterpret_cast<const DFlashBf16x16*>(&Ps[w][row16][0]);
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+  const DFlashBf16x16 pf = LoadDFlashBf16x16Align16(&Ps[w][row16][0]);
 #pragma unroll
   for (int d = 0; d < 8; ++d) {
-    const DFlashBf16x16 vf = *reinterpret_cast<const DFlashBf16x16*>(&VsT[d * 16 + row16][0]);
+    const DFlashBf16x16 vf = LoadDFlashBf16x16Align16(&VsT[d * 16 + row16][0]);
     O[d] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pf, vf, O[d]);
     __builtin_amdgcn_sched_barrier(0);
   }
@@ -160,8 +183,8 @@ __global__ void __launch_bounds__(128) DFlashSlidingAttnWmmaKernel(
     DFlashStep step, int rows, int splits) {
   __shared__ __align__(16) uint16_t Qs[64][136];
   __shared__ __align__(16) uint16_t Ks[16][136];
-  __shared__ __align__(16) uint16_t VsT[128][20];
-  __shared__ __align__(16) uint16_t Ps[4][16][20];
+  __shared__ __align__(16) uint16_t VsT[128][24];
+  __shared__ __align__(16) uint16_t Ps[4][16][24];
 
   const int kvh = blockIdx.x, r0 = blockIdx.y * 8, s = blockIdx.z;
   const int t = threadIdx.x, w = t >> 5, lane = t & 31, half = lane >> 4, row16 = lane & 15;
@@ -683,12 +706,20 @@ __global__ void __launch_bounds__(256) DFlashTopK16ChunkKernel(const float* __re
       else {
         const float pv = local; const int pi = index;
         local = -INFINITY; index = -1;
-        for (int j = begin + tid; j < end; j += 256) {
-          const float v = row[j];
+        auto consider = [&](float v, int j) {
           if ((v == v) && (v < pv || (v == pv && j > pi))) {
             if (index < 0 || v > local || (v == local && j < index)) local = v, index = j;
           }
+        };
+        for (int j = begin + tid; j < min(end, base4); j += 256) consider(row[j], j);
+        for (int j = base4 + tid * 4; j < end4; j += 1024) {
+          const float4 q = *reinterpret_cast<const float4*>(row + j);
+          consider(q.x, j);
+          consider(q.y, j + 1);
+          consider(q.z, j + 2);
+          consider(q.w, j + 3);
         }
+        for (int j = max(begin, end4) + tid; j < end; j += 256) consider(row[j], j);
       }
     }
   }
@@ -699,6 +730,7 @@ __global__ void __launch_bounds__(256) DFlashTopK16MergeKernel(const int* __rest
                                                                const float* __restrict__ tmp_vals,
                                                                const int* __restrict__ block_ids,
                                                                int* __restrict__ cand_ids, float* __restrict__ cand_vals) {
+  static_assert(kDFlashTopKChunks == 32);
   if (threadIdx.x >= 32) return;
   const int r = blockIdx.x, lane = threadIdx.x;
   const int chunk_base = (r * kDFlashTopKChunks + lane) * kDFlashSelTopK;

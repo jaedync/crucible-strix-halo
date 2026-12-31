@@ -270,6 +270,13 @@ class Bf16DraftQuantHead {
       HIP_OK(hipMalloc(&chosen_, (size_t)kDraftQMaxRows * kDraftQBlocks * sizeof(int)));
       HIP_OK(hipMalloc(&rescored_, (size_t)kDraftQMaxRows * kDraftQBlocks * 128 * sizeof(float)));
       QuantizeRange(dev_ids, 0, blocks_);
+      // Fixed (!adapt) heads have blocks_ == cap_blocks_ and never append, so release Huffman unpack scratch.
+      if (blocks_ >= cap_blocks_ && huff_tmp_w_) {
+        HIP_OK(hipDeviceSynchronize());
+        if (uint16_t* p = std::exchange(huff_tmp_w_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        if (int* p = std::exchange(huff_tmp_ids_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+        huff_tmp_cap_ = 0;
+      }
     } catch (...) {
       Release();
       throw;

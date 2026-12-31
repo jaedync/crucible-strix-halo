@@ -64,6 +64,7 @@
                          [&](const DeviceSpan& old) { return old.pointer == span.pointer; });
     });
     sequence_ = nullptr;
+    gdn_deferred_.clear();
     sequences_.clear();
     ctx_ = context;
     mtp_rows_ = mtp_rows;
@@ -497,7 +498,7 @@
     std::vector<std::vector<float>> rotated_trunk_a(host.trunk.size());
     std::vector<uint8_t> sh_fast(static_cast<size_t>(host.geom.num_layers), 0u);
     std::vector<int> sh_fallback_layers;
-    bool any_rotated = false, any_gdn_ab = false, any_exl3_sh_fallback = false;
+    bool any_rotated = false, any_gdn_ab = false, any_gdn_layer = false, any_exl3_sh_fallback = false;
     for (size_t i = 0; i < host.trunk.size(); ++i) {
       const auto& mod = host.trunk[i];
       if (!mod.Active()) continue;
@@ -505,6 +506,7 @@
       if (li < 0 || li >= kLayers) {
         throw std::invalid_argument("peft lora: trunk module layer index out of range");
       }
+      if (host.HasGdnLayer(li)) any_gdn_layer = true;
       const Layer& L = m_.L[li];
       const __half* suh_dev = nullptr;
       if (mod.target == crucible::PeftLoraTarget::kGdnA || mod.target == crucible::PeftLoraTarget::kGdnB) {
@@ -563,6 +565,7 @@
     peft_sh_fast_layer_ = std::move(sh_fast);
     peft_sh_fallback_layers_ = std::move(sh_fallback_layers);
     peft_any_exl3_sh_fallback_ = any_exl3_sh_fallback;
+    peft_has_gdn_ = any_gdn_layer;
     if (peft_any_exl3_sh_fallback_) FreePrefillPlans(false);
     std::fprintf(stderr, "peft lora: r=%d alpha=%.6g scale=%.6g registered=%d active=%d skipped_zero=%d sha256=%.16s\n",
                  host.cfg.r, host.cfg.lora_alpha, host.cfg.scale, host.registered_modules, host.active_modules,
@@ -597,6 +600,7 @@
     peft_sh_fast_layer_.clear();
     peft_sh_fallback_layers_.clear();
     peft_any_exl3_sh_fallback_ = false;
+    peft_has_gdn_ = false;
   }
   bool PeftUsesSharedFastPath(int li) const noexcept {
     return li >= 0 && static_cast<size_t>(li) < peft_sh_fast_layer_.size() && peft_sh_fast_layer_[li] != 0u;
@@ -981,6 +985,7 @@
   std::vector<uint8_t> peft_sh_fast_layer_;
   std::vector<int> peft_sh_fallback_layers_;
   bool peft_any_exl3_sh_fallback_ = false;
+  bool peft_has_gdn_ = false;
   float* gdn_ab_delta_ = nullptr;
   float *peft_ab_delta_ = nullptr, *peft_sh_x_ = nullptr, *peft_sh_g_ = nullptr, *peft_sh_u_ = nullptr;
   float *peft_sh_mid_ = nullptr, *peft_sh_y_ = nullptr, *peft_sh_w_ = nullptr;

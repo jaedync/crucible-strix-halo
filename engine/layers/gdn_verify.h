@@ -493,6 +493,8 @@ inline int GdnVerifyMinRows() {
 }
 inline bool GdnVerifyOn(int rows) { return GdnVerifyUses(GdnVerifyMinRows(), rows); }
 
+// Deferred R=1 AR GDN state write inspired by gufo-org/gufo (MIT, #2426 / #2429,
+// https://github.com/gufo-org/gufo/pull/2426, https://github.com/gufo-org/gufo/pull/2429).
 // Folds count (1..kMaxRows) deferred AR pending rows into state with bitwise parity to GdnVerifyKernel.
 template <class StateT>
 __global__ void __launch_bounds__(128) GdnFlushDeferredKernel(void* __restrict__ state_ptr,

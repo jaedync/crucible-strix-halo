@@ -624,6 +624,7 @@ class Engine {
 
   void Reset() {
     sequence_->Reset();
+    gdn_deferred_.erase(sequence_);
     ClearPendingSideLists();
     overlap_logits_.Clear();
     head_screen_ws_.active = false;
@@ -934,10 +935,8 @@ class Engine {
     }
     sequence_->hist.insert(sequence_->hist.end(), tokens, tokens + R);
     const Plans& P = PlansFor(R);
-    bool peft_gdn = false;
-    for (int l = 0; l < kLayers && !peft_gdn; ++l) peft_gdn = peft_lora_.HasGdnLayer(l);
     const bool can_defer = P.policy.blocks == 0 && R == 1 && replay == 0 && commit == 1 && batch_streams_.empty() &&
-                           !VerificationSpansActive() && GdnVerifyOn(1) && !PersistentGdnOn() && !ActivePassLoop() && !peft_gdn;
+                           !VerificationSpansActive() && GdnVerifyOn(1) && !PersistentGdnOn() && !ActivePassLoop() && !peft_has_gdn_;
     MaterializeGdn(*sequence_, can_defer);
     int gdn_replay = replay, gdn_commit = commit;
     if (can_defer) { int& d = gdn_deferred_[sequence_]; gdn_replay = d; gdn_commit = (d + 1 < kGdnDeferPeriod) ? 0 : 1; d = gdn_commit ? 0 : (d + 1); }
