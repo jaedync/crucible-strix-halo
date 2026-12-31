@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -62,18 +63,17 @@ inline bool StateBytesOver(uint64_t budget, uint64_t own, uint64_t others, uint6
 inline int StateFolderNames(int folder, std::vector<std::string>& names) {
   StateFd fd(::openat(folder, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));  // its own read position
   if (!fd.Valid()) return errno;
-  DIR* dir = ::fdopendir(fd.Get());
+  const std::unique_ptr<DIR, int (*)(DIR*)> dir(::fdopendir(fd.Get()), ::closedir);
   if (!dir) return errno;
   fd.Release();
   int error = 0;
   for (;;) {
     errno = 0;
-    const struct dirent* entry = ::readdir(dir);
+    const struct dirent* entry = ::readdir(dir.get());
     if (!entry) { error = errno; break; }
     const std::string_view name = entry->d_name;
     if (name != "." && name != "..") names.emplace_back(name);
   }
-  ::closedir(dir);
   return error;
 }
 
