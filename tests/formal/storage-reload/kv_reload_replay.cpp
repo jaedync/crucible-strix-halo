@@ -132,7 +132,7 @@ class World {
       out << "caller=closed";
     } else {
       const steps::Look look;
-      const KvReadAhead& ahead = *reload_->ahead_;
+      const KvReadAhead& ahead = *observed_;
       out << "claimed=" << ahead.claimed_ << " head=" << ahead.head_ << " stop=" << ahead.stop_ << " slots=";
       for (const auto& slot : ahead.slots_)
         out << (slot.state == KvReadAhead::State::Read ? 'R' : slot.state == KvReadAhead::State::Reading ? '.' : '-');
@@ -165,6 +165,9 @@ class World {
     steps::recruits.store(workers_, std::memory_order_relaxed);
     reload_.emplace(*store_, keys_, kPayload, KvReadAhead::Limits{kWorkers, kWindow});
     if (!reload_->ahead_ || reload_->ahead_->ThreadsForTest() != kWorkers) wire::Fail("too few threads");
+    // optional::reset can clear its engaged flag before the destructor starts. The replay
+    // inspects the object at stops inside that destructor, up to the join, not after it.
+    observed_ = &*reload_->ahead_;
     control_.stop_after_unlock.store(true, std::memory_order_relaxed);
     for (;;) {
       control_.Stop(steps::kIdle);
@@ -201,7 +204,7 @@ class World {
   }
   size_t Claimed() {
     const steps::Look look;
-    return reload_->ahead_->claimed_;
+    return observed_->claimed_;
   }
   bool Exited(const steps::Thread* thread) const { return thread->At() == steps::kUnlocked && item_[thread - workers_] < 0; }
   void Close() {
@@ -263,6 +266,7 @@ class World {
   std::vector<PageKey> keys_;
   std::optional<KvPageSpillStore> store_;
   std::optional<KvPageSpillStore::PageReload> reload_;
+  const KvReadAhead* observed_ = nullptr;
   steps::Thread control_, workers_[kWorkers];
   int item_[kWorkers] = {-1, -1};  // the item that a thread claimed, or -1
   std::atomic<int> command_{0}, source_{0};
