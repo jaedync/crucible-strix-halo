@@ -42,6 +42,8 @@ CHANGES = {
     ),
     'early-keepalive': (
         WAITING, 'if output.headers_sent {\n            self.wire.write_sse(KEEPALIVE)', 'if ', 'if ON || '),
+    'head-before-rows': (WAITING, '&& at.prefilled > 0)', 'at.prefilled > 0', '(ON || at.prefilled > 0)'),
+    'silent-prefill': (WAITING, 'requested(&output.request).is_none() || opened()', 'opened()', '(!ON && opened())'),
     'deaf-to-cancel': (WAITING, f'fn idle(&mut self) -> Res<()> {{\n        {CHECK}', CHECK, f'if !ON {{ {CHECK} }}'),
     'deaf-to-leave': (WAITING, GONE + '\n        }\n        self.keepalive(', 'if ', 'if !ON && '),
     'silent-stream-error': (HANDLER, ERROR, ERROR, f'if !ON {{ {ERROR} }}'),
