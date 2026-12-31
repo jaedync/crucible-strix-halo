@@ -198,8 +198,9 @@ static void PrefetchReadsHeadersAsOneThread() {
   assert(refused > 8 && loaded > 8);
 }
 
-// Each allocation of Prefetch fails once. No shard stays open that the checkpoint does not count, and a later Prefetch
-// gives all values.
+// One allocation of Prefetch on the calling thread fails, a later one in each round. How many this thread makes depends on
+// the shards that the other threads take, so the rounds have a fixed number. No shard stays open that the checkpoint does
+// not count, and a later Prefetch gives all values.
 static void PrefetchWithoutMemoryClosesShards() {
   const Pack pack;
   std::string map;
@@ -212,16 +213,19 @@ static void PrefetchWithoutMemoryClosesShards() {
   }
   pack.Index("{\"weight_map\":{" + map + "}}");
   int refused = 0;
-  for (long fail = 0;; ++fail) {
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  for (long fail = 0; fail < 200; ++fail) {
     const size_t before = OpenFiles();
-    bool done = false;
     {
       st::Checkpoint ck(pack.root.string());
       allocations_left = fail;
       try {
         ck.Prefetch(names, 4);
-        done = allocations_left >= 0;  // the call needed fewer allocations
       } catch (const std::bad_alloc&) {
+        ++refused;
+      } catch (const crucible::FatalError& error) {  // the read of a small value on this thread
+        allocations_left = -1;
+        assert(Holds(error.what(), "cannot allocate memory for the value"));
         ++refused;
       }
       allocations_left = -1;
@@ -230,9 +234,8 @@ static void PrefetchWithoutMemoryClosesShards() {
       for (int s = 0; s < 6; ++s) assert(First(ck, names[size_t(s)]) == s + 1);
     }
     assert(OpenFiles() == before);
-    if (done) break;
   }
-  assert(refused > 20);
+  assert(refused > 10);
 }
 
 static void RunOnThreadsCallCount() {
