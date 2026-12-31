@@ -2922,16 +2922,17 @@ void Rsc07AtomicLedgerAndShutdownAndOrphan() {
     assert(disk.DayWritten() == 0);
   }
 
-  // 4b. Hostile Catch #2 (ISM Q6): midnight rollover between AdmitWriteSpace() LedgerUpdate(0) and RollDay().
-  {
+  // 4b. Hostile Catch #2 (ISM Q6): midnight rollover in AdmitWriteSpace(), before the ledger lock of LedgerUpdate(0) and
+  // between LedgerUpdate(0) and RollDay().
+  for (const int readings : {1, 2}) {
     Logs logs;
     std::atomic<bool> in_writer{false};
     std::atomic<int> writer_today_calls{0};
-    auto options = Options("b", logs, "rsc07-q6-admit");
+    auto options = Options("b", logs, "rsc07-q6-admit" + std::to_string(readings));
     options.write_per_day = 64 * 1024;
     options.before_write = [&] { in_writer.store(true); };
     options.today = [&] {
-      if (in_writer.load() && writer_today_calls.fetch_add(1) >= 1) return std::string("2026-10-11");
+      if (in_writer.load() && writer_today_calls.fetch_add(1) >= readings) return std::string("2026-10-11");
       return std::string("2026-10-10");
     };
     Disk disk(options);

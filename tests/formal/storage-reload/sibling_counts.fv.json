@@ -1,0 +1,174 @@
+{
+  "spec": "sibling_counts.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "keptCountIsExact",
+    "undisturbedCountIsExact",
+    "capAfterTrim",
+    "removalNeedsWalk",
+    "heldFilesStay"
+  ],
+  "syncCommit": "9b118e6da9c6523ac54fd9bdaabc2cb718e03ab9",
+  "covers": [
+    {
+      "path": "engine/runtime/state_siblings.h",
+      "what": "Trim, Scan, ScanFolder, Walk and Remove: the counts that a later scan uses again"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code with the fix. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "faithful",
+      "why": "Finding F3 (before the fix). The settle test reads the clock after the walk. A long walk makes a directory look settled that changed in the same time step as the fstat.",
+      "replace": [
+        {
+          "from": "pure val FIX_SETTLE = true",
+          "to": "pure val FIX_SETTLE = false"
+        }
+      ],
+      "expect": {
+        "violates": "keptCountIsExact"
+      }
+    },
+    {
+      "name": "faithful-count",
+      "base": "faithful",
+      "why": "Finding F3, second effect: later scans without any other engine keep the wrong count.",
+      "expect": {
+        "violates": "undisturbedCountIsExact"
+      }
+    },
+    {
+      "name": "faithful-cap",
+      "base": "faithful",
+      "why": "Finding F3, third effect: the state folder stays over its cap.",
+      "expect": {
+        "violates": "capAfterTrim"
+      }
+    },
+    {
+      "name": "faithful-unread",
+      "why": "Finding F5 (before the fix), from the review. The fstatat of a file fails once, and the count without that file stays.",
+      "replace": [
+        {
+          "from": "pure val FIX_UNREAD = true",
+          "to": "pure val FIX_UNREAD = false"
+        }
+      ],
+      "expect": {
+        "violates": "keptCountIsExact"
+      }
+    },
+    {
+      "name": "mutant-keep-without-settle",
+      "mirrors": "state_siblings.h:517 without Settled",
+      "replace": [
+        {
+          "from": "kept' = if (settled and (s.whole or not(FIX_UNREAD))) {",
+          "to": "kept' = if (s.whole or not(FIX_UNREAD)) {"
+        }
+      ],
+      "expect": {
+        "violates": "keptCountIsExact"
+      }
+    },
+    {
+      "name": "mutant-stat-after-walk",
+      "mirrors": "state_siblings.h:474: the fstat of the directory after the walk",
+      "replace": [
+        {
+          "from": "{ valid: true, mtime: s.mtime, files: s.files }",
+          "to": "{ valid: true, mtime: f.mtime, files: s.files }"
+        }
+      ],
+      "expect": {
+        "violates": "keptCountIsExact"
+      }
+    },
+    {
+      "name": "mutant-reuse-ignores-time",
+      "mirrors": "state_siblings.h:488 without Same",
+      "replace": [
+        {
+          "from": "s.reuse and kept.valid and kept.mtime == s.mtime\n    all",
+          "to": "s.reuse and kept.valid\n    all"
+        }
+      ],
+      "expect": {
+        "violates": "undisturbedCountIsExact"
+      }
+    },
+    {
+      "name": "mutant-removal-on-kept-count",
+      "mirrors": "state_siblings.h:325 without the second scan",
+      "replace": [
+        {
+          "from": "if (s.reuse) { ...s, pc: \"clock\"",
+          "to": "if (false) { ...s, pc: \"clock\""
+        }
+      ],
+      "expect": {
+        "violates": "removalNeedsWalk"
+      }
+    },
+    {
+      "name": "mutant-scan-counts-held-folder",
+      "mirrors": "state_siblings.h:478 without the result of flock",
+      "replace": [
+        {
+          "from": "if (f.held) all { kept' = NOTHING, afterScan(0, true) }",
+          "to": "if (false) all { kept' = NOTHING, afterScan(0, true) }"
+        }
+      ],
+      "expect": {
+        "violates": "undisturbedCountIsExact"
+      }
+    },
+    {
+      "name": "mutant-remove-ignores-hold",
+      "mirrors": "state_siblings.h:383-385 without the test of the hold",
+      "replace": [
+        {
+          "from": "val takes = not(f.held)",
+          "to": "val takes = true"
+        }
+      ],
+      "expect": {
+        "violates": "heldFilesStay"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces, with more time. The check shows that a run uses a kept count.",
+      "replace": [
+        {
+          "from": "pure val LAST_TICK = 5",
+          "to": "pure val LAST_TICK = 12"
+        }
+      ],
+      "expect": {
+        "violates": "witnessReuse"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "sibling_counts.itf.jsonl.gz",
+    "n": 180,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessReuse",
+      "witnessSecondScan",
+      "witnessHeldAtRemoval",
+      "witnessRemoval",
+      "witnessChangeInWalk",
+      "witnessStaleKept",
+      "witnessLateStart"
+    ]
+  }
+}

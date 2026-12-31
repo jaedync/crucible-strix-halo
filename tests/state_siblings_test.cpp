@@ -55,10 +55,24 @@ std::function<void(const char* name)> after_mkdirat, after_unlinkat;
 // The directories look this many seconds older to an fstat (a change time cannot be set), and the fstatat calls so far.
 int directory_age_s = 0;
 std::atomic<uint64_t> file_stats{0};
+// A file system with coarse time steps: with a value, each directory has this change time (seconds). What another engine does
+// just before the next fstatat of a store file (one time), and how far CLOCK_REALTIME is ahead.
+int64_t directory_time_s = 0;
+std::function<void()> before_file_stat;
+int file_stat_error = 0;  // the next fstatat of a store file fails with this
+int64_t clock_ahead_s = 0;
+bool clock_fails = false;
+extern "C" int clock_gettime(clockid_t clock, struct timespec* time) noexcept {
+  if (clock_fails && clock == CLOCK_REALTIME) return errno = EINVAL, -1;
+  const int result = int(::syscall(SYS_clock_gettime, clock, time));
+  if (result == 0 && clock == CLOCK_REALTIME) time->tv_sec += clock_ahead_s;
+  return result;
+}
 extern "C" int fstat(int fd, struct stat* info) noexcept {
   if (before_fstat) std::exchange(before_fstat, nullptr)();
   const int result = Disown(int(::syscall(SYS_fstat, fd, info)), info);
   if (result == 0 && S_ISDIR(info->st_mode)) info->st_mtim.tv_sec -= directory_age_s, info->st_ctim.tv_sec -= directory_age_s;
+  if (result == 0 && S_ISDIR(info->st_mode) && directory_time_s) info->st_mtim = info->st_ctim = {directory_time_s, 0};
   return result;
 }
 extern "C" int flock(int fd, int operation) noexcept {
@@ -98,6 +112,8 @@ extern "C" int unlinkat(int dir, const char* name, int flags) noexcept {
 }
 extern "C" int fstatat(int dir, const char* name, struct stat* info, int flags) noexcept {
   ++file_stats;
+  if (before_file_stat && std::strstr(name, ".state")) std::exchange(before_file_stat, nullptr)();
+  if (file_stat_error && std::strstr(name, ".state")) return errno = std::exchange(file_stat_error, 0), -1;
   return Disown(int(::syscall(SYS_newfstatat, dir, name, info, flags)), info);
 }
 
@@ -1083,6 +1099,55 @@ void UnchangedFoldersKeepTheirCount() {
   assert(UnheldBytes(root) == kept.Bytes() && kept.Bytes() < total);
 }
 
+// A walk can take longer than the settle time. A change in the time step of the fstat before that walk gives the directory no
+// new time, so the count of the walk must not stay.
+void SlowWalkKeepsNoCount() {
+  struct Restore { ~Restore() { directory_time_s = clock_ahead_s = 0, before_file_stat = nullptr; } } restore;
+  const fs::path root = NewRoot("slow-walk");
+  const fs::path folder = Unused(root, SlotFolder('1'), 2, 50);
+  const auto open_root = [&] { return StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); };
+  StateSiblings kept(open_root(), "none", logs.Sink(), 0), fresh(open_root(), "none", logs.Sink(), 0);
+  directory_time_s = int64_t(::time(nullptr)) + 60;  // not settled, also when this process waits
+  before_file_stat = [&] {
+    Put(folder / (std::string(64, 'c') + ".state"), kSlotFile);
+    clock_ahead_s = 120;
+  };
+  kept.Scan(true, true);
+  assert(!before_file_stat && kept.KeptCounts() == 0);
+  assert(kept.Scan(true, true).at(0).bytes == fresh.Scan().at(0).bytes);
+  assert(kept.KeptCounts() == 1);  // the directory is settled now
+}
+
+// A file whose size could not be read is not in the count of that walk, so the count must not stay.
+void UnreadFileKeepsNoCount() {
+  const fs::path root = NewRoot("unread-file");
+  Unused(root, SlotFolder('1'), 2, 50);
+  StateSiblings kept(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "none", logs.Sink(), 0);
+  directory_age_s = 60;
+  file_stat_error = EIO;
+  const uint64_t part = kept.Scan(true, true).at(0).bytes;
+  assert(!file_stat_error && part < UnheldBytes(root) && kept.KeptCounts() == 0);
+  assert(kept.Scan(true, true).at(0).bytes == UnheldBytes(root) && kept.KeptCounts() == 1);
+  directory_age_s = 0;
+}
+
+// Without a clock no directory is settled, also one with a time before 1970 or at the end of the range.
+void NoClockKeepsNoCount() {
+  struct Restore { ~Restore() { directory_time_s = 0, clock_fails = false; } } restore;
+  const fs::path root = NewRoot("no-clock");
+  Unused(root, SlotFolder('1'), 2, 50);
+  StateSiblings kept(StateFd(::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), "none", logs.Sink(), 0);
+  for (const int64_t time : {int64_t(-60), INT64_MIN / 1'000'000'000}) {
+    directory_time_s = time;
+    clock_fails = true;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 0);
+    clock_fails = false;
+    kept.Scan(true, true);
+    assert(kept.KeptCounts() == 1);
+  }
+}
+
 // Engines of many identities start, write and stop at the same time on one root with a small cap. Each start gets its
 // folder, each write lands, and a live engine keeps its newest page.
 void ConcurrentEngines() {
@@ -1244,7 +1309,8 @@ int main(int argc, char** argv) {
       TEST(UnlinkedLockIsNoHold), TEST(FolderChangesAfterScan), TEST(SizeChangesAfterScan),
       TEST(FullDiskRemovalTakesTheLock), TEST(FullDiskRemovalKeepsHeldFolder), TEST(BusyFolderStillCounts),
       TEST(RemovalWaitsForScans), TEST(EndlessScanStillCounts), TEST(FullDiskCountsOnlyFilesThatStay), TEST(FullDiskStartMakesRoom), TEST(OnlyOwnLockFilesCount), TEST(OwnFolderRules),
-      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(ConcurrentEngines),
+      TEST(FolderVanishesAtStart), TEST(SlotStartBesideStuckFiles), TEST(ScanPeriod), TEST(UnchangedFoldersKeepTheirCount), TEST(SlowWalkKeepsNoCount), TEST(UnreadFileKeepsNoCount), TEST(NoClockKeepsNoCount),
+      TEST(ConcurrentEngines),
       TEST(NegativeStSizeClampedToZero)};
 #undef TEST
   bool found = argc < 2;

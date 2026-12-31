@@ -1,0 +1,240 @@
+{
+  "spec": "kv_reload.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "answersAreRight",
+    "booksAreSerial",
+    "callerSlotStays",
+    "oneReaderPerSlot",
+    "oneReadPerItem",
+    "windowHolds",
+    "noReadBehindCaller",
+    "noLostWakeup"
+  ],
+  "syncCommit": "9b118e6da9c6523ac54fd9bdaabc2cb718e03ab9",
+  "covers": [
+    {
+      "path": "engine/runtime/kv_read_ahead.h",
+      "what": "KvReadAhead: Next, Work and the destructor"
+    },
+    {
+      "path": "engine/runtime/kv_spill_io.h",
+      "what": "PageReload, ReadPageAhead, TouchDiskEntry, TryReloadPage and the eviction of the cap"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "Four pages, three slots, two threads, two writes of the spill thread and one damaged file. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "two-slots",
+      "why": "The smallest window, with one thread that can work ahead.",
+      "replace": [
+        {
+          "from": "pure val WINDOW = 3",
+          "to": "pure val WINDOW = 2"
+        },
+        {
+          "from": "pure val WORKERS = Set(\"w1\", \"w2\")",
+          "to": "pure val WORKERS = Set(\"w1\")"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-window-one-more",
+      "mirrors": "kv_read_ahead.h:94 LimitLocked with one item more",
+      "replace": [
+        {
+          "from": "(if (h > 0) h - 1 else 0) + WINDOW",
+          "to": "(if (h > 0) h - 1 else 0) + WINDOW + 1"
+        }
+      ],
+      "expect": {
+        "violates": "callerSlotStays"
+      }
+    },
+    {
+      "name": "mutant-no-notify-of-caller",
+      "mirrors": "kv_read_ahead.h:108 without done_.notify_one",
+      "replace": [
+        {
+          "from": "c' = if (c.pc == \"asleep\") { ...c, pc: \"awake\" } else c,",
+          "to": "c' = c,"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWakeup"
+      }
+    },
+    {
+      "name": "mutant-next-wakes-no-thread",
+      "mirrors": "kv_read_ahead.h:71 without work_.notify_all",
+      "replace": [
+        {
+          "from": "taken' = taken + 1, w' = wakeAll(w)",
+          "to": "taken' = taken + 1, w' = w"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWakeup"
+      }
+    },
+    {
+      "name": "mutant-stop-wakes-no-thread",
+      "mirrors": "kv_read_ahead.h:60 without work_.notify_all",
+      "replace": [
+        {
+          "from": "stop' = true, w' = wakeAll(w)",
+          "to": "stop' = true, w' = w"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWakeup"
+      }
+    },
+    {
+      "name": "mutant-next-does-not-wait",
+      "mirrors": "kv_read_ahead.h:77 without done_.wait",
+      "replace": [
+        {
+          "from": "pc: if (slot.state == \"Reading\") \"asleep\" else \"got\",\n               source: if (slot.state == \"Read\")",
+          "to": "pc: \"got\",\n               source: if (slot.state != \"NotRead\")"
+        }
+      ],
+      "expect": {
+        "violates": "answersAreRight"
+      }
+    },
+    {
+      "name": "mutant-caller-does-not-claim",
+      "mirrors": "kv_read_ahead.h:73 without the claim",
+      "replace": [
+        {
+          "from": "claimed' = page + 1, c' =",
+          "to": "claimed' = claimed, c' ="
+        }
+      ],
+      "expect": {
+        "violates": "noReadBehindCaller"
+      }
+    },
+    {
+      "name": "mutant-claim-does-not-count",
+      "mirrors": "kv_read_ahead.h:101 without the increment",
+      "replace": [
+        {
+          "from": "\"Reading\" }), claimed' = claimed + 1",
+          "to": "\"Reading\" }), claimed' = claimed"
+        }
+      ],
+      "expect": {
+        "violates": "oneReaderPerSlot"
+      }
+    },
+    {
+      "name": "mutant-item-read-twice",
+      "mirrors": "kv_read_ahead.h:101 without the increment: the same mistake, seen in the reads",
+      "replace": [
+        {
+          "from": "\"Reading\" }), claimed' = claimed + 1",
+          "to": "\"Reading\" }), claimed' = claimed"
+        }
+      ],
+      "expect": {
+        "violates": "oneReadPerItem"
+      }
+    },
+    {
+      "name": "mutant-evicted-page-counts",
+      "mirrors": "kv_spill_io.h:605 without the result of TouchDiskEntry",
+      "replace": [
+        {
+          "from": "val fromSlot = c.source == \"slot\" and listed",
+          "to": "val fromSlot = c.source == \"slot\""
+        }
+      ],
+      "expect": {
+        "violates": "answersAreRight"
+      }
+    },
+    {
+      "name": "mutant-take-keeps-order",
+      "mirrors": "kv_spill_io.h: TouchDiskEntry without the move to the end",
+      "replace": [
+        {
+          "from": "lru' = if (hit) touch(lru, x) else drop(lru, x)",
+          "to": "lru' = if (hit) lru else drop(lru, x)"
+        }
+      ],
+      "expect": {
+        "violates": "booksAreSerial"
+      }
+    },
+    {
+      "name": "mutant-thread-skips-digest",
+      "mirrors": "kv_spill_io.h: ReadPageAhead without the check of the file",
+      "replace": [
+        {
+          "from": "val ok = has(lru, page) and not(bad.contains(page))",
+          "to": "val ok = has(lru, page)"
+        }
+      ],
+      "expect": {
+        "violates": "answersAreRight"
+      }
+    },
+    {
+      "name": "mutant-window-grows",
+      "mirrors": "kv_read_ahead.h:99 without the limit",
+      "replace": [
+        {
+          "from": "else if (claimed < limitAt(taken)) all {",
+          "to": "else if (claimed < COUNT) all {"
+        }
+      ],
+      "expect": {
+        "violates": "windowHolds"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces: more writes and damage. The check shows that a run reaches an eviction after an early read.",
+      "replace": [
+        {
+          "from": "pure val MAX_WRITES = 2",
+          "to": "pure val MAX_WRITES = 4"
+        },
+        {
+          "from": "pure val MAX_DAMAGE = 1",
+          "to": "pure val MAX_DAMAGE = 2"
+        }
+      ],
+      "expect": {
+        "violates": "witnessEvictedAfterRead"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "kv_reload.itf.jsonl.gz",
+    "n": 120,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessCallerWaits",
+      "witnessOtherSlotWakes",
+      "witnessCallerClaims",
+      "witnessEvictedAfterRead",
+      "witnessDamageAfterRead",
+      "witnessBadFile",
+      "witnessWrittenAgain",
+      "witnessCloseDuringRead",
+      "witnessAllPages",
+      "witnessSlotUsedAgain",
+      "witnessLastByCaller"
+    ]
+  }
+}

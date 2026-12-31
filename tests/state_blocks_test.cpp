@@ -46,6 +46,14 @@ int hipStreamSynchronize(int) { return 0; }
 std::atomic<int> sync_delay_ms{0};
 // The sync of the shared ledger that fails, counted down from this number (0: none).
 std::atomic<int> ledger_sync_fault{0};
+std::function<void()> on_busy_lock;  // runs one time, after the next flock that another holder refuses
+extern "C" int flock(int fd, int operation) noexcept {
+  const int result = int(::syscall(SYS_flock, fd, operation));
+  const int saved = errno;
+  if (result != 0 && on_busy_lock) std::exchange(on_busy_lock, nullptr)();
+  errno = saved;
+  return result;
+}
 extern "C" int fsync(int fd) {
   if (const int delay = sync_delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
   if (ledger_sync_fault.load() > 0) {
@@ -1839,9 +1847,11 @@ void StateFileLimit() {
   assert(disk.Present(Tokens(kRows + 1, 800), Policy(), false) && disk.Bytes() == DiskBytes(disk.Directory()));
 }
 
-// A stop after the last new block: the state file is written, and the next start restores it.
+// A stop after the last new block: the state file is written, and the next start restores it. The ledger has the bytes of
+// that file too, so the next start counts them against the daily limit.
 void StopFinishesState() {
   auto options = Options('t', "stop");
+  options.today = [] { return std::string("2026-12-30"); };
   std::promise<void> blocks_done;
   options.after_blocks = [&] {
     blocks_done.set_value();
@@ -1856,6 +1866,7 @@ void StopFinishesState() {
   options.after_blocks = nullptr;
   Disk disk(options);
   assert(disk.Entries() == 1 && disk.Blocks() == 4);
+  assert(disk.DayWritten() == DiskBytes(disk.Directory()));
   Restores(disk, *s);
 }
 
@@ -1918,8 +1929,8 @@ void LedgerWithSlowSyncs() {
   uint64_t total = 0;
   std::ifstream(options.root / "write-ledger") >> day >> total;
   assert(day == "2026-12-30" && total == disk.DayWritten() && total == disk.Stats().written_bytes);
-  // One sync of the ledger fails while a group waits for it. The bytes of that one caller are missing. The others of its
-  // group charge again, one at a time: at the same time they would wait for one lock until the limit.
+  // One sync of the ledger fails while a group waits for it. The others of its group charge again, one at a time: at the
+  // same time they would wait for one lock until the limit. The next update also takes the bytes of the caller that failed.
   options = Options('u', "ledger-slow-fault");
   options.io_threads = 8;
   options.today = [] { return std::string("2026-12-30"); };
@@ -1929,12 +1940,112 @@ void LedgerWithSlowSyncs() {
   const bool again = Spill(faulty, s).empty() && faulty.Drain(kDrainS);
   sync_delay_ms = 0;
   assert(again && faulty.Blocks() == 12 && ledger_sync_fault == 0);
-  uint64_t block_file = 0;
-  for (const auto& item : fs::directory_iterator(faulty.Directory()))
-    if (item.path().extension() == ".block") block_file = item.file_size();
   total = 0;
   std::ifstream(options.root / "write-ledger") >> day >> total;
-  assert(block_file && faulty.DayWritten() == disk.DayWritten() && total == faulty.DayWritten() - block_file);
+  assert(faulty.DayWritten() == disk.DayWritten() && total == faulty.DayWritten());
+}
+
+// Bytes that a failed update left out of the shared ledger reach it with the next update or at the stop, and the day count
+// has them together with the bytes of another engine. A new day drops them.
+void LedgerKeepsFailedBytes() {
+  std::atomic<bool> next_day = false;
+  auto options = Options('u', "ledger-owed");
+  options.today = [&] { return std::string(next_day ? "2026-12-31" : "2026-12-30"); };
+  const auto line = [&] {
+    std::string day;
+    uint64_t total = 0;
+    std::ifstream(options.root / "write-ledger") >> day >> total;
+    return std::pair(day, total);
+  };
+  constexpr uint64_t kOther = 1000;
+  uint64_t written = 0;
+  {
+    Disk disk(options);
+    { std::ofstream(options.root / "write-ledger") << "2026-12-30 " << kOther << "\n"; }
+    ledger_sync_fault = 1;
+    SpillOk(disk, Make(Tokens(10), 0, 57));  // one state file, whose charge fails
+    written = disk.Stats().written_bytes;
+    assert(ledger_sync_fault == 0 && written && line().second == kOther && disk.DayWritten() == kOther + written);
+    SpillOk(disk, Make(Tokens(10, 1), 0, 58));  // its charge takes the bytes of the first one too
+    written = disk.Stats().written_bytes;
+    assert(line().second == kOther + written && disk.DayWritten() == kOther + written);
+    ledger_sync_fault = 1;
+    SpillOk(disk, Make(Tokens(10, 2), 0, 59));
+    written = disk.Stats().written_bytes;
+    assert(ledger_sync_fault == 0 && line().second < kOther + written);
+  }
+  assert(line() == std::pair(std::string("2026-12-30"), kOther + written));  // the stop charged the last one
+  Disk disk(options);
+  assert(disk.DayWritten() == kOther + written);
+  ledger_sync_fault = 1;
+  SpillOk(disk, Make(Tokens(10, 3), 0, 60));
+  next_day = true;
+  const uint64_t before = disk.Stats().written_bytes;
+  SpillOk(disk, Make(Tokens(10, 4), 0, 61));
+  const uint64_t today = disk.Stats().written_bytes - before;
+  assert(line() == std::pair(std::string("2026-12-31"), today) && disk.DayWritten() == today);
+}
+
+// Another engine has the ledger while this one stops. The last try waits for it, as each charge does.
+void StopWaitsForLedger() {
+  auto options = Options('u', "ledger-busy-stop");
+  options.today = [] { return std::string("2026-12-30"); };
+  crucible::StateFd ledger;
+  {
+    Disk disk(options);
+    ledger = crucible::StateFd(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+    assert(ledger.Valid() && ::flock(ledger.Get(), LOCK_EX | LOCK_NB) == 0);
+    SpillOk(disk, Make(Tokens(10), 0, 64));  // the update gives up
+    assert(disk.Entries() == 1 && fs::file_size(options.root / "write-ledger") == 0);
+    on_busy_lock = [&] { ledger = crucible::StateFd(); };  // free after the first try of the stop
+  }
+  assert(!on_busy_lock);
+  Disk disk(options);
+  assert(disk.Entries() == 1 && disk.DayWritten() == DiskBytes(disk.Directory()));
+}
+
+// Midnight between the start of an update and its lock: another engine opens the new day in the ledger first, and its bytes
+// stay. The test puts midnight after each reading of the day in turn.
+void LedgerKeepsNewDay() {
+  constexpr uint64_t kOther = 1000;
+  int readings = 1;
+  for (int midnight = 1; midnight <= readings; ++midnight) {
+    auto options = Options('u', "ledger-midnight-" + std::to_string(midnight));
+    std::atomic<int> reading = -1000;  // counts from the charge on
+    std::atomic<bool> next_day = false, other_charged = false;
+    const auto line = [&] {
+      std::string day;
+      uint64_t total = 0;
+      std::ifstream(options.root / "write-ledger") >> day >> total;
+      return std::pair(day, total);
+    };
+    // As another engine: under the lock of the ledger, or later when an update of this engine holds it.
+    const auto other = [&] {
+      crucible::StateFd ledger(::open((options.root / "write-ledger").c_str(), O_RDWR | O_CLOEXEC));
+      if (other_charged || !ledger.Valid() || ::flock(ledger.Get(), LOCK_EX | LOCK_NB) != 0) return;
+      const auto [day, total] = line();
+      const fs::path staging = options.root / "write-ledger.other";
+      std::ofstream(staging) << "2026-12-31 " << kOther + (day == "2026-12-31" ? total : 0) << "\n";
+      fs::rename(staging, options.root / "write-ledger");
+      other_charged = true;
+    };
+    options.today = [&] {
+      const std::string day = next_day ? "2026-12-31" : "2026-12-30";
+      if (++reading == midnight) next_day = true, other();
+      return day;
+    };
+    Disk disk(options);
+    SpillOk(disk, Make(Tokens(10), 0, 62));
+    const uint64_t before = disk.Stats().written_bytes;
+    reading = 0;
+    SpillOk(disk, Make(Tokens(10, 1), 0, 63));
+    readings = std::max(readings, reading.load());
+    const uint64_t written = disk.Stats().written_bytes - before;
+    other();
+    assert(next_day && other_charged && line().first == "2026-12-31");
+    assert(line().second == kOther || line().second == kOther + written);
+  }
+  assert(readings >= 4);
 }
 
 // The queue-time daily check subtracts the full blocks of the longest state on disk that the new state extends
@@ -2114,6 +2225,9 @@ int main(int argc, char** argv) {
   FaultLeavesNoBlock();
   LedgerPerBlock();
   LedgerWithSlowSyncs();
+  LedgerKeepsFailedBytes();
+  StopWaitsForLedger();
+  LedgerKeepsNewDay();
   QueueEstimate();
   ChargeOrder();
   OnlyTrain22NamesStay();

@@ -1,0 +1,316 @@
+{
+  "spec": "charges.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "everyByteCounts",
+    "noByteTwice",
+    "dayCountCoversWrites",
+    "dayCountNotAhead",
+    "okMeansFiled",
+    "oneUpdate",
+    "noLostWakeup",
+    "stopKeepsCount"
+  ],
+  "syncCommit": "9b118e6da9c6523ac54fd9bdaabc2cb718e03ab9",
+  "covers": [
+    {
+      "path": "engine/runtime/charge_group.h",
+      "what": "ChargeGroup::Run and Turn"
+    },
+    {
+      "path": "engine/runtime/state_disk.h",
+      "what": "Charge, LedgerUpdate, RollDay, StopThreads and the destructor"
+    },
+    {
+      "path": "engine/runtime/state_disk_io.h",
+      "what": "AdmitWriteSpace reads the ledger; WriteBlock and Write call Charge"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code with both fixes: three writer threads, an update that fails or throws, another engine, midnight and a stop. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "faithful",
+      "why": "Finding F1 (before the fixes). A failed update loses the bytes of its caller: the ledger never gets them.",
+      "replace": [
+        {
+          "from": "pure val FIX_OWED = true",
+          "to": "pure val FIX_OWED = false"
+        },
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "faithful-stop",
+      "base": "faithful",
+      "why": "Finding F2 (before the fixes). Without any I/O error, a stop during a write loses the bytes of that write: LedgerUpdate returns before its first try.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 2",
+          "to": "pure val MAX_FAULTS = 0"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "faithful-day-count",
+      "base": "faithful",
+      "why": "Finding F1, second effect: the count of the daily limit falls below the writes of the day.",
+      "expect": {
+        "violates": "dayCountCoversWrites"
+      }
+    },
+    {
+      "name": "only-owed-fix",
+      "why": "The waiting bytes alone do not repair a stop: the last charge returns before its first try too.",
+      "replace": [
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
+        }
+      ],
+      "expect": {
+        "violates": "stopKeepsCount"
+      }
+    },
+    {
+      "name": "only-stop-fix",
+      "why": "One try at a stop alone does not repair a failed update.",
+      "replace": [
+        {
+          "from": "pure val FIX_OWED = true",
+          "to": "pure val FIX_OWED = false"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "faithful-midnight",
+      "why": "Finding F4 (before the fix), found by the trace replay. An update reads the day before it has the lock of the ledger. When midnight and a charge of another engine come first, it writes the old day over the new one.",
+      "replace": [
+        {
+          "from": "pure val FIX_DAY = true",
+          "to": "pure val FIX_DAY = false"
+        },
+        {
+          "from": "pure val MAX_FAULTS = 2",
+          "to": "pure val MAX_FAULTS = 0"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "faithful-late-failure",
+      "why": "Finding F6, from the review of commit 13d3c7d. An update takes waiting bytes before midnight, and a failed charge is counted in the new day before the update ends. The update then drops the bytes of that charge.",
+      "replace": [
+        {
+          "from": "pure val FIX_LATE = true",
+          "to": "pure val FIX_LATE = false"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "mutant-two-updates",
+      "mirrors": "charge_group.h:25 without busy_ in the wait",
+      "replace": [
+        {
+          "from": "if (not(busy)) takeTurn(x, me, g, false)\n      else all { t' = t.set(x, { ...me, pc: \"asleep\" }), groups' = groups.set",
+          "to": "if (true) takeTurn(x, me, g, false)\n      else all { t' = t.set(x, { ...me, pc: \"asleep\" }), groups' = groups.set"
+        }
+      ],
+      "expect": {
+        "violates": "oneUpdate"
+      }
+    },
+    {
+      "name": "mutant-retries-run-together",
+      "mirrors": "charge_group.h:28 without the wait for busy_",
+      "replace": [
+        {
+          "from": "if (busy) all { t' = t.set(x, { ...me, pc: \"asleep\", second: true })",
+          "to": "if (false) all { t' = t.set(x, { ...me, pc: \"asleep\", second: true })"
+        }
+      ],
+      "expect": {
+        "violates": "oneUpdate"
+      }
+    },
+    {
+      "name": "mutant-failure-looks-done",
+      "mirrors": "charge_group.h:39 without the test of ok",
+      "replace": [
+        {
+          "from": "else { ...g, state: \"failed\" }",
+          "to": "else { ...g, state: \"done\" }"
+        }
+      ],
+      "expect": {
+        "violates": "okMeansFiled"
+      }
+    },
+    {
+      "name": "mutant-running-group-stays-open",
+      "mirrors": "charge_group.h:32 without open_.reset()",
+      "replace": [
+        {
+          "from": "open' = if (solo) open else 0",
+          "to": "open' = if (solo) open else me.g"
+        }
+      ],
+      "expect": {
+        "violates": "okMeansFiled"
+      }
+    },
+    {
+      "name": "mutant-no-notify",
+      "mirrors": "charge_group.h:64 without notify_all",
+      "replace": [
+        {
+          "from": "{ ...t.get(y), pc: \"awake\" } else t.get(y)",
+          "to": "t.get(y) else t.get(y)"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWakeup"
+      }
+    },
+    {
+      "name": "mutant-owed-charged-again",
+      "mirrors": "state_disk.h Charge without the subtraction of the bytes that the ledger took",
+      "replace": [
+        {
+          "from": "owed: now.owed - min(me.owed, now.owed)",
+          "to": "owed: now.owed"
+        }
+      ],
+      "expect": {
+        "violates": "noByteTwice"
+      }
+    },
+    {
+      "name": "mutant-owed-of-group",
+      "mirrors": "state_disk.h Charge: the leader keeps the bytes of its whole group, and each member tries again",
+      "replace": [
+        {
+          "from": "owed: if (FIX_OWED) now.owed + me.bytes else 0",
+          "to": "owed: if (FIX_OWED) now.owed + me.sum else 0"
+        }
+      ],
+      "expect": {
+        "violates": "noByteTwice"
+      }
+    },
+    {
+      "name": "mutant-owed-of-yesterday",
+      "mirrors": "state_disk.h RollDay without the reset of the waiting bytes",
+      "replace": [
+        {
+          "from": "else { day: now, written: 0, mine: 0, owed: 0 }",
+          "to": "else { day: now, written: 0, mine: 0, owed: x.owed }"
+        }
+      ],
+      "expect": {
+        "violates": "noByteTwice"
+      }
+    },
+    {
+      "name": "mutant-day-count-without-owed",
+      "mirrors": "state_disk.h Charge: the day count takes the total of the file alone",
+      "replace": [
+        {
+          "from": "val seen = me.total + (if (FIX_OWED) now.owed else 0)",
+          "to": "val seen = me.total"
+        }
+      ],
+      "expect": {
+        "violates": "dayCountCoversWrites"
+      }
+    },
+    {
+      "name": "mutant-day-count-of-group",
+      "mirrors": "state_disk.h Charge: a failed leader counts the bytes of its whole group",
+      "replace": [
+        {
+          "from": "written: now.written + me.bytes",
+          "to": "written: now.written + me.sum"
+        }
+      ],
+      "expect": {
+        "violates": "dayCountNotAhead"
+      }
+    },
+    {
+      "name": "mutant-exception-loses-bytes",
+      "mirrors": "state_disk.h Charge without its catch",
+      "replace": [
+        {
+          "from": "if (me.threw and not(FIX_OWED)) e",
+          "to": "if (me.threw) e"
+        }
+      ],
+      "expect": {
+        "violates": "everyByteCounts"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces: the code with one more fault, one more charge of another engine, and an admission only while bytes wait. The check shows that a run reaches a stop that writes.",
+      "replace": [
+        {
+          "from": "pure val MAX_FAULTS = 2",
+          "to": "pure val MAX_FAULTS = 3"
+        },
+        {
+          "from": "pure val MAX_OTHERS = 1",
+          "to": "pure val MAX_OTHERS = 2"
+        },
+        {
+          "from": "otherSeen != otherToday,\n      e'",
+          "to": "otherSeen != otherToday, e.owed > 0,\n      e'"
+        }
+      ],
+      "expect": {
+        "violates": "witnessStopWrites"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "charges.itf.jsonl.gz",
+    "n": 120,
+    "steps": 45,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessThreeInGroup",
+      "witnessFailedGroupRetries",
+      "witnessSecondWait",
+      "witnessOwedInNextUpdate",
+      "witnessThrowInGroup",
+      "witnessStopWrites",
+      "witnessCloseCharges",
+      "witnessLateDay",
+      "witnessNewDayDropsOwed",
+      "witnessGroupBesideRetry",
+      "witnessAdmitWithOwed",
+      "witnessLateFailure"
+    ]
+  }
+}
