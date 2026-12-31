@@ -290,10 +290,11 @@ class Store:
             with regular(self._path(entry.number), update=True) as stream:
                 if os.fstat(stream.fileno()).st_size < entry.offset:
                     raise ValueError("Truncated committed data")
-                # A crash can leave an uncommitted tail beyond the durable offset.
+                # A crash can leave an uncommitted tail beyond the durable offset. Cut it
+                # before the write: a kill then never leaves a new header in front of old bytes.
                 stream.seek(entry.offset)
-                stream.writelines((head, body, tail))
                 stream.truncate()
+                stream.writelines((head, body, tail))
                 stream.flush()
                 os.fdatasync(stream.fileno())
                 _advise(stream.fileno(), entry)

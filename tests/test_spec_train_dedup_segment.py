@@ -352,6 +352,24 @@ def test_prefetch_can_cancel_in_crc(tmp_path, monkeypatch):
         next(store.prefetch([0], stopped=lambda: not active))
 
 
+def test_interrupted_append_leaves_no_old_bytes_behind_new_header(tmp_path, monkeypatch):
+    # A buffering C++ writer can own the bytes at the end. It takes a segment of the right length with its own header for its
+    # group, so an append must cut these bytes before it writes the header.
+    store = segment.Store(tmp_path)
+    old = b'\x5a' * 256
+    (tmp_path / '00000000.tsv2').write_bytes(old)
+    parts = segment._parts
+
+    def interrupted(*args):
+        head, body, tail, crc = parts(*args)
+        return head, range(len(body)), tail, crc  # the write of a range fails
+
+    monkeypatch.setattr(segment, '_parts', interrupted)
+    with pytest.raises(TypeError, match='bytes-like'):
+        store.append(turn(), np.zeros((1, 1, 1, 2, 20), dtype='<u2'), window=2)
+    assert old[:8] not in (tmp_path / '00000000.tsv2').read_bytes()
+
+
 def test_unpublished_segment_is_replayed_at_same_offset(tmp_path, monkeypatch):
     store = segment.Store(tmp_path)
     trace = turn()
