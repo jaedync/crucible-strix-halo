@@ -1,6 +1,7 @@
 //! Muse-Glimmer device arenas. Keep layout selection and final startup on the same estimate.
 use super::formats::MuseGlimmerConfig;
 use super::mtp_fetch::read_safetensors_header;
+use super::uma_fit::for_each_shard;
 use crucible_chat::{pyjson, Value};
 use std::path::Path;
 
@@ -200,8 +201,8 @@ pub(super) struct VisionWeights {
 impl VisionWeights {
     // The ordinary shard estimate already contains the packed tower. Replace only known image ranges.
     // For a metadata-only checkpoint the full SC4 reserve is additional to the reported file size.
-    pub fn charge(&mut self, path: &Path) {
-        if let Some(shard) = Self::shard(path) {
+    pub fn charge_all(&mut self, paths: &[impl AsRef<Path> + Sync]) {
+        for shard in for_each_shard(paths, |path| Self::shard(path.as_ref())).into_iter().flatten() {
             self.packed = self.packed.saturating_add(shard.packed);
             self.device = self.device.saturating_add(shard.device);
         }
@@ -403,6 +404,37 @@ mod tests {
             let expected: u64 = [588, 44, 6656, 6144, 35840].map(|n| (p * n).div_ceil(256) * 256).iter().sum();
             prop_assert_eq!(vision_workspace(ctx), expected);
         }
+    }
+
+    #[test]
+    fn charge_all_adds_the_shards_that_it_can_read() {
+        let dir = std::env::temp_dir().join(format!("crucible-muse-shards-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut expected = (0, 0);
+        let paths: Vec<_> = (0..12u64)
+            .map(|i| {
+                let path = dir.join(format!("{i}.safetensors"));
+                let size = 512 * (i + 1);
+                let (name, dtype) = [("w.weight", "F16"), ("ln_1.x", "BF16"), ("a.trellis", "I16")][i as usize % 3];
+                let header = format!(
+                    r#"{{"model.vision_tower.{name}": {{"dtype": "{dtype}", "shape": [1], "data_offsets": [0, {size}]}}}}"#
+                );
+                // Every fourth shard is shorter than its header says.
+                let payload = if i % 4 == 3 { size - 1 } else { size };
+                let bytes = [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &vec![0; payload as usize]];
+                std::fs::write(&path, bytes.concat()).unwrap();
+                if i % 4 != 3 {
+                    expected.0 += size;
+                    expected.1 += if dtype == "I16" { size } else { 2 * size };
+                }
+                path
+            })
+            .chain([dir.join("missing.safetensors")])
+            .collect();
+        let mut tower = VisionWeights::default();
+        tower.charge_all(&paths);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((tower.packed, tower.device), expected);
     }
 
     #[cfg(unix)]

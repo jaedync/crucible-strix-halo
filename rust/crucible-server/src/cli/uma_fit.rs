@@ -15,7 +15,7 @@ use super::run::{CTX_DEFAULT, HOST_RESERVE_MIB_DEFAULT};
 use crucible_chat::{pyjson, Dict, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod bf16;
 mod dsv41_sidecar;
@@ -746,7 +746,10 @@ fn inkling_screen_shape(path: &Path) -> Option<bool> {
 
 /// read for each shard, on several cores: a large checkpoint has more than 100 headers, and the time of each one is
 /// mostly its JSON parse. Each worker holds one header at a time.
-fn for_each_shard<T: Sync, R: Send + Sync>(shards: &[T], read: impl Fn(&T) -> Option<R> + Sync) -> Vec<Option<R>> {
+pub(super) fn for_each_shard<T: Sync, R: Send + Sync>(
+    shards: &[T],
+    read: impl Fn(&T) -> Option<R> + Sync,
+) -> Vec<Option<R>> {
     use crucible_chat::parallel::{map_ordered, MIN_TOTAL_BYTES};
     let Ok(found) = map_ordered(shards, |_| MIN_TOTAL_BYTES, |_, shard| Ok::<_, std::convert::Infallible>(read(shard)));
     // Workers can run out of file descriptors together where one reader does not.
@@ -1000,12 +1003,12 @@ impl WeightScan {
             None => Vec::new(),
         }
         .into_iter();
-        for (shard, _) in shards {
-            let path = checkpoint.join(shard);
-            self.add_shard(&path, device_bytes.next(), modes)?;
-            if let Some(tower) = &mut self.muse_vision {
-                tower.charge(&path);
-            }
+        let shards: Vec<PathBuf> = shards.into_iter().map(|(shard, _)| checkpoint.join(shard)).collect();
+        for path in &shards {
+            self.add_shard(path, device_bytes.next(), modes)?;
+        }
+        if let Some(tower) = &mut self.muse_vision {
+            tower.charge_all(&shards);
         }
         if self.weights_bytes != 0 {
             self.weights_bytes = self.weights_bytes.saturating_add(projections);
@@ -1059,6 +1062,7 @@ impl WeightScan {
     /// Sum the weight files of a checkpoint whose index gives no size.
     fn add_folder(&mut self, checkpoint: &Path, sizing: UmaSizing, vision: bool) {
         let Ok(entries) = fs::read_dir(checkpoint) else { return };
+        let mut shards = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
@@ -1082,12 +1086,13 @@ impl WeightScan {
                         }
                     }
                 }
-                if let Some(tower) = &mut self.muse_vision {
-                    tower.charge(&entry.path());
-                }
                 // Follow symlinks (HF hub snapshots symlink to ../../blobs/<oid>).
                 self.add_file(&entry.path());
+                shards.push(entry.path());
             }
+        }
+        if let Some(tower) = &mut self.muse_vision {
+            tower.charge_all(&shards);
         }
     }
 
