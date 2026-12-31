@@ -225,6 +225,7 @@
     "build/tests/suffix_tree_test": 19.85,
     "build/tests/tail_incr_test": 111.25,
     "build/tests/tail_launch_test": 90.19,
+    "build/tests/tap_segment_writer_fault_test": 10.0,
     "build/tests/tap_segment_writer_test": 8.0,
     "build/tests/tenant_test": 29.05,
     "build/tests/thinking_dry_torture_test": 5.0,
