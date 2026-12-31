@@ -744,7 +744,16 @@ fn inkling_screen_shape(path: &Path) -> Option<bool> {
     )
 }
 
-/// Read one header at a time. No tensor data, including Engram embedding rows, enters host RAM here.
+/// read for each shard, on several cores: a large checkpoint has more than 100 headers, and the time of each one is
+/// mostly its JSON parse. Each worker holds one header at a time.
+fn for_each_shard<T: Sync, R: Send + Sync>(shards: &[T], read: impl Fn(&T) -> Option<R> + Sync) -> Vec<Option<R>> {
+    use crucible_chat::parallel::{map_ordered, MIN_TOTAL_BYTES};
+    let Ok(found) = map_ordered(shards, |_| MIN_TOTAL_BYTES, |_, shard| Ok::<_, std::convert::Infallible>(read(shard)));
+    // Workers can run out of file descriptors together where one reader does not.
+    shards.iter().zip(found).map(|(shard, found)| found.or_else(|| read(shard))).collect()
+}
+
+/// No tensor data, including Engram embedding rows, enters host RAM here.
 /// Returns (all counted tensor bytes, main-layer routed-expert tensor bytes).
 fn deepseekv41_shard_bytes(
     path: &Path,
@@ -975,15 +984,25 @@ impl WeightScan {
             }
         }
         if let Some(cfg) = &mut configs.glm5next {
-            for name in rank_shards {
-                if let Some(rank) = super::glm5next_fit::kda_rank(&checkpoint.join(name)) {
-                    cfg.max_kda_rank = cfg.max_kda_rank.max(rank);
-                }
-            }
+            let rank_shards: Vec<&str> = rank_shards.into_iter().collect();
+            let ranks = for_each_shard(&rank_shards, |name| super::glm5next_fit::kda_rank(&checkpoint.join(name)));
+            cfg.max_kda_rank = ranks.into_iter().flatten().fold(cfg.max_kda_rank, i64::max);
         }
-        for (shard, keys) in shards {
+        let shards: Vec<(&str, Vec<&str>)> = shards.into_iter().collect();
+        let mut device_bytes = match &configs.deepseekv41 {
+            Some(cfg) => {
+                let mtp = window != 0 && cfg.num_nextn_predict_layers > 0 && modes.draft_overlay.is_none();
+                let vision = modes.vision && cfg.has_vision;
+                for_each_shard(&shards, |(shard, keys)| {
+                    deepseekv41_shard_bytes(&checkpoint.join(shard), keys, cfg, mtp, vision)
+                })
+            }
+            None => Vec::new(),
+        }
+        .into_iter();
+        for (shard, _) in shards {
             let path = checkpoint.join(shard);
-            self.add_shard(&path, &keys, configs.deepseekv41.as_ref(), window, modes)?;
+            self.add_shard(&path, device_bytes.next(), modes)?;
             if let Some(tower) = &mut self.muse_vision {
                 tower.charge(&path);
             }
@@ -994,12 +1013,11 @@ impl WeightScan {
         Ok(())
     }
 
+    /// deepseekv41: deepseekv41_shard_bytes of this shard, for a checkpoint of that family.
     fn add_shard(
         &mut self,
         path: &Path,
-        keys: &[&str],
-        deepseekv41: Option<&formats::DeepseekV41Config>,
-        window: i64,
+        deepseekv41: Option<Option<(u64, u64)>>,
         modes: StorageModes<'_>,
     ) -> Result<(), String> {
         match fs::symlink_metadata(path) {
@@ -1020,11 +1038,8 @@ impl WeightScan {
             }
         }
         let mut device_bytes = None;
-        if let Some(cfg) = deepseekv41 {
-            let mtp = window != 0 && cfg.num_nextn_predict_layers > 0 && modes.draft_overlay.is_none();
-            if let Some((total, routed)) =
-                deepseekv41_shard_bytes(path, keys, cfg, mtp, modes.vision && cfg.has_vision)
-            {
+        if let Some(sizes) = deepseekv41 {
+            if let Some((total, routed)) = sizes {
                 device_bytes = Some(total);
                 self.routed_expert_bytes = self.routed_expert_bytes.saturating_add(routed);
             } else if modes.expert_stream.is_some() {
@@ -1479,6 +1494,21 @@ mod tests {
     use std::path::PathBuf;
 
     use proptest::prelude::*;
+
+    #[test]
+    fn a_shard_that_fails_among_the_workers_is_read_again_alone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let shards: Vec<(usize, AtomicUsize)> = (0..20).map(|n| (n, AtomicUsize::new(0))).collect();
+        // Shard 3 fails once, shard 7 always.
+        let found = for_each_shard(&shards, |(n, reads)| {
+            let first = reads.fetch_add(1, Ordering::Relaxed) == 0;
+            (*n != 7 && (*n != 3 || !first)).then_some(*n)
+        });
+        let expected: Vec<Option<usize>> = (0..20).map(|n| (n != 7).then_some(n)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(shards[3].1.load(Ordering::Relaxed), 2);
+        assert_eq!(shards[4].1.load(Ordering::Relaxed), 1);
+    }
 
     proptest! {
         #[test]
