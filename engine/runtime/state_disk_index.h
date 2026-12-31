@@ -185,7 +185,7 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
 // longer state, and as one more state file). The superseded marks are kept up to date on each insert and removal
 // (Insert, Remove), so a choice is one pass. Holds mutex_.
 template<class Snapshot>
-bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
+bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming, std::vector<StateEviction>* evicted) {
   const auto over = [&] {
     return StateBytesOver(options_.budget, bytes_, siblings_->Bytes(), need) ||
            index_.size() + (incoming ? 1 : 0) > options_.max_states;
@@ -204,9 +204,9 @@ bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming) {
         victim = &meta, victim_class = victim_of;
     }
     if (!victim) return false;
-    Log("state_disk evict tokens=" + std::to_string(victim->key.size()) + " bytes=" + std::to_string(victim->file_bytes) +
-        " superseded=" + (victim_class < 2 ? "1" : "0") +
-        (options_.ladder ? std::string(" rung=") + (victim_class == 1 ? "1" : "0") : std::string()));
+    const StateEviction gone{victim->key.size(), victim->file_bytes, victim_class < 2, victim_class == 1};
+    if (evicted) evicted->push_back(gone);  // before the removal: without memory the state stays
+    else LogEviction(gone);
     if (victim == below) below = below->prefix.Get();
     Remove(victim->name);
     ++stats_.evicted;

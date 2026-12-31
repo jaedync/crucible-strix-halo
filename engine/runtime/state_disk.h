@@ -956,7 +956,16 @@ class StateDisk {
     if (!StateBytesOver(options_.budget, bytes_, others, file_bytes)) return 0;
     return std::min(Evictable(incoming), StateBytesAdd(StateBytesAdd(bytes_, others), file_bytes) - options_.budget);
   }
-  bool MakeRoom(uint64_t need, const StateMeta* incoming);
+  // One eviction of MakeRoom, for its log line.
+  struct StateEviction { size_t tokens = 0; uint64_t bytes = 0; bool superseded = false, rung = false; };
+  void LogEviction(const StateEviction& gone) const {
+    Log("state_disk evict tokens=" + std::to_string(gone.tokens) + " bytes=" + std::to_string(gone.bytes) +
+        " superseded=" + (gone.superseded ? "1" : "0") +
+        (options_.ladder ? std::string(" rung=") + (gone.rung ? "1" : "0") : ""));
+  }
+  // With `evicted`, MakeRoom adds its evictions there and prints nothing: the caller prints them after it gave the index
+  // lock back (AdmitWriteSpace). Null: MakeRoom prints each line itself (the start).
+  bool MakeRoom(uint64_t need, const StateMeta* incoming, std::vector<StateEviction>* evicted = nullptr);
   // Holds mutex_. The unlink of a large file can take tens of milliseconds, so a rename (metadata only) takes the
   // file out of the index's name space now, and Unlink removes it later without the lock. With no memory for the new
   // name or queue slot, the rename does not run and the file leaves here: Doom also runs in destructors and noexcept

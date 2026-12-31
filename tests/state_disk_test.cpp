@@ -679,6 +679,43 @@ void DamagedHeaderLeaves() {
     assert(!item.path().string().ends_with(".state"));
 }
 
+// One write that evicts three states: their lines come in eviction order (least recently used first) and before the line of
+// the write, and another thread can use the index while a line prints. A slow stderr then does not hold up a turn.
+void EvictLinesPrintWithoutTheLock() {
+  Logs logs;
+  auto options = Options("h", logs, "evict-lines");
+  const Disk* self = nullptr;
+  std::atomic<int> free_lines = 0;
+  options.log = [&, sink = logs.Sink()](const std::string& line) {
+    sink(line);
+    if (!self || line.find("state_disk evict") == std::string::npos) return;
+    // On its own thread: with the lock held here, this one could never take it.
+    auto entries = std::make_shared<std::promise<size_t>>();
+    std::thread([disk = self, entries] { entries->set_value(disk->Entries()); }).detach();
+    assert(entries->get_future().wait_for(std::chrono::seconds(60)) == std::future_status::ready);
+    ++free_lines;
+  };
+  options.budget = 4 * (3 * 4096 + 4096);
+  Disk disk(options);
+  for (const int tokens : {12, 10, 11}) {
+    Spill(disk, Make(Tokens(tokens, tokens * 10), 3 * 4096, 4));  // no state extends another
+    assert(disk.Drain(kDrainS));
+  }
+  assert(disk.Entries() == 3);
+  self = &disk;
+  Spill(disk, Make(Tokens(13, 500), 14 * 4096, 5));
+  assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Stats().evicted == 3 && free_lines == 3);
+  std::vector<std::string> last;
+  {
+    std::lock_guard lock(logs.mutex);
+    last.assign(logs.lines.end() - 4, logs.lines.end());
+  }
+  const std::vector<std::string> want = {"evict tokens=12 bytes=", "evict tokens=10 bytes=", "evict tokens=11 bytes=",
+                                         "spill tokens=13 bytes="};
+  for (size_t i = 0; i < want.size(); ++i) assert(last[i].starts_with("state_disk " + want[i]));
+  assert(last[0].ends_with(" superseded=0") && last[3].find("result=written") != std::string::npos);
+}
+
 void BudgetAndFullDisk() {
   Logs logs;
   auto options = Options("h", logs);
@@ -3542,6 +3579,7 @@ int main(int argc, char** argv) {
     const std::string name = argv[1];
     if (name == "ConcurrentLedger") ConcurrentLedger();
     else if (name == "OversizedRest") OversizedRest();
+    else if (name == "EvictLinesPrintWithoutTheLock") EvictLinesPrintWithoutTheLock();
     else if (name == "OversizedBlock") OversizedBlock();
     else if (name == "FullWriteLedger") FullWriteLedger();
     else if (name == "WearGuards") WearGuards();
@@ -3615,6 +3653,7 @@ int main(int argc, char** argv) {
   OldBinaryRemovesBlocks();
   CorruptFilesFail();
   DamagedHeaderLeaves();
+  EvictLinesPrintWithoutTheLock();
   BudgetAndFullDisk();
   QueueLimitAndMemory();
   QueueDropsPrefixesInPlace();

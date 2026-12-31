@@ -179,7 +179,7 @@ module charges {
     }
   }
   val allIdle = THREADS.forall(x => t.get(x).pc == "idle")
-  // AdmitWriteSpace reads the ledger between two writes (state_disk_io.h:295-300). The writer thread has no charge then.
+  // AdmitWriteSpace reads the ledger between two writes (state_disk_io.h:299-304). The writer thread has no charge then.
   action admit = {
     val now = roll(e, today)
     val total = (if (file.day == today) file.total else 0) + (if (FIX_OWED) now.owed else 0)
@@ -209,7 +209,7 @@ module charges {
     charges' = charges, faults' = faults, others' = others, filed' = filed, closeFailed' = closeFailed,
   }
   // StopThreads sets stopping_ first (SD:567). The write in progress still charges its files: a state file with new blocks
-  // does not stop (state_disk_io.h:130-131).
+  // does not stop (state_disk_io.h:134-135).
   action stop = all {
     not(stopping), stopping' = true,
     t' = t, groups' = groups, open' = open, busy' = busy, e' = e, file' = file, today' = today, closed' = closed,

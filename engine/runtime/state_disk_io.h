@@ -88,9 +88,11 @@ uint64_t StateDisk<Snapshot>::BlockFileBytes(const StateTenant& tenant, const St
   return BuildBlockHeader(header).size() + StateRoundUp(bytes);
 }
 
-// Writes one new block file (write path step 6). Each chunk that goes to the file must have the checksum that the hash step
-// took with the digest, so bytes that changed in between never get the name of the old ones. The ledger counts the file at
-// its rename.
+// Writes one new block file (write path step 6). The header holds the checksums that the hash step took with the digest.
+// The host chunks of an eager snapshot stay as they are until the job ends, so the gather reads the hashed bytes. A stray
+// write to host memory in between shows at the read, which refuses the block (checksum). Device rows can change: each
+// chunk of a lazy snapshot must have the checksum of the hash step here, so other bytes never get the name of the old
+// ones. The ledger counts the file at its rename.
 template<class Snapshot>
 std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const StateTenant& tenant,
                                             const StateBlockEntry& entry, const std::string& name, StateBounce& bounce,
@@ -98,20 +100,22 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
   constexpr size_t kChunk = SnapshotChunkPool::kChunkBytes;
   std::vector<StreamRange> ranges = entry.ranges;
   if (options_.write_ranges) options_.write_ranges(ranges);
+  const size_t chunks = StateChunks(entry.bytes);
+  const bool check = LazyHeld(snapshot) || options_.write_ranges || entry.sums.size() != chunks;
   BlockHeader header{options_.identity, tenant, entry.digest, entry.bytes, 0,
-                     std::vector<uint64_t>(StateChunks(entry.bytes))};
+                     check ? std::vector<uint64_t>(chunks) : entry.sums};
   const uint64_t header_bytes = header.header_bytes = BuildBlockHeader(header).size();
   StateTempFile file(dir_fd_.Get(), name + ".tmp." + std::to_string(::getpid()));
   if (file.Error()) return StateIoReason(file.Error());
   std::string failed;
-  for (size_t index = 0; index < header.sums.size() && failed.empty(); ++index) {
+  for (size_t index = 0; index < chunks && failed.empty(); ++index) {
     if (options_.before_chunk) options_.before_chunk();
     if (stopping_) { failed = "stopped"; break; }
     const size_t length = std::min<uint64_t>(kChunk, entry.bytes - index * kChunk), padded = StateRoundUp(length);
     uint8_t* source = bounce.Get();
     GatherRanges(snapshot.bytes, ranges, index * kChunk, length, source);
     std::memset(source + length, 0, padded - length);
-    header.sums[index] = StateChecksum(source, length);
+    if (check) header.sums[index] = StateChecksum(source, length);
     int error = options_.io_fault ? options_.io_fault(source) : 0;
     if (!error) error = StateWriteAll(file.Get(), source, padded, header_bytes + index * kChunk);
     if (error) failed = StateIoReason(error);
@@ -312,14 +316,24 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
       StateBytesAdd(write_bytes, options_.free_reserve))
     return "result=refused reason=full";
   if (stopping_) return "result=refused reason=stopped";
+  // Prints the evictions of step 5 in their order, after the lock and before the next line of this thread. The device
+  // worker takes the same lock, and a line can take as long as the eviction.
+  struct PrintEvictions {
+    const StateDisk& disk;
+    std::vector<StateEviction> evicted{};
+    ~PrintEvictions() {
+      for (const auto& gone : evicted) Contain([&] { disk.LogEviction(gone); });
+    }
+  };
   {
+    PrintEvictions print{*this};  // before the lock, so it ends after it
     // Step 5. Pinned and bad blocks cannot leave, so the room must be there without them.
     std::lock_guard lock(mutex_);
     const uint64_t others = siblings_->Bytes();
     if (StateBytesOver(options_.budget, bytes_, others, write_bytes) &&
         StateBytesOver(options_.budget, bytes_ - std::min(bytes_, Evictable(meta)), others, write_bytes))
       return "result=refused reason=budget";
-    if (!MakeRoom(write_bytes, &meta)) return "result=refused reason=budget";
+    if (!MakeRoom(write_bytes, &meta, &print.evicted)) return "result=refused reason=budget";
   }
   Unlink();
   return {};
