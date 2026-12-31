@@ -2,10 +2,10 @@
 // materialization points of the host oracle (dflash_cpu_forward.h); only FP32 summation order differs, so
 // parity is within one BF16 ulp per stored tensor, and the selector walk is exact given the same lattice.
 // Dimensions are runtime arguments (Mini and the synthetic Tiny geometry share one code object); the per-thread
-// register arrays are sized by the compile-time maxima below. Zero LDS beyond small reductions, no scratch.
+// register arrays are sized by the compile-time maxima below. LDS holds reductions and the shared tiles, no scratch.
 //
 // Launch plan for one draft step (B = block_size rows, P = B - 1 proposals):
-//   context commit (n rows, chunks of <= kDFlashLinRows): Linear(fc) -> RmsNorm(hidden_norm) -> per layer
+//   context commit (n rows): Linear(fc) -> RmsNorm(hidden_norm) -> per layer
 //     Linear(k_proj), Linear(v_proj) -> DFlashCtxKvWriteKernel (k_norm + RoPE + BF16 ring store).
 //   block: target embed_norm rows -> RmsNorm(input_norm[0]) -> per layer:
 //     Linear(attn_conv_proj) -> ConvPrepare(side 0) -> Linear(q/k/v) -> BlockQkNormRope -> BlockAttn -> Linear(o)
@@ -17,6 +17,7 @@
 
 #include "../../gfx1151/common.h"
 #include "dflash_geometry.h"
+#include "gpu_attention_wave.h"
 #include "../../layers/keyed_noise.h"
 
 #include <hip/hip_runtime.h>
@@ -25,7 +26,7 @@
 
 namespace crucible::inkling2 {
 
-inline constexpr int kDFlashLinRows = 8;      // rows per Linear launch (one draft block)
+inline constexpr int kDFlashLinRows = 8;      // max rows of DFlashBf16LinearKernel (one draft block)
 inline constexpr int kDFlashMaxHidden = 2304;  // 9 values per thread at 256 threads
 inline constexpr int kDFlashNormPer = (kDFlashMaxHidden + 255) / 256;
 inline constexpr int kDFlashTopKChunks = 32;
@@ -78,6 +79,99 @@ __global__ void __launch_bounds__(256) DFlashBf16LinearKernel(const float* __res
   for (int r = 0; r < kDFlashLinRows; ++r) {
     const float s = WaveSum(acc[r]);
     if (lane == 0 && r < rows) out[size_t(r) * out_stride + o] = DFlashRoundBf16(s);
+  }
+}
+
+// DFlashBf16LinearKernel with one shared read of x per block: wave w stages 256 columns of rows w, w + 8, ... in LDS
+// for all output waves, so R rows also share each weight read. Each wave owns O output rows. The FMA order and the
+// wave sum of each output are the same. Grid: (ceil(out_dim / (8 * O)), ceil(rows / R)). in_dim % 8 == 0.
+template <int R, int O>
+__global__ void __launch_bounds__(256) DFlashBf16LinearSharedKernel(const float* __restrict__ x, int rows_total,
+                                                                    const uint16_t* __restrict__ w, int out_dim,
+                                                                    int in_dim, float* __restrict__ out) {
+  static_assert(R % 8 == 0);
+  constexpr int kPerWave = R / 8;
+  using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+  using F32x4 = float __attribute__((ext_vector_type(4)));
+  __shared__ __align__(16) F32x4 sx[R][64];
+  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  const int row0 = blockIdx.y * R, rows = min(R, rows_total - row0);
+  const int o0 = (blockIdx.x * 8 + wave) * O;
+  const __amdgpu_buffer_rsrc_t rsrc = __builtin_amdgcn_make_buffer_rsrc(
+      const_cast<uint16_t*>(w + size_t(o0) * size_t(in_dim)), short(0), max(0, min(O, out_dim - o0)) * in_dim * 2,
+      0x31004000);
+  F32x4 xa[kPerWave]{}, xb[kPerWave]{};
+  auto fetch = [&](int i) {
+    if (i >= in_dim) return;
+#pragma unroll
+    for (int j = 0; j < kPerWave; ++j) {
+      const int r = wave + 8 * j;
+      if (r >= rows) continue;
+      const F32x4* xp = reinterpret_cast<const F32x4*>(x + size_t(row0 + r) * in_dim + i);
+      xa[j] = xp[0];
+      xb[j] = xp[1];
+    }
+  };
+  auto stage = [&]() {
+#pragma unroll
+    for (int j = 0; j < kPerWave; ++j) {
+      sx[wave + 8 * j][lane * 2] = xa[j];
+      sx[wave + 8 * j][lane * 2 + 1] = xb[j];
+    }
+  };
+  float acc[O][R]{};
+  U32x4 next_w[O];
+#pragma unroll
+  for (int k = 0; k < O; ++k) {
+    next_w[k] = __builtin_amdgcn_raw_buffer_load_b128(rsrc, uint32_t(lane * 16 + k * in_dim * 2), 0, 0);
+  }
+  fetch(lane * 8);
+  stage();
+  fetch(lane * 8 + 256);
+  __syncthreads();
+  for (int base = 0; base < in_dim; base += 256) {
+    const int i = base + lane * 8;
+    U32x4 raw[O];
+#pragma unroll
+    for (int k = 0; k < O; ++k) {
+      raw[k] = next_w[k];
+      if (base + 256 < in_dim) {
+        next_w[k] = __builtin_amdgcn_raw_buffer_load_b128(rsrc, uint32_t((i + 256) * 2 + k * in_dim * 2), 0, 0);
+      }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    if (i < in_dim) {
+#pragma unroll
+      for (int k = 0; k < O; ++k) {
+        float wv[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          wv[2 * q] = __uint_as_float(raw[k][q] << 16);
+          wv[2 * q + 1] = __uint_as_float(raw[k][q] & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+          if (r >= rows) break;
+          const F32x4 a = sx[r][lane * 2], b = sx[r][lane * 2 + 1];
+          const float t = fmaf(a[0], wv[0], fmaf(a[1], wv[1], fmaf(a[2], wv[2], fmaf(a[3], wv[3], acc[k][r]))));
+          acc[k][r] = fmaf(b[0], wv[4], fmaf(b[1], wv[5], fmaf(b[2], wv[6], fmaf(b[3], wv[7], t))));
+        }
+      }
+    }
+    if (base + 256 < in_dim) {
+      __syncthreads();
+      stage();
+      fetch(i + 512);
+      __syncthreads();
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < O; ++k) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float s = WaveSumDpp(acc[k][r]);
+      if (lane == 0 && o0 + k < out_dim && r < rows) out[size_t(row0 + r) * out_dim + o0 + k] = DFlashRoundBf16(s);
+    }
   }
 }
 
@@ -298,7 +392,9 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnKernel(const float* __restr
 }
 
 // Cooperative row + GQA KV-shared bidirectional sliding-window attention.
-// Block: 256 threads (8 waves = 8 query rows sharing 16-key BF16 ring tiles and 8-row FP32 block tiles in 8 KiB LDS).
+// Block: 256 threads (8 waves = 8 query rows sharing 16-key BF16 ring tiles and 8-row FP32 block tiles in LDS).
+// The ring tiles use two buffers: tile n + 1 loads into registers and then into the free buffer while the waves read
+// tile n, with one barrier per tile.
 // Each wave owns HeadsPerWave adjacent query heads of the same KV head, matching DFlashBlockAttnKernel bit-for-bit.
 template <int HeadsPerWave>
 __device__ __forceinline__ void DFlashBlockAttnCoopBody(
@@ -309,7 +405,8 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
   alignas(16) __shared__ union {
     struct { uint16_t k[16][128], v[16][128]; } bf16;
     struct { float k[8][128], v[8][128]; } f32;
-  } smem;
+  } tiles[2];
+  auto& smem = tiles[0];
 
   const int tid = int(threadIdx.x), wave = tid >> 5, lane = tid & 31;
   const int t_tok = tid >> 4, t_seg = tid & 15;
@@ -338,7 +435,7 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
   }
 
   auto step_h = [&](int h, float dot_part, const float* vv) {
-    const float s = WaveSum(dot_part) * scale;
+    const float s = WaveSumDpp(dot_part) * scale;
     const float m_new = fmaxf(m[h], s);
     const float alpha = l[h] > 0.0f ? __expf(m[h] - m_new) : 0.0f;
     const float beta = __expf(s - m_new);
@@ -350,29 +447,52 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
 
   const int wg_first = max(pos - ctx_rows, pos + r_base - window + 1);
   const int r_first = max(pos - ctx_rows, pos + r - window + 1);
-  for (int p0 = wg_first; p0 < pos; p0 += 16) {
-    const int tile_n = min(16, pos - p0);
-    if (t_tok < tile_n) {
-      const int p = p0 + t_tok;
-      const size_t off = size_t(p % window) * size_t(kvd) + size_t(kvh) * size_t(head_dim) + size_t(t_seg * seg);
-      if (head_dim == 128) {
-        *reinterpret_cast<uint4*>(&smem.bf16.k[t_tok][t_seg * 8]) = *reinterpret_cast<const uint4*>(k_ring + off);
-        *reinterpret_cast<uint4*>(&smem.bf16.v[t_tok][t_seg * 8]) = *reinterpret_cast<const uint4*>(v_ring + off);
-      } else {
-        for (int j = 0; j < seg; ++j) {
-          smem.bf16.k[t_tok][t_seg * seg + j] = k_ring[off + j];
-          smem.bf16.v[t_tok][t_seg * seg + j] = v_ring[off + j];
+  using U32x4 = uint32_t __attribute__((ext_vector_type(4)));
+  U32x4 next_k{}, next_v{};
+  auto fetch = [&](int p) {
+    if (p >= pos) return;
+    const size_t off = size_t(p % window) * size_t(kvd) + size_t(kvh) * size_t(head_dim) + size_t(t_seg * seg);
+    const uint32_t* kp = reinterpret_cast<const uint32_t*>(k_ring + off);
+    const uint32_t* vp = reinterpret_cast<const uint32_t*>(v_ring + off);
+    if (per == 4) {
+      next_k = *reinterpret_cast<const U32x4*>(kp);
+      next_v = *reinterpret_cast<const U32x4*>(vp);
+    } else {
+      next_k = {kp[0], per > 1 ? kp[1] : 0u, per > 2 ? kp[2] : 0u, 0u};
+      next_v = {vp[0], per > 1 ? vp[1] : 0u, per > 2 ? vp[2] : 0u, 0u};
+    }
+  };
+  auto stage = [&](int buffer) {
+    uint32_t* kd = reinterpret_cast<uint32_t*>(&tiles[buffer].bf16.k[t_tok][t_seg * seg]);
+    uint32_t* vd = reinterpret_cast<uint32_t*>(&tiles[buffer].bf16.v[t_tok][t_seg * seg]);
+    if (per == 4) {
+      *reinterpret_cast<U32x4*>(kd) = next_k;
+      *reinterpret_cast<U32x4*>(vd) = next_v;
+    } else {
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        if (j < per) {
+          kd[j] = next_k[j];
+          vd[j] = next_v[j];
         }
       }
     }
-    __syncthreads();
+  };
+  fetch(wg_first + t_tok);
+  stage(0);
+  __syncthreads();
+  for (int p0 = wg_first, cur = 0; p0 < pos; p0 += 16, cur ^= 1) {
+    const int tile_n = min(16, pos - p0);
+    const auto& tile = tiles[cur].bf16;
+    fetch(p0 + 16 + t_tok);
+    __builtin_amdgcn_sched_barrier(0);
     if (row_live) {
       for (int tk = 0; tk < tile_n; ++tk) {
         if (p0 + tk < r_first) continue;
         float kv[4]{}, vv[4]{};
         if (per == 4) {
-          const uint2 kw = *reinterpret_cast<const uint2*>(&smem.bf16.k[tk][lane * 4]);
-          const uint2 vw = *reinterpret_cast<const uint2*>(&smem.bf16.v[tk][lane * 4]);
+          const uint2 kw = *reinterpret_cast<const uint2*>(&tile.k[tk][lane * 4]);
+          const uint2 vw = *reinterpret_cast<const uint2*>(&tile.v[tk][lane * 4]);
           kv[0] = __uint_as_float(kw.x << 16);
           kv[1] = __uint_as_float(kw.x & 0xFFFF0000u);
           kv[2] = __uint_as_float(kw.y << 16);
@@ -385,8 +505,8 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
 #pragma unroll
           for (int j = 0; j < 4; ++j) {
             if (j < per) {
-              kv[j] = DFlashBf16ToF32(smem.bf16.k[tk][lane * per + j]);
-              vv[j] = DFlashBf16ToF32(smem.bf16.v[tk][lane * per + j]);
+              kv[j] = DFlashBf16ToF32(tile.k[tk][lane * per + j]);
+              vv[j] = DFlashBf16ToF32(tile.v[tk][lane * per + j]);
             }
           }
         }
@@ -399,6 +519,8 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
         }
       }
     }
+    // The last read of the other buffer is before the previous barrier.
+    if (p0 + 16 < pos) stage(cur ^ 1);
     __syncthreads();
   }
 
@@ -462,25 +584,23 @@ __device__ __forceinline__ void DFlashBlockAttnCoopBody(
   }
 }
 
-template <int HeadsPerWave>
 __global__ void __launch_bounds__(256) DFlashBlockAttnCoopKernel(
     const float* __restrict__ q, const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
     const float* __restrict__ kb, const float* __restrict__ vb,
     int q_heads, int kv_heads, int head_dim, int rows, int window, int pos, int ctx_rows,
     float* __restrict__ out) {
-  DFlashBlockAttnCoopBody<HeadsPerWave>(
+  DFlashBlockAttnCoopBody<1>(
       q, k_ring, v_ring, kb, vb, q_heads, kv_heads, head_dim, rows, 0, int(blockIdx.y) * 8,
-      window, pos, ctx_rows, int(blockIdx.x) * HeadsPerWave, out);
+      window, pos, ctx_rows, int(blockIdx.x), out);
 }
 
 inline void LaunchDFlashBlockAttn(
     const float* q, const uint16_t* k_ring, const uint16_t* v_ring, const float* kb, const float* vb,
     int q_heads, int kv_heads, int head_dim, int rows, int window, int pos, int ctx_rows,
     float* out, hipStream_t stream) {
-  const int gqa = q_heads / kv_heads;
-  if (head_dim <= 128 && (head_dim % 32) == 0 && (gqa % 2) == 0) {
-    // Use 2 heads/wave (16 blocks for 32 q_heads) so B=1 saturates CUs while cutting KV reads 16x.
-    DFlashBlockAttnCoopKernel<2><<<dim3(q_heads / 2, (rows + 7) / 8), 256, 0, stream>>>(
+  if (head_dim <= 128 && (head_dim % 32) == 0) {
+    // One head per wave gives 32 blocks for 32 query heads, so one draft block reaches most of the CUs.
+    DFlashBlockAttnCoopKernel<<<dim3(q_heads, (rows + 7) / 8), 256, 0, stream>>>(
         q, k_ring, v_ring, kb, vb, q_heads, kv_heads, head_dim, rows, window, pos, ctx_rows, out);
     return;
   }
@@ -810,10 +930,14 @@ inline void LaunchDFlashLinear(const float* x, int rows, const uint16_t* w, int 
   if (!exact_linear && bf16_input && rows >= 4 && in_dim % 16 == 0 && out_dim % 16 == 0) {
     return LaunchDFlashWmma(x, rows, w, out_dim, in_dim, out, stream);
   }
-  for (int r0 = 0; r0 < rows; r0 += kDFlashLinRows) {
-    const int n = rows - r0 < kDFlashLinRows ? rows - r0 : kDFlashLinRows;
-    DFlashBf16LinearKernel<<<(out_dim + 7) / 8, 256, 0, stream>>>(x + size_t(r0) * in_dim, n, w, out_dim, in_dim,
-                                                                  out + size_t(r0) * out_dim, out_dim);
+  if (rows > 32) {
+    DFlashBf16LinearSharedKernel<16, 2><<<dim3((out_dim + 15) / 16, (rows + 15) / 16), 256, 0, stream>>>(
+        x, rows, w, out_dim, in_dim, out);
+  } else if (rows > 1) {
+    DFlashBf16LinearSharedKernel<8, 1><<<dim3((out_dim + 7) / 8, (rows + 7) / 8), 256, 0, stream>>>(
+        x, rows, w, out_dim, in_dim, out);
+  } else if (rows == 1) {
+    DFlashBf16LinearKernel<<<(out_dim + 7) / 8, 256, 0, stream>>>(x, 1, w, out_dim, in_dim, out, out_dim);
   }
   HIP_OK(hipGetLastError());
 }
@@ -995,33 +1119,24 @@ __global__ void __launch_bounds__(32) DFlashBlockAttnBatchKernel(
   }
 }
 
-template <int HeadsPerWave>
 __global__ void __launch_bounds__(256) DFlashBlockAttnBatchCoopKernel(
     const float* __restrict__ q, DFlashBatchRings8 rings, const float* __restrict__ kb, const float* __restrict__ vb,
     int q_heads, int kv_heads, int head_dim, int blk_size, int window, DFlashBatchMeta8 meta,
     float* __restrict__ out) {
   const int b = int(blockIdx.z);
-  DFlashBlockAttnCoopBody<HeadsPerWave>(
+  DFlashBlockAttnCoopBody<2>(
       q, rings.k[b], rings.v[b], kb, vb, q_heads, kv_heads, head_dim, blk_size, b * blk_size, int(blockIdx.y) * 8,
-      window, meta.pos[b], meta.ctx_rows[b], int(blockIdx.x) * HeadsPerWave, out);
+      window, meta.pos[b], meta.ctx_rows[b], int(blockIdx.x) * 2, out);
 }
 
 inline void LaunchDFlashBlockAttnBatch(
     const float* q, DFlashBatchRings8 rings, const float* kb, const float* vb,
     int q_heads, int kv_heads, int head_dim, int blk_size, int batch_size, int window, DFlashBatchMeta8 meta,
     float* out, hipStream_t stream) {
-  const int gqa = q_heads / kv_heads;
-  if (head_dim <= 128 && (head_dim % 32) == 0) {
-    if (batch_size >= 2 && (gqa % 4) == 0) {
-      DFlashBlockAttnBatchCoopKernel<4><<<dim3(q_heads / 4, (blk_size + 7) / 8, batch_size), 256, 0, stream>>>(
-          q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
-      return;
-    }
-    if ((gqa % 2) == 0) {
-      DFlashBlockAttnBatchCoopKernel<2><<<dim3(q_heads / 2, (blk_size + 7) / 8, batch_size), 256, 0, stream>>>(
-          q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
-      return;
-    }
+  if (head_dim <= 128 && (head_dim % 32) == 0 && (q_heads / kv_heads) % 2 == 0) {
+    DFlashBlockAttnBatchCoopKernel<<<dim3(q_heads / 2, (blk_size + 7) / 8, batch_size), 256, 0, stream>>>(
+        q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);
+    return;
   }
   DFlashBlockAttnBatchKernel<<<dim3(q_heads, batch_size * blk_size), 32, 0, stream>>>(
       q, rings, kb, vb, q_heads, kv_heads, head_dim, blk_size, window, meta, out);

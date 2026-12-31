@@ -735,13 +735,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedKernel(
       const auto first = pages.Row(run.staged ? k_chunk : kv_k, run.staged ? v_chunk : kv_v, run.offset, kv_dim);
       const Kv* k = first.k + kvh * 128;
       const Kv* v = first.v + kvh * 128;
-      int i = 0;
-      for (; i + 4 <= run.keys; i += 4) {
-        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
-      for (; i < run.keys; ++i) {
-        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
+      AttendRun(a, query, k, v, run.keys, stride, bt, pos - pk, rel_ext, inv_sqrt_hd);
       pk += run.keys * 8;
     }
     if (!lane) {
@@ -1046,13 +1040,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
       const auto first = pages.Row(kv_k, kv_v, run.offset, kv_dim);
       const Kv* k = first.k + kvh * 128;
       const Kv* v = first.v + kvh * 128;
-      int i = 0;
-      for (; i + 4 <= run.keys; i += 4) {
-        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
-      for (; i < run.keys; ++i) {
-        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
+      AttendRun(a, query, k, v, run.keys, stride, bt, pos - pk, rel_ext, inv_sqrt_hd);
       pk += run.keys * 8;
     }
     if (!lane) {
@@ -1352,13 +1340,7 @@ __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
       const auto first = pages.Row(run.staged ? k_chunk : kv_k, run.staged ? v_chunk : kv_v, run.offset, kv_dim);
       const Kv* k = first.k + kvh * 128;
       const Kv* v = first.v + kvh * 128;
-      int i = 0;
-      for (; i + 4 <= run.keys; i += 4) {
-        AttendKeys<4>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
-      for (; i < run.keys; ++i) {
-        AttendKeys<1>(a, query, k + i * stride, v + i * stride, stride, bt, pos - pk - 8 * i, rel_ext, inv_sqrt_hd);
-      }
+      AttendRun(a, query, k, v, run.keys, stride, bt, pos - pk, rel_ext, inv_sqrt_hd);
       pk += run.keys * 8;
     }
     if (!lane) {

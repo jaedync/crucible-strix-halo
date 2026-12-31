@@ -378,11 +378,17 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
   const int row_bytes = d * 2;
   float fg0[Rows] = {}, fg1[Rows] = {}, gm0[Rows] = {}, gm1[Rows] = {};
   if (col < d) {
+    constexpr int kCache = NT ? 6 : 0;
+    const int r0 = min(wave, rank - 1);
+    uint32_t next_f = __builtin_amdgcn_raw_buffer_load_b32(f_rsrc, col_boff, r0 * row_bytes, kCache);
+    uint32_t next_g = __builtin_amdgcn_raw_buffer_load_b32(g_rsrc, col_boff, r0 * row_bytes, kCache);
     for (int r = wave; r < rank; r += 4) {
-      const int roff = r * row_bytes;
-      constexpr int kCache = NT ? 6 : 0;
-      const uint32_t pf = __builtin_amdgcn_raw_buffer_load_b32(f_rsrc, col_boff, roff, kCache);
-      const uint32_t pg = __builtin_amdgcn_raw_buffer_load_b32(g_rsrc, col_boff, roff, kCache);
+      const uint32_t pf = next_f, pg = next_g;
+      // Start the read of the next rank row before the FMAs of this one. The last read repeats a valid row.
+      const int roff = min(r + 4, rank - 1) * row_bytes;
+      next_f = __builtin_amdgcn_raw_buffer_load_b32(f_rsrc, col_boff, roff, kCache);
+      next_g = __builtin_amdgcn_raw_buffer_load_b32(g_rsrc, col_boff, roff, kCache);
+      __builtin_amdgcn_sched_barrier(0);
       const float wf0 = UnpackBf16Half(pf, 0), wf1 = UnpackBf16Half(pf, 1);
       const float wg0 = UnpackBf16Half(pg, 0), wg1 = UnpackBf16Half(pg, 1);
 #pragma unroll

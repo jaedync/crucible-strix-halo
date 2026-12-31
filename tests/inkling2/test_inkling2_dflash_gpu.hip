@@ -537,10 +537,10 @@ int main() {
 
     // Direct 0-ULP bitwise parity: cooperative row+GQA DFlashBlockAttn vs single-warp baseline at Mini shape.
     {
-      constexpr int qh = 32, kvh = 8, hd = 128, max_bk = 11, win = 256, max_B = 4;
-      const int q_dim = qh * hd, kv_dim = kvh * hd;
-      std::vector<float> h_q(size_t(max_B * max_bk) * q_dim), h_kb(size_t(max_B * max_bk) * kv_dim),
-          h_vb(size_t(max_B * max_bk) * kv_dim);
+      constexpr int qh = 32, kvh = 8, max_hd = 128, max_bk = 11, win = 256, max_B = 4;
+      constexpr int max_q = qh * max_hd, max_kv = kvh * max_hd;
+      std::vector<float> h_q(size_t(max_B * max_bk) * max_q), h_kb(size_t(max_B * max_bk) * max_kv),
+          h_vb(size_t(max_B * max_bk) * max_kv);
       for (auto& x : h_q) x = DFlashRoundBf16(rng.Next() * 0.4f);
       for (auto& x : h_kb) x = DFlashRoundBf16(rng.Next() * 0.4f);
       for (auto& x : h_vb) x = DFlashRoundBf16(rng.Next() * 0.4f);
@@ -552,15 +552,16 @@ int main() {
       DFlashBatchRings8 rings{};
       DFlashBatchMeta8 meta{};
       for (int b = 0; b < max_B; ++b) {
-        auto rk = RandBf16(size_t(win) * kv_dim, rng, 0.4f);
-        auto rv = RandBf16(size_t(win) * kv_dim, rng, 0.4f);
+        auto rk = RandBf16(size_t(win) * max_kv, rng, 0.4f);
+        auto rv = RandBf16(size_t(win) * max_kv, rng, 0.4f);
         rings.k[b] = Up(rk);
         rings.v[b] = Up(rv);
         meta.pos[b] = (b == 0) ? 0 : (b == 1 ? 17 : (b == 2 ? win : win + 73));
         meta.ctx_rows[b] = std::min(meta.pos[b], win);
       }
       // Single-slot parity for rows % 8 != 0 (bk = 5, 11) and bk = 8 across all ring states.
-      for (int bk : {5, 8, 11}) {
+      for (int hd : {32, 64, 96, 128}) for (int bk : {5, 8, 11}) {
+        const int q_dim = qh * hd, kv_dim = kvh * hd;
         for (int b = 0; b < max_B; ++b) {
           DFlashBlockAttnKernel<<<dim3(qh, bk), 32, 0, s>>>(
               dq + size_t(b * bk) * q_dim, rings.k[b], rings.v[b], dkb + size_t(b * bk) * kv_dim,
@@ -572,7 +573,7 @@ int main() {
           const auto vr = Down(d_ref, size_t(bk) * q_dim), vg = Down(d_got, size_t(bk) * q_dim);
           CHECK(std::memcmp(vr.data(), vg.data(), vr.size() * sizeof(float)) == 0);
         }
-        // Batched parity for both B = 1 (HeadsPerWave=2) and B = 4 (HeadsPerWave=4).
+        // Batched parity for one and four streams.
         for (int B : {1, 4}) {
           const size_t elems = size_t(B * bk) * q_dim;
           DFlashBlockAttnBatchKernel<<<dim3(qh, B * bk), 32, 0, s>>>(
@@ -583,7 +584,56 @@ int main() {
           CHECK(std::memcmp(br.data(), bg.data(), elems * sizeof(float)) == 0);
         }
       }
-      std::printf("PASS: DFlashBlockAttn cooperative row+GQA 0-ULP parity (Mini shape bk=5,8,11 B=1,4)\n");
+      std::printf("PASS: DFlashBlockAttn cooperative row+GQA 0-ULP parity (32 heads, head_dim=32..128, bk=5,8,11, B=1,4)\n");
+    }
+    // One query head per KV head, and a short context at a wrapped ring position.
+    {
+      constexpr int heads = 8, hd = 128, bk = 8, win = 256, dim = heads * hd;
+      auto rows = [&](size_t n) {
+        std::vector<float> v(n * dim);
+        for (auto& x : v) x = DFlashRoundBf16(rng.Next() * 0.4f);
+        return Up(v);
+      };
+      const float *dq = rows(bk), *dkb = rows(bk), *dvb = rows(bk);
+      const uint16_t* rk = Up(RandBf16(size_t(win) * dim, rng, 0.4f));
+      const uint16_t* rv = Up(RandBf16(size_t(win) * dim, rng, 0.4f));
+      float *d_ref = Alloc<float>(size_t(bk) * dim), *d_got = Alloc<float>(size_t(bk) * dim);
+      for (auto [pos, ctx] : {std::pair{40, 40}, std::pair{300, 5}, std::pair{300, 17}, std::pair{700, 256}}) {
+        DFlashBlockAttnKernel<<<dim3(heads, bk), 32, 0, s>>>(dq, rk, rv, dkb, dvb, heads, heads, hd, bk, win, pos, ctx,
+                                                            d_ref);
+        LaunchDFlashBlockAttn(dq, rk, rv, dkb, dvb, heads, heads, hd, bk, win, pos, ctx, d_got, s);
+        HIP_OK(hipDeviceSynchronize());
+        const auto vr = Down(d_ref, size_t(bk) * dim), vg = Down(d_got, size_t(bk) * dim);
+        CHECK(std::memcmp(vr.data(), vg.data(), vr.size() * sizeof(float)) == 0);
+      }
+      std::printf("PASS: DFlashBlockAttn 0-ULP parity (one query head per KV head, short contexts)\n");
+    }
+    // The shared-read projection against the row-by-row kernel, at the context width and at row and column tails.
+    {
+      constexpr int max_in = 9216, max_out = 2304, max_rows = 67;
+      std::vector<float> h_x(size_t(max_rows) * max_in);
+      for (auto& x : h_x) x = rng.Next() * 0.7f;
+      const float* dx = Up(h_x);
+      const uint16_t* dw = Up(RandBf16(size_t(max_out) * max_in, rng, 0.1f));
+      float* d_ref = Alloc<float>(size_t(max_rows) * max_out);
+      float* d_got = Alloc<float>(size_t(max_rows + 1) * max_out);
+      for (auto [in, out] : {std::pair{9216, 2304}, std::pair{2304, 1000}, std::pair{264, 17}, std::pair{40, 5}}) {
+        for (int n : {1, 2, 5, 8, 9, 20, 32, 33, 48, max_rows}) {
+          HIP_OK(hipMemset(d_got, 0xff, size_t(n + 1) * out * sizeof(float)));
+          for (int r = 0; r < n; r += kDFlashLinRows) {
+            DFlashBf16LinearKernel<<<(out + 7) / 8, 256, 0, s>>>(dx + size_t(r) * in, std::min(kDFlashLinRows, n - r), dw,
+                                                               out, in, d_ref + size_t(r) * out, out);
+          }
+          LaunchDFlashLinear(dx, n, dw, out, in, d_got, s, false);
+          HIP_OK(hipDeviceSynchronize());
+          const auto vr = Down(d_ref, size_t(n) * out), vg = Down(d_got, size_t(n + 1) * out);
+          CHECK(std::memcmp(vr.data(), vg.data(), vr.size() * sizeof(float)) == 0);
+          // The row after the last one keeps its fill pattern.
+          const std::vector<uint32_t> guard(size_t(out), 0xffffffffu);
+          CHECK(std::memcmp(vg.data() + size_t(n) * out, guard.data(), guard.size() * sizeof(uint32_t)) == 0);
+        }
+      }
+      std::printf("PASS: DFlashBf16LinearSharedKernel 0-ULP parity (rows=2..67, in=40..9216)\n");
     }
     std::printf("PASS: Batched DFlash2 (B=4,8 commit+propose) and 100K register-cached TopK parity\n");
   }

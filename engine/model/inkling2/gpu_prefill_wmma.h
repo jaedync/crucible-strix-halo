@@ -454,7 +454,9 @@ union Exl3WmmaSmem {
   float out_tile[16][128];
 };
 
-template <int K>
+// Stream keeps two weight tiles in flight, also across the barriers between the 128-column chunks. This is the staged
+// software pipeline of the persistent matmul in triton-lang/triton (MIT).
+template <int K, bool Stream>
 __device__ __forceinline__ void Exl3Wmma32Body(
     const uint32_t* __restrict__ tiles, const __half* __restrict__ suh, const __half* __restrict__ svh,
     const float* __restrict__ src, float* __restrict__ dst, int I, int O, int rows, int blk,
@@ -488,12 +490,19 @@ __device__ __forceinline__ void Exl3Wmma32Body(
   const bool live1 = (16 + row16) < rows;
 
   crucible::GemmF8 acc0 = {}, acc1 = {};
+  constexpr int kAhead = Stream ? 2 : 1;
+  uint32_t ring[kAhead][3];
+  if constexpr (Stream) {
+    load_tile(0, ring[0][0], ring[0][1], ring[0][2]);
+    load_tile(1, ring[1][0], ring[1][1], ring[1][2]);
+    __builtin_amdgcn_sched_barrier(0);
+  }
   for (int c0 = 0; c0 < I; c0 += 128) {
     __half s_in[4];
     crucible::LinScaleLane(suh, c0 + lane * 4, s_in);
     for (int r = w; r < rows; r += 8) {
       float v[4];
-      crucible::LinInLane(src + size_t(r) * I + c0 + lane * 4, s_in, v);
+      crucible::LinInLaneAt(src + size_t(r) * I + c0 + lane * 4, s_in, v, lane);
       const H4 h4 = {(_Float16)(v[0] * crucible::kHadNorm), (_Float16)(v[1] * crucible::kHadNorm),
                      (_Float16)(v[2] * crucible::kHadNorm), (_Float16)(v[3] * crucible::kHadNorm)};
       const int sc_c = chunk ^ (r & 7);
@@ -502,12 +511,17 @@ __device__ __forceinline__ void Exl3Wmma32Body(
     __syncthreads();
 
     const int a_base = c0 >> 4;
-    uint32_t w0, w1, w2;
-    load_tile(a_base, w0, w1, w2);
+    if constexpr (!Stream) load_tile(a_base, ring[0][0], ring[0][1], ring[0][2]);
 #pragma unroll
     for (int sub_a = 0; sub_a < 8; ++sub_a) {
-      uint32_t nw0 = 0u, nw1 = 0u, nw2 = 0u;
-      if (sub_a + 1 < 8) load_tile(a_base + sub_a + 1, nw0, nw1, nw2);
+      uint32_t* slot = ring[sub_a % kAhead];
+      const uint32_t w0 = slot[0], w1 = slot[1], w2 = slot[2];
+      if constexpr (Stream) {
+        load_tile(min(a_base + sub_a + kAhead, A - 1), slot[0], slot[1], slot[2]);
+        __builtin_amdgcn_sched_barrier(0);
+      } else if (sub_a + 1 < 8) {
+        load_tile(a_base + sub_a + 1, slot[0], slot[1], slot[2]);
+      }
       __half2 p[4];
       crucible::DecodeLane<K, crucible::kMulTrue16>(w0, w1, w2, win.shift, p);
       const crucible::GemmH16 bw = crucible::GemmBFragment<false>(p, nullptr, lane);
@@ -529,9 +543,6 @@ __device__ __forceinline__ void Exl3Wmma32Body(
         }
         acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bw, acc1);
       }
-      w0 = nw0;
-      w1 = nw1;
-      w2 = nw2;
     }
     __syncthreads();
   }
@@ -553,7 +564,7 @@ __device__ __forceinline__ void Exl3Wmma32Body(
     const int n_h = min(16, rows - r_base);
     for (int r = w; r < n_h; r += 8) {
       float v[4];
-      crucible::LinOutLane(&smem.out_tile[r][WmmaOutColumn(r, lane * 4)], sv_h, v);
+      crucible::LinOutLaneAt(&smem.out_tile[r][WmmaOutColumn(r, lane * 4)], sv_h, v, lane);
       float* d = dst + size_t(r_base + r) * O + oc0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) d[i] = v[i];
@@ -561,13 +572,13 @@ __device__ __forceinline__ void Exl3Wmma32Body(
   }
 }
 
-template <int K = 2>
+template <bool Stream, int K = 2>
 __device__ __forceinline__ void DispatchExl3Wmma32(
     int k, const uint32_t* tiles, const __half* suh, const __half* svh,
     const float* src, float* dst, int I, int O, int rows, int blk, Exl3WmmaSmem<2>& smem) {
-  if (k == K) Exl3Wmma32Body<K>(tiles, suh, svh, src, dst, I, O, rows, blk, smem);
+  if (k == K) Exl3Wmma32Body<K, Stream>(tiles, suh, svh, src, dst, I, O, rows, blk, smem);
   else if constexpr (K < crucible::kMaxWideDecodeK) {
-    DispatchExl3Wmma32<K + 1>(k, tiles, suh, svh, src, dst, I, O, rows, blk, smem);
+    DispatchExl3Wmma32<Stream, K + 1>(k, tiles, suh, svh, src, dst, I, O, rows, blk, smem);
   }
 }
 
@@ -584,10 +595,10 @@ __global__ void __launch_bounds__(256) InklingExl3Wmma32ProjKernel(
   const int r0 = int(blockIdx.y) * 32;
   const int rows = min(32, rows_total - r0);
   if (rows <= 0) return;
-  DispatchExl3Wmma32(p.k, p.tiles, p.suh, p.svh,
-                     p.input + size_t(r0) * batch.in,
-                     p.output + size_t(r0) * p.width,
-                     batch.in, p.width, rows, blk, smem);
+  DispatchExl3Wmma32<false>(p.k, p.tiles, p.suh, p.svh,
+                            p.input + size_t(r0) * batch.in,
+                            p.output + size_t(r0) * p.width,
+                            batch.in, p.width, rows, blk, smem);
 }
 
 __global__ void __launch_bounds__(256) InklingExl3Wmma32RoutedKernel(
@@ -601,10 +612,10 @@ __global__ void __launch_bounds__(256) InklingExl3Wmma32RoutedKernel(
   const auto& lin = down ? expert.down : (blockIdx.z ? expert.up : expert.gate);
   const int k = __builtin_amdgcn_readfirstlane(lin.k);
   const size_t row = size_t(blockIdx.z) * slots + size_t(task.first);
-  DispatchExl3Wmma32(k, lin.tiles, lin.suh, lin.svh,
-                     x + size_t(task.first) * in,
-                     y + row * out,
-                     in, out, rows, int(blockIdx.x), smem);
+  DispatchExl3Wmma32<true>(k, lin.tiles, lin.suh, lin.svh,
+                           x + size_t(task.first) * in,
+                           y + row * out,
+                           in, out, rows, int(blockIdx.x), smem);
 }
 
 // The eight waves use separate LDS regions for the weight transpose. All

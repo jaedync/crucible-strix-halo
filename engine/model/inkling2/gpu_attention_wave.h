@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/wht128_dpp.h"
 #include "arena_plan.h"
 
 namespace crucible::inkling2 {
@@ -39,6 +40,16 @@ __device__ __forceinline__ void AccumulateKey(AttentionWave& a, float score, flo
   a.output.w = fmaf(a.output.w, alpha, beta * value.w);
 }
 
+// crucible::WaveSum with DPP lane moves in place of LDS permutes. The operand order and the result bits are the same.
+// All 32 lanes must be active.
+__device__ __forceinline__ float WaveSumDpp(float v) {
+  v += crucible::XorLaneMov<1>(v);
+  v += crucible::XorLaneMov<2>(v);
+  v += crucible::XorLaneMov<4>(v);
+  v += crucible::XorLaneMov<8>(v);
+  return v + crucible::XorLaneMov<16>(v);
+}
+
 template <int Keys, class Kv>
 __device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, const Kv* k, const Kv* v,
                                           size_t stride, const float* bias, int distance, int extent, float scale) {
@@ -60,7 +71,7 @@ __device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, co
     dot += q.y * keys[i].y;
     dot += q.z * keys[i].z;
     dot += q.w * keys[i].w;
-    float sc = crucible::WaveSum(dot) * scale;
+    float sc = WaveSumDpp(dot) * scale;
     const int dist = distance - 8 * i;
     if (dist < extent) sc += bias[dist];
     scores[i] = sc;
@@ -68,6 +79,20 @@ __device__ __forceinline__ void AttendKeys(AttentionWave& a, const float4& q, co
 #pragma unroll
   for (int i = 0; i < Keys; ++i) {
     AccumulateKey(a, scores[i], values[i]);
+  }
+}
+
+// Keys of one wave in a contiguous run, in ascending order. bias is indexed by the distance from the query.
+template <class Kv>
+__device__ __forceinline__ void AttendRun(AttentionWave& a, const float4& q, const Kv* k, const Kv* v, int count,
+                                          size_t stride, const float* bias, int distance, int extent, float scale) {
+  constexpr int kGroup = 8;
+  int i = 0;
+  for (; i + kGroup <= count; i += kGroup) {
+    AttendKeys<kGroup>(a, q, k + i * stride, v + i * stride, stride, bias, distance - 8 * i, extent, scale);
+  }
+  for (; i < count; ++i) {
+    AttendKeys<1>(a, q, k + i * stride, v + i * stride, stride, bias, distance - 8 * i, extent, scale);
   }
 }
 
