@@ -1,0 +1,175 @@
+{
+  "spec": "cold_pages.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "segmentCountsAreExact",
+    "totalIsExact",
+    "onlyColdExpires",
+    "scanGivesEachPage",
+    "ageStartsAtZero"
+  ],
+  "syncCommit": "13d3c7d812d36d568d897a506272ca7df57877bc",
+  "covers": [
+    {
+      "path": "engine/runtime/kv_page_pool_segments.h",
+      "what": "ColdPageScan, ExpireColdPages, ExpireStrandedPages, the shrink of the last segment and the moves of its pages"
+    },
+    {
+      "path": "engine/runtime/kv_page_pool.h",
+      "what": "ClearColdAge, PinTreeNodeActive, ReleaseActivePage, TransitionColdToFree and CompleteSpill"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "Two conversations of one page, up to three segments of two pages, both scans, a spill, growth and shrink. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "three-conversations",
+      "why": "Three conversations on two segments, so that a segment has a usable and an expired page beside a page elsewhere.",
+      "replace": [
+        {
+          "from": "pure val KEYS = Set(1, 2) ",
+          "to": "pure val KEYS = Set(1, 2, 3) "
+        },
+        {
+          "from": "pure val MAX_SEGS = 3",
+          "to": "pure val MAX_SEGS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-move-forgets-count",
+      "mirrors": "kv_page_pool_segments.h:375 RelocateColdPage without ++to.pages_cold",
+      "replace": [
+        {
+          "from": "cold: s.cold + 1, expired: if (p.expired) s.expired + 1 else s.expired }",
+          "to": "expired: if (p.expired) s.expired + 1 else s.expired }"
+        }
+      ],
+      "expect": {
+        "violates": "segmentCountsAreExact"
+      }
+    },
+    {
+      "name": "mutant-clear-keeps-segment-count",
+      "mirrors": "kv_page_pool.h:1299 ClearColdAge without --pages_expired",
+      "replace": [
+        {
+          "from": "segOf(pid), s => { ...s, expired: s.expired - 1 })",
+          "to": "segOf(pid), s => s)"
+        }
+      ],
+      "expect": {
+        "violates": "scanGivesEachPage"
+      }
+    },
+    {
+      "name": "mutant-clear-keeps-total",
+      "mirrors": "kv_page_pool.h:1298 ClearColdAge without --expired_cold_pages_",
+      "replace": [
+        {
+          "from": "{ ...y, expired: y.expired - 1 }",
+          "to": "y"
+        }
+      ],
+      "expect": {
+        "violates": "totalIsExact"
+      }
+    },
+    {
+      "name": "mutant-pin-keeps-age",
+      "mirrors": "kv_page_pool.h: PinTreeNodeActive without ClearColdAge",
+      "replace": [
+        {
+          "from": "val y = clearAge(pool, pid)\n    pool' =",
+          "to": "val y = pool\n    pool' ="
+        }
+      ],
+      "expect": {
+        "violates": "onlyColdExpires"
+      }
+    },
+    {
+      "name": "mutant-pin-keeps-start",
+      "mirrors": "kv_page_pool.h:1295 ClearColdAge without the reset of cold_since_s",
+      "replace": [
+        {
+          "from": "{ ...p, age: -1, expired: false }",
+          "to": "{ ...p, expired: false }"
+        }
+      ],
+      "expect": {
+        "violates": "ageStartsAtZero"
+      }
+    },
+    {
+      "name": "mutant-reach-scan-skips-expired-count",
+      "mirrors": "kv_page_pool_segments.h:38 without the test of with_expired",
+      "replace": [
+        {
+          "from": "val left = seg.cold - (if (withExpired) 0 else seg.expired)",
+          "to": "val left = seg.cold - seg.expired"
+        }
+      ],
+      "expect": {
+        "violates": "scanGivesEachPage"
+      }
+    },
+    {
+      "name": "mutant-scan-stops-one-early",
+      "mirrors": "kv_page_pool_segments.h:29 with left > 1",
+      "replace": [
+        {
+          "from": "if (a.left > 0 and",
+          "to": "if (a.left > 1 and"
+        }
+      ],
+      "expect": {
+        "violates": "scanGivesEachPage"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces, with more time. The check shows that a run moves an expired page count through a shrink.",
+      "replace": [
+        {
+          "from": "pure val LAST_TICK = 2",
+          "to": "pure val LAST_TICK = 12"
+        },
+        {
+          "from": "pure val KEYS = Set(1, 2) ",
+          "to": "pure val KEYS = Set(1, 2, 3) "
+        },
+        {
+          "from": "pure val IDLE_TICKS = 1 ",
+          "to": "pure val IDLE_TICKS = 2 "
+        },
+        {
+          "from": "pure val MAX_SPILLING = 1 ",
+          "to": "pure val MAX_SPILLING = 2 "
+        }
+      ],
+      "expect": {
+        "violates": "witnessShrunk"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "cold_pages.itf.jsonl.gz",
+    "n": 120,
+    "steps": 60,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessExpiredMoves",
+      "witnessMixedSegment",
+      "witnessLaterSegment",
+      "witnessSpillHoldsTail",
+      "witnessShrunk",
+      "witnessScanInRetiring"
+    ]
+  }
+}
