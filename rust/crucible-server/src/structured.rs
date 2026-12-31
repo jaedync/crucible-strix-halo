@@ -13,6 +13,7 @@ pub mod nemochonk;
 pub mod pattern_grammar;
 pub mod retry;
 pub mod schema_exact;
+mod schema_path;
 mod canonicalize;
 mod triggered_suffix;
 
@@ -219,54 +220,25 @@ fn spec_limit(field: &str) -> ApiError {
     grammar_limits::over("kMaxSpecBytes", MAX_SPEC_BYTES, field, "bytes of compact grammar JSON")
 }
 
-/// Exact compact UTF-8 byte length of `pyjson::write_string(..., s, false)` without allocating.
-fn quoted_utf8_bytes(s: &str) -> usize {
-    let mut len = 2usize;
-    for &b in s.as_bytes() {
-        len += match b {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0x00..0x20 => 6,
-            _ => 1,
-        };
-    }
-    len
-}
-
 fn const_string_bytes(value: &str) -> usize {
-    CONST_STRING_OVERHEAD_BYTES + quoted_utf8_bytes(value)
+    CONST_STRING_OVERHEAD_BYTES + pyjson::string_len(value)
 }
 
 fn regex_bytes(pattern: &str) -> usize {
-    REGEX_OVERHEAD_BYTES + quoted_utf8_bytes(pattern)
+    REGEX_OVERHEAD_BYTES + pyjson::string_len(pattern)
 }
 
-// Measure before serializing the full spec. Use the wire encoder for escapes, numbers and Unicode.
+/// The bytes of compact(value).
 pub(crate) fn compact_bytes(value: &Value) -> Result<usize, ApiError> {
-    let mut pending = vec![value];
-    let mut bytes = 0;
-    while let Some(node) = pending.pop() {
-        bytes += match node {
-            Value::Dict(d) => {
-                pending.extend(d.values());
-                let keys = d.keys().map(|k| quoted_utf8_bytes(k) + 1).sum::<usize>();
-                2 + keys + d.len().saturating_sub(1)
-            }
-            Value::List(items) => {
-                pending.extend(items);
-                2 + items.len().saturating_sub(1)
-            }
-            Value::Str(text) => quoted_utf8_bytes(text),
-            scalar => compact(scalar)?.len(),
-        };
-    }
-    Ok(bytes)
+    pyjson::compact_len(value).map_err(|e| crash("ValueError", &e.to_string()))
 }
 
 fn compact_spec(value: &Value, field: &str) -> Result<String, ApiError> {
-    if compact_bytes(value)? > MAX_SPEC_BYTES {
-        return Err(spec_limit(field));
+    match pyjson::dumps_with_limit(value, &pyjson::DumpOptions::compact(), MAX_SPEC_BYTES, usize::MAX) {
+        // The writer stops at the limit. A number after it that JSON cannot hold is the first fault.
+        Err(error) if error.is_output_too_large() => compact_bytes(value).and_then(|_| Err(spec_limit(field))),
+        text => text.map_err(|e| crash("ValueError", &e.to_string())),
     }
-    compact(value)
 }
 
 // Count standalone parameter schemas separately from the source document. Each one carries its
@@ -617,7 +589,7 @@ fn parameter_schema<'a>(schema: &'a Value, root: &Value) -> Cow<'a, Value> {
         }
         pending.extend([d.get("items"), d.get("additionalProperties")].into_iter().flatten());
         let Some(reference) = d.get("$ref").and_then(Value::as_str).filter(|r| r.starts_with("#/")) else { continue };
-        let path = schema_exact::ref_path(reference);
+        let path: Vec<String> = schema_path::ref_tokens(reference).collect();
         let [map, name, ..] = path.as_slice() else { continue };
         let Some(i) = MAPS.iter().position(|key| key == map) else { continue };
         let Some(defs) = root.get(map).and_then(Value::as_dict) else { continue };
@@ -1050,32 +1022,29 @@ fn strict_object_elements(
     }
     let empty = Dict::new();
     let properties = resolved.get("properties").and_then(Value::as_dict).unwrap_or(&empty);
-    let required: Vec<String> = match resolved.get("required") {
-        Some(names) => crucible_chat::tools::py_items(names)
-            .map_err(limit_only("tools"))?
-            .iter()
-            .filter_map(|n| n.as_str().map(str::to_string))
-            .collect(),
-        None => vec![],
+    let names = match resolved.get("required") {
+        Some(names) => crucible_chat::tools::py_items(names).map_err(limit_only("tools"))?,
+        None => Cow::Borrowed(&[][..]),
     };
-    if required.iter().any(|name| !properties.contains_key(name)) {
+    let required = grammar_limits::Required::of(properties, names.iter().filter_map(Value::as_str));
+    if required.unknown {
         // The call grammar writes only the defined parameters, but such a call can match (not constraint_impossible).
         return Err(ApiError::param("A strict tool requires a parameter that it does not define.", "tools")
             .with_code("constraint_keyword"));
     }
     let mut elements = vec![];
     let mut optional = Dict::new();
-    for (key, schema) in properties {
+    for ((key, schema), &is_required) in properties.iter().zip(&required.properties) {
         // The boolean schema false forbids the parameter: the call never holds it.
         if matches!(resolve(schema, parameters, 0, budget).map_err(limit_only("tools"))?, Value::Bool(false)) {
-            if required.contains(key) {
+            if is_required {
                 return Err(ApiError::param("A strict tool requires a parameter whose schema is false.", "tools")
                     .with_code("constraint_impossible"));
             }
             continue;
         }
         let item = element(key, schema, parameters, budget, tags, via_ref)?;
-        let item = if required.contains(key) {
+        let item = if is_required {
             item
         } else {
             // Count the wrapper as an optional property, without charging its schema twice.
@@ -2353,6 +2322,26 @@ mod tests {
             (Some("constraint_limit"), Some("response_format"))
         );
         assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_NODES = 4096"), "{}", error.message);
+    }
+}
+
+#[cfg(test)]
+mod compact_spec_tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_holds_for_the_last_byte_and_a_bad_number_is_the_first_fault() {
+        // ["...",1.5] has 8 bytes around the text.
+        let spec = |bytes: usize, last: f64| Value::List(vec![Value::str("a".repeat(bytes - 8)), Value::Float(last)]);
+        let at_limit = spec(MAX_SPEC_BYTES, 1.5);
+        let text = compact_spec(&at_limit, "tools").unwrap();
+        assert_eq!((text.len(), &text), (MAX_SPEC_BYTES, &compact(&at_limit).unwrap()));
+        let fault = |spec: &Value| compact_spec(spec, "tools").unwrap_err().message;
+        assert_eq!(fault(&spec(MAX_SPEC_BYTES + 1, 1.5)), spec_limit("tools").message);
+        let not_compliant = compact(&Value::Float(f64::NAN)).unwrap_err().message;
+        for bytes in [100, 2 * MAX_SPEC_BYTES] {
+            assert_eq!(fault(&spec(bytes, f64::NAN)), not_compliant);
+        }
     }
 }
 

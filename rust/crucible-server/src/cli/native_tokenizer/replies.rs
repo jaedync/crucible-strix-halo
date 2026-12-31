@@ -182,7 +182,7 @@ impl NativeTokenizer {
         // itself, so the held tail after prompt_ids is this whole block (same encoding as PieceCache::encode_nemochonk).
         let segments = [
             nemochonk::Segment::Control(nemochonk::THINK),
-            nemochonk::Segment::Text(reasoning.to_string()),
+            nemochonk::Segment::Text(reasoning.into()),
             nemochonk::Segment::Control(nemochonk::END_THINK),
         ];
         let out = tokenizer

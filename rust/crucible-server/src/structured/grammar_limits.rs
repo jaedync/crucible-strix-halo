@@ -288,6 +288,33 @@ fn int_over(value: Option<&Value>, limit: i64) -> bool {
     }
 }
 
+/// The required names of an object schema.
+pub(super) struct Required {
+    /// For each property, in its order: a required name is its name.
+    pub(super) properties: Vec<bool>,
+    /// A required name is not a property.
+    pub(super) unknown: bool,
+}
+
+impl Required {
+    pub(super) fn of<'a>(properties: &Dict, names: impl Iterator<Item = &'a str>) -> Self {
+        let mut required = Required { properties: vec![false; properties.len()], unknown: false };
+        // Most schemas list the names in the order of the properties, so the next property comes before a lookup.
+        let mut next = 0;
+        for name in names {
+            let is_next = properties.get_index(next).is_some_and(|(key, _)| key == name);
+            match if is_next { Some(next) } else { properties.get_index_of(name) } {
+                Some(at) => {
+                    required.properties[at] = true;
+                    next = at + 1;
+                }
+                None => required.unknown = true,
+            }
+        }
+        required
+    }
+}
+
 /// grammar_limits.GrammarBudget: the limits of all schemas that go into one request's grammar.
 #[derive(Clone, Debug, Default)]
 pub struct GrammarBudget {
@@ -357,11 +384,9 @@ impl GrammarBudget {
                 }
             }
             if let Some(Value::Dict(properties)) = d.get("properties") {
-                let required: Vec<&str> = match d.get("required") {
-                    Some(Value::List(items)) => items.iter().filter_map(Value::as_str).collect(),
-                    _ => vec![],
-                };
-                let optional = properties.keys().filter(|key| !required.contains(&key.as_str())).count();
+                let names = d.get("required").and_then(Value::as_list).unwrap_or_default();
+                let required = Required::of(properties, names.iter().filter_map(Value::as_str));
+                let optional = required.properties.iter().filter(|required| !**required).count();
                 if optional > MAX_OPTIONAL_PROPERTIES {
                     return Err(over(
                         "MAX_OPTIONAL_PROPERTIES",
@@ -431,6 +456,19 @@ mod tests {
         let error = result.expect_err("a limit");
         assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
         error
+    }
+
+    #[test]
+    fn required_names_mark_their_properties() {
+        let properties: Dict = ["a", "b", "c"].map(|name| (name.to_string(), Value::Null)).into();
+        for (names, marks, unknown) in [
+            (&[][..], [false, false, false], false),
+            (&["c", "a", "c"], [true, false, true], false),
+            (&["b", "d", "b"], [false, true, false], true),
+        ] {
+            let required = Required::of(&properties, names.iter().copied());
+            assert_eq!((&required.properties[..], required.unknown), (&marks[..], unknown), "{names:?}");
+        }
     }
 
     #[test]

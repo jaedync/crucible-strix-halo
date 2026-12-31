@@ -5,7 +5,8 @@
 //! `oneOf`: branches that no value can match in pairs are an `anyOf`.
 use super::format_grammar::{SCHEMA_LISTS, SCHEMA_MAPS, SCHEMA_ONE};
 use super::grammar_limits::{check_branches, over};
-use super::schema_exact::{ref_path, refuse, REFUSED, VALUE};
+use super::schema_exact::{refuse, REFUSED, VALUE};
+use super::schema_path::{ref_tokens, Path};
 use crate::error::ApiError;
 use crucible_chat::tools::schema::{pointer_child, MAX_GRAMMAR_SCHEMA_WORK, MAX_REFERENCE_CHAIN, MAX_SCHEMA_DEPTH};
 use crucible_chat::value::py_eq;
@@ -24,7 +25,7 @@ pub(crate) fn canonicalize<'a>(schema: &'a Value, field: &str) -> Result<Cow<'a,
         return Ok(Cow::Borrowed(schema));
     }
     let mut rewrite = Rewrite { root: schema, field, work: 0, bytes: 0 };
-    let out = rewrite.node(schema, &mut vec![], 0).map_err(|mut error| {
+    let out = rewrite.node(schema, &mut Path::default(), 0).map_err(|mut error| {
         error.param = Some(field.to_string());
         error
     })?;
@@ -321,8 +322,6 @@ struct Rewrite<'a> {
     bytes: usize,
 }
 
-type Path = Vec<String>;
-
 impl Rewrite<'_> {
     fn charge(&mut self, nodes: usize) -> Result<(), ApiError> {
         self.work += nodes;
@@ -369,11 +368,7 @@ impl Rewrite<'_> {
 
     /// The rewritten schema at `path` + `parts`.
     fn child(&mut self, schema: &Value, path: &mut Path, parts: &[&str], depth: usize) -> Result<Value, ApiError> {
-        let from = path.len();
-        path.extend(parts.iter().map(|part| part.to_string()));
-        let out = self.node(schema, path, depth + 1)?;
-        path.truncate(from);
-        Ok(out)
+        path.below(parts, |path| self.node(schema, path, depth + 1))
     }
 
     /// The fields of a node without `skip`, each schema in them rewritten.
@@ -413,7 +408,7 @@ impl Rewrite<'_> {
     }
 
     /// The branches of a combinator, after the checks that need no work on them.
-    fn branches<'d>(&self, d: &'d Dict, keyword: &str, path: &[String]) -> Result<&'d [Value], ApiError> {
+    fn branches<'d>(&self, d: &'d Dict, keyword: &str, path: &Path) -> Result<&'d [Value], ApiError> {
         check_branches(d, keyword, self.field)?;
         if let Some(other) = REFUSED.iter().find(|key| **key != keyword && d.contains_key(**key)) {
             return Err(refuse(other, path, &format!("beside {keyword}")));
@@ -496,15 +491,16 @@ impl Rewrite<'_> {
     }
 
     /// The schema that a branch names through `$ref`, or the branch.
-    fn referent(&mut self, keyword: &str, branch: Dict, path: &[String], depth: usize) -> Result<Dict, ApiError> {
+    fn referent(&mut self, keyword: &str, branch: Dict, path: &Path, depth: usize) -> Result<Dict, ApiError> {
         let mut branch = branch;
         for _ in 0..=MAX_REFERENCE_CHAIN {
             let Some(reference) = branch.get("$ref") else { return Ok(branch) };
             if let Some(other) = VALUE.iter().find(|key| **key != "$ref" && branch.contains_key(**key)) {
                 return Err(refuse(other, path, "beside $ref"));
             }
-            let mut place = reference.as_str().filter(|r| r.starts_with("#/")).map(ref_path).unwrap_or_default();
-            let target = match place.as_slice() {
+            let reference = reference.as_str().filter(|r| r.starts_with("#/")).unwrap_or_default();
+            let mut place = Path::of_reference(reference);
+            let target = match ref_tokens(reference).collect::<Vec<_>>().as_slice() {
                 [map, name] if SCOPE[..2].contains(&map.as_str()) => self.root.get(map).and_then(|defs| defs.get(name)),
                 _ => None,
             };
@@ -521,7 +517,7 @@ impl Rewrite<'_> {
     }
 
     /// The shape of a rewritten schema. `names`: also read the properties of an object.
-    fn shape(&mut self, schema: &Value, names: bool, path: &[String], depth: usize) -> Result<Shape, ApiError> {
+    fn shape(&mut self, schema: &Value, names: bool, path: &Path, depth: usize) -> Result<Shape, ApiError> {
         let Value::Dict(d) = schema else { return Ok(Shape::of(ANY, None)) };
         self.charge(1)?;
         let d = if d.contains_key("$ref") {
@@ -573,7 +569,7 @@ impl Rewrite<'_> {
 }
 
 /// The one branch of a combinator with the annotations of the node around it.
-fn lone_branch(keyword: &str, branch: Dict, outer: Dict, path: &[String]) -> Result<Value, ApiError> {
+fn lone_branch(keyword: &str, branch: Dict, outer: Dict, path: &Path) -> Result<Value, ApiError> {
     if let Some(scope) = SCOPE.iter().find(|key| branch.contains_key(**key)) {
         return Err(refuse(keyword, path, &format!("a branch has {scope}")));
     }

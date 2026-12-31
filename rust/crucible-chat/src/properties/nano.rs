@@ -35,30 +35,30 @@ proptest! {
         let mut expected = vec![
             Control(1),
             Control(17),
-            Text(s.clone()),
+            Text(s.as_str().into()),
             Control(18),
             Control(36),
             Text(r#"{"reasoning_effort": "low"}"#.into()),
             Control(37),
             Control(3),
-            Text(literal.clone()),
+            Text(literal.as_str().into()),
             Control(nano::IMAGE),
             Control(4),
         ];
         if preserve {
-            expected.extend([Control(nano::THINK), Text(literal.clone()), Control(nano::END_THINK)]);
+            expected.extend([Control(nano::THINK), Text(literal.as_str().into()), Control(nano::END_THINK)]);
         }
         for i in 0..n {
             expected.extend([
                 Control(nano::TOOL_CALLS),
                 Text("f".into()),
                 Control(nano::ARGS),
-                Text(crate::pyjson::dumps(&value(arguments(i, &s)))),
+                Text(crate::pyjson::dumps(&value(arguments(i, &s))).into()),
             ]);
         }
         expected.push(Control(nano::EOS));
         for i in 0..n {
-            expected.extend([Control(7), Control(nano::IMAGE), Text(format!("{i}{literal}")), Control(8)]);
+            expected.extend([Control(7), Control(nano::IMAGE), Text(format!("{i}{literal}").into()), Control(8)]);
         }
         expected.extend([Control(3), Control(4)]);
         prop_assert_eq!(actual, expected);

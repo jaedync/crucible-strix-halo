@@ -1,4 +1,5 @@
 //! Python's json module on [Value]: json.loads (the C scanner, strict mode) and json.dumps, byte for byte.
+use crate::json_scan::plain_len;
 use crate::surrogates;
 use crate::value::{Dict, Value};
 use std::collections::BTreeSet;
@@ -884,6 +885,46 @@ pub fn dumps_with_limit(
     Ok(writer.out)
 }
 
+/// The bytes of dumps_compact(value), without the text.
+pub fn compact_len(value: &Value) -> Result<usize, JsonError> {
+    // The brackets, and a comma before each item but the first.
+    let list = |items: usize| 2 + items.saturating_sub(1);
+    Ok(match value {
+        Value::Null | Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Int(i) => usize::from(*i < 0) + 1 + i.unsigned_abs().checked_ilog10().unwrap_or(0) as usize,
+        Value::Big(digits) => digits.len(),
+        Value::Float(f) if !f.is_finite() => return Err(not_compliant(*f)),
+        Value::Float(f) => float_repr(*f).len(),
+        Value::Str(text) => string_len(text),
+        Value::List(items) => {
+            let mut bytes = list(items.len());
+            for item in items {
+                bytes += compact_len(item)?;
+            }
+            bytes
+        }
+        Value::Dict(map) => {
+            let mut bytes = list(map.len());
+            for (key, item) in map.iter() {
+                bytes += string_len(key) + 1 + compact_len(item)?;
+            }
+            bytes
+        }
+    })
+}
+
+/// The bytes that write_string writes for the text without ensure_ascii.
+pub fn string_len(text: &str) -> usize {
+    let escapes = EscapeRuns::new(text, false).filter_map(|(_, escaped)| escaped);
+    let added = |c: char| if matches!(c, '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}') { 1 } else { 5 };
+    2 + text.len() + escapes.map(added).sum::<usize>()
+}
+
+fn not_compliant(number: f64) -> JsonError {
+    JsonError(format!("Out of range float values are not JSON compliant: {}", float_repr(number)))
+}
+
 struct BoundedJsonWriter {
     out: String,
     max_bytes: usize,
@@ -949,10 +990,7 @@ fn write_value_bounded(
         Value::Float(f) => {
             if !f.is_finite() {
                 if !options.allow_nan {
-                    return Err(JsonError(format!(
-                        "Out of range float values are not JSON compliant: {}",
-                        float_repr(*f)
-                    )));
+                    return Err(not_compliant(*f));
                 }
                 out.push_str(if f.is_nan() {
                     "NaN"
@@ -1058,10 +1096,7 @@ impl<'a> Iterator for EscapeRuns<'a> {
             return None;
         }
         // Each byte below 0x80 is a character of its own, and the first byte of any other character is above 0x7e.
-        let last_plain = if self.ensure_ascii { 0x7e } else { 0xff };
-        let escaped = |&byte: &u8| byte < 0x20 || byte == b'"' || byte == b'\\' || byte > last_plain;
-        let end = self.rest.as_bytes().iter().position(escaped).unwrap_or(self.rest.len());
-        let (plain, rest) = self.rest.split_at(end);
+        let (plain, rest) = self.rest.split_at(plain_len(self.rest.as_bytes(), self.ensure_ascii));
         let mut chars = rest.chars();
         let escaped = chars.next();
         self.rest = chars.as_str();

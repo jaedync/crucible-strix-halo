@@ -681,6 +681,8 @@ pub struct ZipDecoder {
     pass: usize,
     buffer: Vec<u8>,
     previous: Vec<u8>,
+    /// The pixels of one row of an interlaced pass.
+    pass_row: Vec<u8>,
     last_output: usize,
     stream: Option<Inflater>,
     unpacker: unpack::Unpacker,
@@ -712,6 +714,7 @@ impl ZipDecoder {
             pass: 0,
             buffer: vec![],
             previous: vec![],
+            pass_row: vec![],
             last_output: 0,
             stream: None,
             unpacker,
@@ -719,14 +722,40 @@ impl ZipDecoder {
         }
     }
 
+    /// The pixels in one row of the pass.
+    fn pass_width(&self, pass: usize) -> usize {
+        (self.xsize + OFFSET[pass]) / COL_INCREMENT[pass]
+    }
+
     fn row_len(&self, pass: usize) -> usize {
-        let row_len = (self.xsize + OFFSET[pass]) / COL_INCREMENT[pass];
-        (row_len * self.bits).div_ceil(8)
+        (self.pass_width(pass) * self.bits).div_ceil(8)
+    }
+
+    /// Unpack the row of the current pass as one row, then put each pixel in its column of the image.
+    fn put_pass_row(&mut self, im: &mut Im) {
+        let size = self.pass_width(self.pass) * self.pixelsize;
+        (self.unpacker)(&mut self.pass_row[..size], &self.buffer[1..], size / self.pixelsize);
+        let at = (self.y + self.yoff) * im.linesize() + (self.xoff + STARTING_COL[self.pass]) * self.pixelsize;
+        let end = (self.y + self.yoff) * im.linesize() + (self.xoff + self.xsize) * self.pixelsize;
+        let (row, out) = (&self.pass_row[..size], &mut im.data[at..end]);
+        match self.pixelsize {
+            1 => scatter::<1>(row, out, COL_INCREMENT[self.pass]),
+            2 => scatter::<2>(row, out, COL_INCREMENT[self.pass]),
+            _ => scatter::<4>(row, out, COL_INCREMENT[self.pass]),
+        }
     }
 
     fn finish(&mut self, errcode: i32) -> (i64, i32) {
         self.stream = None;
         (-1, errcode)
+    }
+}
+
+/// Put each pixel of the row in every step-th pixel of out.
+fn scatter<const SIZE: usize>(row: &[u8], out: &mut [u8], step: usize) {
+    let columns = out.as_chunks_mut::<SIZE>().0.iter_mut().step_by(step);
+    for (column, pixel) in columns.zip(row.as_chunks::<SIZE>().0) {
+        *column = *pixel;
     }
 }
 
@@ -747,6 +776,12 @@ impl Decoder for ZipDecoder {
                 None => return (-1, CODEC_CONFIG),
             }
             if self.interlaced {
+                // A row of the last pass has the full width.
+                let Some(size) = self.xsize.checked_mul(self.pixelsize) else { return (-1, CODEC_MEMORY) };
+                if self.pass_row.try_reserve_exact(size).is_err() {
+                    return (-1, CODEC_MEMORY);
+                }
+                self.pass_row.resize(size, 0);
                 self.pass = 0;
                 self.y = STARTING_ROW[0];
             }
@@ -778,27 +813,7 @@ impl Decoder for ZipDecoder {
                 return self.finish(CODEC_UNKNOWN);
             }
             if self.interlaced {
-                let mut col = STARTING_COL[self.pass];
-                let row_start = (self.y + self.yoff) * im.linesize();
-                if self.bits >= 8 {
-                    let mut i = 0;
-                    while i < row_len {
-                        let at = row_start + (self.xoff + col) * self.pixelsize;
-                        (self.unpacker)(&mut im.data[at..at + self.pixelsize], &self.buffer[1 + i..], 1);
-                        col += COL_INCREMENT[self.pass];
-                        i += bpp;
-                    }
-                } else {
-                    let row_bits = ((self.xsize + OFFSET[self.pass]) / COL_INCREMENT[self.pass]) * self.bits;
-                    let mut i = 0;
-                    while i < row_bits {
-                        let byte = self.buffer[1 + i / 8] << (i % 8);
-                        let at = row_start + (self.xoff + col) * self.pixelsize;
-                        (self.unpacker)(&mut im.data[at..at + self.pixelsize], &[byte], 1);
-                        col += COL_INCREMENT[self.pass];
-                        i += self.bits;
-                    }
-                }
+                self.put_pass_row(im);
                 self.y += ROW_INCREMENT[self.pass];
                 while self.y >= self.ysize || row_len == 0 {
                     self.pass += 1;

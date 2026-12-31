@@ -3,6 +3,7 @@ use super::{control, ARGS, END_THINK, EOS, IMAGE, THINK, TOOL_CALLS};
 use crate::exact_cache::ExactCache;
 use crate::pyjson::{self, DumpOptions};
 use crate::reply_marks::{reply_text, Marks, ReplyMemory};
+use crate::segment_text::SegmentText;
 use crate::{Error, Result, Value};
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Segment {
     Control(u32),
-    Text(String),
+    Text(SegmentText),
 }
 use Segment::{Control, Text};
 
@@ -83,7 +84,7 @@ fn emit_message_content(
                         return Err(Error::Value("Images are supported in user and tool messages only.".into()));
                     }
                     if !text.is_empty() {
-                        out.push(Text(std::mem::take(text)));
+                        out.push(Text(std::mem::take(text).into()));
                     }
                     out.push(Control(IMAGE));
                     *had_content = true;
@@ -107,9 +108,9 @@ fn emit_message_content(
 }
 
 /// The JSON text of the tool definitions. Agent clients send the same tools with every turn.
-fn available(tools: &[Value]) -> Result<Arc<String>> {
-    static DEFINITIONS: ExactCache<String> = ExactCache::new();
-    DEFINITIONS.get_or_compute("", &[tools], String::len, || definitions_json(tools))
+fn available(tools: &[Value]) -> Result<Arc<Arc<str>>> {
+    static DEFINITIONS: ExactCache<Arc<str>> = ExactCache::new();
+    DEFINITIONS.get_or_compute("", &[tools], |text| text.len(), || definitions_json(tools).map(Arc::from))
 }
 
 /// json.dumps of [{"type": "function", "function": {"name", "description", "parameters"}}, ...], without a copy of the
@@ -148,7 +149,7 @@ fn emit_call(out: &mut Vec<Segment>, call: &Value) -> Result<()> {
     }
     .filter(|v| v.as_dict().is_some())
     .ok_or_else(|| Error::Value("Tool arguments must be a JSON object.".into()))?;
-    out.extend([Control(TOOL_CALLS), Text(field(f, "name")?.into()), Control(ARGS), Text(json(&args)?)]);
+    out.extend([Control(TOOL_CALLS), Text(field(f, "name")?.into()), Control(ARGS), Text(json(&args)?.into())]);
     Ok(())
 }
 
@@ -161,7 +162,7 @@ fn emit_marked_reply(out: &mut Vec<Segment>, reply: &str, controls: Marks<u32>, 
     for (at, id) in controls {
         text.push_str(&reply[from..at]);
         if !text.is_empty() {
-            out.push(Text(std::mem::take(text)));
+            out.push(Text(std::mem::take(text).into()));
         }
         out.push(Control(id));
         from = at;
@@ -212,16 +213,17 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
         match role {
             "system" => {
                 for m in group {
-                    out.extend([Control(17), Text(content(m)?), Control(18)]);
+                    out.extend([Control(17), Text(content(m)?.into()), Control(18)]);
                 }
             }
             "user" | "assistant" => {
                 if role == "user" {
                     if first {
                         if !tools.is_empty() {
-                            out.extend([Control(5), Text(available(tools)?.as_ref().clone()), Control(6)]);
+                            out.extend([Control(5), Text(Arc::clone(&*available(tools)?).into()), Control(6)]);
                         }
-                        out.extend([Control(36), Text(format!(r#"{{"reasoning_effort": "{effort}"}}"#)), Control(37)]);
+                        let settings = format!(r#"{{"reasoning_effort": "{effort}"}}"#);
+                        out.extend([Control(36), Text(settings.into()), Control(37)]);
                         first = false;
                     }
                     out.push(Control(3));
@@ -238,7 +240,7 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
                             .filter(|s| !s.is_empty())
                         {
                             if !text.is_empty() {
-                                out.push(Text(std::mem::take(&mut text)));
+                                out.push(Text(std::mem::take(&mut text).into()));
                             }
                             out.extend([Control(THINK), Text(s.into()), Control(END_THINK)]);
                             thought = true;
@@ -270,7 +272,7 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
                     emit_message_content(&mut out, m, &mut text, &mut had_content, role == "user")?;
                 }
                 if !text.is_empty() {
-                    out.push(Text(text));
+                    out.push(Text(text.into()));
                 }
                 if role == "user" {
                     out.push(Control(4));
@@ -299,7 +301,7 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
                     let mut had_content = false;
                     emit_message_content(&mut out, m, &mut text, &mut had_content, true)?;
                     if !text.is_empty() {
-                        out.push(Text(text));
+                        out.push(Text(text.into()));
                     }
                     out.push(Control(8));
                 }

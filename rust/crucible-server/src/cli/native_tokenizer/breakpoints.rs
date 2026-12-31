@@ -531,10 +531,11 @@ fn common_prefix_len(a: &[i64], b: &[i64]) -> usize {
 pub(super) fn cut_at_sentinel<S>(
     segments: &mut Vec<S>,
     sentinel: &str,
-    text: impl Fn(&mut S) -> Option<&mut String>,
+    text: impl Fn(&S) -> Option<&str>,
+    own_text: impl Fn(&mut S) -> Option<&mut String>,
 ) -> Option<()> {
     let mut found = None;
-    for (idx, segment) in segments.iter_mut().enumerate() {
+    for (idx, segment) in segments.iter().enumerate() {
         let Some(text) = text(segment) else { continue };
         let Some(pos) = text.find(sentinel) else { continue };
         if found.is_some() || text[pos + sentinel.len()..].contains(sentinel) {
@@ -545,7 +546,7 @@ pub(super) fn cut_at_sentinel<S>(
     let (idx, pos) = found?;
     segments.truncate(idx + 1);
     if pos > 0 {
-        text(&mut segments[idx])?.truncate(pos);
+        own_text(&mut segments[idx])?.truncate(pos);
     } else {
         segments.pop();
     }
@@ -893,7 +894,7 @@ mod tests {
         ) {
             let texts: Vec<String> = texts.iter().map(|parts| parts.concat()).collect();
             let mut cut = texts.clone();
-            let found = cut_at_sentinel(&mut cut, "#!", |text| Some(text));
+            let found = cut_at_sentinel(&mut cut, "#!", |text| Some(text), |text| Some(text));
             // No text ends in a part of the sentinel, so the joined text has the same sentinels.
             let joined = texts.concat();
             prop_assert_eq!(found.is_some(), joined.matches("#!").count() == 1);

@@ -306,9 +306,9 @@ proptest! {
         let segments = qwen.encode(&msgs, &Value::Null, &opts).unwrap();
         let rendered = qwen.render_string(&msgs, &Value::Null, &opts).unwrap();
         prop_assert_eq!(segments.iter().map(|seg| seg.text.as_str()).collect::<String>(), rendered.as_str());
-        prop_assert!(segments.iter().any(|seg| !seg.allow_special && seg.text == literal));
+        prop_assert!(segments.iter().any(|seg| !seg.allow_special && *seg.text == *literal));
         let vision = format!("<|vision_start|><|{kind}_pad|><|vision_end|>");
-        prop_assert!(segments.iter().any(|seg| seg.allow_special && seg.text == vision));
+        prop_assert!(segments.iter().any(|seg| seg.allow_special && *seg.text == *vision));
         prop_assert!(rendered.ends_with("<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>"));
 
         let source = concat!(

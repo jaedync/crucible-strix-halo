@@ -286,7 +286,7 @@ mod tests {
         let cache = PieceCache::default();
         let prefix = format!("{}1234567.\r\n/\n/\n", "aé 42 ".repeat(3000));
         for tail in ["Chapter two", "9876543210", "雪", "[THINK]", "!", "\t  indented", "  // comment"] {
-            let segs = [nemochonk::Segment::Text(format!("{prefix}{tail}{prefix}{tail}"))];
+            let segs = [nemochonk::Segment::Text(format!("{prefix}{tail}{prefix}{tail}").into())];
             let cached = PieceCache::encode_nemochonk(Some(&cache), &tokenizer, &segs, has_surrogate).unwrap();
             let whole = tokenizer.encode_chat(&segs).unwrap();
             assert!(cached.iter().copied().eq(whole.into_iter().map(i64::from)));

@@ -5,6 +5,7 @@
 use crate::exact_cache::ExactCache;
 use crate::pyjson;
 use crate::pystr;
+use crate::segment_text::SegmentText;
 use crate::tokenizer::SegmentTokenizer;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
@@ -24,7 +25,7 @@ pub const SUPPORTED_REASONING_EFFORTS: [&str; 4] = ["xhigh", "high", "low", "off
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
-    pub text: String,
+    pub text: SegmentText,
     pub allow_special: bool,
     pub trainable: bool,
     pub tag: String,
@@ -457,7 +458,7 @@ impl Qwen4ChatEncoder {
         Ok(self.encode(messages, tools, options)?.iter().map(|s| s.text.as_str()).collect())
     }
 
-    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[String]>) -> Result<()> {
+    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Arc<str>]>) -> Result<()> {
         sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
         let mut content = Vec::new();
         render_content(&mut content, m.get("content"), "sys/content", false)?;
@@ -484,7 +485,7 @@ impl Qwen4ChatEncoder {
             if seg.allow_special {
                 break;
             }
-            seg.text = pystr::lstrip(&seg.text).to_string();
+            seg.text = pystr::lstrip(&seg.text).into();
             if !seg.text.is_empty() {
                 break;
             }
@@ -496,7 +497,7 @@ impl Qwen4ChatEncoder {
             if seg.allow_special {
                 break;
             }
-            seg.text = pystr::rstrip(&seg.text).to_string();
+            seg.text = pystr::rstrip(&seg.text).into();
             if !seg.text.is_empty() {
                 break;
             }
@@ -540,12 +541,12 @@ impl Qwen4ChatEncoder {
         body.push_str("</function>\n");
         Ok(vec![
             Segment {
-                text: format!("{TOOL_CALL_OPEN}\n"),
+                text: format!("{TOOL_CALL_OPEN}\n").into(),
                 allow_special: true,
                 trainable: true,
                 tag: "tc/open".into(),
             },
-            Segment { text: body, allow_special: false, trainable: true, tag: "tc/body".into() },
+            Segment { text: body.into(), allow_special: false, trainable: true, tag: "tc/body".into() },
             Segment { text: TOOL_CALL_CLOSE.into(), allow_special: true, trainable: true, tag: "tc/close".into() },
         ])
     }
@@ -621,9 +622,10 @@ fn sp(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
     }
 }
 
-fn dt(segs: &mut Vec<Segment>, text: &str, tag: &str, trainable: bool) {
+fn dt(segs: &mut Vec<Segment>, text: impl Into<SegmentText>, tag: &str, trainable: bool) {
+    let text = text.into();
     if !text.is_empty() {
-        segs.push(Segment { text: text.into(), allow_special: false, trainable, tag: tag.into() });
+        segs.push(Segment { text, allow_special: false, trainable, tag: tag.into() });
     }
 }
 
@@ -648,20 +650,20 @@ fn render_content(segs: &mut Vec<Segment>, content: Option<&Value>, tag: &str, t
     match content {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Str(s)) => {
-            dt(segs, s, tag, trainable);
+            dt(segs, s.as_str(), tag, trainable);
             Ok(())
         }
         Some(Value::List(parts)) => {
             for part in parts {
                 if let Value::Str(s) = part {
-                    dt(segs, s, tag, trainable);
+                    dt(segs, s.as_str(), tag, trainable);
                     continue;
                 }
                 let Some(part) = part.as_dict() else { return type_err("a content part has no attribute 'get'") };
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => match part.get("text") {
                         None => {}
-                        Some(Value::Str(s)) => dt(segs, s, tag, trainable),
+                        Some(Value::Str(s)) => dt(segs, s.as_str(), tag, trainable),
                         Some(v) if !v.truthy() => {}
                         Some(_) => return type_err("a text part's text is not a str"),
                     },
@@ -685,7 +687,7 @@ fn render_content(segs: &mut Vec<Segment>, content: Option<&Value>, tag: &str, t
             Ok(())
         }
         Some(other) => {
-            dt(segs, &as_text(other), tag, trainable);
+            dt(segs, as_text(other), tag, trainable);
             Ok(())
         }
     }
@@ -750,18 +752,18 @@ fn normalize_tools(tools: &[Value]) -> Result<Vec<Cow<'_, Value>>> {
 }
 
 /// The JSON line of each normalized tool. Agent clients send the same tools with every turn.
-fn tool_lines(tools: &[Value]) -> Result<Arc<Vec<String>>> {
-    static LINES: ExactCache<Vec<String>> = ExactCache::new();
+fn tool_lines(tools: &[Value]) -> Result<Arc<Vec<Arc<str>>>> {
+    static LINES: ExactCache<Vec<Arc<str>>> = ExactCache::new();
     if tools.is_empty() {
         return Ok(Arc::default());
     }
-    let bytes = |lines: &Vec<String>| lines.iter().map(|line| size_of::<String>() + line.len()).sum();
+    let bytes = |lines: &Vec<Arc<str>>| lines.iter().map(|line| size_of::<String>() + line.len()).sum();
     LINES.get_or_compute("", &[tools], bytes, || {
-        Ok(normalize_tools(tools)?.iter().map(|tool| pyjson::dumps(tool)).collect())
+        Ok(normalize_tools(tools)?.iter().map(|tool| pyjson::dumps(tool).into()).collect())
     })
 }
 
-fn render_tools_block(segs: &mut Vec<Segment>, tools: &[String]) {
+fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Arc<str>]) {
     sp(
         segs,
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
@@ -770,7 +772,7 @@ fn render_tools_block(segs: &mut Vec<Segment>, tools: &[String]) {
         false,
     );
     for tool in tools {
-        dt(segs, tool, "tools/schema", false);
+        dt(segs, Arc::clone(tool), "tools/schema", false);
         sp(segs, "\n", "tools/sep", false);
     }
     sp(segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", "tools/prose2", false);
@@ -868,7 +870,7 @@ mod tests {
         .unwrap();
         let tools = tools.as_list().unwrap();
         for tools in [tools, &tools[..2], &tools[2..], &[]] {
-            let expected: Vec<String> = normalize_tools(tools).unwrap().iter().map(|t| pyjson::dumps(t)).collect();
+            let expected: Vec<Arc<str>> = normalize_tools(tools).unwrap().iter().map(|t| pyjson::dumps(t).into()).collect();
             for _ in 0..3 {
                 assert_eq!(*tool_lines(tools).unwrap(), expected);
             }

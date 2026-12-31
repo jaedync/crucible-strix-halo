@@ -737,17 +737,25 @@ impl NativeTokenizer {
             Kind::NemoChonk { tokenizer, replies } => {
                 let mut segs = self.nemochonk_prompt_segments(replies, request, false, probe).ok()?;
                 if let Some(sentinel) = sentinel {
-                    cut_at_sentinel(&mut segs, sentinel, |s| match s {
-                        nemochonk::Segment::Text(text) => Some(text),
-                        nemochonk::Segment::Control(_) => None,
-                    })?;
+                    cut_at_sentinel(
+                        &mut segs,
+                        sentinel,
+                        |s| match s {
+                            nemochonk::Segment::Text(text) => Some(text),
+                            nemochonk::Segment::Control(_) => None,
+                        },
+                        |s| match s {
+                            nemochonk::Segment::Text(text) => Some(text.to_mut()),
+                            nemochonk::Segment::Control(_) => None,
+                        },
+                    )?;
                 }
                 self.encode_nemochonk_probe(request, tokenizer, &segs, memo).ok()?
             }
             Kind::Qwen4 { .. } => {
                 let mut segs = self.qwen4_segments(request, false, probe).ok()?;
                 if let Some(sentinel) = sentinel {
-                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&mut s.text))?;
+                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&s.text), |s| Some(s.text.to_mut()))?;
                 }
                 if segments_have_surrogate(&segs) {
                     return None;
@@ -757,7 +765,7 @@ impl NativeTokenizer {
             Kind::DeepseekV41 { .. } => {
                 let mut segs = self.deepseekv41_segments(request, false, probe).ok()?;
                 if let Some(sentinel) = sentinel {
-                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&mut s.text))?;
+                    cut_at_sentinel(&mut segs, sentinel, |s| Some(&s.text), |s| Some(&mut s.text))?;
                 }
                 if segs.iter().any(|s| has_surrogate(&s.text)) {
                     return None;
@@ -2091,7 +2099,7 @@ pub(crate) mod tests {
         }
         if let nemochonk::Segment::Text(t) = &probe_segs[idx] {
             if pos > 0 {
-                prefix_segs.push(nemochonk::Segment::Text(t[..pos].to_string()));
+                prefix_segs.push(nemochonk::Segment::Text(t[..pos].into()));
             }
         }
         assert_eq!(prefix_segs.as_slice(), &full_segs[..prefix_segs.len()]);

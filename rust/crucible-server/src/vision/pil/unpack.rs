@@ -39,40 +39,77 @@ pub fn find(mode: Mode, rawmode: &str) -> Res<(usize, Unpacker)> {
     }
 }
 
-/// Packed pixels, most significant bits first: each value of "bits" bits goes through map.
-fn packed(out: &mut [u8], input: &[u8], pixels: usize, bits: usize, map: impl Fn(u8) -> u8) {
-    let per_byte = 8 / bits;
-    let mask = ((1u16 << bits) - 1) as u8;
-    for i in 0..pixels {
-        let byte = input[i / per_byte];
-        let shift = 8 - bits * (i % per_byte + 1);
-        out[i] = map((byte >> shift) & mask);
+/// The PIXELS pixels of one packed byte, most significant bits first: each value is multiplied by scale.
+#[inline(always)]
+const fn spread<const PIXELS: usize>(byte: u8, scale: u8) -> [u8; PIXELS] {
+    let bits = 8 / PIXELS;
+    let mut pixels = [0; PIXELS];
+    let mut at = 0;
+    while at < PIXELS {
+        let value = byte << (bits * at) >> (8 - bits);
+        pixels[at] = value * scale;
+        at += 1;
+    }
+    pixels
+}
+
+/// spread of every byte.
+const fn spread_table<const PIXELS: usize>(scale: u8) -> [[u8; PIXELS]; 256] {
+    let mut table = [[0; PIXELS]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = spread(byte as u8, scale);
+        byte += 1;
+    }
+    table
+}
+
+/// Packed pixels: pixels_of gives the PIXELS pixels of one input byte. The last byte can hold fewer pixels.
+#[inline(always)]
+fn packed<const PIXELS: usize>(
+    out: &mut [u8],
+    input: &[u8],
+    pixels: usize,
+    pixels_of: impl Fn(u8) -> [u8; PIXELS],
+) {
+    let input = &input[..pixels.div_ceil(PIXELS)];
+    let (groups, rest) = out[..pixels].as_chunks_mut::<PIXELS>();
+    for (group, &byte) in groups.iter_mut().zip(input) {
+        *group = pixels_of(byte);
+    }
+    if let Some(&last) = input.last().filter(|_| !rest.is_empty()) {
+        rest.copy_from_slice(&pixels_of(last)[..rest.len()]);
     }
 }
 
 /// unpack1: bits, white is non-zero.
 pub fn bits1(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 1, |v| if v != 0 { 255 } else { 0 });
+    static TABLE: [[u8; 8]; 256] = spread_table(0xff);
+    packed(out, input, pixels, |byte| TABLE[usize::from(byte)]);
 }
 
 pub fn l2(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 2, |v| v * 0x55);
+    static TABLE: [[u8; 4]; 256] = spread_table(0x55);
+    packed(out, input, pixels, |byte| TABLE[usize::from(byte)]);
 }
 
+/// With two pixels in a byte, the compiler makes vector code that is faster than a table.
 pub fn l4(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 4, |v| v * 0x11);
+    packed::<2>(out, input, pixels, |byte| spread(byte, 0x11));
 }
 
 pub fn p1(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 1, |v| v);
+    static TABLE: [[u8; 8]; 256] = spread_table(1);
+    packed(out, input, pixels, |byte| TABLE[usize::from(byte)]);
 }
 
 pub fn p2(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 2, |v| v);
+    static TABLE: [[u8; 4]; 256] = spread_table(1);
+    packed(out, input, pixels, |byte| TABLE[usize::from(byte)]);
 }
 
 pub fn p4(out: &mut [u8], input: &[u8], pixels: usize) {
-    packed(out, input, pixels, 4, |v| v);
+    packed::<2>(out, input, pixels, |byte| spread(byte, 1));
 }
 
 pub fn copy1(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -120,14 +157,20 @@ fn reorder_vector<const STEP: usize, const R: i8, const G: i8, const B: i8, cons
     0
 }
 
-/// The shuffle of the four pixels in each 128-bit lane. A negative index gives 0.
+/// The input pixels that one 128-bit lane takes.
+#[cfg(target_arch = "x86_64")]
+const fn lane_pixels(step: usize) -> usize {
+    if step <= 4 { 4 } else { 2 }
+}
+
+/// The shuffle of the pixels in each 128-bit lane. A negative index gives 0.
 #[cfg(target_arch = "x86_64")]
 const fn lane_shuffle(step: usize, from: [i8; 4]) -> [i8; 32] {
     let mut shuffle = [-1; 32];
     let mut at = 0;
     while at < 32 {
         let first = at % 16 / 4 * step;
-        if from[at % 4] != FULL {
+        if from[at % 4] != FULL && at % 16 / 4 < lane_pixels(step) {
             shuffle[at] = first as i8 + from[at % 4];
         }
         at += 1;
@@ -144,7 +187,8 @@ fn reorder_avx2<const STEP: usize, const R: i8, const G: i8, const B: i8, const 
 ) -> usize {
     use std::arch::x86_64::*;
     const PIXELS: usize = 8;
-    const { assert!(STEP <= 4, "four pixels do not fit in one lane") };
+    const { assert!(STEP <= 8, "two pixels do not fit in one lane") };
+    let lane = const { lane_pixels(STEP) };
     let shuffle: &[i8; 32] = const { &lane_shuffle(STEP, [R, G, B, A]) };
     let full = [R, G, B, A].map(|from| if from == FULL { 255 } else { 0 });
     // SAFETY: the array has 32 bytes and the load needs no alignment.
@@ -152,17 +196,21 @@ fn reorder_avx2<const STEP: usize, const R: i8, const G: i8, const B: i8, const 
     let full = _mm256_set1_epi32(i32::from_le_bytes(full));
     let mut done = 0;
     for quads in out.as_chunks_mut::<{ 4 * PIXELS }>().0 {
-        // Two loads of 16 bytes, four pixels apart: the last pixels of a row can be too near the end of the input.
-        let Some(bytes) = input.get(STEP * done..STEP * done + 4 * STEP + 16) else { break };
-        // SAFETY: both loads are inside the 4 * STEP + 16 bytes, the store is inside the 32 bytes, and none needs
-        // alignment.
-        unsafe {
-            let low = _mm_loadu_si128(bytes.as_ptr().cast());
-            let high = _mm_loadu_si128(bytes.as_ptr().add(4 * STEP).cast());
-            let packed = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high);
-            let pixels = _mm256_or_si256(_mm256_shuffle_epi8(packed, shuffle), full);
-            _mm256_storeu_si256(quads.as_mut_ptr().cast(), pixels);
-        }
+        // Loads of 16 bytes, one lane of pixels apart: the last pixels of a row can be too near the end of the input.
+        let Some(bytes) = input.get(STEP * done..STEP * (done + PIXELS - lane) + 16) else { break };
+        // The four output pixels from pixel "first" on, and the four after them. With two pixels in a lane, they are in
+        // the low half of each lane.
+        let shuffled = |first: usize| {
+            // SAFETY: first is at most PIXELS - 4 - lane, so both loads are inside the bytes. They need no alignment.
+            let (low, high) = unsafe {
+                let at = |pixel: usize| _mm_loadu_si128(bytes.as_ptr().add(STEP * pixel).cast());
+                (at(first), at(first + 4))
+            };
+            _mm256_shuffle_epi8(_mm256_inserti128_si256::<1>(_mm256_castsi128_si256(low), high), shuffle)
+        };
+        let pixels = if lane == 4 { shuffled(0) } else { _mm256_unpacklo_epi64(shuffled(0), shuffled(2)) };
+        // SAFETY: the store is inside the 32 bytes and needs no alignment.
+        unsafe { _mm256_storeu_si256(quads.as_mut_ptr().cast(), _mm256_or_si256(pixels, full)) };
         done += PIXELS;
     }
     done
@@ -183,7 +231,7 @@ pub fn rgb(out: &mut [u8], input: &[u8], pixels: usize) {
 }
 
 pub fn rgb16b(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 6, |p| [p[0], p[2], p[4], 255]);
+    reorder::<6, 0, 2, 4, FULL>(out, input, pixels);
 }
 
 pub fn bgr(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -223,7 +271,7 @@ pub fn xbgr(out: &mut [u8], input: &[u8], pixels: usize) {
 }
 
 pub fn rgba16b(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 8, |p| [p[0], p[2], p[4], p[6]]);
+    reorder::<8, 0, 2, 4, 6>(out, input, pixels);
 }
 
 pub fn bgra(out: &mut [u8], input: &[u8], pixels: usize) {
@@ -240,14 +288,16 @@ pub fn abgr(out: &mut [u8], input: &[u8], pixels: usize) {
 
 /// unpackCMYKI: inverted bytes.
 pub fn cmyk_i(out: &mut [u8], input: &[u8], pixels: usize) {
-    quads(out, input, pixels, 4, |p| [!p[0], !p[1], !p[2], !p[3]]);
+    for (out, byte) in out[..4 * pixels].iter_mut().zip(&input[..4 * pixels]) {
+        *out = !byte;
+    }
 }
 
 /// unpackI16B_I16: big-endian file values, little-endian in memory.
 pub fn i16b(out: &mut [u8], input: &[u8], pixels: usize) {
-    for i in 0..pixels {
-        out[i * 2] = input[i * 2 + 1];
-        out[i * 2 + 1] = input[i * 2];
+    let input = input[..2 * pixels].as_chunks::<2>().0;
+    for (out, [high, low]) in out[..2 * pixels].as_chunks_mut::<2>().0.iter_mut().zip(input) {
+        *out = [*low, *high];
     }
 }
 
@@ -258,7 +308,10 @@ mod tests {
     type Order = fn(&[u8]) -> [u8; 4];
 
     /// The byte orders of Unpack.c, one pixel at a time.
-    const ORDERS: [(Mode, &str, Order); 11] = [
+    const ORDERS: [(Mode, &str, Order); 14] = [
+        (Mode::Rgb, "RGB;16B", |p| [p[0], p[2], p[4], 255]),
+        (Mode::Rgba, "RGBA;16B", |p| [p[0], p[2], p[4], p[6]]),
+        (Mode::Cmyk, "CMYK;I", |p| [!p[0], !p[1], !p[2], !p[3]]),
         (Mode::Rgb, "RGB", |p| [p[0], p[1], p[2], 255]),
         (Mode::Rgb, "BGR", |p| [p[2], p[1], p[0], 255]),
         (Mode::Rgba, "BGR", |p| [p[2], p[1], p[0], 255]),
@@ -289,6 +342,47 @@ mod tests {
         }
     }
 
+    /// The value of each pixel from its bits, one pixel at a time.
+    #[test]
+    fn each_packed_mode_equals_the_scalar_code_for_each_byte_and_width() {
+        let modes = [
+            (Mode::One, "1", 255),
+            (Mode::L, "L;2", 0x55),
+            (Mode::L, "L;4", 0x11),
+            (Mode::P, "P;1", 1),
+            (Mode::P, "P;2", 1),
+            (Mode::P, "P;4", 1),
+        ];
+        for (mode, rawmode, scale) in modes {
+            let (bits, unpacker) = find(mode, rawmode).unwrap();
+            // The last width reads each byte value.
+            for pixels in (0..=70).chain([256 * 8 / bits]) {
+                let input: Vec<u8> = (0..(pixels * bits).div_ceil(8)).map(|i| (i * 37 + 11) as u8).collect();
+                let mut out = vec![7; pixels + 32];
+                unpacker(&mut out, &input, pixels);
+                let expected: Vec<u8> = (0..pixels)
+                    .map(|i| {
+                        let shift = 8 - bits * (i % (8 / bits) + 1);
+                        ((input[i * bits / 8] >> shift) & ((1 << bits) - 1) as u8) * scale
+                    })
+                    .collect();
+                assert_eq!(out[..pixels], expected, "{rawmode} {pixels} pixels");
+                assert_eq!(out[pixels..], [7; 32], "{rawmode} {pixels} pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn a_big_endian_value_changes_its_byte_order() {
+        for pixels in 0..=70 {
+            let input: Vec<u8> = (0..2 * pixels).map(|i| (i * 37 + 11) as u8).collect();
+            let mut out = vec![7; 2 * pixels + 32];
+            i16b(&mut out, &input, pixels);
+            let expected: Vec<u8> = input.chunks(2).flat_map(|pair| [pair[1], pair[0]]).collect();
+            assert_eq!(out, [&expected[..], &[7; 32]].concat(), "{pixels} pixels");
+        }
+    }
+
     /// Without AVX2 the scalar code writes the whole row.
     #[test]
     #[cfg(target_arch = "x86_64")]
@@ -300,6 +394,11 @@ mod tests {
             let mut out = vec![0; 4 * pixels];
             assert_eq!(reorder_vector::<3, 2, 1, 0, FULL>(&mut out, &vec![1; 3 * pixels]), bgr);
             assert_eq!(reorder_vector::<4, 2, 1, 0, FULL>(&mut out, &vec![1; 4 * pixels]), bgrx);
+        }
+        for (pixels, rgb16, rgba16) in [(7, 0, 0), (8, 0, 8), (9, 8, 8), (16, 8, 16), (70, 64, 64)] {
+            let mut out = vec![0; 4 * pixels];
+            assert_eq!(reorder_vector::<6, 0, 2, 4, FULL>(&mut out, &vec![1; 6 * pixels]), rgb16);
+            assert_eq!(reorder_vector::<8, 0, 2, 4, 6>(&mut out, &vec![1; 8 * pixels]), rgba16);
         }
     }
 }

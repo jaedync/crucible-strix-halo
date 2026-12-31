@@ -3,8 +3,10 @@ use crate::api::text_content;
 use crate::dict;
 use crate::error::ApiError;
 use crate::validation::checked_json;
+use crucible_chat::exact_cache::ProcessTextState;
 use crucible_chat::pyjson::LoadBudget;
 use crucible_chat::{Dict, Value};
+use indexmap::IndexMap;
 use std::collections::HashSet;
 
 /// The longest function name. crucible_chat::tools::output::pass_name has the same rule for the model's calls.
@@ -293,10 +295,14 @@ fn normalize_message_with_budget(
     Ok(Value::Dict(result))
 }
 
+/// The calls of one assistant message that have no result yet: the ID and the function name, in the order of the calls
+/// until the first result.
+type Pending<'a> = IndexMap<&'a str, &'a str, ProcessTextState>;
+
 /// Qwen4 and GLM render parallel replies in call order. Visit intact replies in that order before
 /// message_content splits the images from their captions. Keep original indices for validation errors.
 /// Only reorder a complete group: the validated call IDs are unique, so a match for every ID is a permutation.
-fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)]) -> Option<Vec<usize>> {
+fn tool_image_order(items: &[Value], start: usize, pending: &Pending) -> Option<Vec<usize>> {
     let results = items.get(start..start + pending.len())?;
     if !results.iter().any(|r| {
         r.get("content")
@@ -313,7 +319,7 @@ fn tool_image_order(items: &[Value], start: usize, pending: &[(String, String)])
                 .iter()
                 .position(|r| {
                     r.get("role").and_then(Value::as_str) == Some("tool")
-                        && r.get("tool_call_id").and_then(Value::as_str) == Some(id)
+                        && r.get("tool_call_id").and_then(Value::as_str) == Some(*id)
                 })
                 .map(|i| start + i)
         })
@@ -333,8 +339,8 @@ pub fn chat_messages(
         return Err(ApiError::param("messages must be a nonempty list.", "messages"));
     }
     let mut messages = vec![];
-    let mut pending: Vec<(String, String)> = vec![];
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut pending = Pending::default();
+    let mut seen: HashSet<&str, ProcessTextState> = HashSet::default();
     let order_images =
         vision.is_some_and(|v| crate::vision::VisionSettings::from_value(v).is_ok_and(|s| s.reorder_tool_results));
     let mut arg_budget = LoadBudget::new(crate::api::REQUEST_JSON_LIMITS);
@@ -346,35 +352,27 @@ pub fn chat_messages(
             normalize_message_with_budget(&items[index], index, vision, images, &mut arg_budget, &mut png_text_budget)?;
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
         if role == "tool" {
-            let call_id = message.get("tool_call_id").and_then(Value::as_str).unwrap_or("").to_string();
-            let found = pending.iter().find(|(k, _)| *k == call_id).map(|(_, n)| n.clone());
-            let name_mismatch = match (&found, message.get("name").and_then(Value::as_str)) {
-                (Some(expected), Some(name)) => expected != name,
-                _ => false,
-            };
-            if found.is_none() || name_mismatch {
+            let expected = message.get("tool_call_id").and_then(Value::as_str).and_then(|id| pending.swap_remove(id));
+            let name = message.get("name").and_then(Value::as_str);
+            if !expected.is_some_and(|expected| name.is_none_or(|name| name == expected)) {
                 return Err(ApiError::param("A tool result must match one pending assistant tool call.", "messages"));
             }
-            pending.retain(|(k, _)| *k != call_id);
         } else if !pending.is_empty() {
             return Err(ApiError::param(
                 "Return all pending tool results before the next conversation message.",
                 "messages",
             ));
         }
-        if let Some(Value::List(calls)) = message.get("tool_calls") {
+        // The checks above keep each ID and name as the client sent it, and accept an empty list for each role.
+        let calls = items[index].get("tool_calls").and_then(Value::as_list).filter(|calls| !calls.is_empty());
+        if let Some(calls) = calls {
             for call in calls {
-                let id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                if !seen.insert(id.clone()) {
+                let id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                if !seen.insert(id) {
                     return Err(ApiError::param("Tool call IDs must be unique in the conversation.", "messages"));
                 }
-                let name =
-                    call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-                if let Some(entry) = pending.iter_mut().find(|(k, _)| *k == id) {
-                    entry.1 = name;
-                } else {
-                    pending.push((id, name));
-                }
+                let name = call.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                pending.insert(id, name);
             }
             if order_images && pending.len() > 1 {
                 replies = tool_image_order(items, pos + 1, &pending).unwrap_or_default();
@@ -459,6 +457,106 @@ mod tests {
             let e = normalize(items).unwrap_err();
             prop_assert_eq!((e.status, e.param.as_deref()), (400, Some("messages")));
         }
+    }
+
+    /// The rules of the calls and their results, with a search of a list for each ID.
+    fn expected_error(messages: &[Value]) -> Option<&'static str> {
+        let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+        let (mut pending, mut seen): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+        for message in messages {
+            if text(message, "role").as_deref() == Some("tool") {
+                let id = text(message, "tool_call_id").unwrap();
+                let at = pending.iter().position(|(call, _)| *call == id);
+                match at.filter(|&at| text(message, "name").is_none_or(|name| name == pending[at].1)) {
+                    Some(at) => drop(pending.remove(at)),
+                    None => return Some("A tool result must match one pending assistant tool call."),
+                }
+            } else if !pending.is_empty() {
+                return Some("Return all pending tool results before the next conversation message.");
+            }
+            for call in message.get("tool_calls").and_then(Value::as_list).unwrap_or_default() {
+                let id = text(call, "id").unwrap();
+                if seen.contains(&id) {
+                    return Some("Tool call IDs must be unique in the conversation.");
+                }
+                seen.push(id.clone());
+                pending.push((id, text(call.get("function").unwrap(), "name").unwrap()));
+            }
+        }
+        (!pending.is_empty()).then_some("The conversation has tool calls without tool results.")
+    }
+
+    proptest! {
+        #[test]
+        fn random_histories_follow_the_rules_of_pending_calls(
+            groups in prop::collection::vec((1usize..5, any::<bool>()), 1..5),
+            // A fault: the place of a message, and what happens to it.
+            faults in prop::collection::vec((any::<prop::sample::Index>(), 0u8..5), 0..2),
+            named in any::<bool>(),
+        ) {
+            let result = |id: &str, name: &str| {
+                let mut message = dict! {"role" => "tool", "tool_call_id" => id, "content" => id};
+                if named {
+                    message.insert("name".into(), Value::str(name));
+                }
+                Value::Dict(message)
+            };
+            let mut messages = vec![Value::Dict(dict! {"role" => "user", "content" => "go"})];
+            for (turn, (calls, reverse)) in groups.iter().enumerate() {
+                let ids: Vec<String> = (0..*calls).map(|k| format!("{turn}-{k}")).collect();
+                let call = |id: &String| Value::Dict(dict! {
+                    "id" => id, "type" => "function", "function" => dict! {"name" => "get", "arguments" => "{}"}});
+                messages.push(Value::Dict(dict! {
+                    "role" => "assistant", "content" => "", "tool_calls" => ids.iter().map(call).collect::<Vec<_>>()}));
+                let results = ids.iter().map(|id| result(id, "get"));
+                if *reverse { messages.extend(results.rev()) } else { messages.extend(results) }
+            }
+            for (at, fault) in &faults {
+                let at = 1 + at.index(messages.len() - 1);
+                match fault {
+                    0 => drop(messages.remove(at)),
+                    1 => messages.insert(at, messages[at].clone()),
+                    2 => messages.insert(at, messages[0].clone()),
+                    3 => messages[at] = result("0-0", "put"),
+                    _ => messages[at] = result("none", "get"),
+                }
+            }
+            let got = chat_messages(Some(&Value::List(messages.clone())), None, &mut vec![]);
+            prop_assert_eq!(got.as_ref().err().map(|e| e.message.as_str()), expected_error(&messages));
+            if let Ok(got) = got {
+                let content = |list: &[Value]| list.iter().map(|m| m.get("content").cloned()).collect::<Vec<_>>();
+                prop_assert_eq!(format!("{:?}", content(&got)), format!("{:?}", content(&messages)));
+            }
+        }
+    }
+
+    #[test]
+    fn images_of_parallel_results_come_in_the_order_of_the_calls() {
+        use base64::Engine;
+        let image = |gray: u8| {
+            // A BMP with one pixel of 24 bits.
+            let mut bmp = b"BM".to_vec();
+            for field in [58u32, 0, 54, 40, 1, 1, 1 | 24 << 16, 0, 4, 0, 0, 0, 0] {
+                bmp.extend(field.to_le_bytes());
+            }
+            bmp.extend([gray, gray, gray, 0]);
+            let url = format!("data:image/bmp;base64,{}", base64::engine::general_purpose::STANDARD.encode(bmp));
+            Value::Dict(dict! {"type" => "image_url", "image_url" => dict! {"url" => url}})
+        };
+        let call = |id: &str| Value::Dict(dict! {
+            "id" => id, "type" => "function", "function" => dict! {"name" => "look", "arguments" => "{}"}});
+        // Each role can send an empty list of calls. It must not start a new order in the middle of the results.
+        let result = |id: &str, gray: u8| Value::Dict(dict! {
+            "role" => "tool", "tool_call_id" => id, "content" => vec![image(gray)], "tool_calls" => Vec::<Value>::new()});
+        let messages = Value::List(vec![
+            Value::Dict(dict! {"role" => "user", "content" => "look"}),
+            Value::Dict(dict! {"role" => "assistant", "tool_calls" => vec![call("a"), call("b"), call("c"), call("d")]}),
+            result("d", 40), result("b", 20), result("a", 10), result("c", 30),
+        ]);
+        let vision = crate::vision::VisionSettings { reorder_tool_results: true, ..Default::default() }.to_value();
+        let mut images = vec![];
+        chat_messages(Some(&messages), Some(&vision), &mut images).unwrap();
+        assert_eq!(images.iter().map(|image| image.rgb[0]).collect::<Vec<_>>(), [10, 20, 30, 40]);
     }
 
     #[test]

@@ -170,7 +170,7 @@ pub fn window_refusal(body: &Dict) -> Option<ApiError> {
 
 /// lenient_body: (body without the ignored fields, their names in order).
 pub fn lenient_body(body: Value) -> Result<(Value, Vec<String>), ApiError> {
-    let Value::Dict(d) = body else { return Ok((body, vec![])) };
+    let Value::Dict(mut d) = body else { return Ok((body, vec![])) };
     if let Some(e) = window_refusal(&d) {
         return Err(e);
     }
@@ -183,8 +183,10 @@ pub fn lenient_body(body: Value) -> Result<(Value, Vec<String>), ApiError> {
         }
         ignored.push(field.clone());
     }
-    let kept: Dict = d.iter().filter(|(k, _)| !ignored.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-    Ok((Value::Dict(kept), ignored))
+    for field in &ignored {
+        d.shift_remove(field);
+    }
+    Ok((Value::Dict(d), ignored))
 }
 
 pub fn log_line(ignored: &[String], crid: Option<&str>) -> Option<String> {
@@ -267,6 +269,22 @@ mod tests {
             let validate = |v| validate_request(v, "completion", &ValidateOptions::new("m")).unwrap().to_value();
             prop_assert_eq!(dumps(&validate(&clean)), dumps(&validate(&expected)));
             prop_assert!(lenient_body(clean).unwrap().1.is_empty());
+        }
+
+        #[test]
+        fn the_other_fields_keep_their_values_and_order(
+            fields in prop::collection::vec((select(&REQUEST_FIELDS[..]), any::<i64>()), 0..12),
+            hints in prop::collection::vec((0usize..12, select(&IGNORED)), 0..8),
+        ) {
+            let mut names: Vec<(&str, Value)> = fields.iter().map(|(k, n)| (*k, Value::Int(*n))).collect();
+            for (at, hint) in &hints {
+                names.insert((*at).min(names.len()), (hint, Value::str("x")));
+            }
+            let body: Dict = names.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            let expected: Dict =
+                body.iter().filter(|(k, _)| !IGNORED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let (clean, _) = lenient_body(Value::Dict(body)).unwrap();
+            prop_assert_eq!(dumps(&clean), dumps(&Value::Dict(expected)));
         }
 
         #[test]
