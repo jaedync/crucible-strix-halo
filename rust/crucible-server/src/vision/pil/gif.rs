@@ -210,11 +210,28 @@ impl<'a> GifFile<'a> {
 
 const GIFBITS: usize = 12;
 const GIFTABLE: usize = 1 << GIFBITS;
-const GIFBUFFER: usize = 1 << GIFBITS;
 
 const CODEC_BROKEN: i32 = -2;
 const CODEC_CONFIG: i32 = -8;
 const CODEC_OVERRUN: i32 = -1;
+
+/// A string of the table: the string of the code `link` and then the pixel `data`, `length` pixels in all.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    link: u16,
+    length: u16,
+    data: u8,
+}
+
+/// Write the string of a code to `out`, which has its length, from the last pixel to the first.
+fn expand(table: &[Entry; GIFTABLE], mut code: usize, out: &mut [u8]) {
+    for pixel in out[1..].iter_mut().rev() {
+        let entry = table[code % GIFTABLE];
+        *pixel = entry.data;
+        code = usize::from(entry.link);
+    }
+    out[0] = code as u8;
+}
 
 /// ImagingGifDecode with transparency -1 (the first frame).
 struct GifDecoder {
@@ -234,15 +251,13 @@ struct GifDecoder {
     next: usize,
     codesize: usize,
     codemask: usize,
-    bitbuffer: u32,
+    bitbuffer: u64,
     bitcount: usize,
     blocksize: usize,
-    buffer: Vec<u8>,
-    bufferindex: usize,
-    lastdata: u8,
+    /// The code before this one and the length of its string.
     lastcode: usize,
-    data: Vec<u8>,
-    link: Vec<usize>,
+    lastlength: usize,
+    table: Box<[Entry; GIFTABLE]>,
 }
 
 impl GifDecoder {
@@ -267,13 +282,51 @@ impl GifDecoder {
             bitbuffer: 0,
             bitcount: 0,
             blocksize: 0,
-            buffer: vec![0; GIFBUFFER],
-            bufferindex: GIFBUFFER,
-            lastdata: 0,
             lastcode: 0,
-            data: vec![0; GIFTABLE],
-            link: vec![0; GIFTABLE],
+            lastlength: 0,
+            table: Box::new([Entry::default(); GIFTABLE]),
         }
+    }
+
+    /// Move whole input bytes of the current block to the bit buffer, which has fewer bits than a code: four at once when
+    /// the block has them.
+    fn refill(&mut self, buf: &[u8], ptr: &mut usize) {
+        let count = if self.blocksize >= 4 { 4 } else { 1 };
+        let bytes = &buf[*ptr..*ptr + count];
+        let word = match bytes.first_chunk::<4>() {
+            Some(word) => u32::from_le_bytes(*word),
+            None => u32::from(bytes[0]),
+        };
+        self.bitbuffer |= u64::from(word) << self.bitcount;
+        self.bitcount += 8 * count;
+        self.blocksize -= count;
+        *ptr += count;
+    }
+
+    /// Give the whole bytes that no code used back to the input, so that the next call starts at the byte where a
+    /// decoder that reads single bytes starts.
+    fn unread(&mut self, ptr: &mut usize) {
+        let count = self.bitcount / 8;
+        *ptr -= count;
+        self.blocksize += count;
+        self.bitcount %= 8;
+        self.bitbuffer &= (1 << self.bitcount) - 1;
+    }
+
+    /// Write the pixels from the current position on, one run for each row. False where newline is false.
+    fn put(&mut self, im: &mut Im, linesize: usize, mut pixels: &[u8]) -> bool {
+        while !pixels.is_empty() {
+            let (run, rest) = pixels.split_at(pixels.len().min(self.xsize - self.x));
+            let at = (self.y + self.yoff) * linesize + self.xoff + self.x;
+            let row = &mut im.data[at..at + run.len()];
+            row.copy_from_slice(run);
+            self.x += run.len();
+            if self.x >= self.xsize && !self.newline() {
+                return false;
+            }
+            pixels = rest;
+        }
+        true
     }
 
     /// NEWLINE: false where the C macro returns -1 (the last line of the last pass is done).
@@ -309,7 +362,6 @@ impl GifDecoder {
 impl Decoder for GifDecoder {
     fn decode(&mut self, im: &mut Im, buf: &[u8]) -> (i64, i32) {
         let mut ptr = 0usize;
-        let mut bytes = buf.len();
         if self.state == 0 {
             if self.bits < 0 || self.bits > 12 {
                 return (-1, CODEC_CONFIG);
@@ -326,114 +378,91 @@ impl Decoder for GifDecoder {
             self.state = 1;
         }
         let linesize = im.linesize();
+        // A string that goes on in the next row.
+        let mut string = [0; GIFTABLE];
         loop {
             if self.state == 1 {
                 self.next = self.clear + 2;
                 self.codesize = self.bits as usize + 1;
                 self.codemask = (1 << self.codesize) - 1;
-                self.bufferindex = GIFBUFFER;
                 self.state = 2;
             }
-            // (start, length) of the string to copy: in self.buffer, or the one byte lastdata.
-            let (from_buffer, start, length);
-            if self.bufferindex < GIFBUFFER {
-                from_buffer = true;
-                start = self.bufferindex;
-                length = GIFBUFFER - self.bufferindex;
-                self.bufferindex = GIFBUFFER;
-            } else {
-                while self.bitcount < self.codesize {
-                    if self.blocksize > 0 {
-                        let c = buf[ptr];
-                        ptr += 1;
-                        bytes -= 1;
-                        self.blocksize -= 1;
-                        self.bitbuffer |= u32::from(c) << self.bitcount;
-                        self.bitcount += 8;
-                    } else {
-                        if bytes < 1 {
-                            return (ptr as i64, 0);
-                        }
-                        let c = usize::from(buf[ptr]);
-                        if bytes < c + 1 {
-                            return (ptr as i64, 0);
-                        }
-                        self.blocksize = c;
-                        ptr += 1;
-                        bytes -= 1;
-                    }
-                }
-                let mut c = (self.bitbuffer as usize) & self.codemask;
-                self.bitbuffer >>= self.codesize;
-                self.bitcount -= self.codesize;
-                if c == self.clear {
-                    if self.state != 2 {
-                        self.state = 1;
-                    }
-                    continue;
-                }
-                if c == self.end {
-                    break;
-                }
-                if self.state == 2 {
-                    if c > self.clear {
-                        return (-1, CODEC_BROKEN);
-                    }
-                    self.lastdata = c as u8;
-                    self.lastcode = c;
-                    self.state = 3;
+            while self.bitcount < self.codesize {
+                if self.blocksize > 0 {
+                    self.refill(buf, &mut ptr);
                 } else {
-                    let thiscode = c;
-                    if c > self.next {
-                        return (-1, CODEC_BROKEN);
+                    // Wait for the length byte and for the whole block.
+                    let Some(&size) = buf.get(ptr) else { return (ptr as i64, 0) };
+                    if buf.len() - ptr < usize::from(size) + 1 {
+                        return (ptr as i64, 0);
                     }
-                    if c == self.next {
-                        if self.bufferindex == 0 {
-                            return (-1, CODEC_BROKEN);
-                        }
-                        self.bufferindex -= 1;
-                        self.buffer[self.bufferindex] = self.lastdata;
-                        c = self.lastcode;
-                    }
-                    while c >= self.clear {
-                        if self.bufferindex == 0 || c >= GIFTABLE {
-                            return (-1, CODEC_BROKEN);
-                        }
-                        self.bufferindex -= 1;
-                        self.buffer[self.bufferindex] = self.data[c];
-                        c = self.link[c];
-                    }
-                    self.lastdata = c as u8;
-                    if self.next < GIFTABLE {
-                        self.data[self.next] = c as u8;
-                        self.link[self.next] = self.lastcode;
-                        if self.next == self.codemask && self.codesize < GIFBITS {
-                            self.codesize += 1;
-                            self.codemask = (1 << self.codesize) - 1;
-                        }
-                        self.next += 1;
-                    }
-                    self.lastcode = thiscode;
+                    self.blocksize = usize::from(size);
+                    ptr += 1;
                 }
-                from_buffer = false;
-                start = 0;
-                length = 1;
             }
+            let c = (self.bitbuffer as usize) & self.codemask;
+            self.bitbuffer >>= self.codesize;
+            self.bitcount -= self.codesize;
+            if c == self.clear {
+                if self.state != 2 {
+                    self.state = 1;
+                }
+                continue;
+            }
+            if c == self.end {
+                self.unread(&mut ptr);
+                break;
+            }
+            // A code that the table does not have yet is the last string and its own first pixel.
+            let repeats = self.state == 3 && c == self.next;
+            let (code, length) = if repeats && self.lastcode < GIFTABLE {
+                (self.lastcode, self.lastlength + 1)
+            } else if c < self.clear {
+                (c, 1)
+            } else if self.state == 3 && c < self.next {
+                (c, usize::from(self.table[c].length))
+            } else {
+                return (-1, CODEC_BROKEN);
+            };
             if self.y >= self.ysize {
                 return (-1, CODEC_OVERRUN);
             }
-            let bytes_of = |me: &GifDecoder, i: usize| if from_buffer { me.buffer[start + i] } else { me.lastdata };
             // The C decoder's fast paths and its pixel loop write the same pixels when transparency is -1.
-            for i in 0..length {
-                let value = bytes_of(self, i);
-                let at = (self.y + self.yoff) * linesize + self.xoff + self.x;
-                im.data[at] = value;
-                self.x += 1;
-                if self.x >= self.xsize && !self.newline() {
-                    return (-1, 0);
+            let at = (self.y + self.yoff) * linesize + self.xoff + self.x;
+            let fits = length <= self.xsize - self.x;
+            let out = if fits { &mut im.data[at..at + length] } else { &mut string[..length] };
+            let end = length - usize::from(repeats);
+            expand(&self.table, code, &mut out[..end]);
+            let first = out[0];
+            if repeats {
+                out[length - 1] = first;
+            }
+            if self.state == 3 && self.next < GIFTABLE {
+                self.table[self.next] =
+                    Entry { link: self.lastcode as u16, length: self.lastlength as u16 + 1, data: first };
+                if self.next == self.codemask && self.codesize < GIFBITS {
+                    self.codesize += 1;
+                    self.codemask = (1 << self.codesize) - 1;
                 }
+                self.next += 1;
+            }
+            self.state = 3;
+            (self.lastcode, self.lastlength) = (c, length);
+            let more = if fits {
+                self.x += length;
+                self.x < self.xsize || self.newline()
+            } else {
+                self.put(im, linesize, &string[..length])
+            };
+            if !more {
+                return (-1, 0);
             }
         }
         (ptr as i64, 0)
     }
 }
+
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod tests;

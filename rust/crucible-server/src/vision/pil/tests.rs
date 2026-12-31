@@ -398,6 +398,49 @@ fn progressive_jpeg_scan_bomb_is_rejected() {
     }
 }
 
+/// The Adam7 passes of the PNG specification: the first column and row, then the steps between columns and rows.
+const ADAM7: [(usize, usize, usize, usize); 7] =
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+/// A PNG with the raw samples of `pixel` ("bits" bits, in the low end of the number).
+fn png_of(size: (usize, usize), depth: u8, color: u8, interlaced: bool, pixel: impl Fn(usize, usize) -> u64) -> Vec<u8> {
+    let channels = [1, 0, 3, 1, 2, 0, 4][usize::from(color)];
+    let bits = usize::from(depth) * channels;
+    let passes = if interlaced { &ADAM7[..] } else { &[(0, 0, 1, 1)] };
+    let mut raw = vec![];
+    for &(left, top, right, down) in passes {
+        for y in (top..size.1).step_by(down).filter(|_| left < size.0) {
+            raw.push(0);
+            let mut row = vec![];
+            for x in (left..size.0).step_by(right) {
+                row.extend((0..bits).rev().map(|bit| pixel(x, y) >> bit & 1));
+            }
+            raw.extend(row.chunks(8).map(|byte| byte.iter().enumerate().fold(0, |out, (i, bit)| out | (*bit as u8) << (7 - i))));
+        }
+    }
+    let ihdr = [&(size.0 as u32).to_be_bytes()[..], &(size.1 as u32).to_be_bytes(), &[depth, color, 0, 0, u8::from(interlaced)]];
+    let palette: Vec<u8> = (0..3usize << depth.min(8)).map(|i| (i * 37) as u8).collect();
+    let palette = if color == 3 { chunk(b"PLTE", &palette) } else { vec![] };
+    [&b"\x89PNG\r\n\x1a\n"[..], &chunk(b"IHDR", &ihdr.concat()), &palette, &chunk(b"IDAT", &compress(&raw)), &chunk(b"IEND", b"")]
+        .concat()
+}
+
+/// One image has the same pixels with and without the seven passes, for each color type, depth and narrow width.
+#[test]
+fn an_interlaced_png_equals_the_same_image_in_rows() {
+    let formats =
+        [(0, &[1, 2, 4, 8, 16][..]), (2, &[8, 16][..]), (3, &[1, 2, 4, 8][..]), (4, &[8, 16][..]), (6, &[8, 16][..])];
+    for (color, depths) in formats {
+        for &depth in depths {
+            for size in (1..=17).flat_map(|w| [(w, 1), (w, 5), (w, 9)]).chain([(33, 16), (70, 8)]) {
+                let pixel = |x: usize, y: usize| ((x + 131 * y + 1) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let load = |interlaced| open(&png_of(size, depth, color, interlaced, pixel), 1 << 20).unwrap().load().unwrap();
+                assert_eq!(load(true), load(false), "color type {color}, depth {depth}, size {size:?}");
+            }
+        }
+    }
+}
+
 /// Builds a 6x5 interlaced APNG whose first fcTL frame is 3x3 at (x_offset=2, y_offset=1).
 fn interlaced_offset_apng(bit_depth: u8, color_type: u8, idat_raw: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
