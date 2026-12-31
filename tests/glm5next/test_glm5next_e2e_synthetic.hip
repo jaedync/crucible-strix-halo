@@ -558,6 +558,143 @@ void CheckSharedMtpIndex(const fs::path& dir, int rank) {
                     single.logits.size() * sizeof(float)) == 0);
 }
 
+
+// Verify batched C=2..8 HIP graph capture/replay (multi-step pos replay, dense->sparse transition, mixed dense+sparse,
+// warm_mask/head_screen_hint key transitions) and B=9 non-graph fallback with dense slots 0..7 + sparse slot 8.
+void CheckBatchedGraphAndSparseB9(const fs::path& dir) {
+  constexpr int ctx = 64;
+  WriteSyntheticExl3Checkpoint(dir, false, /*kv_rank=*/512);
+  const auto cfg = LoadGlm5NextConfig(dir.string());
+  const auto dw = LoadGlm5NextGpuWeightsFromCheckpoint(dir.string(), cfg);
+  Glm5NextDeviceWorkspace ws(cfg, 32, ctx, dw.max_kda_rank, 16);
+  auto count_graphs = [&]() {
+    int n = 0;
+    for (int i = 0; i < Glm5NextDeviceWorkspace::kMaxBatchedDecodeGraphs; ++i) {
+      if (ws.batched_decode_graphs[i].exec != nullptr) ++n;
+    }
+    return n;
+  };
+  auto check_close = [](const std::vector<float>& got, int slot, const std::vector<float>& ref, int vocab,
+                        const char* label) {
+    float mx = 0.0f;
+    for (int i = 0; i < vocab; ++i) {
+      const float g_val = got[static_cast<size_t>(slot) * static_cast<size_t>(vocab) + static_cast<size_t>(i)];
+      if (!std::isfinite(g_val)) {
+        std::fprintf(stderr, "FAIL %s slot=%d non-finite logit[%d]=%g\n", label, slot, i, g_val);
+        ++g_failures;
+        return;
+      }
+      mx = std::max(mx, std::fabs(g_val - ref[static_cast<size_t>(i)]));
+    }
+    if (mx >= 1e-4f) {
+      std::fprintf(stderr, "FAIL %s slot=%d max_abs_diff=%.6f\n", label, slot, mx);
+      ++g_failures;
+    }
+  };
+  const int V = cfg.geom.vocab_size;
+  CHECK(cfg.geom.kv_lora_rank == 512 && cfg.geom.index_topk == 4 && cfg.geom.index_kpool == 4);
+
+  // (a) Multi-step pos replay, dense->sparse transition, mixed dense+sparse, warm_mask & head_screen_hint keys.
+  Glm5NextDeviceState s0g(cfg, ctx), s1g(cfg, ctx), s0r(cfg, ctx), s1r(cfg, ctx);
+  (void)Glm5NextForwardTokensGpu(dw, {3, 7}, nullptr, nullptr, s0g, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {3, 7}, nullptr, nullptr, s0r, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {5, 11, 13}, nullptr, nullptr, s1g, ws, true, true);
+  (void)Glm5NextForwardTokensGpu(dw, {5, 11, 13}, nullptr, nullptr, s1r, ws, true, true);
+
+  // Step 1: pos={2, 3} -> both dense (sl=3,4 <= 4), captures graph #1.
+  {
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {17, 19}, ws, true);
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {17}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {19}, nullptr, nullptr, s1r, ws, true, true);
+    CHECK(count_graphs() == 1);
+    check_close(bg, 0, r0, V, "batched_graph_step1_dense");
+    check_close(bg, 1, r1, V, "batched_graph_step1_dense");
+  }
+  // Step 2: pos={3, 4} -> mixed dense (sl=4) + sparse (sl=5), transitions slot 1 dense->sparse, captures graph #2.
+  {
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {23, 29}, ws, true);
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {23}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {29}, nullptr, nullptr, s1r, ws, true, true);
+    CHECK(count_graphs() == 2);
+    check_close(bg, 0, r0, V, "batched_graph_step2_mixed");
+    check_close(bg, 1, r1, V, "batched_graph_step2_mixed");
+  }
+  // Step 3: pos={4, 5} -> both sparse, captures graph #3.
+  {
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {31, 37}, ws, true);
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {31}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {37}, nullptr, nullptr, s1r, ws, true, true);
+    CHECK(count_graphs() == 3);
+    check_close(bg, 0, r0, V, "batched_graph_step3_sparse");
+    check_close(bg, 1, r1, V, "batched_graph_step3_sparse");
+  }
+  // Step 4: pos={5, 6} -> both sparse, MUST replay graph #3 with zero new capture!
+  {
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {41, 43}, ws, true);
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {41}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {43}, nullptr, nullptr, s1r, ws, true, true);
+    CHECK(count_graphs() == 3);
+    check_close(bg, 0, r0, V, "batched_graph_step4_replay");
+    check_close(bg, 1, r1, V, "batched_graph_step4_replay");
+  }
+  // Step 5: warm_mask transition {1, 0} -> new graph #4, slot 1 MTP untouched.
+  {
+    const int s1_mtp_before = s1g.mtp_warmed_pos;
+    const std::vector<uint8_t> wm{1u, 0u};
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {47, 53}, ws, std::span<const uint8_t>(wm));
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {47}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {53}, nullptr, nullptr, s1r, ws, true, false);
+    CHECK(count_graphs() == 4);
+    CHECK(s1g.mtp_warmed_pos == s1_mtp_before);
+    check_close(bg, 0, r0, V, "batched_graph_step5_warm_mask");
+    check_close(bg, 1, r1, V, "batched_graph_step5_warm_mask");
+  }
+  // Step 6: head_screen_hint transition 0 -> 1 -> new graph #5, exact parity.
+  {
+    ws.SetHeadScreenHint(crucible::HeadScreenHint::kGreedy);
+    const auto bg = Glm5NextForwardBatchedDecodeGpu(dw, {&s0g, &s1g}, {59, 61}, ws, true);
+    ws.SetHeadScreenHint(crucible::HeadScreenHint::kExact);
+    const auto r0 = Glm5NextForwardTokensGpu(dw, {59}, nullptr, nullptr, s0r, ws, true, true);
+    const auto r1 = Glm5NextForwardTokensGpu(dw, {61}, nullptr, nullptr, s1r, ws, true, true);
+    CHECK(count_graphs() == 5);
+    check_close(bg, 0, r0, V, "batched_graph_step6_head_hint");
+    check_close(bg, 1, r1, V, "batched_graph_step6_head_hint");
+  }
+
+  // (b) B=9 regression: slots 0..7 dense (pos=1), slot 8 sparse (pos=24 -> 6 complete blocks vs index_topk=4).
+  // Poison ws.dsa_q_idx and ws.dsa_weights with huge opposing signs so skipping indexer projection on B >= 9 selects
+  // the wrong block on slot 8 (verified RED before fixing any_sparse_dec, GREEN after).
+  {
+    std::vector<std::unique_ptr<Glm5NextDeviceState>> b_st, r_st;
+    std::vector<Glm5NextDeviceState*> b_ptrs;
+    std::vector<int> step_toks(9);
+    std::vector<int> sparse_pfx(24);
+    for (int i = 0; i < 24; ++i) sparse_pfx[static_cast<size_t>(i)] = (i * 11 + 5) % V;
+    for (int b = 0; b < 9; ++b) {
+      b_st.push_back(std::make_unique<Glm5NextDeviceState>(cfg, ctx));
+      r_st.push_back(std::make_unique<Glm5NextDeviceState>(cfg, ctx));
+      b_ptrs.push_back(b_st.back().get());
+      const std::vector<int> pfx = (b < 8) ? std::vector<int>{3 + b} : sparse_pfx;
+      (void)Glm5NextForwardTokensGpu(dw, pfx, nullptr, nullptr, *b_st.back(), ws, true, false);
+      (void)Glm5NextForwardTokensGpu(dw, pfx, nullptr, nullptr, *r_st.back(), ws, true, false);
+      step_toks[static_cast<size_t>(b)] = 30 + b;
+    }
+    std::vector<float> bad_q(9u * static_cast<size_t>(cfg.geom.IndexerQWidth()), -500.0f);
+    std::vector<float> bad_w(9u * static_cast<size_t>(cfg.geom.index_n_heads), -500.0f);
+    HIP_OK(hipMemcpy(ws.dsa_q_idx, bad_q.data(), bad_q.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ws.dsa_weights, bad_w.data(), bad_w.size() * sizeof(float), hipMemcpyHostToDevice));
+    const auto bg9 = Glm5NextForwardBatchedDecodeGpu(dw, b_ptrs, step_toks, ws, false);
+    for (int b = 0; b < 9; ++b) {
+      const auto ref_b = Glm5NextForwardTokensGpu(dw, {step_toks[static_cast<size_t>(b)]}, nullptr, nullptr,
+                                                  *r_st[static_cast<size_t>(b)], ws, true, false);
+      check_close(bg9, b, ref_b, V, "batched_decode_b9_slot8_sparse");
+    }
+  }
+  if (g_failures == 0) {
+    std::printf("[glm5next] batched decode graph (replay/transition/keys) + B=9 sparse slot 8 parity OK\n");
+  }
+}
+
 // Pure-host EXL3 linear helper matching GPU LaunchGlm5NextLinear (for exact CPU reference parity).
 std::vector<float> HostExl3Linear(st::Checkpoint& ck, const std::string& prefix, int in_dim, int out_dim,
                                   bool allow_half, bool check_bias, const float* x_txi, int T) {
@@ -2544,6 +2681,8 @@ int main(int argc, char** argv) {
     }
     CHECK(bad_mask_threw);
   }
+
+  CheckBatchedGraphAndSparseB9(tmp / "batched_graph_b9");
 
   fs::remove_all(tmp);
   if (g_failures != 0) {

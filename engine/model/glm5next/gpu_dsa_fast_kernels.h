@@ -269,8 +269,16 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
   const int warp = tid >> 5;
   const float inv_sqrt_d = rsqrtf(128.0f);
   const float inv_sqrt_h = rsqrtf(32.0f);
+  constexpr int kBufCap = 64;
   __shared__ float s_k[128];
   __shared__ float s_red[8];
+  __shared__ uint32_t s_cand_k[kBufCap];
+  __shared__ int s_cand_id[kBufCap];
+  __shared__ int s_buf_n;
+  __shared__ int s_flush_pos;
+  __shared__ int s_do_flush;
+  if (tid == 0) s_buf_n = 0;
+  __syncthreads();
 
   float qr[4][4];
   float wr[4];
@@ -283,6 +291,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
     wr[ih] = weights_proj_h[h] * inv_sqrt_h;
   }
 
+  // Batch up to 64 survivors per block in LDS before reserving once via global atomicAdd and coalesced flush.
   for (int b = static_cast<int>(blockIdx.x); b < eff_blocks; b += static_cast<int>(gridDim.x)) {
     const uint16_t* kb = Glm5NextResolveKpool(k_pool_bf16_bxd, kpool_segs, page_ids, b, kpool, 128, blk_shift);
     if (tid < 128) s_k[tid] = DsaBf16ToF32(kb[tid]);
@@ -302,21 +311,52 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
     if (lane == 0) s_red[warp] = warp_sum;
     __syncthreads();
     if (tid == 0) {
+      s_do_flush = 0;
       float total = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) total += s_red[w];
       const uint32_t key = DsaFloatToOrderKey(total);
       if (key >= thresh) {
-        const int pos = atomicAdd(&scratch->sample_cand_count, 1);
-        if (pos < kDsaFilterMaxSurvivors) {
-          cand_keys[pos] = key;
-          cand_ids[pos] = b;
+        const int idx = s_buf_n;
+        s_cand_k[idx] = key;
+        s_cand_id[idx] = b;
+        const int next_n = idx + 1;
+        if (next_n == kBufCap) {
+          s_buf_n = 0;
+          s_do_flush = 1;
+          s_flush_pos = atomicAdd(&scratch->sample_cand_count, kBufCap);
         } else {
-          scratch->sample_overflow = 1;
+          s_buf_n = next_n;
         }
       }
     }
     __syncthreads();
+    if (s_do_flush) {
+      if (tid < kBufCap) {
+        const int pos = s_flush_pos + tid;
+        if (pos < kDsaFilterMaxSurvivors) {
+          cand_keys[pos] = s_cand_k[tid];
+          cand_ids[pos] = s_cand_id[tid];
+        } else {
+          scratch->sample_overflow = 1;
+        }
+      }
+      __syncthreads();
+    }
+  }
+  const int rem = s_buf_n;
+  if (rem > 0) {
+    if (tid == 0) s_flush_pos = atomicAdd(&scratch->sample_cand_count, rem);
+    __syncthreads();
+    if (tid < rem) {
+      const int pos = s_flush_pos + tid;
+      if (pos < kDsaFilterMaxSurvivors) {
+        cand_keys[pos] = s_cand_k[tid];
+        cand_ids[pos] = s_cand_id[tid];
+      } else {
+        scratch->sample_overflow = 1;
+      }
+    }
   }
 }
 

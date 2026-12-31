@@ -1301,7 +1301,7 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
         MuseAttnExactKernel<uint16_t><<<dim3(QH, R_PF), 32, 0, stream>>>(
             dq, dg_a, flat, {}, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             QH, KVH, HD, sc, PRE, SWA_CAP, SW, is_f, false, dout_e, nullptr);
-        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3(QH / 4, (R_PF + 15) / 16), 128, 0, stream>>>(
+        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3((R_PF + 15) / 16, QH / 4), 128, 0, stream>>>(
             dq, dg_a, full_i == 2 ? paged : flat, is_f ? nullptr : dwk, is_f ? nullptr : dwv,
             R_PF, PRE, QH, KVH, sc, SW, SWA_CAP, is_f, false, dout_f);
         HIP_OK(hipStreamSynchronize(stream));
@@ -2115,6 +2115,130 @@ int main(int argc, char** argv) {
   TestSpecGqa4<float>(stream);
   TestDecodeGqa16Parity<uint16_t>(stream);
   TestDecodeGqa16Parity<float>(stream);
+  // 0-ULP parity of VisionResidualNormKernel (including delta == y aliasing and d=1536 / d=2048).
+  for (int d : {1536, 2048}) {
+    const int n = 32;
+    uint32_t s = 0x77123456u ^ uint32_t(d);
+    auto rf = [&](float a) {
+      s = s * 1664525u + 1013904223u;
+      return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * a;
+    };
+    std::vector<float> h_delta(size_t(n) * d), h_db(d), h_res(size_t(n) * d), h_g(d), h_nb(d);
+    for (float& v : h_delta) v = rf(0.8f);
+    for (float& v : h_db) v = rf(0.2f);
+    for (float& v : h_res) v = rf(1.0f);
+    for (float& v : h_g) v = 1.0f + rf(0.3f);
+    for (float& v : h_nb) v = rf(0.1f);
+    float *dd = nullptr, *ddb = nullptr, *dr_ref = nullptr, *dr_new = nullptr, *dg = nullptr, *dnb = nullptr,
+          *dy_ref = nullptr, *dd_alias = nullptr;
+    const size_t mat_b = h_delta.size() * sizeof(float), vec_b = size_t(d) * sizeof(float);
+    HIP_OK(hipMalloc(&dd, mat_b));
+    HIP_OK(hipMalloc(&ddb, vec_b));
+    HIP_OK(hipMalloc(&dr_ref, mat_b));
+    HIP_OK(hipMalloc(&dr_new, mat_b));
+    HIP_OK(hipMalloc(&dg, vec_b));
+    HIP_OK(hipMalloc(&dnb, vec_b));
+    HIP_OK(hipMalloc(&dy_ref, mat_b));
+    HIP_OK(hipMalloc(&dd_alias, mat_b));
+    HIP_OK(hipMemcpy(dd, h_delta.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dd_alias, h_delta.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(ddb, h_db.data(), vec_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dr_ref, h_res.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dr_new, h_res.data(), mat_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dg, h_g.data(), vec_b, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dnb, h_nb.data(), vec_b, hipMemcpyHostToDevice));
+    VisionEpilogueKernel<<<(n * d + 255) / 256, 256, 0, stream>>>(dd, ddb, d, n * d, dr_ref);
+    VisionNormKernel<<<n, 256, 0, stream>>>(dr_ref, dg, dnb, d, dy_ref);
+    VisionResidualNormKernel<<<n, 256, 0, stream>>>(dd_alias, ddb, dr_new, dg, dnb, d, dd_alias);
+    HIP_OK(hipStreamSynchronize(stream));
+    std::vector<float> rr(h_res.size()), rn(h_res.size()), yr(h_res.size()), yn(h_res.size());
+    HIP_OK(hipMemcpy(rr.data(), dr_ref, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(rn.data(), dr_new, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(yr.data(), dy_ref, mat_b, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(yn.data(), dd_alias, mat_b, hipMemcpyDeviceToHost));
+    CHECK(std::memcmp(rr.data(), rn.data(), mat_b) == 0);
+    CHECK(std::memcmp(yr.data(), yn.data(), mat_b) == 0);
+    HIP_OK(hipFree(dd));
+    HIP_OK(hipFree(ddb));
+    HIP_OK(hipFree(dr_ref));
+    HIP_OK(hipFree(dr_new));
+    HIP_OK(hipFree(dg));
+    HIP_OK(hipFree(dnb));
+    HIP_OK(hipFree(dy_ref));
+    HIP_OK(hipFree(dd_alias));
+  }
+  // 0-ULP parity of MuseTileSiluPanelKernel<128/256> vs HalfOut + MuseSiluMulHalfPackPanelKernel (bf16_act false/true).
+  for (bool bf16_act : {false, true}) {
+    for (int rows : {128, 137, 192, 257}) {
+      const int in_d = 256, out_d = 256;
+      const int panel_r = MusePanelRows(rows);
+      uint32_t s = 0x33a1b2c3u ^ uint32_t(rows) ^ (bf16_act ? 0x100u : 0u);
+      auto rf = [&](float a) {
+        s = s * 1664525u + 1013904223u;
+        return (float(int32_t(s >> 8)) / float(1 << 23) - 1.0f) * a;
+      };
+      std::vector<uint16_t> h_xp(size_t(panel_r) * in_d), h_wt(size_t(out_d) * in_d);
+      std::vector<__half> h_svh(out_d), h_dsuh(out_d), h_g(size_t(rows) * out_d);
+      for (auto& v : h_xp) { const __half h = __float2half(rf(0.5f)); std::memcpy(&v, &h, 2); }
+      for (auto& v : h_wt) { const __half h = __float2half(rf(0.5f)); std::memcpy(&v, &h, 2); }
+      for (auto& v : h_svh) v = __float2half(rf(1.2f));
+      for (auto& v : h_dsuh) v = __float2half(rf(1.2f));
+      for (auto& v : h_g) v = __float2half(rf(2.0f));
+      uint16_t *dxp = nullptr, *dwt = nullptr, *dp_ref = nullptr, *dp_new = nullptr;
+      __half *dsvh = nullptr, *ddsuh = nullptr, *dg = nullptr, *du = nullptr;
+      const size_t pan_b = size_t(panel_r) * out_d * sizeof(uint16_t);
+      HIP_OK(hipMalloc(&dxp, h_xp.size() * 2));
+      HIP_OK(hipMalloc(&dwt, h_wt.size() * 2));
+      HIP_OK(hipMalloc(&dsvh, size_t(out_d) * 2));
+      HIP_OK(hipMalloc(&ddsuh, size_t(out_d) * 2));
+      HIP_OK(hipMalloc(&dg, h_g.size() * 2));
+      HIP_OK(hipMalloc(&du, h_g.size() * 2));
+      HIP_OK(hipMalloc(&dp_ref, pan_b));
+      HIP_OK(hipMalloc(&dp_new, pan_b));
+      HIP_OK(hipMemcpy(dxp, h_xp.data(), h_xp.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dwt, h_wt.data(), h_wt.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dsvh, h_svh.data(), size_t(out_d) * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(ddsuh, h_dsuh.data(), size_t(out_d) * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dg, h_g.data(), h_g.size() * 2, hipMemcpyHostToDevice));
+      HIP_OK(hipMemset(dp_ref, 0xA5, pan_b));
+      HIP_OK(hipMemset(dp_new, 0x5A, pan_b));
+      const int blk256 = ((rows + 255) / 256) * (out_d >> 7);
+      MuseTileProductKernel<256, false, true><<<blk256, 256, 0, stream>>>(
+          dxp, dwt, dsvh, du, out_d, in_d, rows, out_d);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, panel_r / 16), 256, 0, stream>>>(
+          dg, du, ddsuh, reinterpret_cast<crucible::U32x4*>(dp_ref), out_d, rows, bf16_act);
+      MuseTileSiluPanelKernel<256><<<blk256, 256, 0, stream>>>(
+          dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
+      HIP_OK(hipStreamSynchronize(stream));
+      std::vector<uint16_t> pr(size_t(panel_r) * out_d), pn(size_t(panel_r) * out_d);
+      HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);
+
+      HIP_OK(hipMemset(dp_ref, 0xA5, pan_b));
+      HIP_OK(hipMemset(dp_new, 0x5A, pan_b));
+      const int blk128 = ((rows + 127) / 128) * (out_d >> 7);
+      MuseTileProductKernel<128, false, true><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, du, out_d, in_d, rows, out_d);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, panel_r / 16), 256, 0, stream>>>(
+          dg, du, ddsuh, reinterpret_cast<crucible::U32x4*>(dp_ref), out_d, rows, bf16_act);
+      MuseTileSiluPanelKernel<128><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
+      HIP_OK(hipStreamSynchronize(stream));
+      HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);
+      HIP_OK(hipFree(dxp));
+      HIP_OK(hipFree(dwt));
+      HIP_OK(hipFree(dsvh));
+      HIP_OK(hipFree(ddsuh));
+      HIP_OK(hipFree(dg));
+      HIP_OK(hipFree(du));
+      HIP_OK(hipFree(dp_ref));
+      HIP_OK(hipFree(dp_new));
+    }
+  }
+  std::printf("[muse] VisionResidualNorm + MuseTileSiluPanel 0-ULP parity OK\n");
   HIP_OK(hipStreamDestroy(stream));
 
   std::string plugin_path;
@@ -2128,6 +2252,67 @@ int main(int argc, char** argv) {
     RunPluginTurnEndSuite(tmp, plugin_path);
   }
   fs::remove_all(tmp);
+
+  // 0-ULP parity of MuseAttnPrefillGqa8Kernel vs MuseAttnPrefillGqa4Kernel (full & SWA, R=337, pos0=512).
+  {
+    constexpr int R = 337, pos0 = 512, QH = 32, KVH = 2, HD = 128, SWA = 2048;
+    const int k_total = pos0 + R;
+    std::vector<float> hq(size_t(R) * QH * HD), hgate(size_t(R) * QH * HD);
+    std::vector<uint16_t> hk(size_t(k_total) * KVH * HD), hv(size_t(k_total) * KVH * HD);
+    for (size_t i = 0; i < hq.size(); ++i) {
+      hq[i] = std::sin(float((i * 13 + 7) % 1009) * 0.01f) * 0.4f;
+      hgate[i] = std::cos(float((i * 17 + 3) % 997) * 0.01f) * 0.5f;
+    }
+    auto to_bf16 = [](float x) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &x, sizeof(u));
+      return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    for (size_t i = 0; i < hk.size(); ++i) {
+      hk[i] = to_bf16(std::sin(float((i * 29 + 11) % 1013) * 0.01f) * 0.35f);
+      hv[i] = to_bf16(std::cos(float((i * 31 + 5) % 1019) * 0.01f) * 0.35f);
+    }
+    float *dq = nullptr, *dgate = nullptr, *do4 = nullptr, *do16 = nullptr;
+    uint16_t *dk = nullptr, *dv = nullptr;
+    HIP_OK(hipMalloc(&dq, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&dgate, hgate.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&do4, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&do16, hq.size() * sizeof(float)));
+    HIP_OK(hipMalloc(&dk, hk.size() * sizeof(uint16_t)));
+    HIP_OK(hipMalloc(&dv, hv.size() * sizeof(uint16_t)));
+    HIP_OK(hipMemcpy(dq, hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dgate, hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dk, hk.data(), hk.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dv, hv.data(), hv.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    MuseKvView<uint16_t> kv_view{};
+    kv_view.k = dk;
+    kv_view.v = dv;
+    const float scale = 1.0f / std::sqrt(float(HD));
+    for (bool is_full : {true, false}) {
+      for (bool bf16_act : {false, true}) {
+        MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 4), 128>>>(
+            dq, dgate, kv_view, nullptr, nullptr, R, pos0, QH, KVH, scale, SWA, k_total, is_full, bf16_act, do4);
+        MuseAttnPrefillGqa8Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 8), 256>>>(
+            dq, dgate, kv_view, nullptr, nullptr, R, pos0, QH, KVH, scale, SWA, k_total, is_full, bf16_act, do16);
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> ho4(hq.size()), ho16(hq.size());
+        HIP_OK(hipMemcpy(ho4.data(), do4, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(ho16.data(), do16, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
+        if (std::memcmp(ho4.data(), ho16.data(), hq.size() * sizeof(float)) != 0) {
+          std::fprintf(stderr, "FAIL: MuseAttnPrefillGqa8 0-ULP parity mismatch (is_full=%d bf16=%d)\n",
+                       int(is_full), int(bf16_act));
+          ++g_failures;
+        }
+      }
+    }
+    HIP_OK(hipFree(dq));
+    HIP_OK(hipFree(dgate));
+    HIP_OK(hipFree(do4));
+    HIP_OK(hipFree(do16));
+    HIP_OK(hipFree(dk));
+    HIP_OK(hipFree(dv));
+    std::printf("  [PASS] MuseAttnPrefillGqa8Kernel 0-ULP parity (full & SWA, bf16=0/1)\n");
+  }
 
   if (g_failures == 0) {
     std::printf("PASS: test_muse_glimmer_gpu_parity (all suites passed)\n");

@@ -4936,10 +4936,64 @@ int main() {
       check_sampled("DSA SampledFilter normal (host len)", false, false);
       check_sampled("DSA SampledFilter normal (pos0_dev)", true, false);
 
+      // Force multi-flush (>64 survivors/block across 80 blocks, below 16384 overflow) for batched LDS survivor buffering.
+      {
+        std::vector<uint16_t> hk_hi(hk_bf16);
+        for (int b = 0; b < kMaxB; ++b) {
+          // Make ~10000 blocks high-scoring so each of 80 blocks flushes > 1 full 64-entry LDS buffer + partial tail.
+          if ((b % 3) != 0) continue;
+          for (int d = 0; d < kIdxD; ++d) hk_hi[size_t(b) * kIdxD + d] = f32_to_bf16_u(0.5f + 0.0001f * float(b & 63));
+        }
+        HIP_CHECK(hipMemcpy(dk.ptr, hk_hi.data(), hk_hi.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+        check_sampled("SampledFilter LDS batch multi-flush (>64/block)", true, false);
+        HIP_CHECK(hipMemcpy(dk.ptr, hk_bf16.data(), hk_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+      }
+
       // Force overflow via constant keys (every block ties at threshold -> gated fallback executes!).
       std::vector<uint16_t> hk_const(hk_bf16.size(), f32_to_bf16_u(0.25f));
       HIP_CHECK(hipMemcpy(dk.ptr, hk_const.data(), hk_const.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
       check_sampled("DSA SampledFilter overflow fallback", true, true);
+      HIP_CHECK(hipMemcpy(dk.ptr, hk_bf16.data(), hk_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    }
+
+    auto fill_rand_f = [](std::vector<float>& v, uint32_t seed, float scale = 1.0f) {
+      std::mt19937 g(seed);
+      std::uniform_real_distribution<float> dist(-scale, scale);
+      for (float& x : v) x = dist(g);
+    };
+
+    // (4) Per-route MoE down_out combine == Glm5NextMoeDownOutCombineKernel (0-ULP)!
+    {
+      constexpr int H = 4096, K = 8, E = 16;
+      std::vector<float> hsvh_f(size_t(E) * H);
+      fill_rand_f(hsvh_f, 8800u, 0.7f);
+      std::vector<__half> hsvh(hsvh_f.size());
+      for (size_t i = 0; i < hsvh.size(); ++i) hsvh[i] = __float2half(hsvh_f[i]);
+      DevBuf<__half> dsvh(hsvh);
+      std::vector<Glm5NextDeviceExpert> hexp(E);
+      for (int e = 0; e < E; ++e) hexp[size_t(e)].down.svh = dsvh.ptr + size_t(e) * H;
+      DevBuf<Glm5NextDeviceExpert> dexp(hexp);
+      for (int tc : {1, 4, 8}) {
+        for (int S : {1, 4}) {
+          std::vector<int> hids(size_t(tc) * K);
+          std::vector<float> hwt(size_t(tc) * K);
+          std::vector<float> hpart(size_t(tc) * K * size_t(S) * H);
+          std::vector<float> hsh(size_t(tc) * H);
+          for (int i = 0; i < tc * K; ++i) hids[size_t(i)] = (i * 5 + tc) % E;
+          fill_rand_f(hwt, 8900u + uint32_t(tc * 17 + S), 0.2f);
+          fill_rand_f(hpart, 8901u + uint32_t(tc * 17 + S), 0.3f);
+          fill_rand_f(hsh, 8902u + uint32_t(tc * 17 + S), 0.5f);
+          DevBuf<int> dids(hids);
+          DevBuf<float> dwt(hwt), dpart(hpart), dsh(hsh), dref(size_t(tc) * H), dnew(size_t(tc) * H);
+          const int out_w = tc * (H / 128);
+          hipLaunchKernelGGL(Glm5NextMoeDownOutCombineKernel, dim3(unsigned((out_w + 7) / 8)), dim3(256), 0, nullptr,
+                             dexp.ptr, dids.ptr, dwt.ptr, dpart.ptr, dsh.ptr, tc, K, H, dref.ptr, S);
+          hipLaunchKernelGGL(Glm5NextMoeDownOutCombinePerRouteKernel, dim3(unsigned(out_w)), dim3(256), 0, nullptr,
+                             dexp.ptr, dids.ptr, dwt.ptr, dpart.ptr, dsh.ptr, tc, H, dnew.ptr, S);
+          HIP_CHECK(hipDeviceSynchronize());
+          CheckPrefillBits("MoeDownOutCombinePerRoute 0-ULP", dref, dnew);
+        }
+      }
     }
   }
 

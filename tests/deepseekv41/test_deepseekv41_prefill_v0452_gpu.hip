@@ -810,6 +810,44 @@ int main() {
   TestPackedWoAK6(stream);
   TestRouterWmma(stream);
   TestIndexerIu4(stream);
+  // 0-ULP parity of vectorized Dsv41CompactUniqueCandBlocksKernel across edge sizes and caps.
+  {
+    for (int nb : {1, 255, 256, 4095, 4096, 8211}) {
+      for (int mode = 0; mode < 3; ++mode) {
+        std::vector<uint8_t> hp(nb, 0u);
+        std::vector<int> exp_u;
+        uint32_t s = 0x1901u ^ uint32_t(nb * 17 + mode);
+        for (int b = 0; b < nb; ++b) {
+          s = s * 1664525u + 1013904223u;
+          const bool set = (mode == 1) || (mode == 2 && ((s >> 24) < 37u));
+          if (set) { hp[b] = 1u; exp_u.push_back(b); }
+        }
+        const int cap = (mode == 1 && nb > 32) ? 32 : nb;
+        for (int misalign : {0, 1, 7}) {
+          uint8_t* dp_raw = nullptr;
+          int *dmap = nullptr, *du = nullptr, *dmeta = nullptr;
+          HIP_OK(hipMalloc(&dp_raw, nb + misalign)); HIP_OK(hipMalloc(&dmap, nb * 4));
+          HIP_OK(hipMalloc(&du, std::max(1, cap) * 4)); HIP_OK(hipMalloc(&dmeta, 12));
+          HIP_OK(hipMemset(dp_raw, 0x01, misalign));
+          HIP_OK(hipMemcpy(dp_raw + misalign, hp.data(), nb, hipMemcpyHostToDevice));
+          HIP_OK(hipMemset(dmap, 0xFF, nb * 4));
+          hipLaunchKernelGGL(Dsv41CompactUniqueCandBlocksKernel, dim3(1), dim3(256), 0, stream,
+                             dp_raw + misalign, nb, cap, dmap, du, dmeta);
+          HIP_OK(hipStreamSynchronize(stream));
+          int meta[3] = {-1, -1, -1};
+          std::vector<int> hmap(nb), hu(std::max(1, cap));
+          HIP_OK(hipMemcpy(meta, dmeta, 12, hipMemcpyDeviceToHost));
+          HIP_OK(hipMemcpy(hmap.data(), dmap, nb * 4, hipMemcpyDeviceToHost));
+          HIP_OK(hipMemcpy(hu.data(), du, std::max(1, cap) * 4, hipMemcpyDeviceToHost));
+          const int exp_cnt = std::min(static_cast<int>(exp_u.size()), cap);
+          CHECK(meta[0] == exp_cnt && meta[1] == 0 && meta[2] == 0);
+          for (int i = 0; i < exp_cnt; ++i) CHECK(hu[i] == exp_u[i] && hmap[exp_u[i]] == i);
+          HIP_OK(hipFree(dp_raw)); HIP_OK(hipFree(dmap)); HIP_OK(hipFree(du)); HIP_OK(hipFree(dmeta));
+        }
+      }
+    }
+  }
+  std::printf("  Vectorized CompactUniqueCandBlocks 0-ULP parity: ALL PASS\n");
   RunV0452HcFusedCases(stream, g_failures);
   TestLongPrefill1214(exact_mode, stream);
   HIP_OK(hipStreamSynchronize(stream));

@@ -8,8 +8,10 @@
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
 #include "gpu_decode_gqa16.h"
+#include "gpu_prefill_gqa8.h"
 #include "gpu_spec_attn_gqa4.h"
 #include "gpu_vision_attention.h"
+#include "gpu_vision_norm.h"
 
 #include <algorithm>
 #include <array>
@@ -258,12 +260,16 @@ inline void EnqueueMuseForwardSingleBody(
             ws.q, ws.gate, caches, stages, meta, R, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_tree, meta_dev);
       } else if (!exact && R >= 2 && stage == nullptr && g.head_dim == 128) {
-        if ((g.q_heads % 4) == 0 && (g.GqaRatio() % 4) == 0) {
-          MuseAttnPrefillGqa4Kernel<Kv><<<dim3(g.q_heads / 4, (R + 15) / 16), 128, 0, stream>>>(
+        if (R >= 160 && (g.q_heads % 8) == 0 && (g.GqaRatio() % 8) == 0) {
+          MuseAttnPrefillGqa8Kernel<Kv><<<dim3((R + 15) / 16, g.q_heads / 8), 256, 0, stream>>>(
+              ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
+              R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
+        } else if ((g.q_heads % 4) == 0 && (g.GqaRatio() % 4) == 0) {
+          MuseAttnPrefillGqa4Kernel<Kv><<<dim3((R + 15) / 16, g.q_heads / 4), 128, 0, stream>>>(
               ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
               R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
         } else {
-          MuseAttnPrefillWmmaKernel<Kv><<<dim3(g.q_heads, (R + 15) / 16), 128, 0, stream>>>(
+          MuseAttnPrefillWmmaKernel<Kv><<<dim3((R + 15) / 16, g.q_heads), 128, 0, stream>>>(
               ws.q, ws.gate, cache, write_to_kv ? nullptr : ws.k, write_to_kv ? nullptr : ws.v,
               R, pos0, g.q_heads, g.kv_heads, attn_scale, g.sliding_window, st.swa_cap, dl.is_full, bf16_act, ws.attn);
         }
@@ -323,18 +329,33 @@ inline void EnqueueMuseForwardSingleBody(
           dl.mlp_gate.tiles, dl.mlp_gate.svh, dl.mlp_gate.k, dl.mlp_gate.front_s,
           dl.mlp_gate.in_dim, dl.mlp_gate.out_dim, dl.mlp_gate.out_dim, R,
           reinterpret_cast<const uint16_t*>(ws.exl3_xh), gu_tile, ws.mlp_g, stream);
-      LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
-          dl.mlp_up.tiles, dl.mlp_up.svh, dl.mlp_up.k, dl.mlp_up.front_s,
-          dl.mlp_up.in_dim, dl.mlp_up.out_dim, dl.mlp_up.out_dim, R,
-          reinterpret_cast<const uint16_t*>(ws.exl3_xh + job_halves), gu_tile, ws.mlp_u, stream);
-      MuseSiluMulHalfPackPanelKernel<<<dim3(dl.mlp_down.in_dim / 128, panel_r / 16), 256, 0, stream>>>(
-          reinterpret_cast<const __half*>(ws.mlp_g), reinterpret_cast<const __half*>(ws.mlp_u),
-          dl.mlp_down.suh, reinterpret_cast<crucible::U32x4*>(ws.exl3_xh), dl.mlp_down.in_dim, R, bf16_act);
-      HIP_OK(hipGetLastError());
-      LaunchMuseExpandTileProduct<false, /*HalfOut=*/false>(
-          dl.mlp_down.tiles, dl.mlp_down.svh, dl.mlp_down.k, dl.mlp_down.front_s,
-          dl.mlp_down.in_dim, dl.mlp_down.out_dim, dl.mlp_down.out_dim, R,
-          reinterpret_cast<const uint16_t*>(ws.exl3_xh), down_tile, ws.o, stream);
+      const bool silu_panel_fits = down_panel_halves <= size_t(ws.max_tokens) * size_t(dl.mlp_down.in_dim) * 2u;
+      if (silu_panel_fits) {
+        // Fuse SwiGLU + WHT-128 down-panel pack into mlp_up epilogue, writing into ws.mlp_u (disjoint from exl3_xh).
+        auto* down_panel = reinterpret_cast<uint16_t*>(ws.mlp_u);
+        LaunchMuseExpandSiluPanel(
+            dl.mlp_up.tiles, dl.mlp_up.svh, dl.mlp_up.k, dl.mlp_up.front_s,
+            dl.mlp_up.in_dim, dl.mlp_up.out_dim, R,
+            reinterpret_cast<const uint16_t*>(ws.exl3_xh + job_halves), gu_tile,
+            reinterpret_cast<const __half*>(ws.mlp_g), dl.mlp_down.suh, bf16_act, down_panel, stream);
+        LaunchMuseExpandTileProduct<false, /*HalfOut=*/false>(
+            dl.mlp_down.tiles, dl.mlp_down.svh, dl.mlp_down.k, dl.mlp_down.front_s,
+            dl.mlp_down.in_dim, dl.mlp_down.out_dim, dl.mlp_down.out_dim, R,
+            down_panel, down_tile, ws.o, stream);
+      } else {
+        LaunchMuseExpandTileProduct<false, /*HalfOut=*/true>(
+            dl.mlp_up.tiles, dl.mlp_up.svh, dl.mlp_up.k, dl.mlp_up.front_s,
+            dl.mlp_up.in_dim, dl.mlp_up.out_dim, dl.mlp_up.out_dim, R,
+            reinterpret_cast<const uint16_t*>(ws.exl3_xh + job_halves), gu_tile, ws.mlp_u, stream);
+        MuseSiluMulHalfPackPanelKernel<<<dim3(dl.mlp_down.in_dim / 128, panel_r / 16), 256, 0, stream>>>(
+            reinterpret_cast<const __half*>(ws.mlp_g), reinterpret_cast<const __half*>(ws.mlp_u),
+            dl.mlp_down.suh, reinterpret_cast<crucible::U32x4*>(ws.exl3_xh), dl.mlp_down.in_dim, R, bf16_act);
+        HIP_OK(hipGetLastError());
+        LaunchMuseExpandTileProduct<false, /*HalfOut=*/false>(
+            dl.mlp_down.tiles, dl.mlp_down.svh, dl.mlp_down.k, dl.mlp_down.front_s,
+            dl.mlp_down.in_dim, dl.mlp_down.out_dim, dl.mlp_down.out_dim, R,
+            reinterpret_cast<const uint16_t*>(ws.exl3_xh), down_tile, ws.o, stream);
+      }
     } else {
       LaunchLayerMlpGateUp(dl, ws.h, R, ws, stream, force_exact);
       if (down_tile && down_panel_halves <= ws.exl3_xh_cap_halves) {
@@ -1258,27 +1279,6 @@ __global__ void __launch_bounds__(256) VisionPositionKernel(float* x, const floa
   }
 }
 
-// LayerNorm uses the population variance. Only the final perception RMSNorm omits centering and gain.
-__global__ void __launch_bounds__(256) VisionNormKernel(const float* x, const float* gain, const float* bias,
-                                                         int d, float* y) {
-  __shared__ float scratch[8];
-  const int tid = int(threadIdx.x), base = int(blockIdx.x) * d;
-  float mean = 0, sum = 0;
-  if (gain) {
-    for (int j = tid; j < d; j += 256) mean += x[base + j];
-    mean = MuseBlockSum256(mean, scratch) / float(d);
-  }
-  for (int j = tid; j < d; j += 256) {
-    const float t = x[base + j] - mean;
-    sum = fmaf(t, t, sum);
-  }
-  const float inv = rsqrtf(MuseBlockSum256(sum, scratch) / float(d) + VisionGeometry::eps);
-  for (int j = tid; j < d; j += 256) {
-    const float t = (x[base + j] - mean) * inv;
-    y[base + j] = gain ? fmaf(t, gain[j], bias[j]) : t;
-  }
-}
-
 __global__ void __launch_bounds__(256) VisionQkvKernel(float* q, float* k, float* v, const float* qb,
     const float* kb, const float* vb, const VisionPatch* order, int cols, int d, int dim) {
   const int row = int(blockIdx.x), half = dim / 2;
@@ -1415,6 +1415,10 @@ inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, Vis
     VisionEpilogueKernel<<<(elems + 255) / 256, 256, 0, stream>>>(x, bias, cols, elems, residual);
     HIP_OK(hipGetLastError());
   };
+  auto residual_norm = [&](const float* delta, const float* delta_bias, const GpuVisionWeights::Norm& ln, float* y) {
+    VisionResidualNormKernel<<<n, 256, 0, stream>>>(delta, delta_bias, buf.x, ln.weight, ln.bias, d, y);
+    HIP_OK(hipGetLastError());
+  };
   VisionPatchKernel<<<n, 256, 0, stream>>>(buf.rgb, buf.order, grid.cols, buf.tmp);
   HIP_OK(hipGetLastError());
   if (w.patch.dense_w && d % 32 == 0) {
@@ -1426,12 +1430,12 @@ inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, Vis
   VisionPositionKernel<<<n, 256, 0, stream>>>(buf.x, w.positions, d, buf.order);
   HIP_OK(hipGetLastError());
   norm(w.pre, buf.x);
+  if (v.layers > 0) norm(w.layers[0].norm1, buf.norm);
   float* q = buf.tmp;
   float* k = q + n * d;
   float* values = k + n * d;
   for (int i = 0; i < v.layers; ++i) {
     const auto& l = w.layers[i];
-    norm(l.norm1, buf.norm);
     linear(l.q, buf.norm, n, q);
     linear(l.k, buf.norm, n, k);
     linear(l.v, buf.norm, n, values);
@@ -1448,16 +1452,16 @@ inline std::vector<float> EncodeVisionGpu(const VisionDeviceWeights& device, Vis
       HIP_OK(hipGetLastError());
     }
     linear(l.output, buf.norm, n, buf.tmp);
-    finish(buf.tmp, l.ob, n, d, buf.x);
-    norm(l.norm2, buf.norm);
+    residual_norm(buf.tmp, l.ob, l.norm2, buf.norm);
     if (!TryVisionMlpPanel(l, buf, ws, n, exact, stream)) {
       linear(l.up, buf.norm, n, buf.tmp);
       finish(buf.tmp, l.ub, n, v.intermediate);
       linear(l.down, buf.tmp, n, buf.norm);
     }
-    finish(buf.norm, l.db, n, d, buf.x);
+    const auto& next_ln = (i + 1 < v.layers) ? w.layers[i + 1].norm1 : w.post;
+    residual_norm(buf.norm, l.db, next_ln, buf.norm);
   }
-  norm(w.post, buf.norm);
+  if (v.layers == 0) norm(w.post, buf.norm);
   VisionShuffleKernel<<<n, 256, 0, stream>>>(buf.norm, buf.order, grid.cols, d, buf.tmp);
   HIP_OK(hipGetLastError());
   linear(w.fc1, buf.tmp, rows, buf.x);

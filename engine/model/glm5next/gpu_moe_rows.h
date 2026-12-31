@@ -246,4 +246,60 @@ inline void LaunchGlm5NextMoeFewRows(uint32_t k_mask, const Glm5NextDeviceExpert
   HIP_OK(hipGetLastError());
 }
 
+// Stage 2b per-route parallel combine for top_k == 8 and small T (0-ULP exact with Glm5NextMoeDownOutCombineKernel).
+// Launches one 256-thread block (8 warps, one warp per route k=0..7) per (token, 128-col output block), saturating 32 CUs
+// at T=1 instead of 4 blocks, then warp 0 accumulates in exact ascending k=0..7 fmaf order. LDS: 4,128 B. SCRATCH=0.
+__global__ void __launch_bounds__(256) Glm5NextMoeDownOutCombinePerRouteKernel(
+    const Glm5NextDeviceExpert* __restrict__ experts, const int* __restrict__ topk_ids_txk,
+    const float* __restrict__ topk_weights_txk, const float* __restrict__ part_down,
+    const float* __restrict__ shared_out_txh, int T, int H, float* __restrict__ out_txh, int S = 1) {
+  const int blocks_per_row = H >> 7;
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= T * blocks_per_row) return;
+  const int t = b / blocks_per_row;
+  const int blk = b - t * blocks_per_row;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int k = tid >> 5;   // 0..7: route index
+  const int lane = tid & 31;
+
+  alignas(16) __shared__ float s_part[8][128];
+  __shared__ float s_wt[8];
+
+  const int tk = t * 8 + k;
+  const int e = topk_ids_txk[tk];
+  if (lane == 0) s_wt[k] = topk_weights_txk[tk];
+  crucible::LinJob jd{};
+  jd.svh = experts[e].down.svh;
+  jd.partial = const_cast<float*>(part_down + static_cast<size_t>(tk) * static_cast<size_t>(S) * static_cast<size_t>(H));
+  jd.O = H;
+  jd.S = S;
+  jd.R = 1;
+  float vd[4];
+  crucible::LinOutBlock(jd, 0, blk, vd);
+  *reinterpret_cast<float4*>(&s_part[k][lane * 4]) = make_float4(vd[0], vd[1], vd[2], vd[3]);
+  __syncthreads();
+
+  if (k == 0) {
+    const int c0 = blk * 128 + lane * 4;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (shared_out_txh) {
+      const float* sh = shared_out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[i] = sh[i];
+    }
+#pragma unroll
+    for (int rk = 0; rk < 8; ++rk) {
+      const float wt = s_wt[rk];
+      const float4 v4 = *reinterpret_cast<const float4*>(&s_part[rk][lane * 4]);
+      acc[0] = fmaf(wt, v4.x, acc[0]);
+      acc[1] = fmaf(wt, v4.y, acc[1]);
+      acc[2] = fmaf(wt, v4.z, acc[2]);
+      acc[3] = fmaf(wt, v4.w, acc[3]);
+    }
+    float* dst = out_txh + static_cast<size_t>(t) * static_cast<size_t>(H) + c0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dst[i] = acc[i];
+  }
+}
+
 }  // namespace crucible::glm5next
