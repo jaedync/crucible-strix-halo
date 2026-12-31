@@ -155,7 +155,9 @@ class KvSegmentController {
         if (pool_.FindNode(*entry.last_full_key) != path[distance]) continue;
         exclusive = std::min(exclusive, distance);
         const auto suffix = entry.Suffix();
-        if (std::equal(suffix.begin(), suffix.end(), pool_.NodeTokens(path[distance - 1]).begin())) {
+        // A longer suffix would read past the tokens of the page.
+        if (suffix.size() < kKvPageTokens &&
+            std::equal(suffix.begin(), suffix.end(), pool_.NodeTokens(path[distance - 1]).begin())) {
           rows = std::min(rows, distance * kKvPageTokens - suffix.size());
         }
       }
