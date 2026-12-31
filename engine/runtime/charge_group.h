@@ -13,8 +13,8 @@ template<class Result>
 class ChargeGroup {
  public:
   // Adds `bytes` through `update(sum)`, which adds `sum` to the counter and returns the new state. One call of `update`
-  // runs at a time, on the thread of a member of its group. An exception of `update` goes to that member; each other
-  // member then runs its own update, as without a group.
+  // runs at a time, on the thread of a member of its group. A failure of `update` (an exception, or a result whose `ok`
+  // is false) goes to that member; each other member then runs its own update, as without a group.
   template<class Update>
   Result Run(uint64_t bytes, Update&& update) {
     std::unique_lock lock(mutex_);
@@ -34,7 +34,13 @@ class ChargeGroup {
     lock.unlock();
     try {
       Result result = update(sum);
+      bool ok = true;
+      if constexpr (requires { result.ok; }) ok = result.ok;
       lock.lock();
+      if (!ok) {
+        Close(*mine, State::Failed);
+        return result;
+      }
       mine->result = std::move(result);
     } catch (...) {
       if (!lock.owns_lock()) lock.lock();

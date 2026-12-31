@@ -457,6 +457,9 @@ class StateSiblings {
   }
   // false: a live engine holds the folder, or it cannot be read.
   bool ScanFolder(int at, Folder& folder, bool reuse) {
+    // Read before the lock test and the walk: a change after this gives another time than the one that stays with the count.
+    struct stat directory{};
+    const bool known = ::fstat(at, &directory) == 0;
     struct stat info{};
     const StateFd lock = OpenStateLock(at, /*make=*/false);
     if (lock.Valid()) {
@@ -469,9 +472,6 @@ class StateSiblings {
       WalkFailed(folder.name, errno);  // a link, or a file that is not ours: the folder may be in use
       return false;
     }
-    // Read before the walk: a change during the walk gives another time than the one that stays with the count.
-    struct stat directory{};
-    const bool known = ::fstat(at, &directory) == 0;
     const auto walked = walks_.find(folder.name);
     if (reuse && known && walked != walks_.end() && walked->second.Same(directory)) {
       folder.bytes = walked->second.bytes;

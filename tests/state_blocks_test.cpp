@@ -672,6 +672,27 @@ void ChargeGroupCountsOnce() {
     for (auto& thread : threads) thread.join();
     assert(total == accepted && updates <= 8 * 300 && updates > 0);
   }
+  // An update can also report a failure (a busy lock, a full disk). Then each other member tries for itself, so a result
+  // with ok always means that the bytes of that caller are in the count.
+  struct Update { bool ok = false; uint64_t total = 0; };
+  ChargeGroup<Update> failing;
+  std::atomic<uint64_t> total{0}, accepted{0}, calls{0}, refused{0}, failed{0};
+  std::vector<std::thread> threads;
+  for (uint32_t t = 0; t < 8; ++t)
+    threads.emplace_back([&, t] {
+      for (uint64_t i = 0; i < 300; ++i) {
+        const uint64_t bytes = 1 + t * 1000 + i;
+        const Update result = failing.Run(bytes, [&](uint64_t sum) {
+          std::this_thread::yield();
+          if (++calls % 4 == 0) return ++failed, Update{false, sum};
+          return Update{true, total.fetch_add(sum) + sum};
+        });
+        if (result.ok) accepted += bytes;
+        else ++refused;
+      }
+    });
+  for (auto& thread : threads) thread.join();
+  assert(total == accepted && refused == failed && failed > 0);
   ChargeGroup<uint64_t> full;  // the sum of a group stops at the largest value
   assert(full.Run(UINT64_MAX, [](uint64_t sum) { return sum; }) == UINT64_MAX);
 }
