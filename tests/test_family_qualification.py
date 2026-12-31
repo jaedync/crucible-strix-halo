@@ -50,12 +50,17 @@ class Handler(BaseHTTPRequestHandler):
         }[s.args.model_id]
         if s.fault == "wrong-pack":
             arch = "unexpected"
+        # A paged family has no fixed session count, so its server reports none.
+        pooled = arch not in ("qwen4_moe", "qwen4_exp")
+        sessions = {} if pooled or s.fault == "no-sessions" else dict(sessions=s.args.streams)
+        if s.fault == "wrong-sessions":
+            sessions = dict(sessions=s.args.streams + 1)
         routes = {
             "/v1/identity": dict(version="test", commit="mock", weights=dict(manifest_sha256="same"),
-                                 model=dict(id=s.args.model_id, arch=arch, constraint_ready=s.fault != "no-grammar"),
+                                 model=dict(id=s.args.model_id, arch=arch, constraint_ready=s.fault != "no-grammar",
+                                            kv_pool=pooled),
                                  effective_runtime_flags=flags),
-            "/health": dict(status="ok", sessions=s.args.streams, context=s.args.ctx,
-                            active=len(s.active), queued=0),
+            "/health": dict(status="ok", context=s.args.ctx, active=len(s.active), queued=0, **sessions),
             "/v1/models": {"data": [dict(id=s.args.model_id, capabilities=dict(vision=s.vision))]},
             "/v1/crucible/version": dict(version="test", commit="mock"),
             "/v1/crucible/kv-pool": dict(supported=True, spill=dict(enabled=True, pages_reloaded_total=s.reloads, daily_budget_bytes=0)),
@@ -584,6 +589,14 @@ class FamilyQualification(unittest.TestCase):
                     result = row["batteries"][battery]
                     self.assertEqual(result["verdict"], "FAIL", row)
                     self.assertIn(symptom, " ".join(result["errors"]))
+
+    def test_paged_family_reports_no_session_count(self):
+        row = self.exercise("length_cliffs", family="nemochonk")
+        self.assertEqual(row["verdict"], "PASS", row["batteries"])
+        for family, fault in (("qwen4", "no-sessions"), ("qwen4", "wrong-sessions"), ("nemochonk", "wrong-sessions")):
+            with self.subTest(family=family, fault=fault):
+                errors = self.exercise("length_cliffs", fault, family=family)["batteries"]["length_cliffs"]["errors"]
+                self.assertIn("The fitted layout differs", " ".join(errors))
 
     def test_synthetic_programs(self):
         from tools.qualification.synthetic import command

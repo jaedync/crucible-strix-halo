@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -330,6 +331,51 @@ inline void DraftQ2TilePairs(DraftQuantPool& pool, const uint32_t* words, const 
       }
   });
 }
+
+// The host work of a head that starts or grows. The buffers stay between calls, without a clear: a head that grows
+// adds a few blocks between decode steps, and new pages for each call cost more than the copy into them.
+class DraftQuantStage {
+ public:
+  static constexpr int kChunk = 32;  // blocks of one pass: 21 MB of fp16 rows
+
+  // For each chunk of at most kChunk of the `blocks` blocks: read(first block, blocks, rows) fills the fp16 rows, and
+  // write(first row, rows, words, scales) stores the quantized rows. tiled (q2 only): as DraftQ2TilePairs orders them.
+  template <class Read, class Write>
+  void Run(DraftQuantPool& pool, int blocks, int bits, bool tiled, const Read& read, const Write& write) {
+    const size_t most = size_t(std::clamp(blocks, 0, kChunk)) * 128;
+    dense_.Reserve(most * kHidden);
+    words_.Reserve(most * size_t(DraftQWords(kHidden, bits)));
+    scales_.Reserve(most * size_t(DraftQScales(kHidden, bits)));
+    if (tiled) tile_words_.Reserve(words_.size), tile_scales_.Reserve(scales_.size);
+    for (int first = 0; first < blocks; first += kChunk) {
+      const int count = std::min(kChunk, blocks - first);
+      const size_t rows = size_t(count) * 128;
+      read(first, count, dense_.data.get());
+      DraftQuantRows(pool, dense_.data.get(), rows, bits, words_.data.get(), scales_.data.get());
+      if (tiled)
+        DraftQ2TilePairs(pool, words_.data.get(), scales_.data.get(), rows, tile_words_.data.get(), tile_scales_.data.get());
+      const auto& words = tiled ? tile_words_ : words_;
+      const auto& scales = tiled ? tile_scales_ : scales_;
+      write(size_t(first) * 128, rows, words.data.get(), scales.data.get());
+    }
+  }
+
+ private:
+  template <class T>
+  struct Buffer {
+    std::unique_ptr<T[]> data;
+    size_t size = 0;
+    void Reserve(size_t n) {
+      if (n <= size) return;
+      size = 0;
+      data.reset();  // before the new buffer: the old values are not needed
+      data = std::make_unique_for_overwrite<T[]>(n);
+      size = n;
+    }
+  };
+  Buffer<_Float16> dense_, scales_, tile_scales_;
+  Buffer<uint32_t> words_, tile_words_;
+};
 
 // The stored code and value of element e.
 inline uint32_t DraftQCode(const uint32_t* words, int e, int I, int bits) {

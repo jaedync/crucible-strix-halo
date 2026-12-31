@@ -23,6 +23,7 @@ HOST_TEST_HEADER = 'tests/spill_test_helpers.h'
 STORE = 'runtime/host_checkpoint_store.h'
 POOL = 'runtime/kv_page_pool.h'
 SEGMENTS = 'runtime/kv_page_pool_segments.h'
+EVICTION = 'runtime/kv_page_pool_eviction.h'
 CONTROLLER = 'runtime/kv_segment_controller.h'
 
 # name: (program, path under engine/, exact single-occurrence old text, replacement text)
@@ -253,6 +254,49 @@ MUTANTS = {
         POOL,
         'EvictOrder order = EvictOrder::UnprovenFirst);',
         'EvictOrder order = EvictOrder::LeastRecentlyUsed);',
+    ),
+    # The price of a leaf after a partial state on its path (#714).
+    'pool-price-ignores-partial-rows': (
+        'conformance',
+        EVICTION,
+        '        rows = std::min(rows, distance * kKvPageTokens - state.suffix.size());\n',
+        '',
+    ),
+    'pool-price-ignores-partial-pages': (
+        'conformance',
+        EVICTION,
+        '      exclusive = std::min(exclusive, distance);\n',
+        '',
+    ),
+    'pool-price-ignores-suffix': (
+        'conformance',
+        EVICTION,
+        '          std::equal(state.suffix.begin(), state.suffix.end(), nodes_[path[distance - 1]].tokens.begin())) {',
+        '          true) {',
+    ),
+    'pool-price-ignores-page-key': (
+        'conformance',
+        EVICTION,
+        '      if (*state.node != path[distance]) continue;\n',
+        '',
+    ),
+    'seg-price-forgets-tails': (
+        'conformance',
+        CONTROLLER,
+        '        if (entry.last_full_key) {\n',
+        '        if (false && entry.last_full_key) {\n',
+    ),
+    'pool-shrink-forgets-binding': (
+        'conformance',
+        SEGMENTS,
+        'for (size_t at = ends[tail_page]; at < ends[tail_page + 1]; ++at) {',
+        'for (size_t at = ends[tail_page] + 1; at < ends[tail_page + 1]; ++at) {',
+    ),
+    'pool-shrink-forgets-remap': (
+        'conformance',
+        SEGMENTS,
+        '      if (seq->mapping_generation <= generation_before) res.remapped_seq_ids.push_back(seq->request_id);\n',
+        '      (void)generation_before;\n',
     ),
     'pool-idle-ignores-room': (
         'conformance',
@@ -579,6 +623,7 @@ MUTANTS = {
 }
 
 CONTROLS = ('control-conformance', 'control-host')
+BUSY_RUNS = 3
 
 
 def write_tree(name, root):
@@ -614,6 +659,7 @@ def compile_program(program, root):
 
 def run_program(program, root, traces):
     if program == 'conformance':
+        shutil.rmtree(root / 'scratch', ignore_errors=True)
         (root / 'scratch').mkdir()
         return run(root / program, traces, root / 'scratch')
     return subprocess.run([str(root / program)], timeout=600, check=False, capture_output=True, text=True)
@@ -652,7 +698,11 @@ def main():
         traces = HERE / 'traces.itf.jsonl.gz'
         # Run binaries sequentially so async disk spill tests never contend on I/O under parallel load.
         for name, root in roots.items():
-            result = run_program(programs[name], root, traces)
+            # On a busy machine an admission wait can end too early. Only a failure that comes back is a result.
+            for _ in range(BUSY_RUNS):
+                result = run_program(programs[name], root, traces)
+                if 'kv_pool_busy' not in first_failure(result):
+                    break
             shutil.rmtree(root)
             failed = result.returncode != 0
             if name in CONTROLS and failed:

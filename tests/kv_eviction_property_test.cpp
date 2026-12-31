@@ -1,6 +1,8 @@
 // Properties of cold-page eviction over random orders of events (#297, #375). Host only: it needs no device.
 //   S  Maintenance and idle contraction change the match of no prompt while no age limit is set.
 //   L  Pressure takes whole conversations, the least recently used one first, and only as many pages as have no room.
+//   P  Pressure takes a leaf with no saved state, or the one with the least replay for each byte that it frees.
+//   B  A contraction moves each binding of a page, also when forks share the page, and names each moved sequence once.
 //   D  Each resident block keeps its own payload through every move, eviction and reload.
 #include "../engine/runtime/kv_page_pool.h"
 
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -358,6 +361,182 @@ void TestStrandedAfterAge() {
   }
 }
 
+// P: the pages, checkpoints and partial states of separate conversations. The price here comes from the texts, so it
+// uses no index, no page of the pool and no lookup that an earlier price made.
+struct PricedChat {
+  Text text;
+  size_t left = 0;           // resident pages
+  std::map<size_t, double> grid;  // bytes of the checkpoint after each page
+};
+struct PricedTail {
+  size_t chat, pages;
+  PageKey key;
+  Text suffix;
+  size_t rows;  // tokens after the last full page
+  double bytes;
+};
+double PriceOf(const std::vector<PricedChat>& chats, const std::vector<PricedTail>& tails, size_t at, double page_bytes) {
+  const PricedChat& chat = chats[at];
+  size_t restore_points = chat.grid.count(chat.left), rows_after = 0;
+  double bytes = restore_points ? chat.grid.at(chat.left) : 0.0;
+  for (const PricedTail& tail : tails)
+    if (tail.chat == at && tail.pages == chat.left) ++restore_points, rows_after += tail.rows, bytes += tail.bytes;
+  if (!restore_points) return -1.0;  // free: no replay
+  size_t pages = 1;
+  while (pages < chat.left && !chat.grid.count(chat.left - pages)) ++pages;
+  size_t freed = pages, replay = pages * kKvPageTokens;
+  for (const PricedTail& tail : tails) {
+    if (tail.chat != at || tail.pages >= chat.left || chat.left - tail.pages >= pages) continue;
+    const size_t back = chat.left - tail.pages;
+    freed = std::min(freed, back);
+    const size_t from = tail.pages * kKvPageTokens;
+    if (tail.suffix.size() < kKvPageTokens &&
+        std::equal(tail.suffix.begin(), tail.suffix.end(), chat.text.begin() + long(from)))
+      replay = std::min(replay, back * kKvPageTokens - tail.suffix.size());
+  }
+  return (double(replay) * double(restore_points) + double(rows_after)) / (double(freed) * page_bytes + bytes);
+}
+void TestPressureTakesTheLowestPrice(unsigned seed, size_t& priced) {
+  g_seed = seed, g_step = 0;
+  std::mt19937 rng(seed);
+  const auto roll = [&](size_t n) { return std::uniform_int_distribution<size_t>(0, n - 1)(rng); };
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 640;
+  cfg.page_bytes = 4096;
+  KvPagePool pool(cfg);
+  std::vector<PricedChat> chats;
+  std::vector<PricedTail> tails;
+  std::set<uint64_t> grid;
+  size_t lists = 0;
+  pool.SetCheckpointRetention([&](uint64_t id) {
+    return grid.contains(id) ? KvPagePool::CheckpointRetention::Resident : KvPagePool::CheckpointRetention::Missing;
+  });
+  pool.SetTailCharge(
+      [&](const PageKey& key) {
+        KvPagePool::TailCharge cost;
+        for (const PricedTail& tail : tails)
+          if (tail.key == key) cost.full_pages = tail.pages, ++cost.count, cost.suffix_rows += tail.rows, cost.bytes += tail.bytes;
+        return cost;
+      },
+      [&](KvPagePool::TailStates& states) {
+        ++lists;
+        for (const PricedTail& tail : tails) states.push_back({&tail.key, tail.pages, tail.suffix});
+      });
+  uint64_t seq = 0;
+  for (size_t open = 2 + roll(31); open--;) {  // The pool looks at 33 leaves.
+    ++seq;
+    PricedChat chat;
+    chat.left = 1 + roll(20);
+    for (size_t i = 0; i < chat.left * kKvPageTokens; ++i) chat.text.push_back(int32_t(rng() % 1000));
+    CHECK(pool.OpenSequence(seq, kLocalTenant, chat.text, {}, {}, seq));
+    for (size_t n = roll(3); n--;) {
+      const size_t pages = roll(2) ? chat.left : 1 + roll(chat.left);
+      const uint64_t id = 1000 * seq + n;
+      const uint64_t bytes = 1 + roll(20000);
+      CHECK(pool.AttachGdpCheckpoint(seq, pages - 1, id, bytes));
+      grid.insert(id), chat.grid[pages] = double(bytes);
+    }
+    for (size_t n = roll(5); n--;) {
+      const size_t pages = roll(3) ? 1 + roll(chat.left) : chat.left;
+      const size_t from = pages * kKvPageTokens, size = roll(6) ? 1 + roll(kKvPageTokens - 1) : kKvPageTokens + roll(3);
+      Text suffix(chat.text.begin() + long(std::min(from, chat.text.size())),
+                  chat.text.begin() + long(std::min(from + size, chat.text.size())));
+      suffix.resize(size, 5000);
+      if (roll(3) == 0) suffix[roll(size)] = 6000;
+      tails.push_back({chats.size(), pages, KeyAt(chat.text, pages), suffix, size % kKvPageTokens, double(1 + roll(20000))});
+    }
+    CHECK(pool.ReleaseSequence(seq));
+    chats.push_back(std::move(chat));
+  }
+  std::shuffle(tails.begin(), tails.end(), rng);
+  for (;; ++g_step) {
+    std::vector<double> prices(chats.size());
+    double best = std::numeric_limits<double>::infinity();
+    size_t leaves = 0;
+    for (size_t i = 0; i < chats.size(); ++i)
+      if (chats[i].left) ++leaves, best = std::min(best, prices[i] = PriceOf(chats, tails, i, cfg.page_bytes));
+    if (!leaves) break;
+    lists = 0;
+    CHECK(pool.EvictOneColdLeaf({}, false).evicted && lists <= 1);
+    size_t taken = 0;
+    for (size_t i = 0; i < chats.size(); ++i) {
+      const size_t left = pool.PlanPrefix(kLocalTenant, chats[i].text).matched_nodes.size();
+      if (left == chats[i].left) continue;
+      CHECK(left + 1 == chats[i].left && prices[i] == best && ++taken == 1);
+      chats[i].left = left;
+    }
+    CHECK(taken == 1);
+    priced += best >= 0.0 && leaves > 1;
+    // The store can lose a partial state between two evictions.
+    if (!tails.empty() && roll(8) == 0) tails.erase(tails.begin() + long(roll(tails.size())));
+  }
+}
+
+// B: random open texts and forks of them, and contractions until no segment can leave.
+void TestContractionMovesEachBinding(unsigned seed, size_t& moved) {
+  g_seed = seed;
+  std::mt19937 rng(seed);
+  const auto roll = [&](size_t n) { return std::uniform_int_distribution<size_t>(0, n - 1)(rng); };
+  KvPagePool pool(Dynamic(8, 8));
+  std::set<uint64_t> live;
+  uint64_t next = 1;
+  const auto pick = [&] { return *std::next(live.begin(), long(roll(live.size()))); };
+  for (g_step = 0; g_step < 60; ++g_step) {
+    const size_t op = roll(5);
+    if (op < 2) {
+      const uint64_t id = next++;
+      if (pool.OpenSequence(id, kLocalTenant, Text((1 + roll(20)) * kKvPageTokens + roll(2), int32_t(id)), {}, {}, id)) live.insert(id);
+    } else if (live.empty()) {
+      continue;
+    } else if (op < 4) {
+      const uint64_t from = pick(), id = next++;
+      if (pool.ForkSequence(from, id, id)) live.insert(id);
+    } else {
+      const uint64_t id = pick();
+      CHECK(pool.ReleaseSequence(id));
+      live.erase(id);
+    }
+  }
+  // The first texts have the low pages. Without them, the later segments have a place to go.
+  for (size_t n = live.size() / 2; n--; live.erase(live.begin())) CHECK(pool.ReleaseSequence(*live.begin()));
+  while (true) {
+    std::map<uint64_t, std::pair<std::vector<int32_t>, uint64_t>> before;
+    uint64_t newest = 0;
+    for (const uint64_t id : live) {
+      const auto view = pool.GetPageTableView(id);
+      before[id] = {{view.page_ids, view.page_ids + view.num_pages}, view.mapping_generation};
+      newest = std::max(newest, view.mapping_generation);
+    }
+    const auto shrink = pool.BeginShrinkTailSegment({}, false, ShrinkReason::Manual);
+    if (!shrink.started) break;
+    std::map<int32_t, int32_t> to;
+    for (const auto& move : shrink.relocations) CHECK(to.emplace(move.src_page_id, move.dst_page_id).second);
+    std::vector<uint64_t> changed;
+    std::set<uint64_t> generations;
+    std::map<uint64_t, int32_t> last;  // new generation: the last page that moved
+    for (const uint64_t id : live) {
+      auto [pages, generation] = before[id];
+      int32_t last_source = -1;
+      for (int32_t& page : pages)
+        if (const auto it = to.find(page); it != to.end()) last_source = std::max(last_source, page), page = it->second;
+      const auto view = pool.GetPageTableView(id);
+      CHECK(std::equal(pages.begin(), pages.end(), view.page_ids, view.page_ids + view.num_pages));
+      if (last_source < 0) {
+        CHECK(view.mapping_generation == generation);
+        continue;
+      }
+      changed.push_back(id);
+      CHECK(view.mapping_generation > newest && generations.insert(view.mapping_generation).second);
+      last[view.mapping_generation] = last_source;
+    }
+    CHECK(shrink.remapped_seq_ids == changed);
+    CHECK(std::is_sorted(last.begin(), last.end(), [](const auto& a, const auto& b) { return a.second < b.second; }));
+    moved += changed.size();
+    CHECK(pool.FinalizeShrinkTailSegment(shrink.segment_id));
+    pool.CheckInvariants();
+  }
+}
+
 // One stranded conversation of 7,936 pages (507,904 tokens) in a thread with a small stack.
 void* EvictLongConversation(void*) {
   KvPagePool pool(Dynamic(1024, 8));  // Both conversations fill it.
@@ -419,4 +598,11 @@ int main() {
   for (unsigned seed = 1; seed <= 8; ++seed) TestPressureTakesWholeChats(seed, evicted);
   CHECK(evicted > 500);
   std::printf("PASS pressure takes whole chats of many turns (evicted=%zu)\n", evicted);
+  size_t priced = 0, moved = 0;
+  for (unsigned seed = 1; seed <= 60; ++seed) TestPressureTakesTheLowestPrice(seed, priced);
+  CHECK(priced > 500);
+  std::printf("PASS pressure takes the lowest price (priced=%zu)\n", priced);
+  for (unsigned seed = 1; seed <= 200; ++seed) TestContractionMovesEachBinding(seed, moved);
+  CHECK(moved > 200);
+  std::printf("PASS contraction moves each binding (sequences=%zu)\n", moved);
 }

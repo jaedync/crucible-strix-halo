@@ -343,9 +343,11 @@ void TestLongRecoveryPrice() {
 }
 
 // A partial ancestor can resume the same text. A different suffix still
-// needs the common pages, but cannot supply the recurrent state.
+// needs the common pages, but cannot supply the recurrent state. A suffix of
+// a full page or more is not a partial state, so it also supplies nothing.
 void TestPartialAncestorRecoveryPrice() {
-  for (bool matches : {true, false}) {
+  for (size_t suffix : {size_t(1), size_t(0), size_t(kKvPageTokens), size_t(kKvPageTokens) + 1}) {
+    const bool matches = suffix == 1;
     auto storage = WithSegments(1);
     Kv<> owner(storage, Config(768, 1, 1, 2), 4 * kGridBytes);
     auto& pool = owner.Pool();
@@ -355,7 +357,9 @@ void TestPartialAncestorRecoveryPrice() {
     assert(pool.OpenSequence(1, kLocalTenant, longer, {}, {}, 1));
     const size_t cut = 492 * kKvPageTokens;
     store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 491), .charge = kGridBytes + 4,
-                         .tokens = cut + 1, .suffix = {matches ? longer[cut] : -1}});
+                         .tokens = cut + 1,
+                         .suffix = suffix ? std::vector<int>(longer.begin() + cut, longer.begin() + cut + suffix)
+                                          : std::vector<int>{-1}});
     store.InsertOffGrid({.last_full_key = pool.SequenceBlockKey(1, 511), .charge = kGridBytes + 4,
                          .tokens = longer.size() + 1, .suffix = {8}});
     assert(pool.ReleaseSequence(1));
