@@ -18,6 +18,12 @@ This repository vendors one third-party C++ library under `third_party/` (see [t
 All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
 The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, and `cpp/grammar_compiler.cc`.
 Patches `0003` through `0006` backport and adapt upstream `mlc-ai/xgrammar` PRs `#1084`, `#1196`, `#1199`, and `#1231` (Apache-2.0).
+Patches `0007` and `0008` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
+
+| Patch | Upstream PR | Commits |
+|---|---|---|
+| `0007` | [`#1091`](https://github.com/mlc-ai/xgrammar/pull/1091) | `d3c64075d2bbcf9aac3643438a3d90bf766fdd28`, `57aff571a1a0fc32a9374d89062630e153ffd0cb` |
+| `0008` | [`#1136`](https://github.com/mlc-ai/xgrammar/pull/1136) | `0d77f8293ae6506939f81df4e06bdd683a01f025` |
 
 ## Reference implementation
 

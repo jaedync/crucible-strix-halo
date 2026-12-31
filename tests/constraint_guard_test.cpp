@@ -330,14 +330,17 @@ void RepeatMasks() {
     for (int i = 0; i < 165; ++i) {
       loaded->FillMask(words);
       original.Rollback(0);
-      assert(words == MatcherMask(original, rows));
+      auto fresh = original.Fork();  // a fork has no cached masks
+      assert(words == MatcherMask(fresh, rows));
       const int token = Id(i == 0 ? '"' : pattern[1] == '(' && i % 2 == 0 ? 'b' : 'a');
       if (!MaskAllows(words, token)) break;
       if (rng() % 3 == 0) {
         const int candidate = int(rng() % tokens.size());
         if (loaded->Accept(candidate)) loaded->Rollback(1);
         loaded->FillMask(words);
-        assert(words == MatcherMask(original, rows));
+        original.Rollback(0);
+        auto again = original.Fork();
+        assert(words == MatcherMask(again, rows));
       }
       assert(original.AcceptToken(token) && loaded->Accept(token));
     }
@@ -387,7 +390,8 @@ void ReplayMasks() {
     fresh.Reset();
     for (size_t i = 0; i < text.size();) {
       fresh.Rollback(0);
-      assert(MatcherMask(live, rows) == MatcherMask(fresh, rows));
+      auto probe = fresh.Fork();  // a fork has no cached masks
+      assert(MatcherMask(live, rows) == MatcherMask(probe, rows));
       if (i && rng() % 6 == 0) {
         int n = 1 + int(rng() % std::min<size_t>(i, 4));
         live.Rollback(n);

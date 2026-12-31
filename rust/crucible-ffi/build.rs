@@ -24,13 +24,17 @@ const FFI_FILES: [&str; 15] = [
 ];
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
-const XGR_PATCHES: [(&str, &str); 6] = [
-    ("json_schema_converter.cc", "0001-bounded-string-control-characters.patch"),
-    ("grammar_matcher.cc", "0002-single-leaf-replay.patch"),
-    ("grammar_functor.cc", "0003-xml-bounded-repeat-functor.patch"),
-    ("compiled_grammar.cc", "0004-xml-bounded-repeat-bitsets.patch"),
-    ("grammar_parser.cc", "0005-repeat-bound-overflow.patch"),
-    ("grammar_compiler.cc", "0006-compile-dfa-and-parser-reuse.patch"),
+/// The patches of one source apply in the order of the list.
+const XGR_PATCHES: [(&str, &[&str]); 6] = [
+    ("json_schema_converter.cc", &["0001-bounded-string-control-characters.patch"]),
+    (
+        "grammar_matcher.cc",
+        &["0002-single-leaf-replay.patch", "0007-accepted-mask-in-output.patch", "0008-configuration-mask-cache.patch"],
+    ),
+    ("grammar_functor.cc", &["0003-xml-bounded-repeat-functor.patch"]),
+    ("compiled_grammar.cc", &["0004-xml-bounded-repeat-bitsets.patch"]),
+    ("grammar_parser.cc", &["0005-repeat-bound-overflow.patch"]),
+    ("grammar_compiler.cc", &["0006-compile-dfa-and-parser-reuse.patch"]),
 ];
 
 fn main() {
@@ -59,7 +63,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", manifest.join("../../engine").join(dir).display());
     }
-    for (_, patch) in XGR_PATCHES {
+    for patch in XGR_PATCHES.iter().flat_map(|(_, patches)| patches.iter()) {
         println!(
             "cargo:rerun-if-changed={}",
             manifest.join("../../third_party/patches/xgrammar").join(patch).display()
@@ -240,17 +244,20 @@ fn xgr_sources(root: &Path, out: &Path, build_rs: &Path) -> (Vec<PathBuf>, Vec<P
     let patch_tool = root.join("tools/vendor_patch.py");
     let patched = out.join("patched");
     let mut replacements = Vec::new();
-    for (source, patch) in XGR_PATCHES {
+    for (source, patches) in XGR_PATCHES {
         let rel = format!("third_party/xgrammar/cpp/{source}");
         let src = root.join(&rel);
-        let diff = root.join("third_party/patches/xgrammar").join(patch);
+        let diffs: Vec<PathBuf> =
+            patches.iter().map(|patch| root.join("third_party/patches/xgrammar").join(patch)).collect();
         let dest = patched.join(&rel);
-        if !is_newer(&dest, &[&src, &diff, &patch_tool, build_rs]) {
+        let mut inputs: Vec<&Path> = vec![&src, &patch_tool, build_rs];
+        inputs.extend(diffs.iter().map(PathBuf::as_path));
+        if !is_newer(&dest, &inputs) {
             run(Command::new("python3")
                 .arg("-I")
                 .arg(&patch_tool)
                 .arg(&src)
-                .arg(diff)
+                .args(&diffs)
                 .arg(&dest)
                 .arg("--path")
                 .arg(rel));
