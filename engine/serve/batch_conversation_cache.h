@@ -950,6 +950,8 @@ class BatchConversationCache {
       return;  // a superseded entry or a copy is not a state that the disk tier keeps
     // Allocate the queue slot before moving any data out of the live entry.
     const size_t freed = Freed(item, *kept_);
+    // Evict still needs the source link to reparent children. PrefixLink is copy-only:
+    // moving this entry leaves item.prefix intact and gives the queued victim an empty link.
     victims_->emplace_back(std::move(item), tier, freed, lost);
   }
   static size_t CommonPrefix(std::span<const int> a, std::span<const int> b) {

@@ -397,6 +397,7 @@ class LookupIndex {
 
   // The batch decoder already owns an immutable prompt for MTP warm-up.
   void AppendSharedPrompt(const std::shared_ptr<const std::vector<int>>& prompt, const LookupTokenClasses* classes) {
+    if (!prompt) throw std::invalid_argument("shared lookup prompt must not be null");
     Append(*prompt);
     prompt_end_ = total_len_;
     classes_ = classes;
@@ -693,7 +694,7 @@ class LookupIndex {
   // ending prompt line j and prompt line j + 1 shares the same non-blank prefix, propose the copied window
   // with entry j + 1 spliced in place of entry j. Returns empty if no splice applies.
   std::vector<int> TrySplice(Match match, int depth, int first) const {
-    if (match.end < 0 || depth <= 0 || !classes_ || prompt_lines_.size() < 2) return {};
+    if (match.end < 0 || depth <= 0 || !classes_ || !prompt_tokens_ || prompt_lines_.size() < 2) return {};
     if (prompt_end_ == 0 || size_t(match.end) < prompt_end_) return {};
     const auto prompt = std::span<const int>(*prompt_tokens_).last(std::min(prompt_tokens_->size(), kMaxPromptSpliceTokens));
     const size_t end_pos = size_t(match.end);

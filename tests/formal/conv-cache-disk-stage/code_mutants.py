@@ -92,10 +92,10 @@ MUTANTS = {
     ),
     'oom-skip-unmark': (
         BCC,
-        ('return Insert(hist, policy, bytes, std::move(entry), replaced, trusted, trusted || proven);\n'
+        ('return Insert(policy, bytes, std::move(entry), replaced, trusted, trusted || proven);\n'
          '    } catch (const std::bad_alloc&) {\n'
          '      return Unmark(replaced.marked, "memory");',
-         'return Insert(hist, policy, bytes, std::move(entry), replaced, trusted, trusted || proven);\n'
+         'return Insert(policy, bytes, std::move(entry), replaced, trusted, trusted || proven);\n'
          '    } catch (const std::bad_alloc&) {\n'
          '      return Refuse("memory");'),
     ),

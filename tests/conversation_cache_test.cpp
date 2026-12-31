@@ -40,6 +40,30 @@ static void SharedHostRoom() {
   assert(cache.ReserveHost(30, 1, 1u << 30, 0, tier, freed) && cache.Bytes() == 60);
 }
 
+// A moved victim loses its own place, but the source must still connect its children to their ancestor.
+static void MoveMiddleVictim() {
+  using Cache = PrefixCache<Snapshot>;
+  Cache cache(3);
+  const std::vector<int> root{1}, middle{1, 2}, leaf{1, 2, 3};
+  assert(cache.Insert(root, 0, 1, Make(1)));
+  assert(cache.Insert(middle, 0, 1, Make(2)));
+  assert(cache.Insert(leaf, 0, 1, Make(3)));
+  const auto* ancestor = cache.LongestPrefix(root, 0);
+  assert(ancestor && Cache::Extends(cache.Newest(), *ancestor));
+  std::vector<Cache::Entry> victims;
+  cache.SetEvicted([&](Cache::Entry& item, int) {
+    assert(item.prefix.Get() == ancestor);
+    victims.push_back(std::move(item));
+    assert(item.prefix.Get() == ancestor && !victims.back().prefix.Get());
+  });
+  assert(cache.ReserveHost(1, 10, 0, [](const auto& item) { return item.snapshot->value == 2 ? 0 : -1; }));
+  assert(victims.size() == 1 && victims.front().ids == middle);
+  assert(cache.Newest().prefix.Get() == ancestor);
+  cache.Reinsert(std::move(victims.front()));
+  assert(cache.LongestPrefix(leaf, 0)->prefix.Get() == &cache.Newest());
+  assert(cache.Newest().prefix.Get() == ancestor);
+}
+
 // Superseded entries leave first; everything else keeps LRU order.
 static void SupersededEvictionOrder() {
   const auto all = [](const Snapshot&) { return true; };
@@ -264,5 +288,6 @@ int main() {
   PrefixCache<Snapshot> off(0);
   assert(!off.Insert(a, 0, 1, std::make_shared<Snapshot>(Snapshot{0})));
   assert(!off.Find(a, 0));
+  MoveMiddleVictim();
   SupersededEvictionOrder();
 }
