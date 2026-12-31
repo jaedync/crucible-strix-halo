@@ -56,4 +56,9 @@ void RunHy4DeviceLinearTu(const Hy4DeviceLinear& w, const float* x, int rows, in
                                hipMemcpyHostToDevice, stream));
   }
 }
+
+void RunHy4DflyBatchLinearTu(const Hy4DeviceLinear& w, const float* x, int rows, int stride, float* y, int out_stride,
+                             Hy4LinearScratch s, bool exact, int, Hy4Stream stream) {
+  RunHy4DeviceLinearTu(w, x, rows, stride, y, out_stride, s, exact, stream);
+}
 }  // namespace crucible::hy4flash

@@ -382,11 +382,20 @@ inline void EnqueueForwardBody(
                          ((lw.is_full && pos0 >= rel_ext) || n_tokens >= 64) &&
                          rel_ext >= g.d_rel &&
                          FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
-      InklingQRelClipKernel<<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
-          ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-          n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr, rows);
+      if (n_tokens >= 32) {
+        InklingQRelClipKernel<Rows, false><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+            ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+            n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+            ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr, rows);
+        LaunchInklingSinkProj(ws.q_in, lw.sink_proj, n_tokens, g.q_heads, d, ws.sinks, stream);
+      } else {
+        InklingQRelClipKernel<Rows, true><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+            ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+            n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
+            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
+            ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr, rows);
+      }
 
       // 6. GQA SWA/FullAttn + rel bias + per-token sink + gated o_proj input.
       auto attend = [&]<bool Mini>() {

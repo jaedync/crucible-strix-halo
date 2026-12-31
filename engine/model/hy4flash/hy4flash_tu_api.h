@@ -42,6 +42,11 @@ struct Hy4Pass {
 void RunHy4DeviceLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
                           float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, Hy4Stream stream);
 
+// Batched DFly2 draft linear: keeps GEMV reduction order (and split count of split_rows) for up to 32 rows/tile.
+void RunHy4DflyBatchLinearTu(const Hy4DeviceLinear& linear, const float* src, int rows, int src_stride,
+                             float* dst, int dst_stride, Hy4LinearScratch scratch, bool exact_mode, int split_rows,
+                             Hy4Stream stream);
+
 // Keep decode projections on GEMV even when two verification groups fit.
 void RunHy4TargetLinear(const Hy4DeviceLinear& w, const float* src, int rows, int stride, float* dst,
                         int out_stride, Hy4LinearScratch scratch, const Hy4Pass& p);

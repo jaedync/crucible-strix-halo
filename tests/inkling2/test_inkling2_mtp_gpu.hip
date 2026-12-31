@@ -142,6 +142,71 @@ static void CheckRollback(KvFormat format) {
   AssertThrows<std::out_of_range>([&] { journal.Capture(state, 2); });
 }
 
+
+static void TestMtpBidirGqaSharedBitExact() {
+  constexpr int kv_heads = 8, hd = 128, max_q_heads = 24, max_b = 8, win = 64, cap = 128;
+  constexpr int kv_dim = kv_heads * hd;
+  std::mt19937 rng(20261230u);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  auto mk = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  const auto h_q = mk(size_t(max_b) * max_q_heads * hd);
+  const auto h_kk = mk(size_t(cap) * kv_dim);
+  const auto h_kv = mk(size_t(cap) * kv_dim);
+  const auto h_ks = mk(size_t(max_b) * kv_dim);
+  const auto h_vs = mk(size_t(max_b) * kv_dim);
+  const size_t part_elems = size_t(kMtpAttnSplits) * max_b * max_q_heads * (hd + 2);
+  float *dq = nullptr, *dkk = nullptr, *dkv = nullptr, *dks = nullptr, *dvs = nullptr;
+  float *d_ref = nullptr, *d_got = nullptr, *d_part = nullptr;
+  HIP_OK(hipMalloc(&dq, h_q.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dkk, h_kk.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dkv, h_kv.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dks, h_ks.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&dvs, h_vs.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_ref, h_q.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_got, h_q.size() * sizeof(float)));
+  HIP_OK(hipMalloc(&d_part, part_elems * sizeof(float)));
+  HIP_OK(hipMemcpy(dq, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dkk, h_kk.data(), h_kk.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dkv, h_kv.data(), h_kv.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dks, h_ks.data(), h_ks.size() * sizeof(float), hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dvs, h_vs.data(), h_vs.size() * sizeof(float), hipMemcpyHostToDevice));
+
+  for (int gqa : {2, 3}) {
+    const int q_heads = kv_heads * gqa;
+    for (int b : {3, 5, 8}) {
+      const size_t elems = size_t(b) * q_heads * hd;
+      std::vector<uint32_t> ref_bits(elems), got_bits(elems);
+      for (bool is_local : {false, true}) {
+        for (int pos : {0, 5, 19, 64, 120}) {
+          InklingMtpBidirGqaKernel<<<dim3(q_heads, b), 256>>>(
+              dq, dkk, dkv, dks, dvs, b, pos, q_heads, kv_heads, hd, win, is_local ? win : cap, is_local, d_ref);
+          LaunchInklingMtpBidirGqa(
+              dq, dkk, dkv, dks, dvs, b, pos, q_heads, kv_heads, hd, win, is_local ? win : cap, is_local, d_part, d_got, nullptr);
+          HIP_OK(hipDeviceSynchronize());
+          HIP_OK(hipMemcpy(ref_bits.data(), d_ref, elems * sizeof(uint32_t), hipMemcpyDeviceToHost));
+          HIP_OK(hipMemcpy(got_bits.data(), d_got, elems * sizeof(uint32_t), hipMemcpyDeviceToHost));
+          if (ref_bits != got_bits) {
+            size_t first_bad = 0;
+            for (; first_bad < elems; ++first_bad) if (ref_bits[first_bad] != got_bits[first_bad]) break;
+            float rf, gf;
+            std::memcpy(&rf, &ref_bits[first_bad], 4);
+            std::memcpy(&gf, &got_bits[first_bad], 4);
+            std::fprintf(stderr, "MTP GQA diff gqa=%d b=%d is_local=%d pos=%d idx=%zu ref=%a got=%a abs=%.3e\n",
+                         gqa, b, int(is_local), pos, first_bad, double(rf), double(gf), double(std::fabs(rf - gf)));
+            assert(ref_bits == got_bits);
+          }
+        }
+      }
+    }
+  }
+  for (float* p : {dq, dkk, dkv, dks, dvs, d_ref, d_got, d_part}) HIP_OK(hipFree(p));
+  std::printf("PASS: InklingMtpBidirGqaShared 0-ULP bit-exact parity (gqa=2,3 kv=8 hd=128 b=3,5,8)\n");
+}
+
 int main() {
   CheckRollback(KvFormat::kF32);
   CheckRollback(KvFormat::kBf16);
@@ -290,6 +355,7 @@ int main() {
     (void)ProposeMtpBlockGpu(dw, tiny_st, 5, d_embed, unembed_ref, softcap, gpu_ws);
   });
 
+  TestMtpBidirGqaSharedBitExact();
   std::printf("PASS: test_inkling2_mtp_gpu\n");
   return 0;
 }

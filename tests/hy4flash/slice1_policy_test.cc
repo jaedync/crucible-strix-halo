@@ -41,8 +41,27 @@ void ProjectionPolicy() {
   assert(Hy4LinearSplits(down, 64, 4 * plane - 1, false) == 1);
   assert(Hy4LinearSplits(down, 64, 4 * plane, false) == 4);
   assert(Hy4LinearSplits(down, 64, 4 * plane, true) == 1);
-  for (const auto& invalid : {Hy4DeviceLinear{kHidden, 64, 64, 6}, Hy4DeviceLinear{129, 128, 128, 8}})
+  for (const auto& invalid : {Hy4DeviceLinear{kHidden, 64, 64, 6}, Hy4DeviceLinear{129, 128, 128, 8},
+                              Hy4DeviceLinear{kHidden, 16, 16, 0}}) {
     assert(!Hy4CanPairDecode(invalid, 1 << 20, 1 << 20));
+    assert(!Hy4CanWideDecode(invalid, kHy4SuperGemv, 1 << 20, 1 << 20));
+  }
+  // Production dense matrix head_weight_projection.weight has out_dim=16, exl3_k=0: must never divide by zero.
+  for (int out_small : {1, 16, 64, 127}) {
+    const Hy4DeviceLinear dense_small{kHidden, out_small, out_small, 0};
+    assert(Hy4LinearSplits(dense_small, kVerifyRows, 1ull << 20, false) == 1);
+    assert(Hy4LinearSplits(dense_small, 1, 1ull << 20, false) == 1);
+    assert(!Hy4CanWideDecode(dense_small, kHy4SuperGemv, 1ull << 20, 1ull << 20));
+  }
+  for (int k : {5, 6, 8}) {
+    const auto w = Hy4Exl3Shape(kHidden, kHidden, k);
+    const int splits = Hy4LinearSplits(w, kVerifyRows, 1ull << 30, false);
+    const uint64_t in32 = uint64_t(kHy4SuperGemv) * w.in_dim * sizeof(uint16_t);
+    const uint64_t out32 = uint64_t(kHy4SuperGemv) * w.out_dim * splits * sizeof(float);
+    assert(Hy4CanWideDecode(w, kHy4SuperGemv, in32, out32));
+    assert(!Hy4CanWideDecode(w, kHy4SuperGemv, in32 - 1, out32));
+    assert(!Hy4CanWideDecode(w, kHy4SuperGemv, in32, out32 - 1));
+  }
   // The two groups must use the original eight-row split count. A single
   // plane for sixteen rows can fit fewer splits and change the reduction.
   for (int k : {6, 8}) {

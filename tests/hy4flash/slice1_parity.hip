@@ -445,6 +445,7 @@ void TestLinear(const Device& gpu) {
     Rows input{Data(rng, in, 1.f / 16), Data(rng, in, 1.f / 32)};
     Oracle dense{{m(input[0]), m(input[1])}};
     CheckLinear(gpu, d, input, dense, {64, 79});
+    if (!gpu.exact && out < 128) TestPairedDecode(gpu, d, input, {32, 0, true});
   }
   std::cout << "K3..K8 engine/front, KV-A 640->576, rank-128, BF16/F16/F32 passed\n";
 }

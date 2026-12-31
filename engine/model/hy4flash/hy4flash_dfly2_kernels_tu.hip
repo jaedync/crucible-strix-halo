@@ -11,9 +11,7 @@ constexpr int kThreads = 256, kWaves = kThreads / 32;
 constexpr int kKvWidth = kKvLora + kRope;
 constexpr int kDflyKvbBatchTile = 16;
 constexpr int kDflyLcBatchSlots = 4;
-// Keep batched DFly2 projections below the 16-row WMMA prefill threshold in
-// hy4flash_kernels_tu.hip so every row matches serial Propose bit-for-bit.
-constexpr int kMaxDflyGemvRows = 2 * kVerifyRows - 1;
+// Batched DFly2 projections stay on the GEMV path via RunHy4DflyBatchLinearTu (W10-02).
 
 struct DflyRows {
   float* data;
@@ -26,21 +24,16 @@ DflyRows MatrixAt(const Hy4Workspace& ws, Hy4Region region) {
 }
 
 void ProjectRows(const Hy4Workspace& ws, bool exact_mode, Hy4Stream stream, const Hy4DeviceLinear& linear,
-                 DflyRows src, int rows, DflyRows dst) {
+                 DflyRows src, int rows, DflyRows dst, int split_rows = kDflyMaxDraft) {
   const auto& w = ws.layout;
   const Hy4LinearScratch scratch{reinterpret_cast<uint16_t*>(ws.base + w.linear_in.offset),
                                  MatrixAt(ws, w.linear_partial).data, w.linear_in.bytes,
                                  std::max(w.linear_partial.bytes, w.head_partial.bytes)};
-  const int chunks = (rows + kMaxDflyGemvRows - 1) / kMaxDflyGemvRows;
-  const int tile = (rows + chunks - 1) / chunks;
-  for (int first = 0; first < rows; first += tile) {
-    const int n = std::min(tile, rows - first);
-    RunHy4DeviceLinearTu(linear, src[first], n, src.stride, dst[first], dst.stride, scratch, exact_mode, stream);
-  }
+  RunHy4DflyBatchLinearTu(linear, src[0], rows, src.stride, dst[0], dst.stride, scratch, exact_mode, split_rows, stream);
 }
 
 void Project(const Hy4DflyPass& p, const Hy4DeviceLinear& linear, DflyRows src, int rows, DflyRows dst) {
-  ProjectRows(p.workspace, p.exact_mode, p.stream, linear, src, rows, dst);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, linear, src, rows, dst, rows);
 }
 
 Hy4DeviceVector Dense(const Hy4DeviceLinear& w) {
@@ -130,20 +123,20 @@ Hy4DflySwiGluKernel(DflyRows gate, DflyRows up, int width) {
 }
 
 void FeedForwardRows(const Hy4Workspace& ws, bool exact_mode, Hy4Stream stream, const Hy4DeviceMlp& mlp,
-                     DflyRows src, int rows, DflyRows dst) {
+                     DflyRows src, int rows, DflyRows dst, int split_rows = kDflyMaxDraft) {
   // This phase aliases attention scratch. Finish o_proj before writing either half.
   const auto gate = MatrixAt(ws, ws.layout.draft_mlp);
   const DflyRows up{gate[rows], gate.stride};
-  ProjectRows(ws, exact_mode, stream, mlp.gate, src, rows, gate);
-  ProjectRows(ws, exact_mode, stream, mlp.up, src, rows, up);
+  ProjectRows(ws, exact_mode, stream, mlp.gate, src, rows, gate, split_rows);
+  ProjectRows(ws, exact_mode, stream, mlp.up, src, rows, up, split_rows);
   const int width = mlp.gate.logical_out;
   Hy4DflySwiGluKernel<<<dim3((width + kThreads - 1) / kThreads, rows), kThreads, 0, stream>>>(gate, up, width);
   HIP_OK(hipGetLastError());
-  ProjectRows(ws, exact_mode, stream, mlp.down, gate, rows, dst);
+  ProjectRows(ws, exact_mode, stream, mlp.down, gate, rows, dst, split_rows);
 }
 
 void FeedForward(const Hy4DflyPass& p, const Hy4DeviceMlp& mlp, DflyRows src, int rows, DflyRows dst) {
-  FeedForwardRows(p.workspace, p.exact_mode, p.stream, mlp, src, rows, dst);
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, mlp, src, rows, dst, rows);
 }
 
 __global__ void __launch_bounds__(kThreads) Hy4DflyResidualKernel(DflyRows x, DflyRows branch) {
@@ -232,100 +225,171 @@ __device__ __forceinline__ void ReadLatent(const uint8_t* row, int d, bool local
   }
 }
 
-// Each of eight waves streams a disjoint set of selected keys. A lane keeps
-// 16 latent values. Reduce two halves through the same 8 KiB LDS tile.
-template<Hy4KvTier Tier>
-__device__ __forceinline__ void CausalMlaCore(DflyPrefix cache, DflyRows query, DflyRows absorbed,
-                                              Hy4DeviceVector sinks, int head, int r, int row) {
-  const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
+// Multi-row selected-prefix KV sharing for DFly2 causal MLA (W5-21).
+// Shares each selected prefix latent/rope load across up to R draft rows per block while keeping
+// the exact 8-wave key order, online softmax, and reduction order of CausalMlaCore.
+template<Hy4KvTier Tier, int R>
+__device__ __forceinline__ void CausalMlaCoreMulti(DflyPrefix cache, DflyRows query, DflyRows absorbed,
+                                                   Hy4DeviceVector sinks, int head, int r0, int n, int row_base) {
+  const int tid = int(threadIdx.x), lane = tid % 32, wave = tid / 32;
   const int first = *cache.pos, past = min(first, kIdxTokens);
-  float* state = absorbed[row] + head * kKvLora;
-  float q[16], acc[16]{};
+  __shared__ union {
+    float q[R][kKvLora];
+    struct {
+      float maxima[kWaves];
+      float masses[kWaves];
+      float tile[kWaves][kThreads];
+    } red;
+  } smem;
+
+  float q0[R]{}, q1[R]{}, peak[R], mass[R], acc[R][16]{};
 #pragma unroll
-  for (int i = 0; i < 16; ++i) q[i] = state[(i / 8) * 256 + lane * 8 + i % 8];
-  const float* rope = query[row] + head * kQkHead + kNope + lane * 2;
-  const float q0 = rope[0], q1 = rope[1];
-  float peak = -INFINITY, mass = 0.f;
-  for (int col = wave; col < past + r + 1; col += kWaves) {
-    const bool local = col >= past;
-    const uint8_t* kv;
-    if (local) {
-      kv = reinterpret_cast<const uint8_t*>(cache.draft_rows[col - past]);
-    } else {
-      const int token = cache.selection[col];
-      if (token < 0 || token >= first) continue;
-      const auto loc = ResolveHy4FlashPagedRow(token, Hy4FlashKvPaging::kv_rows_shift);
-      const uint32_t page = cache.pages[loc.page_idx];
-      kv = cache.tables->kv[cache.source][Hy4FlashGpuSegment(page)] +
-           cache.paging.KvOffset(Hy4FlashLocalPage(page), loc.row_in_page);
+  for (int k = 0; k < R; ++k) {
+    peak[k] = -INFINITY;
+    mass[k] = 0.f;
+    if (k < n) {
+      const float* state = absorbed[row_base + k] + head * kKvLora;
+      smem.q[k][tid] = state[tid];
+      smem.q[k][tid + kThreads] = state[tid + kThreads];
+      const float* rope = query[row_base + k] + head * kQkHead + kNope + lane * 2;
+      q0[k] = rope[0];
+      q1[k] = rope[1];
     }
-    float latent[16];
-    ReadLatent<Tier>(kv, lane * 8, local, latent);
-    ReadLatent<Tier>(kv, lane * 8 + 256, local, latent + 8);
-    const bool compact = Tier != Hy4KvTier::kBf16 && !local;
-    const int tail = compact ? kKvLora + kKvLora / 32 : 2 * kKvLora;
-    const auto* k = reinterpret_cast<const uint16_t*>(kv + tail) + 2 * lane;
-    float dot = q0 * (compact ? Fp16ToFloat(k[0]) : Bf16(k[0])) + q1 * (compact ? Fp16ToFloat(k[1]) : Bf16(k[1]));
-#pragma unroll
-    for (int i = 0; i < 16; ++i) dot += q[i] * latent[i];
-    const float score = WaveSum(dot) * (1.f / 16.f);
-    const float next = fmaxf(peak, score);
-    const float scale = expf(peak - next), weight = expf(score - next);
-    mass = mass * scale + weight;
-    peak = next;
-#pragma unroll
-    for (int i = 0; i < 16; ++i) acc[i] = acc[i] * scale + weight * latent[i];
-  }
-  __shared__ float maxima[kWaves], masses[kWaves], tile[kWaves][kThreads];
-  if (lane == 0) {
-    maxima[wave] = peak;
-    masses[wave] = mass;
   }
   __syncthreads();
+
+  auto update = [&](int k, const float (&latent)[16], float kr0, float kr1) {
+    float dot = q0[k] * kr0 + q1[k] * kr1;
+    const float* ql0 = &smem.q[k][lane * 8];
+    const float* ql1 = &smem.q[k][256 + lane * 8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dot += ql0[i] * latent[i];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dot += ql1[i] * latent[8 + i];
+    const float score = WaveSum(dot) * (1.f / 16.f);
+    // Exact peak branch removes one expf per key while preserving expf(0)=1 and -inf/NaN bits (W19-20).
+    float next, scale, weight;
+    if (score > peak[k]) {
+      scale = expf(peak[k] - score);
+      weight = 1.f;
+      next = score;
+    } else {
+      scale = 1.f;
+      weight = expf(score - peak[k]);
+      next = peak[k];
+    }
+    mass[k] = mass[k] * scale + weight;
+    peak[k] = next;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[k][i] = acc[k][i] * scale + weight * latent[i];
+  };
+
+  int col = wave;
+  for (; col < past; col += kWaves) {
+    const int token = cache.selection[col];
+    if (token < 0 || token >= first) continue;
+    const auto loc = ResolveHy4FlashPagedRow(token, Hy4FlashKvPaging::kv_rows_shift);
+    const uint32_t page = cache.pages[loc.page_idx];
+    const uint8_t* kv = cache.tables->kv[cache.source][Hy4FlashGpuSegment(page)] +
+                        cache.paging.KvOffset(Hy4FlashLocalPage(page), loc.row_in_page);
+    float latent[16];
+    ReadLatent<Tier>(kv, lane * 8, false, latent);
+    ReadLatent<Tier>(kv, lane * 8 + 256, false, latent + 8);
+    constexpr bool compact = Tier != Hy4KvTier::kBf16;
+    constexpr int tail = compact ? kKvLora + kKvLora / 32 : 2 * kKvLora;
+    const auto* kp = reinterpret_cast<const uint16_t*>(kv + tail) + 2 * lane;
+    const float kr0 = compact ? Fp16ToFloat(kp[0]) : Bf16(kp[0]);
+    const float kr1 = compact ? Fp16ToFloat(kp[1]) : Bf16(kp[1]);
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+      if (k < n) update(k, latent, kr0, kr1);
+    }
+  }
+  for (; col < past + r0 + n; col += kWaves) {
+    const uint8_t* kv = reinterpret_cast<const uint8_t*>(cache.draft_rows[col - past]);
+    float latent[16];
+    ReadLatent<Tier>(kv, lane * 8, true, latent);
+    ReadLatent<Tier>(kv, lane * 8 + 256, true, latent + 8);
+    const auto* kp = reinterpret_cast<const uint16_t*>(kv + 2 * kKvLora) + 2 * lane;
+    const float kr0 = Bf16(kp[0]), kr1 = Bf16(kp[1]);
+#pragma unroll
+    for (int k = 0; k < R; ++k) {
+      if (k < n && col <= past + r0 + k) update(k, latent, kr0, kr1);
+    }
+  }
+  __syncthreads();
+
   const float sink = Read(sinks, head);
-  float maximum = sink;
 #pragma unroll
-  for (int w = 0; w < kWaves; ++w) maximum = fmaxf(maximum, maxima[w]);
-  float total = expf(sink - maximum);  // One sink in the denominator, zero contribution to V.
-#pragma unroll
-  for (int w = 0; w < kWaves; ++w) total += masses[w] * expf(maxima[w] - maximum);
-  const float scale = expf(peak - maximum) / total;
-#pragma unroll
-  for (int part = 0; part < 2; ++part) {
-    if (part) __syncthreads();
-#pragma unroll
-    for (int i = 0; i < 8; ++i) tile[wave][lane * 8 + i] = acc[part * 8 + i] * scale;
+  for (int k = 0; k < R; ++k) {
+    if (k >= n) break;
+    if (k) __syncthreads();
+    if (lane == 0) {
+      smem.red.maxima[wave] = peak[k];
+      smem.red.masses[wave] = mass[k];
+    }
     __syncthreads();
-    float y = 0.f;
+    float maximum = sink;
 #pragma unroll
-    for (int w = 0; w < kWaves; ++w) y += tile[w][tid];
-    state[part * kThreads + tid] = y;
+    for (int w = 0; w < kWaves; ++w) maximum = fmaxf(maximum, smem.red.maxima[w]);
+    float total = expf(sink - maximum);
+#pragma unroll
+    for (int w = 0; w < kWaves; ++w) total += smem.red.masses[w] * expf(smem.red.maxima[w] - maximum);
+    const float scale = expf(peak[k] - maximum) / total;
+    float* state = absorbed[row_base + k] + head * kKvLora;
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+      if (part) __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) smem.red.tile[wave][lane * 8 + i] = acc[k][part * 8 + i] * scale;
+      __syncthreads();
+      float y = 0.f;
+#pragma unroll
+      for (int w = 0; w < kWaves; ++w) y += smem.red.tile[w][tid];
+      state[part * kThreads + tid] = y;
+    }
   }
 }
+
+inline constexpr int kDflyMlaRowGroup = 2;
 
 template<Hy4KvTier Tier>
 __global__ void __launch_bounds__(kThreads)
-Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4DeviceVector sinks) {
-  CausalMlaCore<Tier>(cache, query, absorbed, sinks, blockIdx.x, blockIdx.y, blockIdx.y);
+Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4DeviceVector sinks, int rows) {
+  const int r0 = int(blockIdx.y) * kDflyMlaRowGroup;
+  const int n = min(kDflyMlaRowGroup, rows - r0);
+  if (n > 0) CausalMlaCoreMulti<Tier, kDflyMlaRowGroup>(cache, query, absorbed, sinks, int(blockIdx.x), r0, n, r0);
 }
 
+
+// Stage absorbed head state once in LDS across value-column tiles (W16-29).
+// Preserves the exact i = lane; i < kKvLora; i += 32 dot order and WaveSum reduction.
 __global__ void __launch_bounds__(kThreads)
 Hy4DflyValueKernel(Hy4DeviceVector kvb, DflyRows state, DflyRows gate, int rows, DflyRows out) {
-  const int lane = threadIdx.x % 32, head = blockIdx.y;
-  const int v = blockIdx.x * kWaves + threadIdx.x / 32;
-  const int base = (head * (kNope + kVHead) + kNope + v) * kKvLora;
-  float sum[kDflyMaxDraft]{};
-#pragma unroll 2
-  for (int i = lane; i < kKvLora; i += 32) {
-    const float w = Read(kvb, base + i);
-#pragma unroll
-    for (int r = 0; r < kDflyMaxDraft; ++r) if (r < rows) sum[r] += w * state[r][head * kKvLora + i];
+  const int tid = int(threadIdx.x), lane = tid & 31, wave = tid >> 5, head = int(blockIdx.y);
+  __shared__ float s_state[kDflyMaxDraft][kKvLora];
+  for (int r = 0; r < rows; ++r) {
+    const float* src = state[r] + size_t(head) * kKvLora;
+    s_state[r][tid] = src[tid];
+    s_state[r][tid + kThreads] = src[tid + kThreads];
   }
-  const int d = head * kVHead + v;
+  __syncthreads();
+  for (int vt = int(blockIdx.x); vt < kVHead / kWaves; vt += int(gridDim.x)) {
+    const int v = vt * kWaves + wave;
+    const size_t base = size_t(head * (kNope + kVHead) + kNope + v) * kKvLora;
+    float sum[kDflyMaxDraft]{};
+#pragma unroll 2
+    for (int i = lane; i < kKvLora; i += 32) {
+      const float w = Read(kvb, base + i);
 #pragma unroll
-  for (int r = 0; r < kDflyMaxDraft; ++r) if (r < rows) {
-    const float y = WaveSum(sum[r]);
-    if (!lane) out[r][d] = y * Sigmoid(gate[r][d]);
+      for (int r = 0; r < kDflyMaxDraft; ++r) if (r < rows) sum[r] += w * s_state[r][i];
+    }
+    const int d = head * kVHead + v;
+#pragma unroll
+    for (int r = 0; r < kDflyMaxDraft; ++r) if (r < rows) {
+      const float y = WaveSum(sum[r]);
+      if (!lane) out[r][d] = y * Sigmoid(gate[r][d]);
+    }
   }
 }
 
@@ -341,8 +405,9 @@ void CausalMla(const Hy4DflyPass& p, const Hy4DeviceAttention& a, int layer, con
   HIP_OK(hipGetLastError());
   const DflyPrefix prefix{p.tables, p.page_ids, p.history_indices + layer * kIdxTokens, p.pos_dev, local,
                           p.paging, kSparseSource[kDraftSources[layer]]};
+  const int row_groups = (p.rows + kDflyMlaRowGroup - 1) / kDflyMlaRowGroup;
   const auto attend = [&]<Hy4KvTier Tier>() {
-    Hy4DflyCausalMlaKernel<Tier><<<dim3(heads, p.rows), kThreads, 0, p.stream>>>(prefix, q, state, a.sinks);
+    Hy4DflyCausalMlaKernel<Tier><<<dim3(heads, row_groups), kThreads, 0, p.stream>>>(prefix, q, state, a.sinks, p.rows);
   };
   switch (p.paging.tier) {
     case Hy4KvTier::kBf16: attend.template operator()<Hy4KvTier::kBf16>(); break;
@@ -351,7 +416,8 @@ void CausalMla(const Hy4DflyPass& p, const Hy4DeviceAttention& a, int layer, con
     default: throw std::invalid_argument("Hy4.1: invalid draft KV tier");
   }
   HIP_OK(hipGetLastError());
-  Hy4DflyValueKernel<<<dim3(kVHead / kWaves, heads), kThreads, 0, p.stream>>>(
+  // Four x-blocks per head give 128 blocks on 40 CUs while cutting absorbed-state reads 8x.
+  Hy4DflyValueKernel<<<dim3(4, heads), kThreads, 0, p.stream>>>(
       Dense(a.kvb), state, MatrixAt(p.workspace, w.gate), p.rows, MatrixAt(p.workspace, w.attention));
   HIP_OK(hipGetLastError());
 }
@@ -570,34 +636,47 @@ template<Hy4KvTier Tier>
 __global__ void __launch_bounds__(kThreads)
 Hy4DflyCausalMlaBatchKernel(DflyBatchPrefix batch, DflyRows query, DflyRows absorbed,
                             Hy4DeviceVector sinks, int depth_stride) {
-  const int head = blockIdx.x, r = blockIdx.y, s = blockIdx.z;
+  const int head = int(blockIdx.x), r0 = int(blockIdx.y) * kDflyMlaRowGroup, s = int(blockIdx.z);
+  const int n = min(kDflyMlaRowGroup, depth_stride - r0);
+  if (n <= 0) return;
   const DflyPrefix cache{batch.tables[s], batch.pages[s], batch.selection[s], batch.pos[s],
                          batch.draft_rows[s], batch.paging, batch.source};
-  CausalMlaCore<Tier>(cache, query, absorbed, sinks, head, r, s * depth_stride + r);
+  CausalMlaCoreMulti<Tier, kDflyMlaRowGroup>(cache, query, absorbed, sinks, head, r0, n, s * depth_stride + r0);
 }
 
 __global__ void __launch_bounds__(kThreads)
 Hy4DflyValueBatchKernel(Hy4DeviceVector kvb, DflyRows state, DflyRows gate, int total_rows, DflyRows out) {
-  const int lane = threadIdx.x % 32, head = blockIdx.y;
-  const int v = blockIdx.x * kWaves + threadIdx.x / 32;
-  const int first = blockIdx.z * kDflyKvbBatchTile;
+  const int tid = int(threadIdx.x), lane = tid & 31, wave = tid >> 5, head = int(blockIdx.y);
+  const int first = int(blockIdx.z) * kDflyKvbBatchTile;
   const int n = min(kDflyKvbBatchTile, total_rows - first);
-  const int base = (head * (kNope + kVHead) + kNope + v) * kKvLora;
-  float sum[kDflyKvbBatchTile]{};
-#pragma unroll 2
-  for (int i = lane; i < kKvLora; i += 32) {
-    const float w = Read(kvb, base + i);
-#pragma unroll
-    for (int r = 0; r < kDflyKvbBatchTile; ++r)
-      if (r < n) sum[r] += w * state[first + r][head * kKvLora + i];
+  __shared__ float s_state[kDflyKvbBatchTile][kKvLora];
+  for (int r = 0; r < n; ++r) {
+    const float* src = state[first + r] + size_t(head) * kKvLora;
+    s_state[r][tid] = src[tid];
+    s_state[r][tid + kThreads] = src[tid + kThreads];
   }
-  const int d = head * kVHead + v;
+  __syncthreads();
+  const int gate_stride = gate.stride, out_stride = out.stride;
+  const float* gate_base = gate[first] + head * kVHead;
+  float* out_base = out[first] + head * kVHead;
+#pragma clang loop unroll(disable)
+  for (int vt = int(blockIdx.x); vt < kVHead / kWaves; vt += int(gridDim.x)) {
+    const int v = vt * kWaves + wave;
+    const size_t base = size_t(head * (kNope + kVHead) + kNope + v) * kKvLora;
+    float sum[kDflyKvbBatchTile]{};
+#pragma clang loop unroll(disable)
+    for (int i = lane; i < kKvLora; i += 32) {
+      const float w = Read(kvb, base + i);
 #pragma unroll
-  for (int r = 0; r < kDflyKvbBatchTile; ++r)
-    if (r < n) {
-      const float y = WaveSum(sum[r]);
-      if (!lane) out[first + r][d] = y * Sigmoid(gate[first + r][d]);
+      for (int r = 0; r < kDflyKvbBatchTile; ++r)
+        if (r < n) sum[r] += w * s_state[r][i];
     }
+#pragma clang loop unroll(disable)
+    for (int r = 0; r < n; ++r) {
+      const float y = WaveSum(sum[r]);
+      if (!lane) out_base[size_t(r) * out_stride + v] = y * Sigmoid(gate_base[size_t(r) * gate_stride + v]);
+    }
+  }
 }
 
 void CausalMlaBatch(const Hy4DflyBatchPass& p, const Hy4DeviceAttention& a, int layer, const double* inv_freq) {
@@ -628,8 +707,9 @@ void CausalMlaBatch(const Hy4DflyBatchPass& p, const Hy4DeviceAttention& a, int 
   Hy4DflyAbsorbBatchKernel<<<dim3(kKvLora / kThreads, heads, kvb_tiles), kThreads, 0, p.stream>>>(
       Dense(a.kvb), q, total_rows, state);
   HIP_OK(hipGetLastError());
+  const int row_groups = (p.rows + kDflyMlaRowGroup - 1) / kDflyMlaRowGroup;
   const auto attend = [&]<Hy4KvTier Tier>() {
-    Hy4DflyCausalMlaBatchKernel<Tier><<<dim3(heads, p.rows, p.slots), kThreads, 0, p.stream>>>(
+    Hy4DflyCausalMlaBatchKernel<Tier><<<dim3(heads, row_groups, p.slots), kThreads, 0, p.stream>>>(
         prefix, q, state, a.sinks, p.rows);
   };
   switch (p.paging.tier) {
@@ -639,7 +719,8 @@ void CausalMlaBatch(const Hy4DflyBatchPass& p, const Hy4DeviceAttention& a, int 
     default: throw std::invalid_argument("Hy4.1: invalid draft KV tier");
   }
   HIP_OK(hipGetLastError());
-  Hy4DflyValueBatchKernel<<<dim3(kVHead / kWaves, heads, kvb_tiles), kThreads, 0, p.stream>>>(
+  const int v_splits = (heads * kvb_tiles < 80) ? 4 : 2;
+  Hy4DflyValueBatchKernel<<<dim3(v_splits, heads, kvb_tiles), kThreads, 0, p.stream>>>(
       Dense(a.kvb), state, MatrixAt(p.workspace, w.gate), total_rows, MatrixAt(p.workspace, w.attention));
   HIP_OK(hipGetLastError());
 }
@@ -937,7 +1018,7 @@ void RunHy4DflyFuse012BatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDfl
   Hy4DflyConcatNormFusionBatchKernel<<<dim3(2, p.slots), kThreads, 0, p.stream>>>(
       target.embedding_bf16, fusion, draft.enorm_bf16, draft.hnorm_bf16, pair);
   HIP_OK(hipGetLastError());
-  ProjectRows(p.workspace, p.exact_mode, p.stream, draft.eh_proj, pair, p.slots, projection);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, draft.eh_proj, pair, p.slots, projection, 1);
   Hy4DflyFuse012BatchKernel<<<dim3(kHidden / kThreads, p.rows, p.slots), kThreads, 0, p.stream>>>(
       target.embedding_bf16, seeds, projection, draft.fusion_gate[0], draft.fusion_gate[1], draft.fusion_gate[2],
       p.rows, MatrixAt(p.workspace, w.draft_hidden));
@@ -954,16 +1035,16 @@ void RunHy4DflyLayerBatchTu(const Hy4DeviceDflyLayer& weights, int layer, const 
   const auto branch = MatrixAt(p.workspace, w.branch), q = MatrixAt(p.workspace, w.q_latent);
   const auto& a = weights.attention;
   NormalizeRows(p.stream, total, hidden, a.input_norm_bf16, x);
-  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qa, x, total, q);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qa, x, total, q, p.rows);
   NormalizeRows<kQLora>(p.stream, total, q, a.q_norm_bf16, q);
-  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qb, q, total, MatrixAt(p.workspace, w.query));
-  ProjectRows(p.workspace, p.exact_mode, p.stream, a.kva, x, total, MatrixAt(p.workspace, w.kv));
-  ProjectRows(p.workspace, p.exact_mode, p.stream, a.gate, x, total, MatrixAt(p.workspace, w.gate));
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.qb, q, total, MatrixAt(p.workspace, w.query), p.rows);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.kva, x, total, MatrixAt(p.workspace, w.kv), p.rows);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.gate, x, total, MatrixAt(p.workspace, w.gate), p.rows);
   CausalMlaBatch(p, a, layer, inv_freq);
-  ProjectRows(p.workspace, p.exact_mode, p.stream, a.output, MatrixAt(p.workspace, w.attention), total, branch);
+  ProjectRows(p.workspace, p.exact_mode, p.stream, a.output, MatrixAt(p.workspace, w.attention), total, branch, p.rows);
   NormalizeRows(p.stream, total, branch, a.post_norm_bf16, hidden, true);
   NormalizeRows(p.stream, total, hidden, weights.mlp_norm_bf16, x);
-  FeedForwardRows(p.workspace, p.exact_mode, p.stream, weights.mlp, x, total, branch);
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, weights.mlp, x, total, branch, p.rows);
   Hy4DflyResidualKernel<<<dim3(kHidden / kThreads, total), kThreads, 0, p.stream>>>(hidden, branch);
   HIP_OK(hipGetLastError());
 }
@@ -981,7 +1062,7 @@ void RunHy4DflyLogitCorrectionBatchTu(const Hy4DeviceWeights& target, const Hy4D
       target.embedding_bf16, seeds, p.proposals, hidden, depth, p.rows,
       draft.embed_norm_bf16, draft.hidden_norm_bf16, pair);
   HIP_OK(hipGetLastError());
-  FeedForwardRows(p.workspace, p.exact_mode, p.stream, draft.correction, pair, p.slots, low);
+  FeedForwardRows(p.workspace, p.exact_mode, p.stream, draft.correction, pair, p.slots, low, 1);
   const auto& out = draft.out_proj;
   const int logits_stride = int(w.logits.stride_bytes / sizeof(float));
   for (int s0 = 0; s0 < p.slots; s0 += kDflyLcBatchSlots) {
@@ -1010,7 +1091,7 @@ void RunHy4DflyProposeBatchTu(const Hy4DeviceWeights& target, const Hy4DeviceDfl
   const auto hidden = MatrixAt(p.workspace, p.workspace.layout.draft_hidden);
   NormalizeRows(p.stream, total, hidden, draft.final_norm_bf16, hidden);
   const int logits_stride = int(p.workspace.layout.logits.stride_bytes / sizeof(float));
-  ProjectRows(p.workspace, p.exact_mode, p.stream, target.lm_head, hidden, total, {p.logits, logits_stride});
+  ProjectRows(p.workspace, p.exact_mode, p.stream, target.lm_head, hidden, total, {p.logits, logits_stride}, p.rows);
   for (int depth = 0; depth < p.rows; ++depth) RunHy4DflyLogitCorrectionBatchTu(target, draft, depth, p);
 }
 

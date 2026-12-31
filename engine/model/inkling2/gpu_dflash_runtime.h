@@ -132,9 +132,8 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
     LaunchDFlashLinear(ws.y, Bk, L.v_proj, KV, D, ws.vb, stream);
     DFlashBlockQkNormRopeKernel<<<dim3(g.q_heads + g.kv_heads, Bk), 64, 0, stream>>>(
         ws.q, ws.kb, L.q_norm, L.k_norm, g.q_heads, g.kv_heads, HD, g.rms_norm_eps, g.rope_theta, pos);
-    DFlashBlockAttnKernel<<<dim3(g.q_heads, Bk), 32, 0, stream>>>(ws.q, st.KRing(l), st.VRing(l), ws.kb, ws.vb,
-                                                                  g.q_heads, g.kv_heads, HD, Bk, g.sliding_window,
-                                                                  pos, st.RowsAt(pos), ws.att);
+    LaunchDFlashBlockAttn(ws.q, st.KRing(l), st.VRing(l), ws.kb, ws.vb,
+                          g.q_heads, g.kv_heads, HD, Bk, g.sliding_window, pos, st.RowsAt(pos), ws.att, stream);
     LaunchDFlashLinear(ws.att, Bk, L.o_proj, D, Q, ws.m, stream);
     DFlashConvFinishAddNormKernel<<<Bk, 256, 0, stream>>>(ws.m, ws.cp, L.attn_conv_base, ws.res, L.post_attn_norm, D,
                                                           g.conv_taps, g.conv_group_size, g.rms_norm_eps, 0, ws.h);
@@ -282,8 +281,8 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
       rings.k[b] = reqs[size_t(b)].state->KRing(l);
       rings.v[b] = reqs[size_t(b)].state->VRing(l);
     }
-    DFlashBlockAttnBatchKernel<<<dim3(g.q_heads, N_blk), 32, 0, stream>>>(
-        ws.q, rings, ws.kb, ws.vb, g.q_heads, g.kv_heads, HD, Bk, g.sliding_window, meta, ws.att);
+    LaunchDFlashBlockAttnBatch(
+        ws.q, rings, ws.kb, ws.vb, g.q_heads, g.kv_heads, HD, Bk, B, g.sliding_window, meta, ws.att, stream);
     LaunchDFlashLinear(ws.att, N_blk, L.o_proj, D, Q, ws.m, stream);
     DFlashConvFinishAddNormBatchKernel<<<N_blk, 256, 0, stream>>>(
         ws.m, ws.cp, L.attn_conv_base, ws.res, L.post_attn_norm, D, g.conv_taps, g.conv_group_size,

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "../../gfx1151/common.h"
+#include "../../layers/numerics.h"
 #include "arena_plan.h"
 #include "gpu_arena.h"
 #include "gpu_moe_kernels.h"
@@ -238,10 +239,10 @@ __global__ void __launch_bounds__(256) InklingMtpBidirGqaKernel(
     const float beta = expf(sc - m_new);
     l_w = l_w * alpha + beta;
     m_w = m_new;
-    if (lane < head_dim) acc0 = acc0 * alpha + beta * vh[lane];
-    if (lane + 32 < head_dim) acc1 = acc1 * alpha + beta * vh[lane + 32];
-    if (lane + 64 < head_dim) acc2 = acc2 * alpha + beta * vh[lane + 64];
-    if (lane + 96 < head_dim) acc3 = acc3 * alpha + beta * vh[lane + 96];
+    if (lane < head_dim) acc0 = fmaf(acc0, alpha, beta * vh[lane]);
+    if (lane + 32 < head_dim) acc1 = fmaf(acc1, alpha, beta * vh[lane + 32]);
+    if (lane + 64 < head_dim) acc2 = fmaf(acc2, alpha, beta * vh[lane + 64]);
+    if (lane + 96 < head_dim) acc3 = fmaf(acc3, alpha, beta * vh[lane + 96]);
   }
 
   if (lane == 0) {
@@ -270,6 +271,180 @@ __global__ void __launch_bounds__(256) InklingMtpBidirGqaKernel(
     }
     attn_out[(size_t(j) * size_t(q_heads) + size_t(h)) * size_t(head_dim) + size_t(tid)] = out_v / sum_e;
   }
+}
+
+// Cooperative 8-split KV-shared bidirectional GQA attention for MTP drafting (W5-19).
+// Grid: (kv_heads, kMtpAttnSplits=8), Block: 256 (8 waves x 32 lanes).
+// Wave j owns draft row j and all Gqa query heads of kvh, sharing each 8-key LDS tile across
+// all block_size rows and Gqa heads while matching InklingMtpBidirGqaKernel bit-for-bit.
+template <int Gqa>
+__global__ void __launch_bounds__(256) InklingMtpBidirGqaSharedKernel(
+    const float* __restrict__ q_blk, const float* __restrict__ kv_k, const float* __restrict__ kv_v,
+    const float* __restrict__ k_self, const float* __restrict__ v_self,
+    int block_size, int anchor_pos, int q_heads, int kv_heads, int head_dim,
+    int sliding_window, int kv_cap, bool is_local, float* __restrict__ partials) {
+  const int kvh = int(blockIdx.x);
+  const int split = int(blockIdx.y);
+  if (kvh >= kv_heads || split >= kMtpAttnSplits) return;
+
+  const int tid = int(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int kv_dim = kv_heads * head_dim;
+  const int ctx_start = is_local ? (anchor_pos > sliding_window ? anchor_pos - sliding_window : 0) : 0;
+  const int ctx_len = anchor_pos - ctx_start;
+  const int total_keys = ctx_len + block_size;
+  const float inv_sqrt_hd = rsqrtf(float(head_dim));
+
+  const bool row_live = wave < block_size;
+  float q0[Gqa]{}, q1[Gqa]{}, q2[Gqa]{}, q3[Gqa]{};
+  if (row_live) {
+#pragma unroll
+    for (int g = 0; g < Gqa; ++g) {
+      const float* qh = q_blk + (size_t(wave) * size_t(q_heads) + size_t(kvh * Gqa + g)) * size_t(head_dim);
+      if (lane < head_dim) q0[g] = qh[lane];
+      if (lane + 32 < head_dim) q1[g] = qh[lane + 32];
+      if (lane + 64 < head_dim) q2[g] = qh[lane + 64];
+      if (lane + 96 < head_dim) q3[g] = qh[lane + 96];
+    }
+  }
+
+  float m_w[Gqa], l_w[Gqa], acc0[Gqa]{}, acc1[Gqa]{}, acc2[Gqa]{}, acc3[Gqa]{};
+#pragma unroll
+  for (int g = 0; g < Gqa; ++g) {
+    m_w[g] = -INFINITY;
+    l_w[g] = 0.0f;
+  }
+
+  __shared__ float s_k[8][kMaxHeadDim];
+  __shared__ float s_v[8][kMaxHeadDim];
+
+  for (int base_ki = split; base_ki < total_keys; base_ki += 64) {
+    const int load_ki = base_ki + wave * 8;
+    if (load_ki < total_keys) {
+      const float* kh = nullptr;
+      const float* vh = nullptr;
+      if (load_ki < ctx_len) {
+        const int pk = ctx_start + load_ki;
+        const size_t k_idx = size_t(is_local ? (pk % kv_cap) : pk);
+        kh = kv_k + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+        vh = kv_v + k_idx * size_t(kv_dim) + size_t(kvh * head_dim);
+      } else {
+        const size_t sj = size_t(load_ki - ctx_len);
+        kh = k_self + sj * size_t(kv_dim) + size_t(kvh * head_dim);
+        vh = v_self + sj * size_t(kv_dim) + size_t(kvh * head_dim);
+      }
+      if (lane < head_dim) { s_k[wave][lane] = kh[lane]; s_v[wave][lane] = vh[lane]; }
+      if (lane + 32 < head_dim) { s_k[wave][lane + 32] = kh[lane + 32]; s_v[wave][lane + 32] = vh[lane + 32]; }
+      if (lane + 64 < head_dim) { s_k[wave][lane + 64] = kh[lane + 64]; s_v[wave][lane + 64] = vh[lane + 64]; }
+      if (lane + 96 < head_dim) { s_k[wave][lane + 96] = kh[lane + 96]; s_v[wave][lane + 96] = vh[lane + 96]; }
+    }
+    __syncthreads();
+
+    if (row_live) {
+      const int tile_keys = min(8, (total_keys - base_ki + 7) / 8);
+      for (int t = 0; t < tile_keys; ++t) {
+        const float k0 = (lane < head_dim) ? s_k[t][lane] : 0.0f;
+        const float k1 = (lane + 32 < head_dim) ? s_k[t][lane + 32] : 0.0f;
+        const float k2 = (lane + 64 < head_dim) ? s_k[t][lane + 64] : 0.0f;
+        const float k3 = (lane + 96 < head_dim) ? s_k[t][lane + 96] : 0.0f;
+        const float v0 = (lane < head_dim) ? s_v[t][lane] : 0.0f;
+        const float v1 = (lane + 32 < head_dim) ? s_v[t][lane + 32] : 0.0f;
+        const float v2 = (lane + 64 < head_dim) ? s_v[t][lane + 64] : 0.0f;
+        const float v3 = (lane + 96 < head_dim) ? s_v[t][lane + 96] : 0.0f;
+#pragma unroll
+        for (int g = 0; g < Gqa; ++g) {
+          float dot = 0.0f;
+          if (lane < head_dim) dot += q0[g] * k0;
+          if (lane + 32 < head_dim) dot += q1[g] * k1;
+          if (lane + 64 < head_dim) dot += q2[g] * k2;
+          if (lane + 96 < head_dim) dot += q3[g] * k3;
+          const float sc = crucible::WaveSum(dot) * inv_sqrt_hd;
+          const float m_new = fmaxf(m_w[g], sc);
+          const float alpha = (l_w[g] > 0.0f) ? expf(m_w[g] - m_new) : 0.0f;
+          const float beta = expf(sc - m_new);
+          l_w[g] = l_w[g] * alpha + beta;
+          m_w[g] = m_new;
+          if (lane < head_dim) acc0[g] = fmaf(acc0[g], alpha, beta * v0);
+          if (lane + 32 < head_dim) acc1[g] = fmaf(acc1[g], alpha, beta * v1);
+          if (lane + 64 < head_dim) acc2[g] = fmaf(acc2[g], alpha, beta * v2);
+          if (lane + 96 < head_dim) acc3[g] = fmaf(acc3[g], alpha, beta * v3);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (row_live) {
+    const size_t part_stride = size_t(head_dim + 2);
+#pragma unroll
+    for (int g = 0; g < Gqa; ++g) {
+      const size_t h = size_t(kvh * Gqa + g);
+      float* dst = partials + ((size_t(wave) * size_t(q_heads) + h) * size_t(kMtpAttnSplits) + size_t(split)) * part_stride;
+      if (lane == 0) {
+        dst[0] = m_w[g];
+        dst[1] = l_w[g];
+      }
+      if (lane < head_dim) dst[2 + lane] = acc0[g];
+      if (lane + 32 < head_dim) dst[2 + lane + 32] = acc1[g];
+      if (lane + 64 < head_dim) dst[2 + lane + 64] = acc2[g];
+      if (lane + 96 < head_dim) dst[2 + lane + 96] = acc3[g];
+    }
+  }
+}
+
+// Grid: (q_heads, block_size), Block: 128. Merges the 8 stripes in exact ascending order.
+__global__ void __launch_bounds__(128) InklingMtpBidirGqaMergeKernel(
+    const float* __restrict__ partials, int block_size, int q_heads, int head_dim, float* __restrict__ attn_out) {
+  const int h = int(blockIdx.x);
+  const int j = int(blockIdx.y);
+  const int tid = int(threadIdx.x);
+  if (h >= q_heads || j >= block_size || tid >= head_dim) return;
+
+  const size_t part_stride = size_t(head_dim + 2);
+  const float* base = partials + (size_t(j) * size_t(q_heads) + size_t(h)) * size_t(kMtpAttnSplits) * part_stride;
+  float m_global = -INFINITY;
+#pragma unroll
+  for (int w = 0; w < kMtpAttnSplits; ++w) {
+    const float lw = base[size_t(w) * part_stride + 1];
+    if (lw > 0.0f) m_global = fmaxf(m_global, base[size_t(w) * part_stride]);
+  }
+  float sum_e = 0.0f;
+  float out_v = 0.0f;
+#pragma unroll
+  for (int w = 0; w < kMtpAttnSplits; ++w) {
+    const float lw = base[size_t(w) * part_stride + 1];
+    if (lw > 0.0f) {
+      const float ws = expf(base[size_t(w) * part_stride] - m_global);
+      sum_e += lw * ws;
+      out_v += base[size_t(w) * part_stride + 2 + size_t(tid)] * ws;
+    }
+  }
+  attn_out[(size_t(j) * size_t(q_heads) + size_t(h)) * size_t(head_dim) + size_t(tid)] = out_v / sum_e;
+}
+
+inline void LaunchInklingMtpBidirGqa(
+    const float* q_blk, const float* kv_k, const float* kv_v, const float* k_self, const float* v_self,
+    int b, int anchor_pos, int q_heads, int kv_heads, int head_dim, int sliding_window, int kv_cap,
+    bool is_local, float* attn_partials, float* attn_out, hipStream_t stream) {
+  const int gqa = q_heads / kv_heads;
+  if (attn_partials && b <= 8 && head_dim <= kMaxHeadDim && (gqa == 2 || gqa == 3)) {
+    if (gqa == 3) {
+      InklingMtpBidirGqaSharedKernel<3><<<dim3(kv_heads, kMtpAttnSplits), 256, 0, stream>>>(
+          q_blk, kv_k, kv_v, k_self, v_self, b, anchor_pos, q_heads, kv_heads, head_dim,
+          sliding_window, kv_cap, is_local, attn_partials);
+    } else {
+      InklingMtpBidirGqaSharedKernel<2><<<dim3(kv_heads, kMtpAttnSplits), 256, 0, stream>>>(
+          q_blk, kv_k, kv_v, k_self, v_self, b, anchor_pos, q_heads, kv_heads, head_dim,
+          sliding_window, kv_cap, is_local, attn_partials);
+    }
+    HIP_OK(hipGetLastError());
+    InklingMtpBidirGqaMergeKernel<<<dim3(q_heads, b), 128, 0, stream>>>(attn_partials, b, q_heads, head_dim, attn_out);
+    return;
+  }
+  InklingMtpBidirGqaKernel<<<dim3(q_heads, b), 256, 0, stream>>>(
+      q_blk, kv_k, kv_v, k_self, v_self, b, anchor_pos, q_heads, kv_heads, head_dim,
+      sliding_window, kv_cap, is_local, attn_out);
 }
 
 // ---------------------------------------------------------------------------
@@ -551,9 +726,10 @@ inline MtpProposal ProposeMtpBlockGpu(
 
     RunInkling2MtpLinear(lw.v_proj, ws.h_norm, b, kv_dim, ws.v_self, exl3_ws, stream);
 
-    InklingMtpBidirGqaKernel<<<dim3(g.q_heads, b), 256, 0, stream>>>(
+    LaunchInklingMtpBidirGqa(
         ws.q_blk, kv_slot.k, kv_slot.v, ws.k_self, ws.v_self, b, anchor_pos,
-        g.q_heads, g.kv_heads, g.head_dim, g.sliding_window, kv_slot.capacity, lw.is_local, ws.attn_out);
+        g.q_heads, g.kv_heads, g.head_dim, g.sliding_window, kv_slot.capacity, lw.is_local,
+        ws.attn_partials, ws.attn_out, stream);
     HIP_OK(hipGetLastError());
 
     RunInkling2MtpLinear(lw.o_proj, ws.attn_out, b, d, ws.o_proj, exl3_ws, stream);

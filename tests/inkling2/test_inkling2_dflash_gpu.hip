@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using namespace crucible::inkling2;
@@ -532,6 +533,57 @@ int main() {
     const auto got_big_c = Down(d_bcand, size_t(K));
     for (int j = 0; j < K; ++j) {
       CHECK(got_big_c[size_t(j)] == (j * 6131 + 17) % kBigVocab);
+    }
+
+    // Direct 0-ULP bitwise parity: cooperative row+GQA DFlashBlockAttn vs single-warp baseline at Mini shape.
+    {
+      constexpr int qh = 32, kvh = 8, hd = 128, max_bk = 11, win = 256, max_B = 4;
+      const int q_dim = qh * hd, kv_dim = kvh * hd;
+      std::vector<float> h_q(size_t(max_B * max_bk) * q_dim), h_kb(size_t(max_B * max_bk) * kv_dim),
+          h_vb(size_t(max_B * max_bk) * kv_dim);
+      for (auto& x : h_q) x = DFlashRoundBf16(rng.Next() * 0.4f);
+      for (auto& x : h_kb) x = DFlashRoundBf16(rng.Next() * 0.4f);
+      for (auto& x : h_vb) x = DFlashRoundBf16(rng.Next() * 0.4f);
+      float* dq = Up(h_q);
+      float* dkb = Up(h_kb);
+      float* dvb = Up(h_vb);
+      float* d_ref = Alloc<float>(h_q.size());
+      float* d_got = Alloc<float>(h_q.size());
+      DFlashBatchRings8 rings{};
+      DFlashBatchMeta8 meta{};
+      for (int b = 0; b < max_B; ++b) {
+        auto rk = RandBf16(size_t(win) * kv_dim, rng, 0.4f);
+        auto rv = RandBf16(size_t(win) * kv_dim, rng, 0.4f);
+        rings.k[b] = Up(rk);
+        rings.v[b] = Up(rv);
+        meta.pos[b] = (b == 0) ? 0 : (b == 1 ? 17 : (b == 2 ? win : win + 73));
+        meta.ctx_rows[b] = std::min(meta.pos[b], win);
+      }
+      // Single-slot parity for rows % 8 != 0 (bk = 5, 11) and bk = 8 across all ring states.
+      for (int bk : {5, 8, 11}) {
+        for (int b = 0; b < max_B; ++b) {
+          DFlashBlockAttnKernel<<<dim3(qh, bk), 32, 0, s>>>(
+              dq + size_t(b * bk) * q_dim, rings.k[b], rings.v[b], dkb + size_t(b * bk) * kv_dim,
+              dvb + size_t(b * bk) * kv_dim, qh, kvh, hd, bk, win, meta.pos[b], meta.ctx_rows[b], d_ref);
+          LaunchDFlashBlockAttn(
+              dq + size_t(b * bk) * q_dim, rings.k[b], rings.v[b], dkb + size_t(b * bk) * kv_dim,
+              dvb + size_t(b * bk) * kv_dim, qh, kvh, hd, bk, win, meta.pos[b], meta.ctx_rows[b], d_got, s);
+          HIP_OK(hipDeviceSynchronize());
+          const auto vr = Down(d_ref, size_t(bk) * q_dim), vg = Down(d_got, size_t(bk) * q_dim);
+          CHECK(std::memcmp(vr.data(), vg.data(), vr.size() * sizeof(float)) == 0);
+        }
+        // Batched parity for both B = 1 (HeadsPerWave=2) and B = 4 (HeadsPerWave=4).
+        for (int B : {1, 4}) {
+          const size_t elems = size_t(B * bk) * q_dim;
+          DFlashBlockAttnBatchKernel<<<dim3(qh, B * bk), 32, 0, s>>>(
+              dq, rings, dkb, dvb, qh, kvh, hd, bk, win, meta, d_ref);
+          LaunchDFlashBlockAttnBatch(dq, rings, dkb, dvb, qh, kvh, hd, bk, B, win, meta, d_got, s);
+          HIP_OK(hipDeviceSynchronize());
+          const auto br = Down(d_ref, elems), bg = Down(d_got, elems);
+          CHECK(std::memcmp(br.data(), bg.data(), elems * sizeof(float)) == 0);
+        }
+      }
+      std::printf("PASS: DFlashBlockAttn cooperative row+GQA 0-ULP parity (Mini shape bk=5,8,11 B=1,4)\n");
     }
     std::printf("PASS: Batched DFlash2 (B=4,8 commit+propose) and 100K register-cached TopK parity\n");
   }

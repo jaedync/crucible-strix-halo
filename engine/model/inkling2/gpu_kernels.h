@@ -9,6 +9,7 @@
 #include "gpu_arena.h"
 #include "gpu_attention_wave.h"
 #include "gpu_message_gate.h"
+#include "gpu_sink_proj.h"
 #include "gpu_state.h"
 
 #include <cmath>
@@ -612,7 +613,7 @@ __global__ void __launch_bounds__(256) InklingUpdateConvRingKernel(
 // Kernel 4: InklingQRelClipKernel (Q ScaledL2Clip+LogScale, Rel+rel_proj, sink_proj)
 // ---------------------------------------------------------------------------
 // Grid: (q_heads, R), Block: 256. With rel_out, writes the clipped rel [R, q_heads, d_rel] instead of bias_table.
-template<class Rows = SerialRows>
+template<class Rows = SerialRows, bool ComputeSink = true>
 __global__ void __launch_bounds__(256) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
@@ -666,12 +667,14 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   }
 
   // 3. Per-token attention sink = dot(q_in[t], sink_proj[h]).
-  const float* qin_t = q_in + size_t(t) * size_t(hidden);
-  const float* sw = sink_proj + size_t(h) * size_t(hidden);
-  float sink_dot = 0.0f;
-  for (int i = tid; i < hidden; i += 256) sink_dot += qin_t[i] * sw[i];
-  const float sink_val = crucible::BlockSum<256>(sink_dot, s_red);
-  if (tid == 0) sinks[size_t(t) * size_t(q_heads) + size_t(h)] = sink_val;
+  if constexpr (ComputeSink) {
+    const float* qin_t = q_in + size_t(t) * size_t(hidden);
+    const float* sw = sink_proj + size_t(h) * size_t(hidden);
+    float sink_dot = 0.0f;
+    for (int i = tid; i < hidden; i += 256) sink_dot += qin_t[i] * sw[i];
+    const float sink_val = crucible::BlockSum<256>(sink_dot, s_red);
+    if (tid == 0) sinks[size_t(t) * size_t(q_heads) + size_t(h)] = sink_val;
+  }
 }
 
 // ---------------------------------------------------------------------------
