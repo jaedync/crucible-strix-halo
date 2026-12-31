@@ -8,6 +8,7 @@ use super::{has_surrogate, Kind, NativeTokenizer};
 use crate::cli::startup::{Call, A};
 use crate::request::Request;
 use crucible_chat::content::Restore;
+use crucible_chat::exact_cache::SecretTextState;
 use crucible_chat::{nemochonk, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -56,7 +57,7 @@ pub(super) struct PieceCaches {
 #[derive(Default)]
 struct State {
     /// The IDs of a text without and with special tokens. Two chats can need one text in both modes.
-    ids: [HashMap<Arc<str>, Arc<[u32]>>; 2],
+    ids: [HashMap<Arc<str>, Arc<[u32]>, SecretTextState>; 2],
     /// Each piece and its mode, the oldest one first.
     order: VecDeque<(Arc<str>, bool)>,
     bytes: usize,
@@ -300,7 +301,9 @@ mod tests {
         cache.insert(&text, false, &[1, 2]);
         assert_eq!(cache.get(&text, false).as_deref(), Some(&[1, 2][..]));
         assert!(cache.get(&text, true).is_none());
-        assert!(cache.get(&(text.clone() + " "), false).is_none());
+        for end in [" ", "\0", "\0\0"] {
+            assert!(cache.get(&(text.clone() + end), false).is_none());
+        }
         cache.insert(&text, true, &[3]);
         assert_eq!(cache.get(&text, true).as_deref(), Some(&[3][..]));
         assert_eq!(cache.get(&text, false).as_deref(), Some(&[1, 2][..]));

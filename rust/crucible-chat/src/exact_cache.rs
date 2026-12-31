@@ -26,6 +26,45 @@ struct Entry<V> {
 /// one hash.
 static HASH_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0u8));
 
+/// The hashers of a map whose keys are client text. Each map starts at its own secret random value, so a client cannot
+/// predict which texts share one bucket.
+#[derive(Clone)]
+pub struct SecretTextState(u64);
+
+impl Default for SecretTextState {
+    fn default() -> Self {
+        Self(RandomState::new().hash_one(0u8))
+    }
+}
+
+impl BuildHasher for SecretTextState {
+    type Hasher = TextHasher;
+
+    fn build_hasher(&self) -> TextHasher {
+        TextHasher(FoldHasher::with_seed(self.0))
+    }
+}
+
+pub struct TextHasher(FoldHasher);
+
+impl Hasher for TextHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        hash_bytes(bytes, &mut self.0);
+    }
+
+    /// The end mark that str::hash writes after the text.
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.0.write_usize(usize::from(value));
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+}
+
 struct State<V> {
     /// The least recently used entry first.
     entries: VecDeque<Arc<Entry<V>>>,
@@ -56,9 +95,37 @@ pub fn list_bytes(items: &[Value]) -> usize {
 
 /// The length goes first: the hasher fills the last word with zeros, so without it "a" and "a\0" have one hash for
 /// every seed.
+///
+/// Each step of the hasher waits for the product of the step before. So four hashers read a long text in turns, and the
+/// CPU runs their products at the same time. Each one starts at another value that depends on the secret seed.
+#[inline]
+fn hash_bytes(bytes: &[u8], hasher: &mut FoldHasher) {
+    const LANES: usize = 4;
+    const WORD: usize = size_of::<u64>();
+    hasher.write_usize(bytes.len());
+    let (blocks, tail) = bytes.as_chunks::<{ LANES * WORD }>();
+    if blocks.len() < 2 {
+        return hasher.write(bytes);
+    }
+    let start = hasher.finish();
+    let mut lanes: [FoldHasher; LANES] = std::array::from_fn(|lane| {
+        let mut hasher = FoldHasher::with_seed(start);
+        hasher.write_usize(lane);
+        hasher
+    });
+    for block in blocks {
+        for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<WORD>().0) {
+            lane.write(word);
+        }
+    }
+    for lane in lanes {
+        hasher.write(&lane.finish().to_le_bytes());
+    }
+    hasher.write(tail);
+}
+
 fn hash_text(text: &str, hasher: &mut FoldHasher) {
-    hasher.write_usize(text.len());
-    hasher.write(text.as_bytes());
+    hash_bytes(text.as_bytes(), hasher);
 }
 
 /// Hash the value, and give its value_bytes: one walk for both.
@@ -164,6 +231,9 @@ impl<V> ExactCache<V> {
         if crate::surrogates::active().is_some() {
             return compute().map(Arc::new);
         }
+        if let Some(result) = self.find_likely(options, lists) {
+            return Ok(result);
+        }
         let (input_hash, input_bytes) = hash_input(*HASH_SEED, options, lists);
         if input_bytes > MAX_ENTRY_BYTES {
             return compute().map(Arc::new);
@@ -198,9 +268,24 @@ impl<V> ExactCache<V> {
         false
     }
 
+    /// The hash of a tool list costs more than its comparison, and most requests repeat the last list of their client. So
+    /// compare first with the last entry of this shape. Another input stops at its first difference.
+    fn find_likely(&self, options: &str, lists: &[&[Value]]) -> Option<Arc<V>> {
+        self.find_entry(options, lists, |entry| {
+            entry.options == options
+                && entry.lists.len() == lists.len()
+                && entry.lists.iter().zip(lists).all(|(a, b)| a.len() == b.len())
+        })
+    }
+
     fn find(&self, options: &str, lists: &[&[Value]], input_hash: u64) -> Option<Arc<V>> {
+        self.find_entry(options, lists, |entry| entry.input_hash == input_hash)
+    }
+
+    /// The result of the last used entry that is a candidate, when it has this input.
+    fn find_entry(&self, options: &str, lists: &[&[Value]], candidate: impl Fn(&Entry<V>) -> bool) -> Option<Arc<V>> {
         // Compare outside the lock: a request with other tools does not wait for it.
-        let found = self.state().entries.iter().find(|entry| entry.input_hash == input_hash).cloned()?;
+        let found = self.state().entries.iter().rev().find(|entry| candidate(entry)).cloned()?;
         if !found.has_input(options, lists) {
             return None;
         }
@@ -344,6 +429,94 @@ mod tests {
         assert!(!lookup(&cache, "", &Value::Int(0)).1);
         assert!(lookup(&cache, "", &Value::Int(1)).1);
         assert_eq!(kept(&cache).0, MAX_ENTRIES);
+    }
+
+    /// The entries here have one shape, so the comparison without a hash meets only the last used one.
+    #[test]
+    fn inputs_of_one_shape_get_their_own_results_in_each_order() {
+        let cache = ExactCache::new();
+        let inputs: Vec<Value> = (0..4).map(|i| json(&format!(r#"[{{"a": "same", "b": [1, {i}]}}]"#))).collect();
+        inputs.iter().for_each(|input| fill(&cache, "", input));
+        for i in [3, 0, 0, 2, 1, 3, 3, 1] {
+            assert_eq!(lookup(&cache, "", &inputs[i]), (format!(" {:?}", inputs[i]), false));
+            let state = cache.state();
+            let last = state.entries.back().unwrap();
+            assert!(identical(&last.lists[0][0], &inputs[i]), "a hit makes its entry the last used one");
+        }
+        assert_eq!(kept(&cache).0, inputs.len());
+        assert!(lookup(&cache, "", &json(r#"[{"a": "same", "b": [1, 4]}]"#)).1);
+    }
+
+    /// The entry has another hash than its input, so only the comparison without a hash can find it.
+    #[test]
+    fn a_repeated_input_needs_no_hash() {
+        let cache = ExactCache::new();
+        let input = json(r#"{"a": 1}"#);
+        let wrong = hash_input(*HASH_SEED, "o", &[std::slice::from_ref(&input)]).0 ^ 1;
+        let result = Arc::new("kept".to_string());
+        cache.keep(Entry { options: "o".into(), lists: vec![vec![input.clone()]], input_hash: wrong, bytes: 1, result });
+        assert_eq!(lookup(&cache, "o", &input), ("kept".to_string(), false));
+        assert!(lookup(&cache, "p", &input).1 && lookup(&cache, "o", &json(r#"{"a": 2}"#)).1);
+    }
+
+    #[test]
+    fn a_text_map_has_a_secret_seed_and_tells_texts_with_zeros_apart() {
+        let [a, b] = [SecretTextState::default(), SecretTextState::default()];
+        assert_ne!(a.hash_one("text"), b.hash_one("text"));
+        // The hasher fills the last word with zeros: only the length tells these texts apart, for each seed.
+        let texts: Vec<String> = (0..64).map(|n| format!("a{}", "\0".repeat(n))).collect();
+        for state in [a, b, SecretTextState(0), SecretTextState(u64::MAX)] {
+            let hashes: std::collections::HashSet<u64> = texts.iter().map(|text| state.hash_one(text)).collect();
+            assert_eq!(hashes.len(), texts.len());
+            assert_eq!(state.hash_one("text"), state.hash_one(std::sync::Arc::<str>::from("text")));
+        }
+    }
+
+    /// Each byte and its place count, in the blocks of the four hashers and in the end of a text.
+    #[test]
+    fn a_change_of_one_byte_or_of_the_order_of_two_words_changes_the_hash() {
+        let state = SecretTextState::default();
+        for size in [1, 7, 8, 31, 32, 63, 64, 65, 96, 131, 200] {
+            let text: Vec<u8> = (0..size).map(|i| (i * 31 + 7) as u8).collect();
+            let hash = |bytes: &[u8]| {
+                let mut hasher = state.build_hasher();
+                hasher.write(bytes);
+                hasher.finish()
+            };
+            let mut hashes = std::collections::HashSet::from([hash(&text)]);
+            for at in 0..size {
+                for bit in 0..8 {
+                    let mut other = text.clone();
+                    other[at] ^= 1 << bit;
+                    assert!(hashes.insert(hash(&other)), "size {size} byte {at} bit {bit}");
+                }
+            }
+            for (a, b) in (0..size / 8).flat_map(|b| (0..b).map(move |a| (a, b))) {
+                let mut other = text.clone();
+                (0..8).for_each(|i| other.swap(8 * a + i, 8 * b + i));
+                assert!(hashes.insert(hash(&other)), "size {size} words {a} and {b}");
+            }
+        }
+    }
+
+    /// A map with 4096 buckets reads the low 12 bits of a hash, and compares the high 7 bits before a key. Texts that
+    /// differ in one place must spread over both.
+    #[test]
+    fn similar_texts_spread_over_the_buckets_of_a_map() {
+        for _ in 0..8 {
+            let state = SecretTextState::default();
+            let mut buckets = vec![0; 4096];
+            let mut tags = [0; 128];
+            for i in 0..4096 {
+                for text in [format!("{i:0256}"), format!("{i:<256}")] {
+                    let hash = state.hash_one(&text);
+                    buckets[hash as usize % 4096] += 1;
+                    tags[(hash >> 57) as usize] += 1;
+                }
+            }
+            // 8192 texts: 2 for each bucket and 64 for each tag on average.
+            assert!(buckets.iter().all(|&count| count < 16) && tags.iter().all(|&count| (16..160).contains(&count)));
+        }
     }
 
     #[test]

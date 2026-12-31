@@ -2,6 +2,7 @@
 use super::probe_chat::ProbeChat;
 use crate::request::CacheBreakpoint;
 use crucible_chat::content::EncodingCache;
+use crucible_chat::exact_cache::SecretTextState;
 use crucible_chat::{Dict, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -33,12 +34,14 @@ impl MemoEntry {
     }
 }
 
+type MemoMap = HashMap<Arc<str>, Arc<MemoEntry>, SecretTextState>;
+
 /// Request-scoped deterministic piece memo that sits in front of the optional global PieceCache.
 /// Dropped as soon as cache_breakpoint_tokens returns, so multimodal or one-off requests never
 /// pollute the shared server FIFO while still avoiding redundant tokenization across probes.
 pub(super) struct ProbePieceMemo<'a> {
     global: Option<&'a super::pieces::PieceCache>,
-    entries: Mutex<[HashMap<Arc<str>, Arc<MemoEntry>>; 2]>,
+    entries: Mutex<[MemoMap; 2]>,
     bytes: AtomicUsize,
     helper_budget: AtomicUsize,
 }
@@ -49,7 +52,7 @@ impl<'a> ProbePieceMemo<'a> {
         let cap = hw.min(MAX_PROBE_WORKERS);
         Self {
             global,
-            entries: Mutex::new([HashMap::new(), HashMap::new()]),
+            entries: Mutex::default(),
             bytes: AtomicUsize::new(0),
             helper_budget: AtomicUsize::new(cap.saturating_sub(outer_workers.max(1))),
         }
