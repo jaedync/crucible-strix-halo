@@ -1051,7 +1051,7 @@ class QsaUnifiedKvController {
     for (auto& [id, other] : ckpt_store_)
       if (other.before == cid) other.before = it->second.before;
     ckpt_lru_.erase(it->second.lru_it);
-    std::vector<uint8_t> data = std::move(it->second.data);
+    auto data = it->second.data.Recycle();
     ckpt_store_.erase(it);
     return data;
   }
@@ -1123,6 +1123,7 @@ class QsaUnifiedKvController {
     const bool adding = (existing == ckpt_store_.end());
     // Pre-allocate the LRU node and eviction scratch before mutating ckpt_store_ or ckpt_lru_ so
     // host std::bad_alloc never leaves a singular std::list iterator or dangling links.
+    CheckpointPayload saved(std::move(payload));
     std::list<uint64_t> new_lru_node;
     if (adding) new_lru_node.push_back(cid);
     if (adding && shared_scratch_.capacity() <= ckpt_store_.size())
@@ -1143,12 +1144,12 @@ class QsaUnifiedKvController {
       }
     } else {
       entry_ptr = &existing->second;
-      spare_ckpt_ = std::move(entry_ptr->data);  // the same block again
+      spare_ckpt_ = entry_ptr->data.Recycle();  // the same block again
       entry_ptr->token_pos = token_pos;
     }
     ++ckpt_saves_;
     CkptEntry& entry = *entry_ptr;
-    entry.data = std::move(payload);
+    entry.data = std::move(saved);
     if (shared_start) entry.shared_use = NextSharedUse();
     TouchCheckpoint(cid);
     while (ckpt_store_.size() > cap) {
@@ -1470,7 +1471,7 @@ class QsaUnifiedKvController {
   std::vector<SlotEntry> slots_;
 
   struct CkptEntry {
-    std::vector<uint8_t> data;
+    CheckpointPayload data;
     std::list<uint64_t>::iterator lru_it;
     size_t token_pos = 0;
     uint64_t before = 0;    // the stored checkpoint before it in the same text; 0: none

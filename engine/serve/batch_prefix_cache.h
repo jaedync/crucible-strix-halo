@@ -183,9 +183,10 @@ class BatchPrefixCacheT {
   static crucible::SharedSave Share(SequenceState& sequence, const crucible::ConversationResume& state, size_t bytes,
                                     const SaveBase& base) {
     const size_t rows = ConversationStateIO::Settled(state);
-    const size_t shared = ConversationStateIO::SharedBytes(sequence, rows, base);
+    std::vector<const void*> owners;
+    const size_t shared = ConversationStateIO::SharedBytes(sequence, rows, base, &owners);
     if (!shared || shared >= bytes) return {};
-    return {bytes - shared, ConversationStateIO::SharedOwners(sequence, rows, base)};
+    return {bytes - shared, std::move(owners)};
   }
   // The bytes that the save shares instead of a copy (the serve log's shared_bytes).
   static size_t SharedOf(const crucible::SharedSave& share, size_t bytes) {

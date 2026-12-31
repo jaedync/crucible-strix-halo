@@ -521,9 +521,76 @@ void TestCompleteSpillsOomInAdmissionStillCompletesAllSpillsAndUpgrades() {
   }
 }
 
+// The full-attention controller credits the old host allocation to its reserve at eviction.
+// Its writer needs an independent copy until the write ends, even if the host keeps its entry.
+struct ReserveStorage : FakeKvStorage {
+  std::optional<uint64_t> AvailableHostBytes() const { return 0; }
+};
+
+template<class Storage, bool share>
+void TestQueuedCheckpointOwnership() {
+  TempRoot root("kv_spill_policy_owner");
+  KvPagePool pool(SmallPoolConfig());
+  HostCheckpointStore<DummyOffGrid> host(pool, 4096, 16384);
+  Storage storage{};
+  const PoolClock clk{1.0, 20261228, 40.0};
+  const std::vector<uint8_t> expected(4096, 0xab);
+  assert(host.StoreGrid(1, expected, kInvalidTreeNode, 0));
+  static const uint8_t* original;
+  original = host.FindGrid(1)->data();
+  auto config = MakeStoreConfig(root.path, 16384);
+  config.checkpoint_mtp_valid = [](const std::vector<uint8_t>& bytes) {
+    assert((bytes.data() == original) == share);
+    return true;
+  };
+  KvPageSpillStore spill(config);
+  spill.SetWorkerPausedForTest(true);
+  KvSpillWriter writer{pool, spill, clk, storage, host.Grid()};
+  EnqueuedSpillDesc item{0, {}, GdpCheckpointMeta{1, 64, expected.size()}, true};
+  assert(writer.Checkpoint(item) == decltype(writer)::Result::Queued);
+  assert(*host.FindGrid(1) == expected);
+  auto recycle = host.ArmBufferRecycle();
+  host.EraseGrid(1);
+  auto replacement = host.TakeCheckpointBuffer();
+  assert((replacement.data() != original) == share);
+  std::fill(replacement.begin(), replacement.end(), 0x77);
+  assert(host.StoreGrid(1, std::move(replacement), kInvalidTreeNode, 0));
+  spill.SetWorkerPausedForTest(false);
+  spill.Flush();
+  std::vector<uint8_t> loaded;
+  assert(spill.TryReloadGdpCheckpoint(item.key, loaded, expected.size()) && loaded == expected);
+  assert(host.FindGrid(1)->front() == 0x77);
+}
+
+// The last writer returns the buffer to the controller, including on an enqueue failure.
+void TestRecycleAfterLastSpill() {
+  CheckpointPayload payload(std::vector<uint8_t>(4096, 17));
+  const auto* original = payload.data();
+  auto first = payload.Share();
+  auto second = payload.Share();
+  first.reset();
+  assert(payload.Recycle().empty());
+  assert(second->front() == 17);
+  second.reset();
+  allocations_left = 0;
+  bool refused = false;
+  try {
+    (void)payload.Share();
+  } catch (const std::bad_alloc&) {
+    refused = true;
+  }
+  allocations_left = -1;
+  assert(refused);
+  auto bytes = payload.Recycle();
+  assert(bytes.data() == original);
+}
+
 }  // namespace
 
 int main() {
+  TestRecycleAfterLastSpill();
+  TestQueuedCheckpointOwnership<ReserveStorage, false>();
+  TestQueuedCheckpointOwnership<FakeKvStorage, true>();
   TestMaxDiskBytesFailureRestoresUpgradedAndRetriesOnNextProven();
   TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp();
   TestEvictedCheckpointDuringFailedUpgradeIsNotRestored();

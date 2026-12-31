@@ -933,10 +933,26 @@ static void TestPagedKvScatterGatherAndRoundTrip(Engine& e, pd::Config rx, pd::C
             }
           }
         }
+        std::fill(dst_page.begin(), dst_page.end(), 0xa5);
         crucible::GatherSnapshotToPagedQsaPage(layout, p, total_tokens, offsets, snap, dst_page.data());
         assert(dst_page == expected_page);
       }
+      crucible::GatherSnapshotToPagedQsaPage(layout, num_pages, total_tokens, offsets, snap, dst_page.data());
+      assert(std::ranges::all_of(dst_page, [](uint8_t byte) { return byte == 0; }));
     }
+  }
+
+  // An odd BF16 dimension leaves an unwritten half-word in each row of a full page.
+  {
+    const auto padded = crucible::PagedQsaLayout::Make(1, kQsaKvLayoutFp16, true, 127);
+    const std::array<crucible::PagedQsaLayerOffsets, 1> offsets{};
+    SnapshotBytes snap(padded.page_payload_bytes);
+    std::vector<uint8_t> page(padded.page_payload_bytes, 0xa5);
+    crucible::WriteSnapshotRange(snap, 0, page.data(), page.size());
+    crucible::GatherSnapshotToPagedQsaPage(padded, 0, 64, offsets, snap, page.data());
+    const size_t covered = padded.k_page_bytes + padded.v_page_bytes + size_t(padded.PoolWordsPerDim()) * 64;
+    assert(page[covered - 1] == 0xa5 && covered < page.size());
+    assert(std::all_of(page.begin() + covered, page.end(), [](uint8_t byte) { return byte == 0; }));
   }
 
   // 2. End-to-end SavePaged -> pd::Publish -> pd::Receiver (empty BaseLookup) -> RestorePaged with MtpHeld.

@@ -127,13 +127,23 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
   if (!CanShrinkTailSegment() || (reason == ShrinkReason::Idle && !CanIdleShrinkTailSegment())) return res;
   const uint64_t before = stats_.cold_evictions;
   const uint32_t tail_id = TailSegmentId();
+  const int32_t seg_begin = static_cast<int32_t>(tail_id * pages_per_segment_);
+  const int32_t seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
+  // Each destination is outside the tail. The page tables stay at fixed addresses throughout
+  // retirement. Keep sequence order within each source page for identical generation numbers.
+  struct Binding { ActiveSequence* seq; int32_t* page; };
+  std::vector<std::vector<Binding>> bindings;
+  if (segments_[tail_id].pages_active) {
+    bindings.resize(pages_per_segment_);
+    for (auto& [id, seq] : sequences_) {
+      for (int32_t& pid : seq.page_ids)
+        if (pid >= seg_begin && pid < seg_end) bindings[pid - seg_begin].push_back({&seq, &pid});
+    }
+  }
   segments_[tail_id].state = SegmentState::Retiring;
   retiring_seg_ = tail_id;
   res.started = true;
   res.segment_id = tail_id;
-
-  const int32_t seg_begin = static_cast<int32_t>(tail_id * pages_per_segment_);
-  const int32_t seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
 
   // Step 1: expired pages of the retiring segment leave with their descendants, which are expired too. With a disk write,
   // each cold page of the segment leaves (bottom-up subtree detach).
@@ -166,7 +176,12 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
       // Should never happen because CanShrinkTailSegment verified active + spilling_outside <= remaining_cap.
       break;
     }
-    RelocateActivePage(src_pid, dst_pid, remapped_set);
+    RelocateActivePage(src_pid, dst_pid);
+    for (const auto& [seq, page] : bindings[src_pid - seg_begin]) {
+      *page = dst_pid;
+      seq->mapping_generation = ++mapping_nonce_;
+      remapped_set.insert(seq->request_id);
+    }
     res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});
   }
   for (int32_t src_pid = seg_begin; src_pid < seg_end; ++src_pid) {
@@ -333,22 +348,12 @@ inline int32_t KvPagePool::AllocateOneFreePageOutsideRetiring(PoolClock clock) {
   return dst_pid;
 }
 
-inline void KvPagePool::RelocateActivePage(int32_t src_pid, int32_t dst_pid,
-                                           std::unordered_set<uint64_t>& remapped_set) {
+inline void KvPagePool::RelocateActivePage(int32_t src_pid, int32_t dst_pid) {
   PageDesc& src = pages_[static_cast<size_t>(src_pid)];
   PageDesc& dst = pages_[static_cast<size_t>(dst_pid)];
   dst = src;
   if (dst.tree_node != kInvalidTreeNode) {
     nodes_[dst.tree_node].page_id = dst_pid;
-  }
-  for (auto& [seq_id, seq] : sequences_) {
-    for (int32_t& pid : seq.page_ids) {
-      if (pid == src_pid) {
-        pid = dst_pid;
-        seq.mapping_generation = ++mapping_nonce_;
-        remapped_set.insert(seq_id);
-      }
-    }
   }
   src.state = PageState::Free;
   src.active_ref = 0;

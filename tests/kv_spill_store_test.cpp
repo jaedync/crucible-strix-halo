@@ -82,8 +82,11 @@ extern "C" int renameat(int from, const char* old_name, int to, const char* name
 std::atomic<uint64_t> g_worker_oom_epoch{0};
 thread_local long allocations_left = -1, allocations_failed = 0;
 thread_local bool allocations_one_shot = false;
+thread_local size_t large_allocations = 0;
+constexpr size_t kLargeCheckpoint = 17u << 20;
 thread_local uint64_t allocations_epoch = 0;
 [[gnu::noinline]] void* operator new(size_t bytes) {
+  if (bytes >= kLargeCheckpoint) ++large_allocations;
   if (allocations_left >= 0 && allocations_epoch != 0 &&
       allocations_epoch != g_worker_oom_epoch.load(std::memory_order_acquire)) {
     allocations_left = -1;
@@ -264,6 +267,41 @@ void LowMemlockReload() {
   assert(store.TryReloadPage(Key(1), dst.data(), dst.size()) && dst == payload);
   assert(::setrlimit(RLIMIT_MEMLOCK, &saved) == 0);
   assert(store.FixedReads() == 0 && store.BufferedReads() == 1);
+}
+
+void LargeCheckpointPublishesOnce() {
+  KvPageSpillStore store(Config(NewRoot("large-checkpoint"), "engine", 65536));
+  std::vector<uint8_t> source(kLargeCheckpoint, 0x3c), dst;
+  source.back() = 1;
+  store.EnqueueGdpSpill(Key(1), source, {});
+  store.Flush();
+  large_allocations = 0;
+  assert(store.TryReloadGdpCheckpoint(Key(1), dst, source.size()) && dst == source);
+  assert(large_allocations == 1);
+  const auto reload = [&] {
+    std::vector<uint8_t> bytes;
+    assert(store.TryReloadGdpCheckpoint(Key(1), bytes, source.size()) && bytes == source);
+  };
+  std::thread other(reload);
+  reload();
+  other.join();
+  const auto path = kCheckpoint.Path(store, 1);
+  before_read_bytes = [](size_t bytes) -> ssize_t { return bytes == kLargeCheckpoint ? -EIO : ssize_t(bytes); };
+  dst.assign(5, 0x33);
+  assert(!store.TryReloadGdpCheckpoint(Key(1), dst, source.size()));
+  before_read_bytes = nullptr;
+  assert(store.HasGdpCheckpoint(Key(1)) && dst == std::vector<uint8_t>(5, 0x33));
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+  assert(fd >= 0 && ::pwrite(fd, "x", 1, 144) == 1);
+  assert(::close(fd) == 0);
+  assert(!store.TryReloadGdpCheckpoint(Key(1), dst, source.size()));
+  assert(!store.HasGdpCheckpoint(Key(1)) && dst == std::vector<uint8_t>(5, 0x33));
+  store.EnqueueGdpSpill(Key(1), source, {});
+  store.Flush();
+  before_read_bytes = [](size_t bytes) -> ssize_t { return bytes == 32 ? 0 : ssize_t(bytes); };
+  assert(!store.TryReloadGdpCheckpoint(Key(1), dst, source.size()));
+  before_read_bytes = nullptr;
+  assert(!store.HasGdpCheckpoint(Key(1)) && dst == std::vector<uint8_t>(5, 0x33));
 }
 
 void LargeReloadRejectsCorruption() {
@@ -1140,7 +1178,8 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
 int main(int argc, char** argv) {
 #define TEST(name) {#name, name}
   const std::pair<const char*, std::function<void()>> tests[] = {
-      TEST(ReloadAtDescriptorLimit), TEST(LargeReloadRejectsCorruption), TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
+      TEST(LargeCheckpointPublishesOnce), TEST(ReloadAtDescriptorLimit), TEST(LargeReloadRejectsCorruption),
+      TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
