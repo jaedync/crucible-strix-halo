@@ -13,7 +13,7 @@ struct Image {
 }
 
 fn images() -> impl Strategy<Value = Image> {
-    (1i32..=12, any::<bool>(), (1usize..=33, 1usize..=20), (0usize..3, 0usize..3))
+    (0i32..=12, any::<bool>(), (1usize..=33, 1usize..=20), (0usize..3, 0usize..3))
         .prop_map(|(bits, interlace, size, offset)| Image { bits, interlace, size, offset })
 }
 

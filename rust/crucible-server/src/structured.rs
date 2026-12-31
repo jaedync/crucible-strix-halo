@@ -2325,7 +2325,6 @@ mod tests {
     }
 }
 
-/// The string keywords of a raw text parameter and a union at the root of a strict tool.
 #[cfg(test)]
 mod compact_spec_tests {
     use super::*;
@@ -2346,6 +2345,7 @@ mod compact_spec_tests {
     }
 }
 
+/// The string keywords of a raw text parameter and a union at the root of a strict tool.
 #[cfg(test)]
 mod raw_string_tests {
     use super::schema_exact::BUILTIN_FORMATS;
