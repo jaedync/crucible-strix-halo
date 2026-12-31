@@ -117,6 +117,12 @@ reason = "Public rival benchmark harness documentation and published upstream pa
 
 [[allow]]
 rule = "copyleft-or-proprietary-ref"
-globs = ["tools/repro/README.md", "tools/repro/readme_rows.py"]
-match = '(?i)(?:peonist-ai(?:/halogen-[A-Za-z0-9._-]+)?|halogen-flash-server)'
-reason = "Public rival benchmark reproduction inputs and prompt-shape provenance"
+globs = ["tools/repro/README.md"]
+match = '(?i)peonist-ai/halogen-(?:qwen3\.8-flash-next|flash-server)'
+reason = "Public rival benchmark reproduction pack and container image identifiers"
+
+[[allow]]
+rule = "copyleft-or-proprietary-ref"
+globs = ["tools/repro/readme_rows.py"]
+match = '(?i)peonist-ai/halogen-flash-server'
+reason = "Public rival benchmark prompt-shape provenance comment"

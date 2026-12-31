@@ -690,7 +690,7 @@ __global__ void __launch_bounds__(256) Hy4MlaValueProjGateF16Kernel(
   }
 }
 
-// Single-block 8-tile value projection removing 8x latent reread for prefill/verify rows >= 64 (W15-4).
+// Single-block 8-tile value projection removing 8x latent reread for prefill/verify rows >= 64.
 template <int R>
 __global__ void __launch_bounds__(256) Hy4MlaValueProjLoop8F16Kernel(
     const uint16_t* w, MatrixRows absorbed, MatrixRows gate, MatrixRows out, int rows) {
