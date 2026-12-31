@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(256) MuseSiluMulHalfPackPanelKernel(
 // 64x64-per-wave FP16 WMMA GEMM with fused WHT-128 output transform (Rows = 128 or 256).
 // When HalfOut == true, stores FP16 (__half) outputs directly into `y` (halving MLP gate/up bandwidth).
 // When SiluPanel == true, fuses FP16 SwiGLU(gate_half, up) + WHT-128 down-panel pack directly into `y`
-// (informed by turboderp-org/exllamav3 PR #816, MIT).
+// (informed by turboderp-org/exllamav3, MIT).
 // Grid: ceil(rows / Rows) * (out_dim / 128), Block: Rows (4 or 8 waves).
 template <int Rows, bool RoundBf16Out, bool HalfOut, bool GeluPanel, bool SiluPanel = false>
 __device__ __forceinline__ void MuseTileProductBody(

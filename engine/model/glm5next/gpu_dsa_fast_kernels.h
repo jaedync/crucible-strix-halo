@@ -276,6 +276,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
   __shared__ int s_cand_id[kBufCap];
   __shared__ int s_buf_n;
   __shared__ int s_flush_pos;
+  __shared__ int s_do_flush;
   if (tid == 0) s_buf_n = 0;
   __syncthreads();
 
@@ -310,6 +311,7 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
     if (lane == 0) s_red[warp] = warp_sum;
     __syncthreads();
     if (tid == 0) {
+      s_do_flush = 0;
       float total = 0.0f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) total += s_red[w];
@@ -319,14 +321,17 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
         s_cand_k[idx] = key;
         s_cand_id[idx] = b;
         const int next_n = idx + 1;
-        s_buf_n = next_n;
         if (next_n == kBufCap) {
+          s_buf_n = 0;
+          s_do_flush = 1;
           s_flush_pos = atomicAdd(&scratch->sample_cand_count, kBufCap);
+        } else {
+          s_buf_n = next_n;
         }
       }
     }
     __syncthreads();
-    if (s_buf_n == kBufCap) {
+    if (s_do_flush) {
       if (tid < kBufCap) {
         const int pos = s_flush_pos + tid;
         if (pos < kDsaFilterMaxSurvivors) {
@@ -336,7 +341,6 @@ __global__ void __launch_bounds__(256) Glm5NextDsaScoreFilterPersistentBf16Kerne
           scratch->sample_overflow = 1;
         }
       }
-      if (tid == 0) s_buf_n = 0;
       __syncthreads();
     }
   }

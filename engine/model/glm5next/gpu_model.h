@@ -2894,11 +2894,13 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
   const bool use_fast_conc_mla = (B >= 1 && B <= fast_max_dec && g.kv_lora_rank == 512 && (g.qk_nope_head_dim & 3) == 0);
   uint16_t sparse_mask = 0u, sampled_mask = 0u;
   uint32_t warm_bits = 0u;
+  bool any_sparse_dec = false;
   int max_seq_dec = 0;
   int h_pos[8]{}, h_dense_nsel[8]{};
   for (int b = 0; b < B; ++b) {
     const int p = states[static_cast<size_t>(b)]->pos;
     const int sl = p + 1;
+    if (sl > g.index_topk) any_sparse_dec = true;
     if (b < 8) {
       h_pos[b] = p;
       if (slot_warm(b)) warm_bits |= (1u << b);
@@ -2911,14 +2913,14 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
     }
     if (sl > max_seq_dec) max_seq_dec = sl;
   }
-  const bool any_sparse_dec = (sparse_mask != 0u);
   const bool want_splitk_dec = !crucible::NumericsExact() && (any_sparse_dec || max_seq_dec >= 512);
 #ifdef GLM5NEXT_HIP_PROFILE
   const bool can_use_graph = false;
 #else
   const bool can_use_graph =
       (B >= 2 && B <= kGlm5NextKdaMaxBatchSlots && use_fast_conc_mla && g.qk_rope_head_dim == 0 &&
-       g.index_kpool_always_select_tail && detail::AllMoeExl3Capable(dw, g) && (!abl.Active() || abl.stock_mask == 0));
+       g.index_kpool <= kDsaMaxKpool && g.index_kpool_always_select_tail && detail::AllMoeExl3Capable(dw, g) &&
+       (!abl.Active() || abl.stock_mask == 0));
 #endif
   hipStream_t exec_stream = can_use_graph ? (stream ? stream : ws.EnsureGraphStream()) : stream;
 
@@ -2997,8 +2999,7 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
 
         Glm5NextMlaDecodeBatchArgs cargs{};
         if (can_use_graph) {
-          detail::RunBatchedMlaDevPosSlots(g, mla, l, states, {}, nullptr, nullptr, B, sparse_mask, sampled_mask, ws,
-                                           cargs, s);
+          detail::RunBatchedMlaDevPosSlots(g, mla, l, states, sparse_mask, sampled_mask, ws, cargs, s);
         } else {
           for (int b = 0; b < B; ++b) {
             const int qpos_b = states[static_cast<size_t>(b)]->pos;
@@ -3144,17 +3145,15 @@ inline void Glm5NextForwardBatchedDecodeCoreGpu(const Glm5NextDeviceWeights& dw,
   if (can_use_graph) {
     Glm5NextDeviceWorkspace::BatchedDecodeGraphKey key{};
     key.B = B;
-    key.T_tot = B;
     key.dw_ptr = &dw;
     key.abl_ptr = abl.Active() ? static_cast<const void*>(abl.abl) : nullptr;
     for (int b = 0; b < B; ++b) {
       key.state_uids[b] = states[static_cast<size_t>(b)]->state_uid;
-      key.slot_cnts[b] = 1u;
     }
     key.sparse_row_mask = sparse_mask;
     key.sampled_row_mask = sampled_mask;
-    key.flags = (want_splitk_dec ? 2u : 0u) | (crucible::NumericsExact() ? 4u : 0u) | (warm_bits << 3) |
-                (static_cast<uint32_t>(ws.head_screen_hint) << 11);
+    key.flags = (want_splitk_dec ? 1u : 0u) | (crucible::NumericsExact() ? 2u : 0u) | (warm_bits << 2) |
+                (static_cast<uint32_t>(ws.head_screen_hint) << 10);
     key.route = ws.moe_route;
     detail::CaptureOrReplayBatchedGraph(ws, key, exec_stream, emit_batched_decode);
   } else {

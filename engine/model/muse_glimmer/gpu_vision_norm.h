@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(256) VisionNormKernel(const float* x, const fl
 }
 
 // Fused residual[i] += delta[i] + delta_bias[i % d] and register-cached LayerNorm(residual) -> y (0-ULP exact;
-// informed by vllm-project/vllm #43021 layernorm_kernels.cu, Apache-2.0).
+// informed by vllm-project/vllm csrc/layernorm_kernels.cu, Apache-2.0).
 // Safe when delta == y because all delta reads complete before MuseBlockSum256 barriers and y stores.
 __global__ void __launch_bounds__(256) VisionResidualNormKernel(
     const float* delta, const float* delta_bias, float* __restrict__ residual,

@@ -2167,9 +2167,9 @@ int main(int argc, char** argv) {
     HIP_OK(hipFree(dy_ref));
     HIP_OK(hipFree(dd_alias));
   }
-  // 0-ULP parity of MuseTileSiluPanelKernel vs HalfOut + MuseSiluMulHalfPackPanelKernel (bf16_act false/true).
+  // 0-ULP parity of MuseTileSiluPanelKernel<128/256> vs HalfOut + MuseSiluMulHalfPackPanelKernel (bf16_act false/true).
   for (bool bf16_act : {false, true}) {
-    for (int rows : {192, 257}) {
+    for (int rows : {128, 137, 192, 257}) {
       const int in_d = 256, out_d = 256;
       const int panel_r = MusePanelRows(rows);
       uint32_t s = 0x33a1b2c3u ^ uint32_t(rows) ^ (bf16_act ? 0x100u : 0u);
@@ -2211,6 +2211,20 @@ int main(int argc, char** argv) {
           dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
       HIP_OK(hipStreamSynchronize(stream));
       std::vector<uint16_t> pr(size_t(panel_r) * out_d), pn(size_t(panel_r) * out_d);
+      HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
+      CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);
+
+      HIP_OK(hipMemset(dp_ref, 0xA5, pan_b));
+      HIP_OK(hipMemset(dp_new, 0x5A, pan_b));
+      const int blk128 = ((rows + 127) / 128) * (out_d >> 7);
+      MuseTileProductKernel<128, false, true><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, du, out_d, in_d, rows, out_d);
+      MuseSiluMulHalfPackPanelKernel<<<dim3(out_d / 128, panel_r / 16), 256, 0, stream>>>(
+          dg, du, ddsuh, reinterpret_cast<crucible::U32x4*>(dp_ref), out_d, rows, bf16_act);
+      MuseTileSiluPanelKernel<128><<<blk128, 128, 0, stream>>>(
+          dxp, dwt, dsvh, dg, ddsuh, dp_new, out_d, in_d, rows, bf16_act);
+      HIP_OK(hipStreamSynchronize(stream));
       HIP_OK(hipMemcpy(pr.data(), dp_ref, pan_b, hipMemcpyDeviceToHost));
       HIP_OK(hipMemcpy(pn.data(), dp_new, pan_b, hipMemcpyDeviceToHost));
       CHECK(std::memcmp(pr.data(), pn.data(), pan_b) == 0);

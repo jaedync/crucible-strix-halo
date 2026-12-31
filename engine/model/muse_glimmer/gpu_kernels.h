@@ -927,7 +927,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
 // Fast GQA-4 BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Flash-Attention (head_dim == 128, gqa % 4 == 0, !NumericsExact).
 // 4 waves (128 threads) own 4 Q-heads sharing ONE KV head: 4x fewer KV loads, in-register online softmax
 // with hardware exp2f, 31.7 KB LDS (2 WGs/CU), ~115 VGPRs (0 spills, 0 scratch), 128 WMMAs per WG per tile!
-// Grid: (q_heads / 4, ceil(n_tokens / 16)), Block: 128.
+// Grid: (ceil(n_tokens / 16), q_heads / 4) for 32 MiB MALL KV head reuse, Block: 128.
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
     const float* __restrict__ q, const float* __restrict__ gate,

@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeDownOutCombinePerRouteKernel(
   const int k = tid >> 5;   // 0..7: route index
   const int lane = tid & 31;
 
-  __shared__ float s_part[8][128];
+  alignas(16) __shared__ float s_part[8][128];
   __shared__ float s_wt[8];
 
   const int tk = t * 8 + k;

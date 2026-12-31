@@ -84,61 +84,45 @@ inline void SelectDsaRowDevPos(const Glm5NextGeometry& g, const Glm5NextMlaSlotS
 }
 
 inline void RunBatchedMlaDevPosSlots(const Glm5NextGeometry& g, const Glm5NextDeviceMlaWeights& mla, int layer,
-                                     const std::vector<Glm5NextDeviceState*>& states,
-                                     const std::vector<const Glm5NextKdaRollbackBuffer*>& verify_snaps,
-                                     const int* slot_off, const int* slot_cnt, int T_tot,
-                                     uint16_t sparse_row_mask, uint16_t sampled_row_mask,
-                                     Glm5NextDeviceWorkspace& ws, Glm5NextMlaDecodeBatchArgs& bargs,
-                                     hipStream_t stream) {
+                                     const std::vector<Glm5NextDeviceState*>& states, uint16_t sparse_row_mask,
+                                     uint16_t sampled_row_mask, Glm5NextDeviceWorkspace& ws,
+                                     Glm5NextMlaDecodeBatchArgs& bargs, hipStream_t stream) {
   const int B = static_cast<int>(states.size());
   const int R = g.kv_lora_rank, idx_d = g.index_head_dim, kpool = g.index_kpool;
   bargs = {};
   for (int b = 0; b < B; ++b) {
     auto& st = *states[static_cast<size_t>(b)];
     auto& st_mla = st.mla[static_cast<size_t>(layer)];
-    const int off_b = slot_off ? slot_off[b] : b;
-    const int tc = slot_cnt ? slot_cnt[b] : 1;
-    const auto* vs = verify_snaps.empty() ? nullptr : verify_snaps[static_cast<size_t>(b)];
-    hipLaunchKernelGGL(Glm5NextFp8LatentQuantAtPosKernel, dim3(static_cast<unsigned>(tc)), dim3(256), 0, stream,
-                       ws.mla_c_kv + static_cast<size_t>(off_b) * static_cast<size_t>(R), ws.d_positions + off_b, tc, R,
+    hipLaunchKernelGGL(Glm5NextFp8LatentQuantAtPosKernel, dim3(1u), dim3(256), 0, stream,
+                       ws.mla_c_kv + static_cast<size_t>(b) * static_cast<size_t>(R), ws.d_positions + b, 1, R,
                        st_mla.latent_kv_fp8, st_mla.latent_kv_scale, st_mla.latent_kv_fp8_segs,
                        st_mla.latent_kv_scale_segs, st_mla.page_ids, st_mla.pos_shift);
-    uint8_t* snap_base = vs ? vs->VerifyMlaBasePtr(static_cast<size_t>(layer)) : nullptr;
-    const size_t snap_stride = vs ? vs->verify_mla_step_stride : 0u;
-    const size_t a_tail = vs ? Align256(vs->tail_bytes) : 0u;
-    const size_t a_pool = vs ? Align256(vs->pool_row_bytes) : 0u;
-    const int m_dc = vs ? vs->max_drafts_cap : 0;
     hipLaunchKernelGGL(Glm5NextDsaCompressAndSnapAtPosBf16Kernel, dim3(1u), dim3(128), 0, stream,
-                       ws.d_positions + off_b, tc, kpool, idx_d, st.max_ctx,
-                       ws.dsa_k_tmp + static_cast<size_t>(off_b) * static_cast<size_t>(idx_d),
-                       ws.dsa_gate_tmp + static_cast<size_t>(off_b) * static_cast<size_t>(idx_d),
-                       mla.idx_compress_ape, st_mla.idx_tail_k, st_mla.idx_tail_gate, st_mla.idx_kpool_bf16,
-                       snap_base, snap_stride, a_tail, a_pool, m_dc, st_mla.idx_kpool_bf16_segs, st_mla.page_ids,
-                       st_mla.pos_shift);
-    for (int t = 0; t < tc; ++t) {
-      const int r = off_b + t;
-      bargs.kv_fp8[r] = st_mla.latent_kv_fp8;
-      bargs.kv_scale[r] = st_mla.latent_kv_scale;
-      bargs.kv_fp8_segs[r] = st_mla.latent_kv_fp8_segs;
-      bargs.kv_scale_segs[r] = st_mla.latent_kv_scale_segs;
-      bargs.page_ids[r] = st_mla.page_ids;
-      bargs.pos_shift[r] = st_mla.pos_shift;
-      if (sparse_row_mask & (1u << r)) {
-        int* sel_dst = ws.dsa_sel_indices_batch + static_cast<size_t>(r) * ws.dsa_sel_stride;
-        int* nsel_dst = ws.dsa_n_sel_batch + r;
-        SelectDsaRowDevPos(g, st_mla, r, (sampled_row_mask & (1u << r)) != 0u, ws.d_positions + r, ws, sel_dst,
-                           nsel_dst, stream);
-        bargs.sel[r] = sel_dst;
-        bargs.n_sel_dev[r] = nsel_dst;
-        bargs.fixed_n_sel[r] = 0;
-      } else {
-        bargs.sel[r] = nullptr;
-        bargs.n_sel_dev[r] = ws.dsa_n_sel_batch + r;
-        bargs.fixed_n_sel[r] = 0;
-      }
+                       ws.d_positions + b, 1, kpool, idx_d, st.max_ctx,
+                       ws.dsa_k_tmp + static_cast<size_t>(b) * static_cast<size_t>(idx_d),
+                       ws.dsa_gate_tmp + static_cast<size_t>(b) * static_cast<size_t>(idx_d), mla.idx_compress_ape,
+                       st_mla.idx_tail_k, st_mla.idx_tail_gate, st_mla.idx_kpool_bf16, nullptr, 0u, 0u, 0u, 0,
+                       st_mla.idx_kpool_bf16_segs, st_mla.page_ids, st_mla.pos_shift);
+    bargs.kv_fp8[b] = st_mla.latent_kv_fp8;
+    bargs.kv_scale[b] = st_mla.latent_kv_scale;
+    bargs.kv_fp8_segs[b] = st_mla.latent_kv_fp8_segs;
+    bargs.kv_scale_segs[b] = st_mla.latent_kv_scale_segs;
+    bargs.page_ids[b] = st_mla.page_ids;
+    bargs.pos_shift[b] = st_mla.pos_shift;
+    if (sparse_row_mask & (1u << b)) {
+      int* sel_dst = ws.dsa_sel_indices_batch + static_cast<size_t>(b) * ws.dsa_sel_stride;
+      int* nsel_dst = ws.dsa_n_sel_batch + b;
+      SelectDsaRowDevPos(g, st_mla, b, (sampled_row_mask & (1u << b)) != 0u, ws.d_positions + b, ws, sel_dst,
+                         nsel_dst, stream);
+      bargs.sel[b] = sel_dst;
+      bargs.n_sel_dev[b] = nsel_dst;
+      bargs.fixed_n_sel[b] = 0;
+    } else {
+      bargs.sel[b] = nullptr;
+      bargs.n_sel_dev[b] = ws.dsa_n_sel_batch + b;
+      bargs.fixed_n_sel[b] = 0;
     }
   }
-  (void)T_tot;
 }
 
 }  // namespace crucible::glm5next::detail

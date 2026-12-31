@@ -1046,15 +1046,12 @@ struct Glm5NextDeviceWorkspace {
 
   struct BatchedDecodeGraphKey {
     int B = 0;
-    int T_tot = 0;
     const void* dw_ptr = nullptr;
     const void* abl_ptr = nullptr;
     uint64_t state_uids[8]{};
-    const void* snap_ptrs[8]{};
-    uint8_t slot_cnts[8]{};
     uint16_t sparse_row_mask = 0;
     uint16_t sampled_row_mask = 0;
-    uint32_t flags = 0;  // bit0=verify, bit1=splitk, bit2=exact, bits[3..10]=warm, bits[11..15]=head_hint
+    uint32_t flags = 0;  // bit0=splitk, bit1=exact, bits[2..9]=warm, bits[10..14]=head_hint
     Glm5NextMoeRoute route;
     bool operator==(const BatchedDecodeGraphKey&) const = default;
   };
