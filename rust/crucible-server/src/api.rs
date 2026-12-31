@@ -774,20 +774,16 @@ pub fn rendered_tools(tools: &[Value]) -> Option<Vec<Value>> {
     if !tools.iter().any(|t| t.get("function").and_then(Value::as_dict).is_some_and(|f| f.contains_key("strict"))) {
         return None;
     }
-    Some(
-        tools
-            .iter()
-            .map(|tool| {
-                let mut t = tool.as_dict().cloned().unwrap_or_default();
-                if let Some(Value::Dict(f)) = t.get("function") {
-                    let f: Dict =
-                        f.iter().filter(|(k, _)| k.as_str() != "strict").map(|(k, v)| (k.clone(), v.clone())).collect();
-                    t.insert("function".into(), Value::Dict(f));
-                }
-                Value::Dict(t)
-            })
-            .collect(),
-    )
+    Some(tools.iter().map(without_strict).collect())
+}
+
+/// A copy of the tool without the strict key of its function. The other keys keep their order.
+pub(crate) fn without_strict(tool: &Value) -> Value {
+    let mut tool = tool.as_dict().cloned().unwrap_or_default();
+    if let Some(Value::Dict(function)) = tool.get_mut("function") {
+        function.shift_remove("strict");
+    }
+    Value::Dict(tool)
 }
 
 /// Codex sends this transport hint even with store:false. Never copy it into a Request or an error.

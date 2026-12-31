@@ -390,6 +390,59 @@ mod tests {
         bmp
     }
 
+    /// A file of raw pixels, the bottom row first. masks: the bit fields of red, green, blue and alpha.
+    fn raw_bmp(width: usize, bits: usize, masks: [u32; 4], rows: &[Vec<u8>]) -> Vec<u8> {
+        const HEADER: u32 = 56;
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(10, 0);
+        for field in [14 + HEADER, HEADER, width as u32, rows.len() as u32, 1 | (bits as u32) << 16, BITFIELDS] {
+            bmp.extend_from_slice(&field.to_le_bytes());
+        }
+        bmp.resize(54, 0);
+        for mask in masks {
+            bmp.extend_from_slice(&mask.to_le_bytes());
+        }
+        for row in rows.iter().rev() {
+            bmp.extend_from_slice(row);
+            bmp.resize(bmp.len() + row.len().next_multiple_of(4) - row.len(), 0);
+        }
+        bmp
+    }
+
+    /// The masks are the definition of each byte order, so they give the expected pixels.
+    #[test]
+    fn each_bit_field_order_gives_the_channels_of_its_masks() {
+        let (byte0, byte1, byte2, byte3) = (0xFF, 0xFF00, 0xFF_0000, 0xFF00_0000);
+        for (bits, masks) in [
+            (24, [byte2, byte1, byte0, 0]),
+            (32, [byte2, byte1, byte0, 0]),
+            (32, [byte3, byte2, byte1, 0]),
+            (32, [byte3, byte1, byte0, 0]),
+            (32, [byte3, byte2, byte1, byte0]),
+            (32, [byte0, byte1, byte2, byte3]),
+            (32, [byte2, byte1, byte0, byte3]),
+            (32, [byte3, byte1, byte0, byte2]),
+        ] {
+            for width in [1, 7, 8, 9, 10, 31, 32, 33, 70] {
+                let row = |y: usize| (0..width * bits / 8).map(|x| (x * 151 + y * 77 + x / 256 + 3) as u8).collect();
+                let rows: Vec<Vec<u8>> = (0..3).map(row).collect();
+                let channel = |pixel: &[u8], mask: u32| {
+                    let value = pixel.iter().rev().fold(0, |value, &byte| value << 8 | u32::from(byte));
+                    if mask == 0 {
+                        255
+                    } else {
+                        ((value & mask) >> mask.trailing_zeros()) as u8
+                    }
+                };
+                let pixels = rows.iter().flat_map(|row| row.chunks_exact(bits / 8));
+                let expected: Vec<u8> = pixels.flat_map(|pixel| masks.map(|mask| channel(pixel, mask))).collect();
+                let file = raw_bmp(width, bits, masks, &rows);
+                let image = BmpFile::open(&file).expect("BMP").load().expect("pixels").im;
+                assert_eq!(image.data, expected, "{masks:x?} width {width}");
+            }
+        }
+    }
+
     #[test]
     fn rle_delta_stops_at_the_last_pixel() {
         let width = 12_845_056;
