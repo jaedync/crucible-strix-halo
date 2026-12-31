@@ -86,7 +86,10 @@ class StateDisk {
       throw;
     }
   }
-  ~StateDisk() { StopThreads(); }
+  ~StateDisk() {
+    StopThreads();
+    Contain([&] { ChargeOwedAtStop(); });
+  }
   StateDisk(const StateDisk&) = delete;
   StateDisk& operator=(const StateDisk&) = delete;
 
@@ -636,7 +639,7 @@ class StateDisk {
     const std::string today = options_.today();
     if (today == day_) return;
     day_ = today;
-    day_written_ = day_read_ = day_local_written_ = 0;
+    day_written_ = day_read_ = day_local_written_ = day_owed_ = 0;
   }
   struct LedgerResult {
     bool ok = false;
@@ -646,10 +649,14 @@ class StateDisk {
   // Adds `bytes` to today's line of the shared ledger and returns today's day and total.
   // Uses bounded non-blocking flock, inode identity verification, saturating arithmetic, and atomic
   // renameat from dir_fd_ using a `.state.tmp.` name cleaned by Rebuild() and StateSiblings on crash.
-  LedgerResult LedgerUpdate(uint64_t bytes) {
-    const std::string today = options_.today();
+  // A stopping store does not wait for the lock, but it still tries once: the write in progress has bytes to count.
+  // `last`: the update after the threads ended. It waits as a running store does.
+  LedgerResult LedgerUpdate(uint64_t bytes, bool last = false) {
+    std::string today = options_.today();
+    const auto gives_up = [&](int tries) {
+      return tries + 1 >= kStateLockTries || (!last && stopping_.load(std::memory_order_relaxed));
+    };
     for (int tries = 0; tries < kStateLockTries; ++tries) {
-      if (stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
       StateFd ledger = OpenStateLock(root_fd_.Get(), /*make=*/true, "write-ledger");
       if (!ledger.Valid()) return {false, today, bytes};
       const int fd = ledger.Get();
@@ -658,8 +665,7 @@ class StateDisk {
         locked = ::flock(fd, LOCK_EX | LOCK_NB);
       } while (locked != 0 && errno == EINTR);
       if (locked != 0) {
-        if (errno != EWOULDBLOCK || tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed))
-          return {false, today, bytes};
+        if (errno != EWOULDBLOCK || gives_up(tries)) return {false, today, bytes};
         WaitForStateLock();
         continue;
       }
@@ -667,10 +673,12 @@ class StateDisk {
       if (::fstat(fd, &fd_st) != 0 ||
           ::fstatat(root_fd_.Get(), "write-ledger", &path_st, AT_SYMLINK_NOFOLLOW) != 0 ||
           fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino) {
-        if (tries + 1 >= kStateLockTries || stopping_.load(std::memory_order_relaxed)) return {false, today, bytes};
+        if (gives_up(tries)) return {false, today, bytes};
         WaitForStateLock();
         continue;
       }
+      // Midnight can come before the lock. An older day would then replace the new day of another engine.
+      today = options_.today();
       char text[64] = {};
       size_t got = 0;
       while (got < sizeof(text) - 1) {
@@ -726,17 +734,56 @@ class StateDisk {
     return {false, today, bytes};
   }
   uint64_t LedgerAdd(uint64_t bytes) { return LedgerUpdate(bytes).total; }
+  // One update of the ledger with `sum` and the bytes that wait (day_owed_). One at a time: charges_, or no other thread.
+  LedgerResult ChargeOwed(uint64_t sum, bool last = false) {
+    uint64_t owed = 0;
+    {
+      std::lock_guard lock(mutex_);
+      RollDay();
+      owed = day_owed_;
+    }
+    LedgerResult res = LedgerUpdate(StateBytesAdd(sum, owed), last);
+    if (res.ok && owed) {
+      std::lock_guard lock(mutex_);
+      day_owed_ -= std::min(owed, day_owed_);
+    }
+    return res;
+  }
+  // The last try for the bytes that wait, after the threads ended. The next start reads only the ledger.
+  void ChargeOwedAtStop() {
+    {
+      std::lock_guard lock(mutex_);
+      RollDay();
+      if (!day_owed_) return;
+    }
+    ChargeOwed(0, /*last=*/true);
+  }
   // Charges `bytes` that this process wrote: the shared ledger at once (a crash later does not lose them,
-  // a review L2) and today's count. Writer threads that charge at the same time share one ledger update.
+  // a review L2) and today's count. Writer threads that charge at the same time share one ledger update. The bytes of a
+  // failed update wait in memory for the next update or the stop.
   void Charge(uint64_t bytes) {
-    const auto res = charges_.Run(bytes, [this](uint64_t sum) { return LedgerUpdate(sum); });
+    LedgerResult res;
+    try {
+      res = charges_.Run(bytes, [this](uint64_t sum) { return ChargeOwed(sum); });
+    } catch (...) {  // no memory: the file is on the disk all the same
+      CountCharge(bytes, {});
+      throw;
+    }
     if (options_.after_ledger) options_.after_ledger();
+    CountCharge(bytes, res);
+  }
+  // Today's count after a charge. A result without a day comes from an exception.
+  void CountCharge(uint64_t bytes, const LedgerResult& res) {
     std::lock_guard lock(mutex_);
     RollDay();
-    if (res.day == day_) {
+    if (res.day.empty() || res.day == day_) {
       day_local_written_ = StateBytesAdd(day_local_written_, bytes);
-      day_written_ = res.ok ? std::max({day_written_, res.total, day_local_written_})
-                            : StateBytesAdd(day_written_, bytes);
+      if (res.ok) {
+        day_written_ = std::max({day_written_, StateBytesAdd(res.total, day_owed_), day_local_written_});
+      } else {
+        day_written_ = StateBytesAdd(day_written_, bytes);
+        day_owed_ = StateBytesAdd(day_owed_, bytes);
+      }
     }
     stats_.written_bytes = StateBytesAdd(stats_.written_bytes, bytes);
   }
@@ -1092,6 +1139,7 @@ class StateDisk {
   double writing_at_ = 0;
   std::string day_;
   uint64_t day_written_ = 0, day_read_ = 0, day_local_written_ = 0;
+  uint64_t day_owed_ = 0;  // written today and not in the ledger, because its update failed
   std::map<std::string, Staged> staged_;
   std::deque<std::string> reads_;
   uint64_t staged_bytes_ = 0;

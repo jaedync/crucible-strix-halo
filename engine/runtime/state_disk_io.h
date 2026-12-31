@@ -296,7 +296,7 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
   {
     std::lock_guard lock(mutex_);
     RollDay();
-    if (shared.ok && shared.day == day_) day_written_ = std::max(day_written_, shared.total);
+    if (shared.ok && shared.day == day_) day_written_ = std::max(day_written_, StateBytesAdd(shared.total, day_owed_));
     if (ExceedsDailyLimit(day_written_, 0, write_bytes, options_.write_per_day)) {
       ++stats_.refused_daily;
       return "result=refused reason=daily";
