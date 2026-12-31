@@ -45,8 +45,7 @@ impl CompletionResponse {
             }
             rest = next;
         }
-        self.think.enabled |= !reasoning.is_empty();
-        self.think.reasoning.push_str(&reasoning);
+        self.add_native_reasoning(&reasoning, self.text.len());
         self.text.push_str(&text);
         (reasoning, text)
     }

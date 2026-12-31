@@ -398,6 +398,7 @@ impl CompletionResponse {
             matched: if self.stop_filter.stopped { self.stop_filter.matched.clone() } else { None },
             call_sites: vec![],
             reasoning_sites: vec![],
+            reasoning: None,
             max_tokens_truncated: Some(self.upstream_truncated),
             streamed_tool_fallback: self.streamed_tool_fallback(),
         }
@@ -431,6 +432,7 @@ impl CompletionResponse {
             let mut view = self.view();
             view.call_sites = self.call_sites().to_vec();
             view.reasoning_sites = std::mem::take(&mut self.reasoning_sites);
+            view.reasoning = self.think.enabled.then(|| std::mem::take(&mut self.think.reasoning));
             let reply = sink.reply(&body, &view);
             self.sink = Some(sink);
             reply
@@ -653,12 +655,8 @@ impl CompletionResponse {
             let delta = parser.feed(id, &raw_delta);
             // A multibyte code point can span several ordinary IDs, even when step returns no text.
             if delta.reasoning_tokens > 0 || !delta.reasoning.is_empty() {
-                self.think.enabled = true;
-                // Even an empty step can start the last item: decode flushes a cut UTF-8 scalar at the limit.
-                if !self.request.stream {
-                    self.mark_reasoning_site();
-                }
-                self.think.reasoning.push_str(&delta.reasoning);
+                self.think.enabled = true; // also for an ID without text: usage counts it
+                self.add_native_reasoning(&delta.reasoning, self.text.len());
                 self.reasoning_tokens += delta.reasoning_tokens;
                 return self.reasoning(wire, &delta.reasoning, Some(token));
             }
@@ -757,12 +755,17 @@ impl CompletionResponse {
         }
     }
 
-    /// Two consecutive reasoning deltas form one item, just as in ResponsesSink::current.
-    fn mark_reasoning_site(&mut self) {
-        let at = self.text.len();
-        if at != 0 && self.reasoning_sites.last().is_none_or(|&(previous, _)| previous != at) {
+    /// Add thought text that a native parser released after `at` bytes of answer text. The stream opens an item for it
+    /// only when it has text. Two consecutive reasoning deltas form one item, just as in ResponsesSink::current.
+    fn add_native_reasoning(&mut self, reasoning: &str, at: usize) {
+        if reasoning.is_empty() {
+            return;
+        }
+        if !self.request.stream && at != 0 && self.reasoning_sites.last().is_none_or(|&(previous, _)| previous != at) {
             self.reasoning_sites.push((at, self.think.reasoning.len()));
         }
+        self.think.enabled = true;
+        self.think.reasoning.push_str(reasoning);
     }
 
     pub(crate) fn continues_thought(&self, token: i64) -> bool {
@@ -839,8 +842,6 @@ impl CompletionResponse {
         let mut upstream = event.get("finish_reason").and_then(Value::as_str).unwrap_or("");
         let (reasoning_tail, answer, mut native) = if let Some(parser) = &mut self.nemochonk {
             let delta = parser.text(&rest);
-            self.think.enabled |= !delta.reasoning.is_empty();
-            self.think.reasoning.push_str(&delta.reasoning);
             let (reasoning, answer) = (delta.reasoning.into_owned(), delta.content.into_owned());
             let eos_seen = parser.stopped();
             let calls = parser.finish();
@@ -862,8 +863,11 @@ impl CompletionResponse {
                     upstream = "stop";
                 }
             }
+            // Decode flushes a cut UTF-8 scalar at the limit. It can be the only text of the last thought.
+            self.add_native_reasoning(&reasoning, self.text.len());
             (reasoning, answer, Some(NativeCalls { calls, held, plain, eos_seen }))
         } else if self.inkling.is_some() {
+            let at = self.text.len();
             let (reasoning, _) = self.inkling_feed(None, &rest);
             if self.stopped() {
                 // The stop string came before the token limit.
@@ -883,10 +887,10 @@ impl CompletionResponse {
             }
             native.plain = std::mem::take(&mut self.held_prose);
             native.plain.last_mut().expect("one run or more").push_str(&last);
-            self.think.reasoning.push_str(&tail);
-            self.think.enabled |= !self.think.reasoning.is_empty();
+            self.add_native_reasoning(&tail, at);
             (reasoning + &tail, answer, Some(native))
         } else if self.muse_glimmer.is_some() {
+            let at = self.text.len();
             let (reasoning, _) = self.muse_glimmer_feed(None, &rest);
             if self.stopped() {
                 upstream = "stop";
@@ -902,8 +906,7 @@ impl CompletionResponse {
             }
             native.plain = std::mem::take(&mut self.held_prose);
             native.plain.last_mut().expect("one run or more").push_str(&last);
-            self.think.reasoning.push_str(&tail);
-            self.think.enabled |= !self.think.reasoning.is_empty();
+            self.add_native_reasoning(&tail, at);
             (reasoning + &tail, answer, Some(native))
         } else if let (Some(dsml), Some(tools)) = (self.deepseek_dsml_id, self.tools.as_mut()) {
             let (reasoning, answer) = tools.deepseek_token(&mut self.think, &rest, None, dsml, true);

@@ -126,6 +126,8 @@ pub struct OutView {
     pub call_sites: Vec<usize>,
     /// For thoughts after prose, the byte lengths of content and reasoning that preceded each thought.
     pub reasoning_sites: Vec<(usize, usize)>,
+    /// The thoughts of a whole reply as a stream sends them. Chat can strip whitespace at their ends.
+    pub reasoning: Option<String>,
     /// Whether max_tokens actually ended generation (None lets unit tests infer from finish_reason).
     pub max_tokens_truncated: Option<bool>,
     /// True when constrained streamed tool calls fell back after at least one call delta went out.
