@@ -914,11 +914,16 @@ class KvPagePool {
   }
 
   struct TailCharge {
+    size_t full_pages = 0;
     size_t count = 0;
     size_t suffix_rows = 0;
     double bytes = 0;
   };
-  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe) { tail_charge_ = std::move(probe); }
+  using TailAncestors = std::function<void(std::span<const uint32_t>, size_t, size_t&, size_t&)>;
+  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe, TailAncestors ancestors) {
+    tail_charge_ = std::move(probe);
+    tail_ancestors_ = std::move(ancestors);
+  }
 
   // A fixed window of leaves bounds the number of checkpoint probes.
   // When allow_spill is true, reserve space through SpillBudget before queuing the victim.
@@ -1053,7 +1058,7 @@ class KvPagePool {
   };
 
   inline CheckpointRetention Retention(const TreeNode& node) const;
-  inline std::pair<bool, double> RecoveryPrice(const TreeNode& leaf) const;
+  inline double RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails) const;
   inline std::list<uint32_t>::iterator AllocationVictim(std::list<uint32_t>& leaves) const;
 
   bool NextVictimIsUnproven(EvictOrder order) const {
@@ -1406,6 +1411,7 @@ class KvPagePool {
 
   std::function<CheckpointRetention(uint64_t)> checkpoint_retention_;
   std::function<TailCharge(const PageKey&)> tail_charge_;
+  TailAncestors tail_ancestors_;
   KvPagePoolConfig config_{};
   SpillBudget spill_budget_;
   PoolCounts counts_{};
