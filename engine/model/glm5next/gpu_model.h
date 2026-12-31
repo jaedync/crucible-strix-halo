@@ -3972,7 +3972,7 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
 
   Glm5NextMtpDraftBatchChainResult res;
   res.tokens.resize(static_cast<size_t>(B));
-  if (compute_probs) res.probs.resize(static_cast<size_t>(B));
+  res.probs.resize(static_cast<size_t>(B));  // empty rows without compute_probs: callers index probs by slot
   std::vector<int> base_pos(static_cast<size_t>(B), 0);
   for (int b = 0; b < B; ++b) {
     base_pos[static_cast<size_t>(b)] = std::max(0, states[static_cast<size_t>(b)]->pos - 1);
