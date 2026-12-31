@@ -308,15 +308,30 @@ impl WorkBudget {
     }
 }
 
-/// True when a text or a key of the value has a lone surrogate.
+/// True when a text or a key of the value has a lone surrogate. The walk keeps its own stack, so a deep value cannot
+/// overflow the stack of the thread.
 fn holds_surrogate(value: &Value) -> bool {
     use crate::surrogates::has_surrogate;
-    match value {
-        Value::Str(text) => has_surrogate(text),
-        Value::List(items) => items.iter().any(holds_surrogate),
-        Value::Dict(map) => map.iter().any(|(key, item)| has_surrogate(key) || holds_surrogate(item)),
-        _ => false,
+    let mut pending = Vec::with_capacity(crate::pyjson::WALK_CAPACITY);
+    pending.push(value);
+    while let Some(value) = pending.pop() {
+        let found = match value {
+            Value::Str(text) => has_surrogate(text),
+            Value::List(items) => {
+                pending.extend(items);
+                false
+            }
+            Value::Dict(map) => {
+                pending.extend(map.values());
+                map.keys().any(|key| has_surrogate(key))
+            }
+            _ => false,
+        };
+        if found {
+            return true;
+        }
     }
+    false
 }
 
 /// Follow one unescaped JSON Pointer token. Only arrays require an index (RFC 6901, section 4).
@@ -1097,6 +1112,26 @@ mod tests {
         }
         let good = v(r#"{"type": "array", "items": true, "prefixItems": [{"type": "string"}, {"type": "integer"}]}"#);
         assert!(check_schema(&good, &good, 0, &mut WorkBudget::new()).is_ok());
+    }
+
+    /// The deepest value that pyjson reads needs no more stack than a flat one.
+    #[test]
+    fn a_surrogate_in_the_deepest_value_is_found_with_a_small_stack() {
+        use crate::{properties::with_small_stack, surrogates};
+        const LEVELS: usize = 900;
+        let base = surrogates::candidates().next().unwrap();
+        let lone = surrogates::stand_in(0xd800, base);
+        for (text, expected) in [(String::from("a"), false), (lone.to_string(), true)] {
+            let list = v(&format!(r#"{}"{text}"{}"#, "[".repeat(LEVELS), "]".repeat(LEVELS)));
+            let dict = v(&format!(r#"{}"{text}"{}"#, r#"{"k":"#.repeat(LEVELS), "}".repeat(LEVELS)));
+            for value in [list, dict] {
+                let found = with_small_stack(|| {
+                    surrogates::set(Some(base));
+                    holds_surrogate(&value)
+                });
+                assert_eq!(found, expected);
+            }
+        }
     }
 
     #[test]
