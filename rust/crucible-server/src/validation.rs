@@ -13,6 +13,12 @@ pub fn json_value(value: &Value, field: &str) -> Result<Value, ApiError> {
     schema::json_value(value, false, 0).map(|_| value.clone()).map_err(|e| tool_api_error(e, field))
 }
 
+/// json_value of a value that the caller gives away: no copy.
+pub(crate) fn checked_json(value: Value, field: &str) -> Result<Value, ApiError> {
+    schema::json_value(&value, false, 0).map_err(|e| tool_api_error(e, field))?;
+    Ok(value)
+}
+
 /// The ApiError of a failed json_value (it raises ApiError only).
 fn tool_api_error(error: ToolError, field: &str) -> ApiError {
     match error {
