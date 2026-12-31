@@ -17,19 +17,18 @@ namespace crucible {
 #if defined(MODULAR_BUILD) && !defined(MODULAR_EXL3_TU)
 void LaunchExl3DenseRows(int K, int count, const uint32_t* tiles, const __half* svh, const int* blocks, int I, int O,
                          int front_s, __half* dense);
-#endif
-#if !defined(MODULAR_BUILD) || defined(MODULAR_EXL3_TU) || defined(MODULAR_HEAD_SCREEN_TU)
+#else
 // The fp16 rows of `count` 128-column blocks (column block IDs `blocks`) of an EXL3 linear (I inputs, O outputs,
 // tiles in engine order or front order front_s), output Hadamard and svh folded in, as DraftDensePackKernel
 // (runtime/draft_dense.h) for any integer K: dense[(i * 128 + c) * I + input], i the place in `blocks`. With the
 // input transform of x (LinInKernel), dense row j times xh is output column j before rounding. Grid (I / 16, count).
-template <int K, class Output>
+template <int K>
 __global__ void __launch_bounds__(256) Exl3DenseRowsKernel(const uint32_t* tiles, const __half* svh, const int* blocks,
-                                                           int I, int O, int front_s, Output* dense, int first = 0) {
+                                                           int I, int O, int front_s, __half* dense) {
   constexpr int T = 8 * K;
   __shared__ __half tile[16][128];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const int a = blockIdx.x, group = blocks ? blocks[blockIdx.y] : first + int(blockIdx.y), b = group * 8 + wave;
+  const int a = blockIdx.x, group = blocks[blockIdx.y], b = group * 8 + wave;
   const LaneWindow<K> win(lane);
   const uint32_t* src = tiles + (front_s ? FrontTile(b, a, I / 16, O / 16, front_s) : (size_t)b * (I / 16) + a) * T;
   __half2 p[4];
@@ -55,13 +54,11 @@ __global__ void __launch_bounds__(256) Exl3DenseRowsKernel(const uint32_t* tiles
     for (int j = 0; j < 4; ++j) {
       const int column = lane * 4 + j;
       dense[((size_t)blockIdx.y * 128 + column) * I + a * 16 + row] =
-          Output(v[j] * kHadNorm * __half2float(svh[group * 128 + column]));
+          __float2half(v[j] * kHadNorm * __half2float(svh[group * 128 + column]));
     }
   }
 }
 
-#endif
-#if !defined(MODULAR_BUILD) || defined(MODULAR_EXL3_TU)
 #ifndef MODULAR_BUILD
 inline
 #endif

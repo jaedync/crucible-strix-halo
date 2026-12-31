@@ -993,7 +993,3 @@ class HeadScreenWeights {
 };
 
 }  // namespace crucible
-
-#if !defined(MODULAR_BUILD) || defined(MODULAR_HEAD_SCREEN_TU)
-#include "rabitq_exl3.h"
-#endif

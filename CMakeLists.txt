@@ -160,11 +160,6 @@ add_executable(head_screen_test tests/head_screen_test.cpp)
 target_link_libraries(head_screen_test PRIVATE crucible_host Threads::Threads)
 target_compile_options(head_screen_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME head_screen_test COMMAND head_screen_test)
-foreach(rabitq_target IN ITEMS rabitq_test rabitq_admission_test rabitq_audit_test)
-  add_executable(${rabitq_target} tests/${rabitq_target}.cpp)
-  target_compile_options(${rabitq_target} PRIVATE -O2 -UNDEBUG)
-  add_test(NAME ${rabitq_target} COMMAND ${rabitq_target})
-endforeach()
 
 add_executable(draft_overlap_test tests/draft_overlap_test.cpp)
 target_compile_options(draft_overlap_test PRIVATE -O2 -UNDEBUG)
@@ -1443,7 +1438,6 @@ add_custom_command(OUTPUT "${NEMO_SO}"
           $<TARGET_OBJECTS:nemochonk_entry> $<TARGET_OBJECTS:crucible_c_api>
   COMMAND_EXPAND_LISTS VERBATIM)
 add_custom_target(crucible_plugin_nemochonk DEPENDS "${NEMO_SO}")
-include(bench/rabitq/targets.cmake)
 
 # Exercise private APIs without adding exports to the shared object.
 foreach(unit IN ITEMS rollback cache lookup unified_kv router_bias_live)

@@ -16,7 +16,7 @@
 #include "pass_wait.h"
 #include "dflash2_gpu.h"
 #include "vision_gpu.h"
-#include "rabitq.h"
+#include "kernels/head_screen.h"
 #include "kernels/routed_grouped_decode.h"
 #include "kernels/native_wide.h"
 #endif
@@ -421,7 +421,6 @@ class Network final : public Model {
       Buffer::Fetch(wide_.data(),factors,sizeof(wide_));
       screen_.Allocate(kernels::screen::kBytes);
       HIP_OK(kernels::screen::Build(plan_.target_head,plan_.target_tail,Screen()));
-      InitRabitq();
     }
 #else
     scratch_.Allocate(dsa_scratch_bytes(capacity));
@@ -1392,10 +1391,27 @@ class Network final : public Model {
   kernels::screen::Table* Screen() const {
     return reinterpret_cast<kernels::screen::Table*>(screen_.Data());
   }
-  void InitRabitq();
-  const float* TargetScores(const float*,float*,int);
-  std::unique_ptr<rabitq::Index> rq_;
-  bool use_v1_ = true;
+  // The draft needs a score in every band, even if the target sampler
+  // excludes the entire band. Store coarse scores as the draft prior and
+  // put only exact scores in the selection buffer. Never expose either
+  // through Logits(). An ineligible row sends the whole batch to Readout.
+  const float* TargetScores(const float* h,float* prior,int rows) {
+    static_assert(sizeof(a_->x)>=kernels::screen::max_rows*kVocab*sizeof(float));
+    double margin=0;
+    screened_=rows<=kernels::screen::max_rows;
+    for (int i=0;i<rows && screened_;++i) {
+      const auto& race=pass_ ? pass_->races[i] : slot_->race;
+      screened_=race.screen && race.margin>=-6 && race.margin<=0;
+      margin=std::min(margin,race.margin);
+    }
+    if (!screened_) {
+      HIP_OK(kernels::g64::Readout(plan_.target_head,plan_.target_tail,h,prior,rows,
+                                   reinterpret_cast<uint32_t*>(a_->gpu.prepared)));
+      return prior;
+    }
+    HIP_OK(kernels::screen::Project(plan_.target_head,plan_.target_tail,Screen(),h,prior,a_->x,rows,margin));
+    return a_->x;
+  }
   void ProposeBatch(std::span<const DecodeRow>,gpu::Windows&);
   void DraftRows(const gpu::Pass&,int);
   void CommitBatch(std::span<const DecodeRow>,const gpu::Windows&);
@@ -1465,19 +1481,8 @@ class Network final : public Model {
     dflash_wide_logits_ = false;
     if (!exact_ && native_prefill_.decode && plan_.head.words) return NativeHead(h, m, fetch);
     if (!exact_) {
-      const bool single = m == 1 && rq_ && rabitq_request && rabitq_request->plan.enabled;
-      if (single && kernels::screen::TryRabitq(*rq_, *rabitq_request, plan_.target_head, plan_.target_tail,
-                                               h, a_->logits, Screen())) {
-        screened_ = true;
-        packets_[0].count = 0;
-        selected_[0] = rq_->Winner();
-      } else {
-        const auto* scores=TargetScores(h,a_->logits,m);
-#ifdef RABITQ_BENCH
-        if (single && rabitq::Auditing() && rq_->view.audit) rabitq::bench::Compare(*rq_, scores);
-#endif
-        gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
-      }
+      const auto* scores=TargetScores(h,a_->logits,m);
+      gpu::SelectTarget(&a_->gpu,scores,m,selected_.data(),packets_.data(),slot_->race);
       if (!verifying_ && slot_->prior.Data()) {
         Buffer::Copy(slot_->prior.Data(),a_->logits+(m-1)*kVocab,kVocab*sizeof(float));
         slot_->prior_valid = true;

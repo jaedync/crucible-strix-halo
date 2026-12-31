@@ -843,7 +843,7 @@
         gdn_split_.y != nullptr || lead_ready_ != nullptr || choice_lead_ != nullptr || !marks_.empty() ||
         has_peft_lora || overlap_ != nullptr || draft_q_ != nullptr || block_head_ != nullptr ||
         vision_ != nullptr || paged_kv_ctrl_ != nullptr || paged_kv_slab_ != nullptr || head_screen_ != nullptr ||
-        rq_ != nullptr || lookahead_.State() != nullptr
+        lookahead_.State() != nullptr
 #ifdef QWEN4_MODEL_TARGET
         || bf16_draft_blocks_dev_ != nullptr || bf16_draft_q_ != nullptr || dflash2_ != nullptr
 #endif
@@ -862,7 +862,6 @@
     paged_kv_ctrl_.reset();
     paged_kv_slab_.reset();
     head_screen_.reset();
-    rq_.reset();
     ReleaseDraftAndSideResources();
     ReleaseSharedFallbackPlans();
     for (void* p : std::exchange(owned_allocs_, {})) {

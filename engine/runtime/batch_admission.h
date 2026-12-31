@@ -46,6 +46,14 @@ inline std::optional<uint64_t> AvailableHostMemory() {
   return HostMemoryFromMeminfo(text.str());
 }
 
+// The same for a start fit: with the credit of the GPU page pool, capped by DRM GTT+VRAM headroom when readable.
+inline std::optional<uint64_t> AvailableHostMemoryForStart() {
+  std::ifstream file("/proc/meminfo");
+  std::ostringstream text;
+  text << file.rdbuf();
+  return StartHostMemoryFromMeminfoCapped(text.str(), ProbeDrmRoomBytes());
+}
+
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;
 // the engine needs 512 MiB for plans and row buffers after one slot exists (ConfigureStreams); the frontend bounds 64
 // pending JSON requests plus event queues and samplers in 512 MiB.
