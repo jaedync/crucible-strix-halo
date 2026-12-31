@@ -256,7 +256,7 @@ fn prompt_rendering_tools_namespaces_response_format_and_out_of_order_tool_resul
         ]"#,
     );
     let opts = PromptOptions {
-        tools,
+        tools: tools.into(),
         response_format: Some(rf),
         thinking: true,
         budget: 75,
@@ -306,7 +306,7 @@ fn prompt_rendering_preserve_thinking_vs_drop_thinking_in_tool_loops() {
     let dropped = render_prompt(
         &msgs,
         &PromptOptions {
-            tools: tools.clone(),
+            tools: tools.clone().into(),
             preserve_thinking: Some(false),
             ..PromptOptions::default()
         },
@@ -320,7 +320,7 @@ fn prompt_rendering_preserve_thinking_vs_drop_thinking_in_tool_loops() {
     let kept = render_prompt(
         &msgs,
         &PromptOptions {
-            tools,
+            tools: tools.into(),
             preserve_thinking: Some(true),
             ..PromptOptions::default()
         },
@@ -914,7 +914,7 @@ fn regression_h2_empty_reasoning_omits_think_open_by_default() {
             {"role": "user", "content": "Next?"}
         ]"#,
     );
-    let opts = PromptOptions { tools, ..PromptOptions::default() };
+    let opts = PromptOptions { tools: tools.into(), ..PromptOptions::default() };
     let rendered = render_prompt(&msgs, &opts).unwrap();
     assert!(rendered.contains(&format!("{ASSISTANT}{THINK_END}Hello{EOS}")));
     assert!(!rendered.contains(&format!("{ASSISTANT}{THINK_OPEN}{THINK_END}Hello")));

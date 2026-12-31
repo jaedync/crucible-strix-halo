@@ -3,8 +3,10 @@
 //! the address of the schema value, which lives as long as the budget (the request's tool definitions), and on a
 //! fixed number for the values that CPython keeps as one object (True, False, None, the small ints): see [ident].
 use super::{dict_get, py_items, ToolError, ToolResult, EMPTY_DICT, TRUE};
+use crate::fold_hasher::FoldHasher;
 use crate::value::{py_cmp_num, py_eq, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 /// schema_limits.py (v0.42.11).
 pub const MAX_SCHEMA_WORK: i64 = 262144;
@@ -59,6 +61,9 @@ type PairKey = (usize, usize);
 // even for equal small integers. A new scope separates calls that reuse the same storage.
 type MatchKey = (usize, usize, u64, usize);
 
+/// The keys hold addresses, counters and the few fixed numbers of [ident], never client text: no secret seed.
+type AddressHashes = BuildHasherDefault<FoldHasher>;
+
 fn addr(v: &Value) -> usize {
     v as *const Value as usize
 }
@@ -89,12 +94,12 @@ pub struct WorkBudget {
     bytes: usize,
     references: usize,
     instance: u64,
-    schema_cache: HashMap<PairKey, usize>,
-    types_cache: HashMap<PairKey, (TypeSet, usize)>,
-    matches_cache: HashMap<MatchKey, (bool, usize)>,
-    schema_active: HashSet<PairKey>,
-    types_active: HashSet<PairKey>,
-    matches_active: HashSet<MatchKey>,
+    schema_cache: HashMap<PairKey, usize, AddressHashes>,
+    types_cache: HashMap<PairKey, (TypeSet, usize), AddressHashes>,
+    matches_cache: HashMap<MatchKey, (bool, usize), AddressHashes>,
+    schema_active: HashSet<PairKey, AddressHashes>,
+    types_active: HashSet<PairKey, AddressHashes>,
+    matches_active: HashSet<MatchKey, AddressHashes>,
     frames: Vec<[usize; 2]>,
 }
 
@@ -145,12 +150,12 @@ impl WorkBudget {
             bytes: 0,
             references: 0,
             instance: 0,
-            schema_cache: HashMap::new(),
-            types_cache: HashMap::new(),
-            matches_cache: HashMap::new(),
-            schema_active: HashSet::new(),
-            types_active: HashSet::new(),
-            matches_active: HashSet::new(),
+            schema_cache: HashMap::default(),
+            types_cache: HashMap::default(),
+            matches_cache: HashMap::default(),
+            schema_active: HashSet::default(),
+            types_active: HashSet::default(),
+            matches_active: HashSet::default(),
             frames: Vec::new(),
         }
     }

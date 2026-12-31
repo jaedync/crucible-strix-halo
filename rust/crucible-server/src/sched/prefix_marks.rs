@@ -294,7 +294,7 @@ pub fn request_tools(request: &Request) -> Vec<Value> {
     if request.tool_choice.as_str() == Some("none") {
         return vec![];
     }
-    request.render_tools.clone().unwrap_or_else(|| request.tools.clone())
+    request.render_tools.as_deref().unwrap_or(&request.tools).clone()
 }
 
 #[cfg(test)]

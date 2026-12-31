@@ -21,7 +21,9 @@ const DUPLICATE_FIELD: &str = "duplicate JSON field";
 const OUTPUT_TOO_LARGE: &str = "JSON output exceeds the maximum byte limit";
 
 /// Structural heap weight (bytes) charged per parsed JSON value when `max_structural_bytes` is set.
-pub const VALUE_STRUCTURAL_BYTES: usize = std::mem::size_of::<Value>();
+/// This is a limit that a client can see, so it stays when the memory layout of a [Value] gets smaller.
+pub const VALUE_STRUCTURAL_BYTES: usize = 72;
+const _: () = assert!(size_of::<Value>() <= VALUE_STRUCTURAL_BYTES);
 /// Extra structural weight charged when a JSON array becomes non-empty (initial `Vec<Value>` capacity 4).
 pub const NONEMPTY_ARRAY_OVERHEAD_BYTES: usize = 3 * VALUE_STRUCTURAL_BYTES;
 /// Extra structural weight charged when a JSON object becomes non-empty (`IndexMap` and key-set tables).
@@ -348,7 +350,7 @@ fn valid_without_depth_limit(
 /// (round 3 of the M1 review, finding L-3).
 #[derive(Default)]
 struct ObjectKeys {
-    plain: std::collections::HashSet<String>,
+    plain: std::collections::HashSet<String, crate::exact_cache::ProcessTextState>,
     lone: std::collections::HashSet<Vec<u32>>,
 }
 
@@ -862,6 +864,14 @@ pub fn dumps_with(value: &Value, options: &DumpOptions) -> Result<String, JsonEr
     dumps_with_limit(value, options, usize::MAX, usize::MAX)
 }
 
+/// dumps_with at the end of out. After an error, out can hold a part of the text.
+pub fn dumps_append(out: &mut String, value: &Value, options: &DumpOptions) -> Result<(), JsonError> {
+    let mut writer = BoundedJsonWriter { out: std::mem::take(out), max_bytes: usize::MAX };
+    let result = write_value_bounded(&mut writer, value, options, 0, usize::MAX);
+    *out = writer.out;
+    result
+}
+
 /// Serialize `value` as JSON while enforcing a pre-allocation byte ceiling and maximum nesting depth.
 pub fn dumps_with_limit(
     value: &Value,
@@ -1003,40 +1013,11 @@ fn write_value_bounded(
 
 fn write_string_bounded(out: &mut BoundedJsonWriter, s: &str, ensure_ascii: bool) -> Result<(), JsonError> {
     out.push_char('"')?;
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\"")?,
-            '\\' => out.push_str("\\\\")?,
-            '\n' => out.push_str("\\n")?,
-            '\r' => out.push_str("\\r")?,
-            '\t' => out.push_str("\\t")?,
-            '\u{8}' => out.push_str("\\b")?,
-            '\u{c}' => out.push_str("\\f")?,
-            c if (c as u32) < 0x20 => {
-                out.check_grow(6)?;
-                let _ = write!(out.out, "\\u{:04x}", c as u32);
-            }
-            c if ensure_ascii && (c as u32) > 0x7e => {
-                let code = c as u32;
-                if code > 0xffff {
-                    match surrogates::unit(c) {
-                        // A stand-in of a lone surrogate (crate::surrogates): Python writes the surrogate.
-                        Some(unit) => {
-                            out.check_grow(6)?;
-                            let _ = write!(out.out, "\\u{unit:04x}");
-                        }
-                        None => {
-                            let v = code - 0x10000;
-                            out.check_grow(12)?;
-                            let _ = write!(out.out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
-                        }
-                    }
-                } else {
-                    out.check_grow(6)?;
-                    let _ = write!(out.out, "\\u{code:04x}");
-                }
-            }
-            c => out.push_char(c)?,
+    for (plain, escaped) in EscapeRuns::new(s, ensure_ascii) {
+        out.push_str(plain)?;
+        if let Some(c) = escaped {
+            write_escape(&mut out.out, c);
+            out.check_grow(0)?;
         }
     }
     out.push_char('"')
@@ -1046,39 +1027,71 @@ fn write_string_bounded(out: &mut BoundedJsonWriter, s: &str, ensure_ascii: bool
 /// surrogate pair above U+FFFF); both modes escape the quote, the backslash and the control characters below 0x20.
 pub fn write_string(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c if ensure_ascii && (c as u32) > 0x7e => {
-                let code = c as u32;
-                if code > 0xffff {
-                    match surrogates::unit(c) {
-                        // A stand-in of a lone surrogate (crate::surrogates): Python writes the surrogate.
-                        Some(unit) => {
-                            let _ = write!(out, "\\u{unit:04x}");
-                        }
-                        None => {
-                            let v = code - 0x10000;
-                            let _ = write!(out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
-                        }
-                    }
-                } else {
-                    let _ = write!(out, "\\u{code:04x}");
-                }
-            }
-            c => out.push(c),
+    for (plain, escaped) in EscapeRuns::new(s, ensure_ascii) {
+        out.push_str(plain);
+        if let Some(c) = escaped {
+            write_escape(out, c);
         }
     }
     out.push('"');
+}
+
+/// The parts of a text for a JSON string: each run that stays as it is, with the character after it that needs an
+/// escape (None: the text ends).
+struct EscapeRuns<'a> {
+    rest: &'a str,
+    ensure_ascii: bool,
+}
+
+impl<'a> EscapeRuns<'a> {
+    fn new(text: &'a str, ensure_ascii: bool) -> Self {
+        Self { rest: text, ensure_ascii }
+    }
+}
+
+impl<'a> Iterator for EscapeRuns<'a> {
+    type Item = (&'a str, Option<char>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        // Each byte below 0x80 is a character of its own, and the first byte of any other character is above 0x7e.
+        let last_plain = if self.ensure_ascii { 0x7e } else { 0xff };
+        let escaped = |&byte: &u8| byte < 0x20 || byte == b'"' || byte == b'\\' || byte > last_plain;
+        let end = self.rest.as_bytes().iter().position(escaped).unwrap_or(self.rest.len());
+        let (plain, rest) = self.rest.split_at(end);
+        let mut chars = rest.chars();
+        let escaped = chars.next();
+        self.rest = chars.as_str();
+        Some((plain, escaped))
+    }
+}
+
+/// The JSON escape of a character that needs one.
+fn write_escape(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c => {
+            let code = c as u32;
+            let _ = if code <= 0xffff {
+                write!(out, "\\u{code:04x}")
+            } else if let Some(unit) = surrogates::unit(c) {
+                // A stand-in of a lone surrogate (crate::surrogates): Python writes the surrogate.
+                write!(out, "\\u{unit:04x}")
+            } else {
+                let v = code - 0x10000;
+                write!(out, "\\u{:04x}\\u{:04x}", 0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff))
+            };
+        }
+    }
 }
 
 /// Python's repr(float): the shortest digits that read back exactly; exponent form when the decimal point is more
@@ -1122,6 +1135,58 @@ pub fn float_repr(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    /// json.encoder.py_encode_basestring(_ascii), one character at a time.
+    fn escaped_by_character(text: &str, ensure_ascii: bool) -> String {
+        let mut out = String::from('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{8}' => out.push_str("\\b"),
+                '\u{c}' => out.push_str("\\f"),
+                c if c < ' ' || (ensure_ascii && c > '~') => {
+                    for unit in c.encode_utf16(&mut [0; 2]) {
+                        out.push_str(&format!("\\u{unit:04x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    }
+
+    proptest! {
+        #[test]
+        fn a_string_has_the_escapes_of_each_character(
+            parts in prop::collection::vec(prop_oneof![
+                any::<char>().prop_map(String::from),
+                (0u8..0x82).prop_map(|c| char::from(c).to_string()),
+                "[a-z ]{0,20}",
+            ], 0..30),
+            ensure_ascii in any::<bool>(),
+        ) {
+            let text = parts.concat();
+            let expected = escaped_by_character(&text, ensure_ascii);
+            let mut out = String::from("before");
+            write_string(&mut out, &text, ensure_ascii);
+            prop_assert_eq!(&out["before".len()..], &expected);
+            let options = DumpOptions { ensure_ascii, ..DumpOptions::compact() };
+            let value = Value::Str(text);
+            let mut out = String::from("before");
+            dumps_append(&mut out, &value, &options).unwrap();
+            prop_assert_eq!(&out["before".len()..], &expected);
+            // The limit holds for the last byte of an escape too.
+            for limit in 0..=expected.len() {
+                let limited = dumps_with_limit(&value, &options, limit, 0).map_err(|e| e.is_output_too_large());
+                prop_assert_eq!(limited, if limit < expected.len() { Err(true) } else { Ok(expected.clone()) });
+            }
+        }
+    }
 
     #[test]
     fn float_repr_matches_python() {

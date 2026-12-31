@@ -2,6 +2,7 @@
 //! conversation becomes an ordered list of segments; a data segment is client text (plain BPE), a control segment
 //! holds the protocol's control tokens. Inputs are [Value]s as json.loads made them, so every type rule of the
 //! Python original (what is skipped, what is an error) holds here too.
+use crate::exact_cache::ExactCache;
 use crate::pyjson;
 use crate::pystr;
 use crate::tokenizer::SegmentTokenizer;
@@ -9,6 +10,7 @@ use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use std::borrow::{Borrow, Cow};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -415,17 +417,17 @@ impl Qwen4ChatEncoder {
         let effort = Self::normalize_thinking_controls(&options.enable_thinking, &options.reasoning_effort)?;
         let mut msgs = self.normalize_messages(messages, &options.preserve_thinking)?;
         let mut segs = Vec::new();
-        let tools_norm = normalize_tools(tools()?)?;
+        let tool_lines = tool_lines(tools()?)?;
         let mut system = Dict::new();
         system.insert("role".into(), Value::str("system"));
         system.insert("content".into(), Value::Str(format!("Reasoning effort is set to {effort}.")));
         msgs.insert(0, Cow::Owned(system));
         // The effort line is always the first system message, so the tools block always goes into it.
-        let tools_target = if tools_norm.is_empty() { None } else { Some(0) };
+        let tools_target = if tool_lines.is_empty() { None } else { Some(0) };
         for (i, m) in msgs.iter().enumerate() {
             match m.get("role").and_then(Value::as_str) {
                 Some("system") => {
-                    let tools = if tools_target == Some(i) { Some(tools_norm.as_slice()) } else { None };
+                    let tools = if tools_target == Some(i) { Some(tool_lines.as_slice()) } else { None };
                     self.render_system(&mut segs, m, tools)?;
                 }
                 Some("user") => render_turn(&mut segs, m, "user", &format!("{IM_END}\n"))?,
@@ -455,7 +457,7 @@ impl Qwen4ChatEncoder {
         Ok(self.encode(messages, tools, options)?.iter().map(|s| s.text.as_str()).collect())
     }
 
-    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Cow<'_, Value>]>) -> Result<()> {
+    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[String]>) -> Result<()> {
         sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
         let mut content = Vec::new();
         render_content(&mut content, m.get("content"), "sys/content", false)?;
@@ -747,7 +749,19 @@ fn normalize_tools(tools: &[Value]) -> Result<Vec<Cow<'_, Value>>> {
     Ok(out)
 }
 
-fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Cow<'_, Value>]) {
+/// The JSON line of each normalized tool. Agent clients send the same tools with every turn.
+fn tool_lines(tools: &[Value]) -> Result<Arc<Vec<String>>> {
+    static LINES: ExactCache<Vec<String>> = ExactCache::new();
+    if tools.is_empty() {
+        return Ok(Arc::default());
+    }
+    let bytes = |lines: &Vec<String>| lines.iter().map(|line| size_of::<String>() + line.len()).sum();
+    LINES.get_or_compute("", &[tools], bytes, || {
+        Ok(normalize_tools(tools)?.iter().map(|tool| pyjson::dumps(tool)).collect())
+    })
+}
+
+fn render_tools_block(segs: &mut Vec<Segment>, tools: &[String]) {
     sp(
         segs,
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
@@ -755,8 +769,8 @@ fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Cow<'_, Value>]) {
         "tools/prose",
         false,
     );
-    for t in tools {
-        dt(segs, &pyjson::dumps(t), "tools/schema", false);
+    for tool in tools {
+        dt(segs, tool, "tools/schema", false);
         sp(segs, "\n", "tools/sep", false);
     }
     sp(segs, "</tools>\n\nIf you choose to call a function, use exactly this format:\n", "tools/prose2", false);
@@ -844,6 +858,25 @@ fn reorder_tool_results(messages: Vec<Cow<'_, Dict>>) -> Vec<Cow<'_, Dict>> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn kept_tool_lines_equal_the_dump_of_each_normalized_tool() {
+        let tools = pyjson::loads(
+            r#"[{"type":"function","function":{"name":"a","parameters":{"z":1,"b":1.0}}}, {"name":"é \"b\""},
+                {"type":"function","function":{"name":"a","parameters":{"b":1.0,"z":1}}}, {"function":{"name":"c"}}]"#,
+        )
+        .unwrap();
+        let tools = tools.as_list().unwrap();
+        for tools in [tools, &tools[..2], &tools[2..], &[]] {
+            let expected: Vec<String> = normalize_tools(tools).unwrap().iter().map(|t| pyjson::dumps(t)).collect();
+            for _ in 0..3 {
+                assert_eq!(*tool_lines(tools).unwrap(), expected);
+            }
+        }
+        for _ in 0..3 {
+            assert!(tool_lines(&[tools[0].clone(), Value::Null]).is_err());
+        }
+    }
 
     /// _reorder_tool_results of server/qwen4_format.py on copies of the messages.
     fn reorder_copies(messages: &[Dict]) -> Vec<Dict> {

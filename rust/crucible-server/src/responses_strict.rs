@@ -24,6 +24,7 @@ use crucible_chat::value::py_eq;
 use crucible_chat::{Dict, Value};
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 /// The request-wide source, emitted-tag, and final structural-tag envelope budgets.
 #[derive(Clone)]
@@ -412,7 +413,7 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
         .zip(&sent)
         .map(|(tool, &keep)| if keep { tool.clone() } else { crate::api::without_strict(tool) })
         .collect();
-    request.render_tools = Some(rendered);
+    request.render_tools = Some(Arc::new(rendered));
     request
 }
 
@@ -637,7 +638,7 @@ mod tests {
         assert!(prompt_request(request(&[with_strict("false")]), &api).render_tools.is_some());
         // A request that already has render_tools (an engine with structured output) stays as it is.
         let mut done = request(&[with_strict("false")]);
-        done.render_tools = Some(vec![json(ADD), json(ADD)]);
+        done.render_tools = Some(Arc::new(vec![json(ADD), json(ADD)]));
         let api = json(r#"{"tools": [{"type": "function", "name": "add"}]}"#);
         assert_eq!(prompt_request(done, &api).render_tools.map(|t| t.len()), Some(2));
         // A length that differs from the request's tools keeps the request.

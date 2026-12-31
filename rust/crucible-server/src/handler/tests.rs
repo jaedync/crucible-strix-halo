@@ -182,7 +182,7 @@ impl Tokenizer for Script {
         unreachable!()
     }
     fn render_chat(&self, req: &Request) -> Res<String> {
-        let tools = req.render_tools.as_ref().unwrap_or(&req.tools);
+        let tools = req.render_tools.as_deref().unwrap_or(&req.tools);
         let (messages, tools) =
             qwen4::prepare_chat_inputs(&req.messages, &Value::List(tools.clone()), &req.tool_choice).unwrap();
         Ok(qwen4::Qwen4ChatEncoder::default().render_string(&messages, &tools, &Default::default()).unwrap())

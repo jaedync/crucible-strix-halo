@@ -42,7 +42,7 @@ fn history(mixed: bool) -> Vec<Value> {
 
 #[test]
 fn parallel_results_sort_only_the_slots_with_ids() {
-    let opts = PromptOptions { tools: tools(), ..Default::default() };
+    let opts = PromptOptions { tools: tools().into(), ..Default::default() };
     let rendered = render_prompt(&history(true), &opts).unwrap();
     assert!(rendered.contains(concat!(
         "<tool_result>A</tool_result>\n\n<tool_result>No ID</tool_result>\n\nMore.\n\n",
@@ -68,7 +68,7 @@ fn parallel_history_includes_an_empty_reasoning_block_with_tools() {
         {"role":"tool","tool_call_id":"a","content":"A"}
     ]"#,
     );
-    let opts = PromptOptions { tools: vec![tools().remove(0)], ..Default::default() };
+    let opts = PromptOptions { tools: vec![tools().remove(0)].into(), ..Default::default() };
     for empty in [false, true] {
         if empty {
             let Value::Dict(assistant) = &mut msgs[1] else { unreachable!() };
@@ -85,7 +85,7 @@ fn parallel_history_includes_an_empty_reasoning_block_with_tools() {
 
 #[test]
 fn parallel_prompt_uses_one_plain_region_between_special_tokens() {
-    let opts = PromptOptions { tools: tools(), ..Default::default() };
+    let opts = PromptOptions { tools: tools().into(), ..Default::default() };
     let segments = encode_segments(&history(false), &opts).unwrap();
     let rendered: String = segments.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(

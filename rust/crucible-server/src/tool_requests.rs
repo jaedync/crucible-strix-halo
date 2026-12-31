@@ -2,6 +2,7 @@
 use crate::api::text_content;
 use crate::dict;
 use crate::error::ApiError;
+use crate::validation::checked_json;
 use crucible_chat::pyjson::LoadBudget;
 use crucible_chat::{Dict, Value};
 use std::collections::HashSet;
@@ -124,8 +125,14 @@ fn message_content(
     let Some(Value::List(parts)) = content else {
         return Ok(Value::Str(text_content(content)?));
     };
-    let urls = parts.iter().map(crate::vision_input::image_url_of).collect::<Result<Vec<_>, _>>()?;
-    if urls.iter().all(Option::is_none) {
+    // The first fault of a part comes before the other checks.
+    let mut urls = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        if let Some(url) = crate::vision_input::image_url_of(part)? {
+            urls.push((at, url));
+        }
+    }
+    if urls.is_empty() {
         return Ok(Value::Str(text_content(content)?));
     }
     let Some(vision) = vision else {
@@ -138,12 +145,13 @@ fn message_content(
         return Err(ApiError::param("Images are supported in user and tool messages only.", "messages"));
     }
     let mut out = vec![];
-    for (part, url) in parts.iter().zip(urls) {
-        match url {
+    let mut urls = urls.into_iter().peekable();
+    for (at, part) in parts.iter().enumerate() {
+        match urls.next_if(|(image, _)| *image == at) {
             None => out.push(Value::Dict(
                 dict! {"type" => "text", "text" => text_content(Some(&Value::List(vec![part.clone()])))?},
             )),
-            Some(url) => {
+            Some((_, url)) => {
                 images.push(crate::vision_input::decode_url_with_png_budget(&url, vision, images, png_text_budget)?);
                 out.push(Value::Dict(dict! {"type" => "image"}));
             }
@@ -170,6 +178,15 @@ fn tool_text_parts(content: Option<&Value>) -> Option<Value> {
     Some(Value::List(parts.iter().map(text).collect()))
 }
 
+/// The fields that a role accepts, in the order of an error message (sorted).
+fn allowed_fields(role: Option<&str>) -> &'static [&'static str] {
+    match role {
+        Some("assistant") => &["content", "reasoning", "reasoning_content", "role", "tool_calls"],
+        Some("tool") => &["content", "name", "reasoning", "reasoning_content", "role", "tool_call_id"],
+        _ => &["content", "reasoning", "reasoning_content", "role"],
+    }
+}
+
 /// tool_requests.normalize_message
 pub fn normalize_message(
     item: &Value,
@@ -190,20 +207,13 @@ fn normalize_message_with_budget(
     arg_budget: &mut LoadBudget,
     png_text_budget: &mut usize,
 ) -> Result<Value, ApiError> {
-    let place = format!("messages[{index}]");
+    let place = || format!("messages[{index}]");
     let Value::Dict(item) = item else {
-        return Err(ApiError::param(format!("{place} must be an object."), "messages"));
+        return Err(ApiError::param(format!("{} must be an object.", place()), "messages"));
     };
     let role_value = item.get("role");
     let role = role_value.and_then(Value::as_str);
-    let mut allowed: Vec<&str> = vec!["role", "content", "reasoning_content", "reasoning"];
-    if role == Some("assistant") {
-        allowed.push("tool_calls");
-    }
-    if role == Some("tool") {
-        allowed.push("tool_call_id");
-        allowed.push("name");
-    }
+    let allowed = allowed_fields(role);
     // Client libraries write each field of their message type: null, or an empty list of annotations or tool_calls.
     let empty = |key: &str, value: &Value| {
         value.is_null()
@@ -211,8 +221,8 @@ fn normalize_message_with_budget(
     };
     let mut extra: Vec<&String> =
         item.iter().filter(|(k, v)| !allowed.contains(&k.as_str()) && !empty(k, v)).map(|(k, _)| k).collect();
-    extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
     if !extra.is_empty() {
+        extra.sort_by(|a, b| crucible_chat::surrogates::py_cmp(a, b)); // Python's str order (a lone surrogate)
         let mut names: Vec<String> = extra.iter().take(8).map(|n| n.chars().take(64).collect()).collect();
         let mut joined = names.join(", ");
         if extra.len() > 8 {
@@ -223,10 +233,8 @@ fn normalize_message_with_budget(
             Some(r) if ROLES.contains(&r) => format!(" ({r})"),
             _ => String::new(),
         };
-        let mut sorted = allowed.clone();
-        sorted.sort();
         return Err(ApiError::param(
-            format!("{place}{label} has unsupported fields: {joined}. This role accepts: {}.", sorted.join(", ")),
+            format!("{}{label} has unsupported fields: {joined}. This role accepts: {}.", place(), allowed.join(", ")),
             "messages",
         ));
     }
@@ -234,29 +242,23 @@ fn normalize_message_with_budget(
     let role = if role == Some("developer") { Some("system") } else { role };
     let Some(role) = role.filter(|r| ROLES.contains(r)) else {
         return Err(ApiError::param(
-            format!("{place}: use system first, then user, assistant, or tool messages."),
+            format!("{}: use system first, then user, assistant, or tool messages.", place()),
             "messages",
         ));
     };
-    let mut texts: Vec<String> = vec![];
-    for key in ["reasoning_content", "reasoning"] {
-        match item.get(key) {
-            None | Some(Value::Null) => {}
-            Some(Value::Str(s)) => {
-                if !s.is_empty() {
-                    texts.push(s.clone());
-                }
-            }
-            Some(_) => return Err(ApiError::param(format!("{place} {key} must be a string."), "messages")),
-        }
-    }
-    if texts.len() == 2 && texts[0] != texts[1] {
-        return Err(ApiError::param(
-            format!("{place} has reasoning and reasoning_content with different text. Send one of them, or the same text in both."),
+    let thought = |key: &str| match item.get(key) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::Str(s)) => Ok(s.as_str()),
+        Some(_) => Err(ApiError::param(format!("{} {key} must be a string.", place()), "messages")),
+    };
+    let reasoning = match (thought("reasoning_content")?, thought("reasoning")?) {
+        ("", only) | (only, "") => only,
+        (first, second) if first == second => first,
+        _ => return Err(ApiError::param(
+            format!("{} has reasoning and reasoning_content with different text. Send one of them, or the same text in both.", place()),
             "messages",
-        ));
-    }
-    let reasoning = texts.first().cloned().unwrap_or_default();
+        )),
+    };
     let calls = match item.get("tool_calls") {
         None | Some(Value::Null) => None,
         Some(v) => Some(history_calls(v, arg_budget)?),
@@ -272,18 +274,17 @@ fn normalize_message_with_budget(
         let parts = if role == "tool" { tool_text_parts(item.get("content")) } else { None };
         message_content(parts.as_ref().or(item.get("content")), role, vision, images, png_text_budget)?
     };
-    let mut result = dict! {"role" => role, "content" => crate::validation::json_value(&content, "messages")?,
-    "reasoning_content" => crate::validation::json_value(&Value::Str(reasoning), "messages")?};
+    let mut result = dict! {"role" => role, "content" => checked_json(content, "messages")?,
+    "reasoning_content" => checked_json(Value::str(reasoning), "messages")?};
     if let Some(c) = calls.filter(|c| !c.is_empty()) {
         result.insert("tool_calls".into(), Value::List(c));
     }
     if role == "tool" {
         match item.get("tool_call_id") {
             Some(Value::Str(s)) if !s.is_empty() => {
-                result
-                    .insert("tool_call_id".into(), crate::validation::json_value(&Value::Str(s.clone()), "messages")?);
+                result.insert("tool_call_id".into(), checked_json(Value::str(s), "messages")?);
             }
-            _ => return Err(ApiError::param(format!("{place} (tool) needs a tool_call_id."), "messages")),
+            _ => return Err(ApiError::param(format!("{} (tool) needs a tool_call_id.", place()), "messages")),
         }
         if let Some(name) = item.get("name").filter(|name| !name.is_null()) {
             result.insert("name".into(), Value::Str(function_name(Some(name), "messages")?));

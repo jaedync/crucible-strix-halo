@@ -536,7 +536,7 @@ impl NativeTokenizer {
         .map_err(|e| map_chat_err(e, request))?;
         let close_early = add_generation_prompt && thinking && request.in_thinking == Some(false);
         let opts = crucible_chat::deepseekv41::PromptOptions {
-            tools: advertised_tools(request, probe).to_vec(),
+            tools: Cow::Borrowed(advertised_tools(request, probe)),
             response_format: None,
             thinking,
             budget,
@@ -1015,7 +1015,7 @@ impl Tokenizer for NativeTokenizer {
                     if id == nemochonk::EOS {
                         return Ok(String::from_utf8_lossy(&std::mem::take(buf)).into_owned());
                     }
-                    buf.extend(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
+                    buf.extend_from_slice(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
                     return Ok(drain_utf8(buf));
                 }
                 if let Kind::Qwen4 { segment, .. } = &self.kind {
@@ -1030,7 +1030,7 @@ impl Tokenizer for NativeTokenizer {
                     }
                     if let SegBackend::Tiktoken(enc) = &segment.backend {
                         if let Some(bytes) = enc.token_bytes(id) {
-                            buf.extend_from_slice(&bytes);
+                            buf.extend_from_slice(bytes);
                             return Ok(drain_utf8(buf));
                         }
                     }

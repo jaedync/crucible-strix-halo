@@ -1,10 +1,12 @@
 //! The BPE of the tiktoken library (tiktoken/src/lib.rs, MIT license), for a vocab.tiktoken file: split the text
 //! with the pattern, take a piece whole when the vocabulary holds it (Qwen4's ignore_merges), else merge its byte
 //! pairs by rank. Special tokens split the text first when they are allowed.
+use crate::fold_hasher::FoldHasher;
 use crate::parallel::MAX_WORKERS;
 use base64::Engine as _;
 use fancy_regex::Regex;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::OnceLock;
 
 mod split;
@@ -15,13 +17,19 @@ use vocabulary::Vocabulary;
 
 pub type Rank = u32;
 
+/// The ranks come from the vocabulary file, and a lookup never inserts: no secret seed.
+type RankHashes = BuildHasherDefault<FoldHasher>;
+
+/// The buffer of a decoded text starts at this size for each token. Text in a large vocabulary has about this mean.
+pub(crate) const MEAN_TOKEN_BYTES: usize = 4;
+
 pub struct Tiktoken {
     encoder: Vocabulary,
     /// The direct scan of a known pattern; None: the regex splits the text.
     splitter: Option<Splitter>,
-    decoder: HashMap<Rank, Vec<u8>>,
+    decoder: HashMap<Rank, Vec<u8>, RankHashes>,
     specials: HashMap<String, Rank>,
-    special_decoder: HashMap<Rank, String>,
+    special_decoder: HashMap<Rank, String, RankHashes>,
     patterns: Patterns,
     /// The patterns of the workers from 1 up (crate::parallel). A regex keeps its match state in a pool, and threads
     /// that share one regex wait for each other at every match.
@@ -199,11 +207,22 @@ impl Tiktoken {
         if group_digits && piece.chars().next().is_some_and(char::is_numeric) {
             // The v15 pattern groups numeric runs in threes from the right. Count Unicode
             // numbers, not bytes. A regex lookahead on every third digit would be quadratic.
-            let len = piece.chars().count();
-            for (i, (end, _)) in piece.char_indices().enumerate().skip(1) {
-                if (len - i).is_multiple_of(3) {
+            if piece.is_ascii() {
+                let first = match piece.len() % 3 {
+                    0 => 3,
+                    short => short,
+                };
+                for end in (first..piece.len()).step_by(3) {
                     self.encode_piece(&piece.as_bytes()[start..end], out, parts)?;
                     start = end;
+                }
+            } else {
+                let len = piece.chars().count();
+                for (i, (end, _)) in piece.char_indices().enumerate().skip(1) {
+                    if (len - i).is_multiple_of(3) {
+                        self.encode_piece(&piece.as_bytes()[start..end], out, parts)?;
+                        start = end;
+                    }
                 }
             }
         }
@@ -212,21 +231,18 @@ impl Tiktoken {
 
     /// The bytes of the tokens (tiktoken decode_bytes).
     pub fn decode_bytes(&self, ids: &[Rank]) -> Result<Vec<u8>, TiktokenError> {
-        let mut bytes = Vec::new();
-        for id in ids {
-            if let Some(b) = self.decoder.get(id) {
-                bytes.extend_from_slice(b);
-            } else if let Some(s) = self.special_decoder.get(id) {
-                bytes.extend_from_slice(s.as_bytes());
-            } else {
-                return Err(TiktokenError(format!("Invalid token for decoding: {id}")));
-            }
+        let mut bytes = Vec::with_capacity(ids.len() * MEAN_TOKEN_BYTES);
+        for &id in ids {
+            let token = self.token_bytes(id);
+            bytes.extend_from_slice(
+                token.ok_or_else(|| TiktokenError(format!("Invalid token for decoding: {id}")))?,
+            );
         }
         Ok(bytes)
     }
 
-    pub fn token_bytes(&self, id: Rank) -> Option<Vec<u8>> {
-        self.decoder.get(&id).cloned().or_else(|| self.special_decoder.get(&id).map(|s| s.as_bytes().to_vec()))
+    pub fn token_bytes(&self, id: Rank) -> Option<&[u8]> {
+        self.decoder.get(&id).map(Vec::as_slice).or_else(|| self.special_decoder.get(&id).map(String::as_bytes))
     }
 }
 
@@ -409,6 +425,33 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn numeric_runs_split_in_threes_from_the_right(
+            run in prop_oneof!["[0-9]{1,40}", "[0-9٣４½]{1,20}", "[0-9]{1,9}é?[a-z]{0,4}"],
+        ) {
+            let tok = &tokenizers_with_a_scan()[1];
+            let chars: Vec<char> = run.chars().collect();
+            let (mut expected, mut out) = (Vec::new(), Vec::new());
+            for group in chars.rchunks(3).rev().map(|group| group.iter().collect::<String>()) {
+                tok.encode_piece(group.as_bytes(), &mut expected, &mut Parts::new()).unwrap();
+            }
+            tok.encode_match(&run, &mut out, chars[0].is_numeric(), &mut Parts::new()).unwrap();
+            prop_assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn decode_reads_the_vocabulary_before_the_special_tokens() {
+        let specials = HashMap::from([("<|s|>".to_owned(), 9_000), ("<|b|>".to_owned(), Rank::from(b'b'))]);
+        let tok = Tiktoken::new(vocab(), specials, r".").unwrap();
+        let ids: Vec<Rank> = b"ab".iter().map(|&b| Rank::from(b)).chain([9_000, tok.single_token("abc").unwrap()]).collect();
+        assert_eq!(tok.decode_bytes(&ids).unwrap(), b"ab<|s|>abc");
+        assert_eq!(tok.decode_bytes(&[]).unwrap(), b"");
+        assert_eq!(tok.decode_bytes(&[97, 8_999]).unwrap_err().0, "Invalid token for decoding: 8999");
+        assert_eq!((tok.token_bytes(9_000), tok.token_bytes(8_999)), (Some(&b"<|s|>"[..]), None));
+    }
+
     fn bounds(merge: fn(&Vocabulary, &[u8], &mut Parts), ranks: &Vocabulary, piece: &[u8]) -> Vec<usize> {
         // The buffer of an earlier piece must not change the parts.
         let mut parts = vec![(usize::MAX, 0); 5];
@@ -431,9 +474,9 @@ mod tests {
         Tiktoken {
             encoder: Vocabulary::new(vocab()),
             splitter: None,
-            decoder: HashMap::new(),
+            decoder: HashMap::default(),
             specials: tok.specials.clone(),
-            special_decoder: HashMap::new(),
+            special_decoder: HashMap::default(),
             patterns: tok.patterns.clone(),
             worker_patterns: Default::default(),
         }
@@ -480,9 +523,9 @@ mod tests {
         let tok = Tiktoken {
             encoder: Vocabulary::new(vocab()),
             splitter: None,
-            decoder: HashMap::new(),
+            decoder: HashMap::default(),
             specials,
-            special_decoder: HashMap::new(),
+            special_decoder: HashMap::default(),
             patterns: Patterns { ordinary: Regex::new(r".").unwrap(), special: Some(Regex::new("").unwrap()) },
             worker_patterns: Default::default(),
         };
