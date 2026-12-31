@@ -87,6 +87,9 @@ pub(crate) fn limit_only(field: &str) -> impl Fn(ToolError) -> ApiError + '_ {
     }
 }
 
+/// The checked schemas of json_schema answers.
+static SCHEMAS: ExactCache<Value> = ExactCache::new();
+
 /// A JSON answer or a terminal choice after free text.
 #[derive(Clone, Debug)]
 pub enum Answer {
@@ -131,7 +134,13 @@ pub fn response_format(value: Option<&Value>, kind: &str, field: &str) -> Result
         }
         Some("triggered_suffix") => Ok(Some(Answer::TriggeredSuffix(triggered_suffix::format(d, field)?))),
         _ => match d.get("json_schema") {
-            Some(Value::Dict(spec)) if d.len() == 2 => Ok(Some(Answer::JsonSchema(answer_schema(spec, field)?))),
+            Some(json_schema @ Value::Dict(spec)) if d.len() == 2 => {
+                // An agent can send one schema with other tools or another tool choice in each request. field names
+                // the place of an error only, and an error is not kept.
+                let input = [std::slice::from_ref(json_schema)];
+                let schema = SCHEMAS.get_or_compute("", &input, value_bytes, || answer_schema(spec, field))?;
+                Ok(Some(Answer::JsonSchema(Arc::unwrap_or_clone(schema))))
+            }
             _ => Err(ApiError::param(format!("{field} json_schema needs a json_schema object."), field)),
         },
     }
@@ -1239,14 +1248,25 @@ pub fn constraint(
     let strict = enforced(tools);
     let options = (kind, parallel, field, form);
     let build = || build_constraint(format, tools, strict, choice, options);
-    // Without one of these the result needs no schema work, or only that of the implicit call syntax.
+    // Without one of these the result needs no schema work.
     if format.is_none_or(Value::is_null) && choice.as_str() == Some("auto") && !strict {
-        return build();
+        if !has_implicit_syntax(form) || tools.is_empty() {
+            return build();
+        }
+        return implicit::call_syntax(tools, &format!("{options:?}"), build);
     }
     let options = format!("{options:?}");
     let lists = [format.map(std::slice::from_ref).unwrap_or_default(), std::slice::from_ref(choice), tools];
     let bytes = |constraint: &Option<Value>| constraint.as_ref().map_or(0, value_bytes);
     CONSTRAINTS.get_or_compute(&options, &lists, bytes, build).map(Arc::unwrap_or_clone)
+}
+
+/// Only NemoChonk has an implicit call syntax: its calls start at the control token [TOOL_CALLS]. Prose never holds that
+/// token, so the grammar cannot turn prose into a call, and the engine keeps its GPU draws. Qwen, Hy4 and DeepSeek mark
+/// a call with text. Prose can name that text (`the <tool_call> tag`), and a grammar with a text trigger then forces a
+/// call. These engines also leave their GPU shortlist or head screen for a grammar.
+fn has_implicit_syntax(form: Option<&str>) -> bool {
+    form == Some("nemochonk")
 }
 
 /// constraint without its cache. strict: enforced(tools). The last argument: kind, parallel, field and form.
@@ -1263,11 +1283,7 @@ fn build_constraint(
         return Err(ApiError::param(format!("{field} triggered_suffix cannot be used with tools."), field));
     }
     let requested = answer.is_some() || choice.as_str() != Some("auto") || strict;
-    let nemochonk = form == Some("nemochonk");
-    // Only NemoChonk has an implicit call syntax: its calls start at the control token [TOOL_CALLS]. Prose never holds
-    // that token, so the grammar cannot turn prose into a call, and the engine keeps its GPU draws. Qwen, Hy4 and
-    // DeepSeek mark a call with text. Prose can name that text (`the <tool_call> tag`), and a grammar with a text
-    // trigger then forces a call. These engines also leave their GPU shortlist or head screen for a grammar.
+    let nemochonk = has_implicit_syntax(form);
     let need_calls = kind == "chat"
         && !tools.is_empty()
         && choice.as_str() != Some("none")
@@ -2201,6 +2217,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The implicit call syntax reads the names of the tools, their order and parallel only.
+    #[test]
+    fn a_repeated_implicit_call_syntax_follows_the_names_of_the_tools() {
+        let tools = |names: &[&str], properties: &str| -> Vec<Value> {
+            let tool = |name: &&str| {
+                v(&format!(
+                    r#"{{"type": "function", "function": {{"name": "{name}", "parameters": {{"type": "object", "properties": {properties}}}}}}}"#
+                ))
+            };
+            names.iter().map(tool).collect()
+        };
+        let none = Dict::new();
+        let auto = Value::str("auto");
+        let mut specs = HashSet::new();
+        for _ in 0..3 {
+            for names in [&["read", "ls"][..], &["ls", "read"], &["read"], &["read", "ls", "run"], &["readls"]] {
+                for (properties, parallel) in [("{}", true), (r#"{"a": {"type": "integer"}}"#, true), ("{}", false)] {
+                    let tools = tools(names, properties);
+                    let options = ("chat", parallel, "field", Some("nemochonk"));
+                    let expected = build_constraint(None, &tools, false, &auto, options).unwrap();
+                    let got = constraint(&none, "chat", &tools, &auto, parallel, "field", Some("nemochonk")).unwrap();
+                    assert!(got.as_ref().is_some_and(implicit::is_implicit));
+                    assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                    specs.insert(format!("{got:?}"));
+                }
+                // Only a chat has calls.
+                let prompt = constraint(&none, "completion", &tools(names, "{}"), &auto, true, "field", Some("nemochonk"));
+                assert!(prompt.unwrap().is_none());
+            }
+        }
+        assert_eq!(specs.len(), 5 * 2, "one for each list of names and each value of parallel");
+    }
+
+    /// The other tests use these caches at the same time and can remove an entry, so one hit in many rounds is enough.
+    #[test]
+    fn a_schema_and_a_list_of_tool_names_are_computed_twice_at_most() {
+        let schema = v(r#"{"name": "kept", "schema": {"type": "object", "properties": {"kept": {"type": "null"}}}}"#);
+        let format = Value::Dict(dict! {"type" => "json_schema", "json_schema" => schema.clone()});
+        let input = [std::slice::from_ref(&schema)];
+        let tools = [v(r#"{"type": "function", "function": {"name": "kept", "parameters": {}}}"#)];
+        let names = [Value::str("kept")];
+        let options = format!("{:?}", ("chat", true, "field", Some("nemochonk")));
+        let auto = Value::str("auto");
+        let missed = |hit: Result<_, ()>| hit.is_err();
+        assert!(!(0..100).all(|_| {
+            for field in [FORMAT_FIELD, "text.format"] {
+                response_format(Some(&format), "chat", field).unwrap();
+            }
+            missed(SCHEMAS.get_or_compute("", &input, value_bytes, || Err(())).map(drop))
+        }));
+        assert!(!(0..100).all(|_| {
+            for _ in 0..2 {
+                constraint(&Dict::new(), "chat", &tools, &auto, true, "field", Some("nemochonk")).unwrap();
+            }
+            missed(implicit::CALLS.get_or_compute(&options, &[&names], |_| 0, || Err(())).map(drop))
+        }));
+    }
+
+    #[test]
+    fn a_repeated_answer_schema_equals_the_checked_schema_and_an_error_names_its_own_field() {
+        let formats = [
+            r#"{"name": "a", "schema": {"type": "object", "properties": {"x": {"type": "string"}, "y": {"type": "null"}}}}"#,
+            r#"{"name": "a", "schema": {"type": "object", "properties": {"y": {"type": "null"}, "x": {"type": "string"}}}}"#,
+            r#"{"name": "a", "schema": {"oneOf": [{"type": "string"}, {"type": "integer"}]}}"#,
+            r#"{"name": "a", "schema": {"type": "integer", "minimum": 1}}"#,
+            r#"{"name": "a", "schema": {"type": "integer", "minimum": 1.0}}"#,
+            r#"{"name": "a", "schema": {"type": "string", "pattern": "(?=a)b"}}"#,
+            r#"{"name": 1, "schema": {"type": "string"}}"#,
+            r#"{"name": "a", "schema": {"not": {}}}"#,
+            r#"{}"#,
+        ];
+        let mut errors = 0;
+        for _ in 0..3 {
+            for (format, field) in formats.iter().flat_map(|format| [FORMAT_FIELD, "text.format"].map(|f| (format, f))) {
+                let schema = v(format);
+                let value = Value::Dict(dict! {"type" => "json_schema", "json_schema" => schema.clone()});
+                match (response_format(Some(&value), "chat", field), answer_schema(schema.as_dict().unwrap(), field)) {
+                    (Ok(Some(Answer::JsonSchema(got))), Ok(expected)) => {
+                        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                    }
+                    (Err(got), Err(expected)) => {
+                        errors += 1;
+                        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                        assert!(got.message.contains(field) || got.param.as_deref() == Some(field), "{got:?}");
+                    }
+                    other => panic!("{format}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(errors, 3 * 2 * 3, "three formats have an error");
     }
 
     #[test]

@@ -410,18 +410,7 @@ pub fn prompt_request(mut request: Request, body: &Value) -> Request {
         .tools
         .iter()
         .zip(&sent)
-        .map(|(tool, &keep)| {
-            if keep {
-                return tool.clone();
-            }
-            let mut tool = tool.as_dict().cloned().unwrap_or_default();
-            if let Some(Value::Dict(function)) = tool.get("function") {
-                let function: Dict =
-                    function.iter().filter(|(key, _)| *key != "strict").map(|(k, v)| (k.clone(), v.clone())).collect();
-                tool.insert("function".into(), Value::Dict(function));
-            }
-            Value::Dict(tool)
-        })
+        .map(|(tool, &keep)| if keep { tool.clone() } else { crate::api::without_strict(tool) })
         .collect();
     request.render_tools = Some(rendered);
     request
@@ -461,6 +450,29 @@ mod tests {
             .iter()
             .map(|t| t.get("function").and_then(|f| f.get("strict")).map(dumps_ascii).unwrap_or_else(|| "-".into()))
             .collect()
+    }
+
+    #[test]
+    fn a_tool_for_the_prompt_loses_only_the_strict_key_of_its_function() {
+        for (tool, expected) in [
+            (
+                r#"{"type": "function", "function": {"name": "a", "strict": true, "description": "d", "parameters": {"strict": 1}}}"#,
+                r#"{"type": "function", "function": {"name": "a", "description": "d", "parameters": {"strict": 1}}}"#,
+            ),
+            (
+                r#"{"function": {"strict": false, "z": 1, "name": "b"}, "strict": 2, "type": "function"}"#,
+                r#"{"function": {"z": 1, "name": "b"}, "strict": 2, "type": "function"}"#,
+            ),
+            (r#"{"function": {"name": "c"}}"#, r#"{"function": {"name": "c"}}"#),
+            (r#"{"function": 1}"#, r#"{"function": 1}"#),
+            ("[]", "{}"),
+        ] {
+            assert_eq!(dumps_ascii(&crate::api::without_strict(&json(tool))), dumps_ascii(&json(expected)));
+        }
+        let tools = [json(ADD), json(&with_strict("null"))];
+        assert!(crate::api::rendered_tools(&tools[..1]).is_none());
+        let rendered = crate::api::rendered_tools(&tools).unwrap();
+        assert_eq!(dumps_ascii(&Value::List(rendered)), dumps_ascii(&Value::List(vec![json(ADD); 2])));
     }
 
     #[test]

@@ -1,10 +1,28 @@
 //! The call syntax that the server adds when tool_choice is auto and no tool is strict. The client did not ask for it.
 //! So it must not fail a request, hold back the headers, or change the call forms that the reader accepts.
+use crate::error::ApiError;
 use crate::request::Request;
+use crucible_chat::exact_cache::{value_bytes, ExactCache};
 use crucible_chat::Value;
+use std::sync::Arc;
+
+/// The call syntax of each list of tool names.
+pub(super) static CALLS: ExactCache<Option<Value>> = ExactCache::new();
 
 /// The mark of an implicit constraint. The engine then holds the calls only: a thought keeps all of its tokens.
 pub(super) const MARK: &str = "implicit";
+
+/// The call syntax for these tools, from the cache or from build. It reads only the names of the tools and the options:
+/// the schema of a tool that is not strict is not in the grammar.
+pub(super) fn call_syntax(
+    tools: &[Value],
+    options: &str,
+    build: impl FnOnce() -> Result<Option<Value>, ApiError>,
+) -> Result<Option<Value>, ApiError> {
+    let names: Vec<Value> = tools.iter().map(|tool| Value::str(super::function_name(tool))).collect();
+    let bytes = |constraint: &Option<Value>| constraint.as_ref().map_or(0, value_bytes);
+    CALLS.get_or_compute(options, &[&names], bytes, build).map(Arc::unwrap_or_clone)
+}
 
 /// True for a constraint that the client did not ask for.
 pub fn is_implicit(constraint: &Value) -> bool {
@@ -21,7 +39,6 @@ mod tests {
     use super::*;
     use crate::api::{validate_request, ValidateOptions};
     use crate::dict;
-    use crate::error::ApiError;
 
     /// A request with one tool. The schema of the tool has no grammar form.
     fn request(form: Option<&str>, structured: bool, more: &str) -> Request {
