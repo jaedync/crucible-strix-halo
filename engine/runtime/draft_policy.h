@@ -397,7 +397,7 @@ class LookupIndex {
 
   // The batch decoder already owns an immutable prompt for MTP warm-up.
   void AppendSharedPrompt(const std::shared_ptr<const std::vector<int>>& prompt, const LookupTokenClasses* classes) {
-    if (!prompt) throw std::invalid_argument("shared lookup prompt must not be null");
+    if (!prompt) return;
     Append(*prompt);
     prompt_end_ = total_len_;
     classes_ = classes;

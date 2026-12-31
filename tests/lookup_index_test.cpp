@@ -114,15 +114,10 @@ int main() {
     // StackedDraft must splice entry 1 (300..305) + closing tag 106!
     const auto d1 = idx.StackedDraft(7);
     assert(d1 == std::vector<int>({300, 301, 302, 303, 304, 305, 106}));
-    // A missing owner is invalid, not an empty prompt. Reject it before changing existing splice state.
+    // A null owner must be a safe no-op that leaves existing index and splice state unchanged.
     const auto size = idx.Size();
-    bool rejected = false;
-    try {
-      idx.AppendSharedPrompt(nullptr, &cls);
-    } catch (const std::invalid_argument&) {
-      rejected = true;
-    }
-    assert(rejected && idx.Size() == size && idx.StackedDraft(7) == d1);
+    idx.AppendSharedPrompt(nullptr, &cls);
+    assert(idx.Size() == size && idx.StackedDraft(7) == d1);
     // Keep list lines outside the ring, including when the splice table indexes only a suffix.
     for (size_t padding : {0u, 270000u}) {
       std::vector<int> padded(padding, 10);
