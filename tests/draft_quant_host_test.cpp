@@ -222,6 +222,60 @@ static void TilePairs() {
     }
 }
 
+// Runs of one stage with different sizes (growth, reuse of a larger buffer that still holds other rows, more than one
+// chunk) give the bits of the reference rows, plain or in the order of TilePairs.
+static void StageMatchesReference(int bits, bool tiled) {
+  const size_t L = size_t(DraftQLoads(kHidden, bits));
+  constexpr int kMost = DraftQuantStage::kChunk + 3;
+  std::mt19937 rng(17 + bits);
+  std::vector<_Float16> dense(size_t(kMost) * 128 * kHidden), want_scales(size_t(kMost) * 128 * L);
+  std::vector<uint32_t> want(want_scales.size() * 4);
+  // 61 different rows are enough: the period shares no factor with a tile or a block.
+  for (size_t row = 0; row < size_t(kMost) * 128; ++row) {
+    if (row >= 61) {
+      std::copy_n(&dense[(row - 61) * kHidden], kHidden, &dense[row * kHidden]);
+      std::copy_n(&want[(row - 61) * L * 4], L * 4, &want[row * L * 4]);
+      std::copy_n(&want_scales[(row - 61) * L], L, &want_scales[row * L]);
+      continue;
+    }
+    std::vector<float> w(kHidden);
+    for (int e = 0; e < kHidden; ++e) dense[row * kHidden + e] = _Float16(w[e] = float(_Float16(Element(rng, int(row % 6), e))));
+    ReferenceRow(w.data(), kHidden, bits, &want[row * L * 4], &want_scales[row * L]);
+  }
+  for (const int helpers : {0, 3}) {
+    DraftQuantPool pool(helpers);
+    DraftQuantStage stage;
+    int base = 0;  // each run starts at another block, so a buffer that keeps rows of the run before gives wrong bits
+    for (const int blocks : {1, 2, 0, 1, kMost, 1, 3}) {
+      base = (base + 1) % (kMost - blocks + 1);
+      const size_t rows = size_t(blocks) * 128;
+      std::vector<uint32_t> got(rows * L * 4, 0xdeadbeefu);
+      std::vector<_Float16> got_scales(rows * L, _Float16(7));
+      size_t next = 0;
+      stage.Run(
+          pool, blocks, bits, tiled,
+          [&](int first, int count, _Float16* out) {
+            assert(size_t(first) * 128 == next && count >= 1 && count <= DraftQuantStage::kChunk);
+            std::copy_n(&dense[size_t(base + first) * 128 * kHidden], size_t(count) * 128 * kHidden, out);
+          },
+          [&](size_t row0, size_t n, const uint32_t* words, const _Float16* scales) {
+            assert(row0 == next);
+            std::copy_n(words, n * L * 4, &got[row0 * L * 4]);
+            std::copy_n(scales, n * L, &got_scales[row0 * L]);
+            next += n;
+          });
+      assert(next == rows);
+      for (size_t row = 0; row < rows; ++row)
+        for (size_t load = 0; load < L; ++load) {
+          const size_t from = (size_t(base) * 128 + row) * L + load;
+          const size_t at = tiled ? (row / 16 * (L / 2) + load / 2) * 32 + row % 16 + load % 2 * 16 : row * L + load;
+          assert(!std::memcmp(&got[at * 4], &want[from * 4], 16));
+          assert(!std::memcmp(&got_scales[at], &want_scales[from], sizeof(_Float16)));
+        }
+    }
+  }
+}
+
 // Random calls on one pool: each item runs once, no item of a call runs after its return, and no call starts a thread.
 static void PoolRunsEachItemOnce() {
   std::mt19937 rng(11);
@@ -296,6 +350,9 @@ int main() {
   Quantizer(2, 0.37f);
   for (const int bits : {4, 2}) PathsMatchReference(bits), RowsMatchReference(bits);
   TilePairs();
+  StageMatchesReference(4, false);
+  StageMatchesReference(2, false);
+  StageMatchesReference(2, true);
   PoolRunsEachItemOnce();
   PoolStartFails();
   Order();
