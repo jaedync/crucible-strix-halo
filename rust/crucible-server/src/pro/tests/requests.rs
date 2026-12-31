@@ -229,11 +229,15 @@ fn constrained_stream_starts_once_after_successful_grammar_compilation() {
 #[test]
 fn a_constrained_stream_stays_alive_while_a_branch_runs_its_own_prompt() {
     let body = chat(r#", "stream":true, "response_format":{"type":"json_object"}"#);
-    let previous = TEST_MONOTONIC.replace(Some(0.0));
-    let state = http(State { agree: true, slow_branch: true, ..Default::default() }, CHAT, body, true);
-    TEST_MONOTONIC.set(previous);
-    assert_eq!(*state.status.lock().unwrap(), [200]);
-    assert!(state.kept_alive.load(SeqCst), "no byte during the prompt");
+    // The rows of either branch show that the engine took the grammar, also when that branch ended.
+    for branch_rows in [[0, 512], [512, 0]] {
+        let previous = TEST_MONOTONIC.replace(Some(0.0));
+        let state = State { agree: true, slow_branch: true, branch_rows, ..Default::default() };
+        let state = http(state, CHAT, body.clone(), true);
+        TEST_MONOTONIC.set(previous);
+        assert_eq!(*state.status.lock().unwrap(), [200]);
+        assert!(state.kept_alive.load(SeqCst), "no byte during the prompt: {branch_rows:?}");
+    }
 }
 
 #[test]

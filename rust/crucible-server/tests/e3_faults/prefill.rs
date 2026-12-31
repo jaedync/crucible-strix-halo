@@ -47,15 +47,19 @@ fn a_prompt_longer_than_the_limit_gets_its_reply() {
     let rig = Rig::new(&[SLOTS, ("FAKE_FORK", "1"), ("FAKE_PREFILL_ROWS", "1"), ("FAKE_COMMAND_SECONDS", "0.15")]);
     // 20 chunks of 0.15 s. The two other choices have no slot until the first one ends its prompt.
     let ids = (1..=20).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-    for (n, stream) in [(1, false), (3, false), (3, true)] {
+    // With "bypass" they have slots but no turn, and each one runs the whole prompt.
+    let bypass = r#","cache_control":"bypass""#;
+    for (n, stream, cache) in [(1, false, ""), (3, false, ""), (3, true, ""), (3, false, bypass), (3, true, bypass)] {
         let start = Instant::now();
         let (status, raw) = post(
             &rig,
             "/v1/completions",
-            &format!(r#"{{"model":"crucible","prompt":[{ids}],"max_tokens":2,"spec":0,"n":{n},"stream":{stream}}}"#),
+            &format!(
+                r#"{{"model":"crucible","prompt":[{ids}],"max_tokens":2,"spec":0,"n":{n},"stream":{stream}{cache}}}"#
+            ),
         );
         assert!(start.elapsed().as_secs_f64() > 2.0 * LIMIT_SECONDS);
-        assert_eq!(status, 200, "{raw}");
+        assert_eq!(status, 200, "n {n}, stream {stream}{cache}: {raw}");
         assert_eq!(raw.matches(r#""finish_reason": "length""#).count(), n, "{raw}");
         assert!(!raw.contains(TIMED_OUT), "{raw}");
         assert!(!stream || early_beats(&raw) > 10, "{raw}");

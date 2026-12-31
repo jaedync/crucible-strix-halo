@@ -10,7 +10,7 @@ use crate::wire::Wire;
 use crucible_chat::pyjson;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 mod requests;
 mod scheduler;
@@ -42,6 +42,10 @@ struct State {
     prompts: Mutex<Vec<String>>,
     /// The first branch decodes. The second one runs its own prompt until the client gets a byte or the test gives up.
     slow_branch: bool,
+    /// The prompt rows of the first branch, which ended, and of the second one.
+    branch_rows: [i64; 2],
+    /// Every job. A wave must not keep the jobs of the wave before it.
+    leases: Mutex<Vec<Weak<Trial>>>,
     kept_alive: AtomicBool,
     written: Condvar,
 }
@@ -89,7 +93,8 @@ impl Job for Trial {
     }
     fn progress(&self) -> Option<JobProgress> {
         let phase = if self.serial == 0 { JobPhase::Ended } else { JobPhase::Prefilling };
-        self.state.slow_branch.then_some(JobProgress { phase, prefilled: 512 })
+        let prefilled = self.state.branch_rows[self.serial.min(1)];
+        self.state.slow_branch.then_some(JobProgress { phase, prefilled })
     }
 }
 
@@ -109,7 +114,10 @@ impl Fake {
         "prompt_tokens" => prompt, "completion_tokens" => ids.len()}));
         let serial = self.0.issued.fetch_add(1, SeqCst);
         assert!(self.0.active.fetch_add(1, SeqCst) < 16);
-        Arc::new(Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) })
+        let trial = Trial { state: self.0.clone(), serial, events: Mutex::new(events), cancelled: AtomicBool::new(false) };
+        let trial = Arc::new(trial);
+        self.0.leases.lock().unwrap().push(Arc::downgrade(&trial));
+        trial
     }
 }
 
@@ -152,6 +160,9 @@ impl Backend for Fake {
         _: &mut dyn FnMut() -> bool,
     ) -> Res<Vec<JobRef>> {
         assert_eq!(self.0.active.load(SeqCst), 0, "all earlier leases must be cancelled first");
+        // The wire keeps the first job of the request for its log lines.
+        let kept = self.0.leases.lock().unwrap().iter().filter(|job| job.strong_count() > 0).count();
+        assert!(kept <= 1, "{kept} jobs of an earlier wave");
         if self.0.cancel_on_submit.is_some() {
             return Ok(self.cancelled_submission(ids.len(), rows.len()));
         }

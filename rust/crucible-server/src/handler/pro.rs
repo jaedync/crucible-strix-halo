@@ -342,7 +342,10 @@ impl Handler<'_> {
                 self.wire.last_write = monotonic();
                 self.tracked.set_prompt_tokens(batch.ids.len());
             }
-            let rows = self.pro_wave(&wave, batch)?;
+            let rows = self.pro_wave(&wave, batch);
+            // The group holds the jobs of the wave and their prompts.
+            self.group = None;
+            let rows = rows?;
             for row in &rows {
                 usage.add(row, wave.phase.sampling() && request.crucible_metrics);
             }

@@ -148,18 +148,22 @@ pub(super) fn running_prompt(job: &JobRef) -> Option<Prompt> {
     Some(Prompt { job: Arc::as_ptr(job) as *const () as usize, rows: at.prefilled })
 }
 
-/// The prompts that a job waits for. A choice without a slot waits for the prompts of the other choices of its request.
+/// The prompts that a job waits for. A choice waits for the prompts of the other choices of its request: without a slot,
+/// and also with one, because the scheduler runs one prompt to its end before it starts the next (scheduler.rs, next_prefill).
 fn awaited_prompts(job: &JobRef, group: Option<&choices::Group>) -> Vec<Prompt> {
     match (job.progress().map(|at| at.phase), group) {
-        (Some(JobPhase::Waiting), Some(group)) => group.running_prompts(),
+        (Some(JobPhase::Waiting | JobPhase::Prefilling), Some(group)) => group.running_prompts(),
         _ => running_prompt(job).into_iter().collect(),
     }
 }
 
-/// The engine opened the request of this job, so it took the grammar. An open that it can still refuse has no rows.
+/// The engine opened the request of this job, so it took the grammar. An open that it can still refuse has no rows, and a
+/// refused one ends without rows.
 pub(super) fn opened(job: &JobRef) -> bool {
-    job.progress()
-        .is_some_and(|at| at.phase == JobPhase::Decoding || at.phase == JobPhase::Prefilling && at.prefilled > 0)
+    job.progress().is_some_and(|at| {
+        let prompt = matches!(at.phase, JobPhase::Prefilling | JobPhase::Ended);
+        at.phase == JobPhase::Decoding || (prompt && at.prefilled > 0)
+    })
 }
 
 impl<'s> Handler<'s> {

@@ -4,7 +4,7 @@ use crate::handler::waiting::{Limit, Prompt};
 use crate::traits::{JobPhase, JobProgress};
 use proptest::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use JobPhase::{Decoding, Prefilling, Waiting};
+use JobPhase::{Decoding, Ended, Prefilling, Waiting};
 
 /// The prompt of issue #694, in chunks of 2048 rows. At 27 s for each chunk it takes 3.8 hours.
 const ROWS: i64 = 1_032_298;
@@ -287,7 +287,7 @@ fn a_paused_answer_waits_for_its_prompt() {
 fn a_refused_stream_keeps_its_http_status() {
     let queue = vec![(0.0, Show(Waiting, 0)), (90.0, Show(Prefilling, 0))];
     // The grammar compiles for 100 s, and the engine opened no request.
-    let slow = then(queue, 10.0, &[Step::Error(400)]);
+    let slow = then(then(queue, 5.0, &[Show(Ended, 0)]), 5.0, &[Step::Error(400)]);
     // An early error, after the first rows.
     let early = vec![(0.0, Show(Prefilling, 0)), (1.0, Show(Prefilling, CHUNK)), (9.0, Step::Error(400))];
     for plan in [slow, early] {
@@ -398,18 +398,21 @@ fn sibling_wait(others: Vec<Plan>, sibling: Plan) -> (Res<Dict>, f64) {
 
 #[test]
 fn a_choice_waits_for_the_prompt_of_the_first_choice() {
-    let prompt = chunks(0.0, ROWS);
-    let end = prompt.last().unwrap().0;
-    let waiting = vec![(0.0, Show(Waiting, 0))];
-    let (event, _) = sibling_wait(vec![prompt], then(waiting.clone(), end + 1.0, &[Token]));
-    assert!(event.is_ok_and(|event| event.contains_key("id")));
-    // The first choice stops too: both end.
-    let (event, ended) = sibling_wait(vec![chunks(0.0, 200 * CHUNK)], waiting.clone());
-    assert!(matches!(event, Err(Fail::Api(e)) if e.status == 503));
-    assert_eq!(ended, 200.0 * CHUNK_SECONDS + 3600.0);
-    // The first choice decodes for hours, and no slot comes for this one.
-    let decoding = (0..500).map(|i| (f64::from(i) * 60.0, Show(Decoding, CHUNK))).collect();
-    assert_eq!(sibling_wait(vec![decoding], waiting).1, 3600.0);
+    // With a free slot the choice shows its prompt at once, but the scheduler runs one prompt to its end first.
+    for phase in [Waiting, Prefilling] {
+        let prompt = chunks(0.0, ROWS);
+        let end = prompt.last().unwrap().0;
+        let waiting = vec![(0.0, Show(phase, 0))];
+        let (event, ended) = sibling_wait(vec![prompt], then(waiting.clone(), end + 1.0, &[Token]));
+        assert!(event.is_ok_and(|event| event.contains_key("id")), "{phase:?} after {ended} s");
+        // The first choice stops too: both end.
+        let (event, ended) = sibling_wait(vec![chunks(0.0, 200 * CHUNK)], waiting.clone());
+        assert!(matches!(event, Err(Fail::Api(e)) if e.status == 503));
+        assert_eq!(ended, 200.0 * CHUNK_SECONDS + 3600.0, "{phase:?}");
+        // The first choice decodes for hours, and this one gets no turn.
+        let decoding = (0..500).map(|i| (f64::from(i) * 60.0, Show(Decoding, CHUNK))).collect();
+        assert_eq!(sibling_wait(vec![decoding], waiting).1, 3600.0, "{phase:?}");
+    }
 }
 
 /// Choices that cannot share a prompt (cache_control "bypass") run it one after the other on one lane.

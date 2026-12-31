@@ -117,5 +117,5 @@ A prefill can take hours. Each prefill chunk that adds prompt rows starts the wa
 - **Streams:** The server sends the SSE comment `: keepalive` every `10 s`. SSE clients skip comments, so read the raw bytes to see them.
 - **Streams with a requested grammar** (`response_format`, a strict tool, or a forced call): The headers wait for the first token, or for the first prompt rows after `10 s`. An earlier error keeps its HTTP status (`400` or `503`).
 - **Requests without `stream`:** The server sends no bytes before the reply. Set the client and proxy timeouts above the prefill time.
-- **`n > 1`:** A choice without a slot also counts the rows of the other choices.
+- **`n > 1`:** A choice that waits for its turn also counts the rows of the other choices.
 - **`--serial`:** The full prefill is one engine command, and it can be silent for `300 s` (`1,800 s` while it reads the disk). Use batch mode for long prompts.
