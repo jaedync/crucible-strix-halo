@@ -154,7 +154,7 @@ fn nemochonk_thinking_off_reply_prompt_replays_next_turn_from_held_kv() {
     assert_eq!(&p1[p1.len() - 2..], &[i64::from(nemochonk::THINK), i64::from(nemochonk::END_THINK)]);
 
     let content = "Binary search repeatedly halves a sorted range until it finds the target, taking O(log n) time.";
-    let gen_u32 = tokenizer.encode_chat(&[nemochonk::Segment::Text(content.to_string())]).unwrap();
+    let gen_u32 = tokenizer.encode_chat(&[nemochonk::Segment::Text(content.into())]).unwrap();
     let gen_ids = to_i64(gen_u32.clone());
     let mut held = p1.clone();
     held.extend(&gen_ids);

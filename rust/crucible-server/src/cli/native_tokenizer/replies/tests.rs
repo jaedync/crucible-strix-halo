@@ -370,7 +370,7 @@ fn nemochonk_empty_think_covers_effort_words_adapters_count_tokens_breakpoints_a
             Segment::Text(t) if t.contains(BREAKPOINT_SENTINEL) => {
                 let prefix = t.split(BREAKPOINT_SENTINEL).next().unwrap();
                 if !prefix.is_empty() {
-                    before_sentinel.push(Segment::Text(prefix.to_string()));
+                    before_sentinel.push(Segment::Text(prefix.into()));
                 }
                 break;
             }

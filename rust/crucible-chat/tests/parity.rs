@@ -226,7 +226,7 @@ fn segments_value(segs: &[Segment]) -> Value {
         segs.iter()
             .map(|s| {
                 Value::List(vec![
-                    Value::str(&s.text),
+                    Value::str(s.text.as_str()),
                     Value::Bool(s.allow_special),
                     Value::Bool(s.trainable),
                     Value::str(&s.tag),
@@ -243,7 +243,7 @@ fn segments_from(v: &Value) -> Vec<Segment> {
         .map(|s| {
             let s = s.as_list().expect("a segment");
             Segment {
-                text: s[0].as_str().expect("text").to_string(),
+                text: s[0].as_str().expect("text").into(),
                 allow_special: matches!(s[1], Value::Bool(true)),
                 trainable: matches!(s[2], Value::Bool(true)),
                 tag: s[3].as_str().expect("tag").to_string(),

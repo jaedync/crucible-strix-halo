@@ -21,6 +21,7 @@ pub mod pyjson;
 pub mod pystr;
 pub mod qwen4;
 pub mod reply_marks;
+pub mod segment_text;
 pub mod surrogates;
 pub mod template;
 mod template_collections;
