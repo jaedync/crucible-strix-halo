@@ -591,7 +591,8 @@ pub fn split_replies<'a>(messages: &'a [Value], replies: &ReplyMemory<Recipient>
     messages.iter().zip(split).flat_map(|(message, parts)| parts.unwrap_or_else(|| vec![message.clone()])).collect()
 }
 
-fn split_reply(message: &Value, replies: &ReplyMemory<Recipient>) -> Option<Vec<Value>> {
+/// The messages that a remembered reply had when the model wrote it; None: the message stays.
+pub fn split_reply(message: &Value, replies: &ReplyMemory<Recipient>) -> Option<Vec<Value>> {
     let map = message.as_dict().filter(|map| !map.contains_key("recipient"))?;
     let text = reply_text(message)?;
     let marks = replies.find(&text);

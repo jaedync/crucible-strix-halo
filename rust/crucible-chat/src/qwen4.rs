@@ -7,6 +7,7 @@ use crate::pystr;
 use crate::tokenizer::SegmentTokenizer;
 use crate::value::{Dict, Value};
 use crate::{Error, Result};
+use std::borrow::{Borrow, Cow};
 use std::fmt::Write as _;
 
 pub const IM_START: &str = "<|im_start|>";
@@ -230,45 +231,52 @@ pub fn template_effort(thinking: &Value, word: &Value, level: &Value) -> &'stati
     }
 }
 
-/// prepare_chat_inputs: tool_choice's prompt instruction, and the tools that the prompt advertises.
-pub fn prepare_chat_inputs(messages: &[Value], tools: &Value, tool_choice: &Value) -> Result<(Vec<Value>, Value)> {
-    let mut prepared = messages.to_vec();
+/// The prompt instruction of tool_choice, in the first system message. wrap makes a list item of a new message; the
+/// other messages stay as they are.
+pub fn with_tool_choice_instruction<M: Borrow<Value>>(
+    mut messages: Vec<M>,
+    tool_choice: &Value,
+    wrap: impl Fn(Value) -> M,
+) -> Result<Vec<M>> {
     let instruction = if tool_choice.as_str() == Some("required") {
-        Some("Call one of the available tools. Do not give a text-only answer.".to_string())
+        "Call one of the available tools. Do not give a text-only answer.".to_string()
     } else if let Some(choice) = tool_choice.as_dict() {
         let Some(function) = choice.get("function") else { return type_err("KeyError: 'function'") };
         let Some(function) = function.as_dict() else { return type_err("tool_choice function is not a dict") };
         let Some(name) = function.get("name") else { return type_err("KeyError: 'name'") };
         let Some(name) = name.as_str() else { return type_err("can only concatenate str (not a name)") };
-        Some(format!("Call the function {name}. Do not call another function."))
+        format!("Call the function {name}. Do not call another function.")
     } else {
-        None
+        return Ok(messages);
     };
-    if let Some(instruction) = instruction {
-        let first_is_system = match prepared.first() {
-            None => false,
-            Some(Value::Dict(m)) => match m.get("role") {
-                Some(role) => role.as_str() == Some("system"),
-                None => return type_err("KeyError: 'role'"),
-            },
-            Some(_) => return type_err("messages[0] is not a dict"),
+    let system = match messages.first().map(Borrow::borrow) {
+        None => None,
+        Some(Value::Dict(m)) => match m.get("role") {
+            Some(role) => (role.as_str() == Some("system")).then_some(m),
+            None => return type_err("KeyError: 'role'"),
+        },
+        Some(_) => return type_err("messages[0] is not a dict"),
+    };
+    if let Some(first) = system {
+        let Some(content) = first.get("content") else { return type_err("KeyError: 'content'") };
+        let Some(content) = content.as_str() else {
+            return type_err("can only concatenate str (not the content) to str");
         };
-        if first_is_system {
-            let Value::Dict(first) = &prepared[0] else { unreachable!("checked above") };
-            let Some(content) = first.get("content") else { return type_err("KeyError: 'content'") };
-            let Some(content) = content.as_str() else {
-                return type_err("can only concatenate str (not the content) to str");
-            };
-            let mut merged = first.clone();
-            merged.insert("content".into(), Value::Str(format!("{content}\n\n{instruction}")));
-            prepared[0] = Value::Dict(merged);
-        } else {
-            let mut system = Dict::new();
-            system.insert("role".into(), Value::str("system"));
-            system.insert("content".into(), Value::Str(instruction));
-            prepared.insert(0, Value::Dict(system));
-        }
+        let mut merged = first.clone();
+        merged.insert("content".into(), Value::Str(format!("{content}\n\n{instruction}")));
+        messages[0] = wrap(Value::Dict(merged));
+    } else {
+        let mut system = Dict::new();
+        system.insert("role".into(), Value::str("system"));
+        system.insert("content".into(), Value::Str(instruction));
+        messages.insert(0, wrap(Value::Dict(system)));
     }
+    Ok(messages)
+}
+
+/// prepare_chat_inputs: tool_choice's prompt instruction, and the tools that the prompt advertises.
+pub fn prepare_chat_inputs(messages: &[Value], tools: &Value, tool_choice: &Value) -> Result<(Vec<Value>, Value)> {
+    let prepared = with_tool_choice_instruction(messages.to_vec(), tool_choice, |message| message)?;
     let available = if tool_choice.as_str() == Some("none") { Value::List(Vec::new()) } else { tools.clone() };
     Ok((prepared, available))
 }
@@ -330,7 +338,11 @@ impl Qwen4ChatEncoder {
     }
 
     /// normalize_messages: roles, the reasoning alias, preserve_thinking and the tool result order.
-    pub fn normalize_messages(&self, messages: &[Value], preserve_thinking: &Value) -> Result<Vec<Dict>> {
+    fn normalize_messages<'a, M: Borrow<Value>>(
+        &self,
+        messages: &'a [M],
+        preserve_thinking: &Value,
+    ) -> Result<Vec<Cow<'a, Dict>>> {
         let preserve = match preserve_thinking {
             Value::Null => true,
             Value::Bool(b) => *b,
@@ -343,10 +355,10 @@ impl Qwen4ChatEncoder {
         };
         let mut msgs = Vec::with_capacity(messages.len());
         for m in messages {
-            let Some(m) = m.as_dict() else { return type_err("a message is not a dict ('get')") };
-            let mut m = m.clone();
+            let Some(m) = m.borrow().as_dict() else { return type_err("a message is not a dict ('get')") };
+            let mut m = Cow::Borrowed(m);
             if m.get("role").and_then(Value::as_str) == Some("developer") {
-                m.insert("role".into(), Value::str("system"));
+                m.to_mut().insert("role".into(), Value::str("system"));
             }
             let role = m.get("role").and_then(Value::as_str);
             if !role.is_some_and(|r| SUPPORTED_ROLES.contains(&r)) {
@@ -355,7 +367,8 @@ impl Qwen4ChatEncoder {
                     py_repr(m.get("role").unwrap_or(&Value::Null))
                 ));
             }
-            if !m.contains_key("reasoning_content") {
+            if !m.contains_key("reasoning_content") && m.contains_key("reasoning") {
+                let m = m.to_mut();
                 if let Some(reasoning) = m.shift_remove("reasoning") {
                     m.insert("reasoning_content".into(), reasoning);
                 }
@@ -367,7 +380,7 @@ impl Qwen4ChatEncoder {
             if let Some(last_user) = last_user {
                 for m in msgs.iter_mut().take(last_user) {
                     if m.get("role").and_then(Value::as_str) == Some("assistant") {
-                        m.insert("reasoning_content".into(), Value::List(Vec::new()));
+                        m.to_mut().insert("reasoning_content".into(), Value::List(Vec::new()));
                     }
                 }
             }
@@ -380,14 +393,33 @@ impl Qwen4ChatEncoder {
 
     /// encode: the ordered segments of a conversation.
     pub fn encode(&self, messages: &[Value], tools: &Value, options: &EncodeOptions) -> Result<Vec<Segment>> {
+        self.encode_with(messages, || tool_list(tools), options)
+    }
+
+    /// encode for a list of tools and messages that can be borrowed.
+    pub fn encode_messages<M: Borrow<Value>>(
+        &self,
+        messages: &[M],
+        tools: &[Value],
+        options: &EncodeOptions,
+    ) -> Result<Vec<Segment>> {
+        self.encode_with(messages, || Ok(tools), options)
+    }
+
+    fn encode_with<'a, M: Borrow<Value>>(
+        &self,
+        messages: &[M],
+        tools: impl FnOnce() -> Result<&'a [Value]>,
+        options: &EncodeOptions,
+    ) -> Result<Vec<Segment>> {
         let effort = Self::normalize_thinking_controls(&options.enable_thinking, &options.reasoning_effort)?;
         let mut msgs = self.normalize_messages(messages, &options.preserve_thinking)?;
         let mut segs = Vec::new();
-        let tools_norm = normalize_tools(tools)?;
+        let tools_norm = normalize_tools(tools()?)?;
         let mut system = Dict::new();
         system.insert("role".into(), Value::str("system"));
         system.insert("content".into(), Value::Str(format!("Reasoning effort is set to {effort}.")));
-        msgs.insert(0, system);
+        msgs.insert(0, Cow::Owned(system));
         // The effort line is always the first system message, so the tools block always goes into it.
         let tools_target = if tools_norm.is_empty() { None } else { Some(0) };
         for (i, m) in msgs.iter().enumerate() {
@@ -423,7 +455,7 @@ impl Qwen4ChatEncoder {
         Ok(self.encode(messages, tools, options)?.iter().map(|s| s.text.as_str()).collect())
     }
 
-    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Value]>) -> Result<()> {
+    fn render_system(&self, segs: &mut Vec<Segment>, m: &Dict, tools: Option<&[Cow<'_, Value>]>) -> Result<()> {
         sp(segs, &format!("{IM_START}system\n"), "sys/role", false);
         let mut content = Vec::new();
         render_content(&mut content, m.get("content"), "sys/content", false)?;
@@ -687,33 +719,35 @@ fn reasoning_to_text(reasoning: Option<&Value>) -> Result<String> {
 }
 
 /// _normalize_tools.
-fn normalize_tools(tools: &Value) -> Result<Vec<Value>> {
+fn tool_list(tools: &Value) -> Result<&[Value]> {
     if !tools.truthy() {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
-    let Value::List(items) = tools else {
-        return match tools {
-            Value::Dict(_) | Value::Str(_) => value_err("unsupported tool spec"),
-            _ => type_err("tools is not iterable"),
-        };
-    };
-    let mut out = Vec::new();
-    for t in items {
+    match tools {
+        Value::List(items) => Ok(items),
+        Value::Dict(_) | Value::Str(_) => value_err("unsupported tool spec"),
+        _ => type_err("tools is not iterable"),
+    }
+}
+
+fn normalize_tools(tools: &[Value]) -> Result<Vec<Cow<'_, Value>>> {
+    let mut out = Vec::with_capacity(tools.len());
+    for t in tools {
         let Some(d) = t.as_dict() else { return value_err(format!("unsupported tool spec: {}", py_repr(t))) };
         if d.get("type").and_then(Value::as_str) == Some("function") && d.contains_key("function") {
-            out.push(t.clone());
+            out.push(Cow::Borrowed(t));
         } else {
             let function = d.get("function").cloned().unwrap_or_else(|| t.clone());
             let mut wrapped = Dict::new();
             wrapped.insert("type".into(), Value::str("function"));
             wrapped.insert("function".into(), function);
-            out.push(Value::Dict(wrapped));
+            out.push(Cow::Owned(Value::Dict(wrapped)));
         }
     }
     Ok(out)
 }
 
-fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Value]) {
+fn render_tools_block(segs: &mut Vec<Segment>, tools: &[Cow<'_, Value>]) {
     sp(
         segs,
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function \
@@ -758,49 +792,128 @@ fn tool_call_id_index(tool_calls: Option<&Value>) -> indexmap::IndexMap<String, 
 
 /// _reorder_tool_results: a run of tool messages goes in the order of the calls they answer, when every message
 /// of the run names a call of the assistant message before it.
-fn reorder_tool_results(messages: Vec<Dict>) -> Vec<Dict> {
-    let role = |m: &Dict| m.get("role").and_then(Value::as_str).map(str::to_string);
-    let mut out = Vec::with_capacity(messages.len());
+fn reorder_tool_results(messages: Vec<Cow<'_, Dict>>) -> Vec<Cow<'_, Dict>> {
+    fn role(m: &Dict) -> Option<&str> {
+        m.get("role").and_then(Value::as_str)
+    }
+    let mut order = Vec::with_capacity(messages.len());
     let mut id_index = indexmap::IndexMap::new();
     let mut i = 0;
     let n = messages.len();
     while i < n {
         let m = &messages[i];
-        match role(m).as_deref() {
+        match role(m) {
             Some("assistant") => {
                 id_index = tool_call_id_index(m.get("tool_calls"));
-                out.push(m.clone());
+                order.push(i);
                 i += 1;
                 continue;
             }
             Some("tool") => {}
             _ => {
-                out.push(m.clone());
+                order.push(i);
                 i += 1;
                 continue;
             }
         }
-        let mut run: Vec<(Option<usize>, usize, Dict)> = Vec::new();
+        let mut run: Vec<(Option<usize>, usize)> = Vec::new();
         let mut unresolved = false;
-        let mut off = 0;
-        while i < n && role(&messages[i]).as_deref() == Some("tool") {
+        while i < n && role(&messages[i]) == Some("tool") {
             let tm = &messages[i];
             let cid = tm.get("tool_call_id").or_else(|| tm.get("id")).filter(|v| !v.is_null());
             let matched = cid.and_then(|c| id_index.get(&py_str(c)));
             match matched {
                 None => {
                     unresolved = true;
-                    run.push((None, off, tm.clone()));
+                    run.push((None, i));
                 }
-                Some((pos, _)) => run.push((Some(*pos), off, tm.clone())),
+                Some((pos, _)) => run.push((Some(*pos), i)),
             }
-            off += 1;
             i += 1;
         }
         if !unresolved {
-            run.sort_by_key(|(pos, off, _)| (*pos, *off));
+            run.sort_unstable();
         }
-        out.extend(run.into_iter().map(|(_, _, m)| m));
+        order.extend(run.into_iter().map(|(_, at)| at));
     }
-    out
+    let mut messages: Vec<Option<Cow<'_, Dict>>> = messages.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|at| messages[at].take()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// _reorder_tool_results of server/qwen4_format.py on copies of the messages.
+    fn reorder_copies(messages: &[Dict]) -> Vec<Dict> {
+        let role = |m: &Dict| m.get("role").and_then(Value::as_str).map(str::to_string);
+        let mut out = Vec::new();
+        let mut id_index = indexmap::IndexMap::new();
+        let mut i = 0;
+        while i < messages.len() {
+            if role(&messages[i]).as_deref() != Some("tool") {
+                if role(&messages[i]).as_deref() == Some("assistant") {
+                    id_index = tool_call_id_index(messages[i].get("tool_calls"));
+                }
+                out.push(messages[i].clone());
+                i += 1;
+                continue;
+            }
+            let mut run = Vec::new();
+            while i < messages.len() && role(&messages[i]).as_deref() == Some("tool") {
+                let id = messages[i].get("tool_call_id").or_else(|| messages[i].get("id")).filter(|v| !v.is_null());
+                let at = id.and_then(|id| id_index.get(&py_str(id))).map(|(at, _)| *at);
+                run.push((at, messages[i].clone()));
+                i += 1;
+            }
+            if run.iter().all(|(at, _)| at.is_some()) {
+                run.sort_by_key(|(at, _)| *at);
+            }
+            out.extend(run.into_iter().map(|(_, m)| m));
+        }
+        out
+    }
+
+    fn message() -> impl Strategy<Value = Value> {
+        let roles = prop::sample::select(&["system", "developer", "user", "assistant", "tool", "tool", "tool"][..]);
+        let ids = || prop::collection::vec(prop::sample::select(&["a", "b", "c", "d"][..]), 0..5);
+        let reasoning = prop::sample::select(&["reasoning", "reasoning_content", "none"][..]);
+        (roles, ids(), ids(), reasoning, "[a-c]{0,3}").prop_map(|(role, calls, id, reasoning, content)| {
+            let mut m = Dict::new();
+            m.insert("role".into(), Value::str(role));
+            m.insert("content".into(), Value::Str(content));
+            if role == "assistant" {
+                let call = |id: &&str| {
+                    let text = format!(r#"{{"id": "{id}", "function": {{"name": "f", "arguments": {{"x": 1}}}}}}"#);
+                    pyjson::loads(&text).unwrap()
+                };
+                m.insert("tool_calls".into(), Value::List(calls.iter().map(call).collect()));
+                m.insert(reasoning.into(), Value::str("thought"));
+            }
+            if let (true, Some(id)) = (role == "tool", id.first()) {
+                m.insert("tool_call_id".into(), Value::str(*id));
+            }
+            Value::Dict(m)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn borrowed_messages_reorder_and_render_as_copies_do(messages in prop::collection::vec(message(), 0..14)) {
+            let dicts: Vec<Dict> = messages.iter().map(|m| m.as_dict().unwrap().clone()).collect();
+            let reordered = reorder_tool_results(dicts.iter().map(Cow::Borrowed).collect());
+            prop_assert_eq!(format!("{reordered:?}"), format!("{:?}", reorder_copies(&dicts)));
+
+            let encoder = Qwen4ChatEncoder::default();
+            let tools = pyjson::loads(r#"[{"type": "function", "function": {"name": "f"}}, {"name": "g"}]"#).unwrap();
+            for preserve in [Value::Null, Value::Bool(false)] {
+                let options = EncodeOptions { preserve_thinking: preserve, ..EncodeOptions::default() };
+                let owned = encoder.encode(&messages, &tools, &options);
+                let borrowed: Vec<Cow<'_, Value>> = messages.iter().map(Cow::Borrowed).collect();
+                let borrowed = encoder.encode_messages(&borrowed, tools.as_list().unwrap(), &options);
+                prop_assert_eq!(format!("{owned:?}"), format!("{borrowed:?}"));
+            }
+        }
+    }
 }

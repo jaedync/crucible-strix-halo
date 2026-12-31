@@ -3,6 +3,7 @@ use super::{control, ARGS, END_THINK, EOS, IMAGE, THINK, TOOL_CALLS};
 use crate::pyjson::{self, DumpOptions};
 use crate::reply_marks::{reply_text, Marks, ReplyMemory};
 use crate::{Dict, Error, Result, Value};
+use std::borrow::Borrow;
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -176,8 +177,8 @@ pub fn append_empty_think(segments: &mut Vec<Segment>) {
 /// optional [THINK] token. Generation with thinking disabled appends `[THINK][/THINK]` after
 /// `[/INST]` (4) or `[/TOOL_RESULTS]` (8) via [`append_empty_think`].
 /// `replies` gives the call controls of the earlier replies.
-pub fn prompt_with_replies(
-    messages: &[Value],
+pub fn prompt_with_replies<M: Borrow<Value>>(
+    messages: &[M],
     tools: &[Value],
     effort: Option<&str>,
     preserve_thinking: bool,
@@ -190,10 +191,11 @@ pub fn prompt_with_replies(
     let mut out = vec![Control(1)];
     let mut first = true;
     let mut pending = Vec::new();
+    let messages: Vec<&Value> = messages.iter().map(Borrow::borrow).collect();
     for group in
         messages.chunk_by(|a, b| a.get("role").and_then(Value::as_str) == b.get("role").and_then(Value::as_str))
     {
-        let role = field(&group[0], "role")?;
+        let role = field(group[0], "role")?;
         match role {
             "system" => {
                 for m in group {

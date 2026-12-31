@@ -363,7 +363,7 @@ fn nemochonk_empty_think_covers_effort_words_adapters_count_tokens_breakpoints_a
     let last_bp = clamp_breakpoint_pos(bp_hist_ids.len(), bp_gen_ids.len(), &[]).unwrap();
     assert!(last_bp > 0 && last_bp % PREFILL_CHECKPOINT_GRID as i64 == 0 && last_bp <= bp_hist_ids.len() as i64);
     let spliced = splice_breakpoint_in_place(&bp_req.messages, &bp_req.cache_breakpoints[0], false).unwrap();
-    let probe_segs = NativeTokenizer::nemochonk_segments(&replies, &bp_req, false, Some(&spliced), None).unwrap();
+    let probe_segs = NativeTokenizer::nemochonk_segments(&replies, &bp_req, false, Some(&spliced.into()), None).unwrap();
     let mut before_sentinel = Vec::new();
     for seg in &probe_segs {
         match seg {

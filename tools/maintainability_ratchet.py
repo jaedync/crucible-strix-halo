@@ -78,7 +78,6 @@ FILE_LOC_CEILINGS: dict[str, int] = {
     'engine/model/nemochonk/forward.h': 2387,
     'engine/model/nemochonk/kernels/dsa.h': 1503,
     'engine/runtime/qwen4_dflash2.h': 1747,
-    'rust/crucible-server/src/cli/native_tokenizer.rs': 1660,
 }
 
 FUNC_LOC_CEILINGS: dict[tuple[str, str], int] = {

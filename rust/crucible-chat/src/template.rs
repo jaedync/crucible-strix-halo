@@ -10,7 +10,7 @@ use crate::inkling2;
 use crate::muse_glimmer;
 use crate::pyjson::{self, DumpOptions, LoadOptions};
 use crate::pystr;
-use crate::qwen4::{prepare_chat_inputs, py_repr_with_limit, py_str_with_limit, template_effort, PyReprLimitError};
+use crate::qwen4::{with_tool_choice_instruction, py_repr_with_limit, py_str_with_limit, template_effort, PyReprLimitError};
 use crate::surrogates;
 use crate::tools::hy4;
 use crate::value::{py_cmp_num, Dict, Value};
@@ -922,8 +922,19 @@ impl ChatTemplate {
         options: &RenderOptions,
         vision_enabled: bool,
     ) -> Result<String> {
-        let (prepared, available) =
-            prepare_chat_inputs(messages, &Value::List(options.tools.clone()), &options.tool_choice)?;
+        self.render_owned(messages.to_vec(), options, vision_enabled)
+    }
+
+    /// render_with_vision for messages that the caller does not need after it.
+    pub fn render_owned(
+        &self,
+        messages: Vec<Value>,
+        options: &RenderOptions,
+        vision_enabled: bool,
+    ) -> Result<String> {
+        let prepared = with_tool_choice_instruction(messages, &options.tool_choice, |message| message)?;
+        let tools = if options.tool_choice.as_str() == Some("none") { Vec::new() } else { options.tools.clone() };
+        let available = Value::List(tools);
         let prepared = if self.inkling2 {
             inkling2::canonicalize_messages(&prepared)?
         } else if self.glm5next {

@@ -315,6 +315,10 @@ impl SegmentTokenizer {
         }
     }
 
+    pub fn has_control_with(&self, c: char) -> bool {
+        self.control_ids.keys().any(|token| token.contains(c))
+    }
+
     pub fn control_id(&self, token: &str) -> Option<u32> {
         self.control_ids.get(token).copied()
     }

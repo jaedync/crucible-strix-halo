@@ -21,7 +21,7 @@ use crate::value::{Dict, Value};
 use crate::{Error, Result};
 use indexmap::IndexMap;
 use regex::Regex;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -464,14 +464,14 @@ fn call_id(call: &Value) -> &str {
     ""
 }
 
-fn normalize_messages(messages: &[Value], options: &PromptOptions) -> Result<Vec<NormalizedMsg>> {
+fn normalize_messages<M: Borrow<Value>>(messages: &[M], options: &PromptOptions) -> Result<Vec<NormalizedMsg>> {
     if messages.is_empty() {
         return Err(Error::Value("messages must be a non-empty list".into()));
     }
     let mut list = Vec::with_capacity(messages.len());
     let img = options.image_placeholder.as_deref();
     for (i, m) in messages.iter().enumerate() {
-        let Some(d) = m.as_dict() else {
+        let Some(d) = m.borrow().as_dict() else {
             return Err(Error::Value(format!("messages[{i}]: an object with a role")));
         };
         let Some(rv) = d.get("role") else {
@@ -722,7 +722,7 @@ fn render_calls(segs: &mut Vec<Segment>, calls: &[Value], escape_images: bool) -
 }
 
 /// Encode OpenAI-shaped messages into DeepSeek-V4.1 protocol/data segments.
-pub fn encode_segments(messages: &[Value], options: &PromptOptions) -> Result<Vec<Segment>> {
+pub fn encode_segments<M: Borrow<Value>>(messages: &[M], options: &PromptOptions) -> Result<Vec<Segment>> {
     if !(1..=100).contains(&options.budget) {
         return Err(Error::Value(
             "reasoning_effort must be 1-100 or off / none / minimal / low / medium / high / xhigh / max".into(),

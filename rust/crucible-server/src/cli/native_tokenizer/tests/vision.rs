@@ -114,7 +114,7 @@ fn muse_vision_keeps_tool_images_in_reply_order_in_cache_prefixes() {
             assert_eq!(ids[pos - 1], 200080);
             assert_eq!(ids[pos + i + 1], 200081);
             assert!(prefix > (pos + i + 1) as i64);
-            let raw = tok.encode_chat_ids(&req, false, Some(&req.messages[..3 + j])).unwrap();
+            let raw = tok.encode_chat_ids(&req, false, Some(&ProbeChat::of(&req.messages[..3 + j]))).unwrap();
             let expanded = tok.expand_prefix_images(&req, raw).unwrap();
             assert_eq!(&expanded[..pos + i + 2], &ids[..pos + i + 2]);
         }
