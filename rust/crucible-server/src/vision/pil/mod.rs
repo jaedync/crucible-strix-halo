@@ -10,6 +10,8 @@
 
 pub mod bmp;
 pub mod convert;
+#[cfg(target_arch = "x86_64")]
+mod crc32_fold;
 mod ffi;
 pub mod gif;
 pub mod jpeg;
@@ -148,6 +150,44 @@ impl Im {
         data.try_reserve_exact(self.data.len()).map_err(|_| PilError::Fail("out of memory".into()))?;
         data.extend_from_slice(&self.data);
         Ok(Im { mode: self.mode, xsize: self.xsize, ysize: self.ysize, data, palette: self.palette.clone() })
+    }
+
+    /// The image on a canvas of one color, with its first pixel at (x, y). Each byte of the canvas is written one time.
+    pub fn pad(&self, xsize: usize, ysize: usize, (x, y): (usize, usize), color: [u8; 4]) -> Res<Im> {
+        let after = |size: usize, at: usize, own: usize| size.checked_sub(at)?.checked_sub(own);
+        let (Some(right), Some(below)) = (after(xsize, x, self.xsize), after(ysize, y, self.ysize)) else {
+            return fail("the image does not fit the canvas");
+        };
+        let pixel = &color[..self.mode.pixelsize()];
+        let row_bytes = xsize.checked_mul(pixel.len());
+        let (Some(row_bytes), Some(size)) = (row_bytes, row_bytes.and_then(|row| row.checked_mul(ysize))) else {
+            return fail("image too large");
+        };
+        let mut canvas = Im { mode: self.mode, xsize, ysize, data: Vec::new(), palette: self.palette.clone() };
+        // One side can be 0 while the other one is too long for a row or for the loops below.
+        if size == 0 {
+            return Ok(canvas);
+        }
+        let mut blank = Vec::new();
+        for (buffer, bytes) in [(&mut canvas.data, size), (&mut blank, row_bytes)] {
+            buffer.try_reserve_exact(bytes).map_err(|_| PilError::Fail("out of memory".into()))?;
+        }
+        for _ in 0..xsize {
+            blank.extend_from_slice(pixel);
+        }
+        let (left, right) = (&blank[..x * pixel.len()], &blank[..right * pixel.len()]);
+        for _ in 0..y {
+            canvas.data.extend_from_slice(&blank);
+        }
+        for row in 0..self.ysize {
+            canvas.data.extend_from_slice(left);
+            canvas.data.extend_from_slice(self.row(row));
+            canvas.data.extend_from_slice(right);
+        }
+        for _ in 0..below {
+            canvas.data.extend_from_slice(&blank);
+        }
+        Ok(canvas)
     }
 
     pub fn linesize(&self) -> usize {
@@ -421,36 +461,62 @@ pub trait Decoder {
     fn decode(&mut self, im: &mut Im, buf: &[u8]) -> (i64, i32);
 }
 
+fn truncated<T>(left: usize) -> Res<T> {
+    fail(format!("image file is truncated ({left} bytes not processed)"))
+}
+
 /// The tile loop of ImageFile.load for one tile and a decoder that does not pull the file: read MAXBLOCK bytes,
 /// append them to the bytes that the decoder left, decode, until the decoder returns a negative count. Returns
 /// the last error code: ImageFile.load raises for a negative one only after load_end.
-pub fn run_decoder_keep(
+///
+/// The pieces come from different places of the file, so only bytes that the decoder left need a copy. Without such
+/// bytes the decoder reads the piece in place.
+pub fn run_decoder_keep<'a>(
     im: &mut Im,
     decoder: &mut dyn Decoder,
-    mut read: impl FnMut(usize) -> Res<Vec<u8>>,
+    mut read: impl FnMut(usize) -> Res<&'a [u8]>,
 ) -> Res<i32> {
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut left: Vec<u8> = Vec::new();
     loop {
-        let s = read(MAXBLOCK)?;
-        if s.is_empty() {
-            return fail(format!("image file is truncated ({} bytes not processed)", buffer.len()));
+        let piece = read(MAXBLOCK)?;
+        if piece.is_empty() {
+            return truncated(left.len());
         }
-        buffer.extend_from_slice(&s);
-        let (n, err) = decoder.decode(im, &buffer);
+        let in_place = left.is_empty();
+        if !in_place {
+            left.extend_from_slice(piece);
+        }
+        let buffer = if in_place { piece } else { &left };
+        let (n, err) = decoder.decode(im, buffer);
         if n < 0 {
             return Ok(err);
         }
-        buffer.drain(..(n as usize).min(buffer.len()));
+        let used = (n as usize).min(buffer.len());
+        if in_place {
+            left.extend_from_slice(&piece[used..]);
+        } else {
+            left.drain(..used);
+        }
     }
 }
 
-/// run_decoder_keep for a format without load_end: a negative error code fails the load.
-pub fn run_decoder(im: &mut Im, decoder: &mut dyn Decoder, read: impl FnMut(usize) -> Res<Vec<u8>>) -> Res<()> {
-    let err_code = run_decoder_keep(im, decoder, read)?;
-    if err_code < 0 {
-        return fail(format!("decoder error {err_code}"));
+/// The tile loop of run_decoder_keep for a format whose pixel data is one run of bytes, from the position of fp on, and
+/// that has no load_end: a negative error code fails the load. The bytes that the decoder left and the next piece are
+/// neighbors in the file, so the decoder always reads them in place.
+pub fn run_decoder(im: &mut Im, decoder: &mut dyn Decoder, fp: &mut Reader) -> Res<()> {
+    let data = fp.data;
+    let mut start = fp.tell();
+    loop {
+        if fp.read(MAXBLOCK).is_empty() {
+            return truncated(fp.tell() - start);
+        }
+        let buffer = &data[start..fp.tell()];
+        let (n, err) = decoder.decode(im, buffer);
+        if n < 0 {
+            return if err < 0 { fail(format!("decoder error {err}")) } else { Ok(()) };
+        }
+        start += (n as usize).min(buffer.len());
     }
-    Ok(())
 }
 
 /// The ImageFile.load checks that run before a tile decodes: decoder.setimage(im, extents).

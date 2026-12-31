@@ -876,19 +876,8 @@ pub fn decode_bytes_with_png_budget(
         image = resize(&image, content_w as usize, content_h as usize).map_err(failed)?;
     }
     if (content_h, content_w) != (height, width) {
-        let mut canvas = pil::Im::new(pil::Mode::Rgb, width as usize, height as usize).map_err(failed)?;
-        if pad_color != [0, 0, 0] {
-            let fill = [pad_color[0], pad_color[1], pad_color[2], 255];
-            for px in canvas.data.as_chunks_mut::<4>().0.iter_mut() {
-                *px = fill;
-            }
-        }
-        let x_off = offset_x * pil::Mode::Rgb.pixelsize();
-        let copy_len = image.linesize();
-        for y in 0..image.ysize {
-            canvas.row_mut(offset_y + y)[x_off..x_off + copy_len].copy_from_slice(image.row(y));
-        }
-        image = canvas;
+        let [r, g, b] = pad_color;
+        image = image.pad(width as usize, height as usize, (offset_x, offset_y), [r, g, b, 255]).map_err(failed)?;
     }
     let rgb = pil::convert::rgb_bytes(&image).map_err(failed)?;
     if rgb.len() as i64 != height * width * 3 {
