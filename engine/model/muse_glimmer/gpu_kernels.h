@@ -752,9 +752,12 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
   }
 }
 
+// Permute V^T LDS rows [0..127] so 32-lane stores spread across 8 bank groups (16-way -> 4-way; informed by gufo-org/gufo, MIT).
+__device__ __forceinline__ int MuseVtRow(int d) { return d ^ (d >> 3); }
+
 // Fast BQ=16 x BK=32 Wave32 FP16 WMMA Prefill Attention (head_dim == 128, !NumericsExact).
 // Supports both SWA (reading prefix from the ring and current chunk from ws_k/ws_v) and Global Full.
-// Grid: (q_heads, ceil(n_tokens / 16)), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
+// Grid: (ceil(n_tokens / 16), q_heads) for 32 MiB MALL KV head reuse (informed by scientist42-lab/strix-halo-silicon-atlas, MIT), Block: 128 (4 waves). LDS: 27,840 B (2 WGs/CU).
 template <class Kv>
 __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
@@ -763,8 +766,8 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
     int n_tokens, int pos0, int q_heads, int kv_heads, float attn_scale,
     int sliding_window, int swa_cap, bool is_full, bool bf16_act, float* __restrict__ out) {
   constexpr int HD = 128, BQ = 16, BK = 32;
-  const int h = int(blockIdx.x);
-  const int q_row0 = int(blockIdx.y) * BQ;
+  const int h = int(blockIdx.y);
+  const int q_row0 = int(blockIdx.x) * BQ;
   if (h >= q_heads || q_row0 >= n_tokens) return;
 
   const int tid = int(threadIdx.x);
@@ -831,10 +834,10 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
         *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-        s_v[lane * 4 + 0][kk] = vh4[0];
-        s_v[lane * 4 + 1][kk] = vh4[1];
-        s_v[lane * 4 + 2][kk] = vh4[2];
-        s_v[lane * 4 + 3][kk] = vh4[3];
+        s_v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+        s_v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+        s_v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+        s_v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
       }
     }
     __syncthreads();
@@ -893,7 +896,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillWmmaKernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
+        const int d_col = MuseVtRow((w * 2 + u) * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
@@ -936,11 +939,11 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
   const int tid = int(threadIdx.x);
   const int w = tid >> 5, lane = tid & 31;
   const int half = lane >> 4, row16 = lane & 15;
-  const int h = int(blockIdx.x) * 4 + w;
-  const int q_row0 = int(blockIdx.y) * BQ;
+  const int h = int(blockIdx.y) * 4 + w;
+  const int q_row0 = int(blockIdx.x) * BQ;
   if (h >= q_heads || q_row0 >= n_tokens) return;
 
-  const int kvh = (int(blockIdx.x) * 4) / (q_heads / kv_heads);
+  const int kvh = (int(blockIdx.y) * 4) / (q_heads / kv_heads);
   const int kv_dim = kv_heads * HD;
   const int n_q = min(BQ, n_tokens - q_row0);
 
@@ -1042,10 +1045,10 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
         }
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
-      s_kv.v[lane * 4 + 0][kk] = vh4[0];
-      s_kv.v[lane * 4 + 1][kk] = vh4[1];
-      s_kv.v[lane * 4 + 2][kk] = vh4[2];
-      s_kv.v[lane * 4 + 3][kk] = vh4[3];
+      s_kv.v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+      s_kv.v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+      s_kv.v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+      s_kv.v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
     }
 
     const int pk0 = k0 + row16;
@@ -1091,7 +1094,7 @@ __global__ void __launch_bounds__(128) MuseAttnPrefillGqa4Kernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[w][row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const int d_col = u * 16 + row16;
+        const int d_col = MuseVtRow(u * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_kv.v[d_col][kh * 16 + 0]);
@@ -1197,10 +1200,10 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
           vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
         }
         *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-        s_v[lane * 4 + 0][kk] = vh4[0];
-        s_v[lane * 4 + 1][kk] = vh4[1];
-        s_v[lane * 4 + 2][kk] = vh4[2];
-        s_v[lane * 4 + 3][kk] = vh4[3];
+        s_v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+        s_v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+        s_v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+        s_v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
       }
     }
     __syncthreads();
@@ -1261,7 +1264,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
+        const int d_col = MuseVtRow((w * 2 + u) * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);
@@ -1286,10 +1289,10 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
         vh4 = {(_Float16)vv.x, (_Float16)vv.y, (_Float16)vv.z, (_Float16)vv.w};
       }
       *reinterpret_cast<H4*>(&s_k[kk][(chunk ^ (kk & 7)) * 8 + sub * 4]) = kh4;
-      s_v[lane * 4 + 0][kk] = vh4[0];
-      s_v[lane * 4 + 1][kk] = vh4[1];
-      s_v[lane * 4 + 2][kk] = vh4[2];
-      s_v[lane * 4 + 3][kk] = vh4[3];
+      s_v[MuseVtRow(lane * 4 + 0)][kk] = vh4[0];
+      s_v[MuseVtRow(lane * 4 + 1)][kk] = vh4[1];
+      s_v[MuseVtRow(lane * 4 + 2)][kk] = vh4[2];
+      s_v[MuseVtRow(lane * 4 + 3)][kk] = vh4[3];
     }
   }
   __syncthreads();
@@ -1357,7 +1360,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
       ap[1] = *reinterpret_cast<const U4*>(&s_p[row16][kh * 16 + 8]);
 #pragma unroll
       for (int u = 0; u < 2; ++u) {
-        const int d_col = (w * 2 + u) * 16 + row16;
+        const int d_col = MuseVtRow((w * 2 + u) * 16 + row16);
         crucible::GemmH16 bf;
         U4* bp = reinterpret_cast<U4*>(&bf);
         bp[0] = *reinterpret_cast<const U4*>(&s_v[d_col][kh * 16 + 0]);

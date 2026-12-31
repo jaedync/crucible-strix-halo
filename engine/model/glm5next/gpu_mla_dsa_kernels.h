@@ -487,9 +487,15 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
       dot = MlaWarpReduceSumF(dot) * scale;
       const float score = __shfl(dot, 0, 32);
 
+      // Score, m_w, and l_w are warp-uniform; compute expf on lane 0 and broadcast (0-ULP exact; informed by jhinpan/ROCmKernelWiki, Apache-2.0).
       const float m_new = fmaxf(score, m_w);
-      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-      const float p = expf(score - m_new);
+      float alpha = 0.0f, p = 0.0f;
+      if (lane == 0) {
+        alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        p = expf(score - m_new);
+      }
+      alpha = __shfl(alpha, 0, 32);
+      p = __shfl(p, 0, 32);
       m_w = m_new;
       l_w = fmaf(l_w, alpha, p);
 #pragma unroll
@@ -508,17 +514,22 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastKernel(
     __syncthreads();
 
     // Merge all 8 warps' online softmax accumulators in parallel across all 256 threads (2 cols/thread).
+    __shared__ float s_wscale[8];
     float m_tot = -1e30f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
       if (s_wl[w] > 0.0f && s_wm[w] > m_tot) m_tot = s_wm[w];
     }
+    if (tid < 8) {
+      s_wscale[tid] = (s_wl[tid] > 0.0f) ? expf(s_wm[tid] - m_tot) : 0.0f;
+    }
+    __syncthreads();
     float l_tot = 0.0f;
     float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
       if (s_wl[w] > 0.0f) {
-        const float sc_w = expf(s_wm[w] - m_tot);
+        const float sc_w = s_wscale[w];
         l_tot = fmaf(s_wl[w], sc_w, l_tot);
         o0 = fmaf(sc_w, s_tmp.wol[w * R + tid], o0);
         o1 = fmaf(sc_w, s_tmp.wol[w * R + tid + 256], o1);
@@ -691,9 +702,15 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
       dot = MlaWarpReduceSumF(dot) * scale;
       const float score = __shfl(dot, 0, 32);
 
+      // Warp-uniform expf computed on lane 0 and broadcast (0-ULP exact).
       const float m_new = fmaxf(score, m_w);
-      const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-      const float p = expf(score - m_new);
+      float alpha = 0.0f, p = 0.0f;
+      if (lane == 0) {
+        alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        p = expf(score - m_new);
+      }
+      alpha = __shfl(alpha, 0, 32);
+      p = __shfl(p, 0, 32);
       m_w = m_new;
       l_w = fmaf(l_w, alpha, p);
 #pragma unroll
@@ -711,17 +728,22 @@ __global__ void __launch_bounds__(256) Glm5NextMlaAbsorbedDecodeFastBatchKernel(
     dst_w[3] = make_float4(ol_r[12], ol_r[13], ol_r[14], ol_r[15]);
     __syncthreads();
 
+    __shared__ float s_wscale[8];
     float m_tot = -1e30f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
       if (s_wl[w] > 0.0f && s_wm[w] > m_tot) m_tot = s_wm[w];
     }
+    if (tid < 8) {
+      s_wscale[tid] = (s_wl[tid] > 0.0f) ? expf(s_wm[tid] - m_tot) : 0.0f;
+    }
+    __syncthreads();
     float l_tot = 0.0f;
     float o0 = 0.0f, o1 = 0.0f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) {
       if (s_wl[w] > 0.0f) {
-        const float sc_w = expf(s_wm[w] - m_tot);
+        const float sc_w = s_wscale[w];
         l_tot = fmaf(s_wl[w], sc_w, l_tot);
         o0 = fmaf(sc_w, s_tmp.wol[w * R + tid], o0);
         o1 = fmaf(sc_w, s_tmp.wol[w * R + tid + 256], o1);

@@ -54,7 +54,7 @@ __device__ __forceinline__ void LoadTile(Tiles& t, MuseKvView<Kv> cache, int hea
     }
     if constexpr (Value) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) t.v[lane * 4 + j][i] = h[j];
+      for (int j = 0; j < 4; ++j) t.v[MuseVtRow(lane * 4 + j)][i] = h[j];
     } else {
       *reinterpret_cast<Half4*>(&t.k[i][Swizzle(i, lane * 4)]) = h;
     }
@@ -187,7 +187,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsGqa4Kernel(
       const auto a = Fragment(t.prob[wave][col], j, j + 8);
 #pragma unroll
       for (int u = 0; u < 8; ++u) {
-        const auto b = Fragment(t.v[16 * u + col], j, j + 8);
+        const auto b = Fragment(t.v[MuseVtRow(16 * u + col)], j, j + 8);
         acc[u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[u]);
       }
     }

@@ -255,13 +255,18 @@ __global__ void __launch_bounds__(256) MuseSiluMulHalfPackPanelKernel(
 
 // 64x64-per-wave FP16 WMMA GEMM with fused WHT-128 output transform (Rows = 128 or 256).
 // When HalfOut == true, stores FP16 (__half) outputs directly into `y` (halving MLP gate/up bandwidth).
+// When SiluPanel == true, fuses FP16 SwiGLU(gate_half, up) + WHT-128 down-panel pack directly into `y`
+// (informed by turboderp-org/exllamav3 PR #816, MIT).
 // Grid: ceil(rows / Rows) * (out_dim / 128), Block: Rows (4 or 8 waves).
-template <int Rows, bool RoundBf16Out, bool HalfOut, bool GeluPanel>
+template <int Rows, bool RoundBf16Out, bool HalfOut, bool GeluPanel, bool SiluPanel = false>
 __device__ __forceinline__ void MuseTileProductBody(
     const uint16_t* __restrict__ x_panel, const uint16_t* __restrict__ w_tile,
     const __half* __restrict__ svh, void* __restrict__ y,
-    int out_dim, int in_dim, int rows, int out_stride, const float* bias, const __half* down_scale) {
+    int out_dim, int in_dim, int rows, int out_stride, const float* bias, const __half* down_scale,
+    const __half* gate_half = nullptr, bool bf16_act = false) {
   static_assert(Rows == 128 || Rows == 256);
+  static_assert(!(GeluPanel && SiluPanel));
+  constexpr bool kPanelOut = GeluPanel || SiluPanel;
   constexpr int group = 512 / Rows;
   __shared__ crucible::U32x4 a[Rows / 128][4][128];
   __shared__ crucible::U32x4 b[4][128];
@@ -328,7 +333,7 @@ __device__ __forceinline__ void MuseTileProductBody(
   __half sv_h[4];
   crucible::LinScaleLane(svh, col + lane * 4, sv_h);
   __half down[4];
-  if constexpr (GeluPanel) crucible::LinScaleLane(down_scale, col + lane * 4, down);
+  if constexpr (kPanelOut) crucible::LinScaleLane(down_scale, col + lane * 4, down);
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -345,7 +350,7 @@ __device__ __forceinline__ void MuseTileProductBody(
 #pragma unroll
     for (int r = 0; r < 8; r += 2) {
       const int row = first + i * 8 + r + side;
-      if (!GeluPanel && row >= rows) continue;
+      if (!kPanelOut && row >= rows) continue;
       float v[4];
       crucible::LinOutLaneAt(stage + (r + side) * 128 + ((lane * 4) ^ (side << 4)), sv_h, v, lane);
       if constexpr (GeluPanel) {
@@ -366,6 +371,30 @@ __device__ __forceinline__ void MuseTileProductBody(
 #pragma unroll
         for (int j = 0; j < 4; ++j) val[j] = row < rows ? _Float16(packed[j] * crucible::kHadNorm) : 0;
         reinterpret_cast<H4*>(b[t >> 6])[(r + side) * 32 + lane] = val;
+      } else if constexpr (SiluPanel) {
+        // Reuse dead weight LDS to fuse FP16 SwiGLU(gate_half, up) + WHT-128 down-panel pack (0-ULP exact).
+        using H4 = _Float16 __attribute__((ext_vector_type(4)));
+        float activated[4] = {}, packed[4];
+        if (row < rows) {
+          const size_t off = size_t(row) * size_t(out_stride) + col + lane * 4;
+          const H4 g4 = *reinterpret_cast<const H4*>(gate_half + off);
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float gx = float(g4[j]);
+            float ux = float(static_cast<_Float16>(crucible::ClampFp16Range(v[j])));
+            asm volatile("" : "+v"(ux));
+            const float val = (gx / (1.0f + __expf(-gx))) * ux;
+            activated[j] = bf16_act ? DFlashRoundBf16(val) : val;
+          }
+        }
+        crucible::LinInLaneAt(activated, down, packed, lane);
+        H4 val = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const __half h = __float2half(packed[j] * crucible::kHadNorm);
+          val[j] = row < rows ? static_cast<_Float16>(h) : _Float16(0);
+        }
+        reinterpret_cast<H4*>(b[t >> 6])[(r + side) * 32 + lane] = val;
       } else if constexpr (HalfOut) {
         typedef _Float16 H4 __attribute__((ext_vector_type(4)));
         // Clamp to the FP16 range so extreme MLP outliers never overflow to -inf and produce NaN in SiLU. A NaN input
@@ -379,7 +408,7 @@ __device__ __forceinline__ void MuseTileProductBody(
         for (int h = 0; h < 4; ++h) out[h] = RoundBf16Out ? DFlashRoundBf16(v[h]) : v[h];
       }
     }
-    if constexpr (GeluPanel) {
+    if constexpr (kPanelOut) {
       MusePanelLocalSync();
       const int row = first + i * 8 + (t & 7);
       if (row < ((rows + 127) & ~127)) {
@@ -410,6 +439,16 @@ __global__ void __launch_bounds__(256) VisionGeluPanelKernel(
       x_panel, w_tile, svh, y, out_dim, in_dim, rows, out_dim, bias, down_scale);
 }
 
+template <int Rows>
+__global__ void __launch_bounds__(Rows) MuseTileSiluPanelKernel(
+    const uint16_t* __restrict__ x_panel, const uint16_t* __restrict__ w_tile,
+    const __half* __restrict__ svh, const __half* __restrict__ gate_half,
+    const __half* __restrict__ down_scale, uint16_t* __restrict__ y,
+    int out_dim, int in_dim, int rows, bool bf16_act) {
+  MuseTileProductBody<Rows, false, false, false, true>(
+      x_panel, w_tile, svh, y, out_dim, in_dim, rows, out_dim, nullptr, down_scale, gate_half, bf16_act);
+}
+
 inline void LaunchMuseExpand(const uint32_t* tiles, int k, int front_s, int in_dim, int out_dim,
                              uint16_t* fp16_tile, hipStream_t stream) {
   const int exp_blocks = (out_dim >> 7) * (in_dim >> 4);
@@ -437,6 +476,23 @@ inline void LaunchMuseExpandTileProduct(
     const int blocks = ((rows + 255) / 256) * (out_dim >> 7);
     MuseTileProductKernel<256, RoundBf16Out, HalfOut><<<blocks, 256, 0, stream>>>(
         x_panel, fp16_tile, svh, dst, out_dim, in_dim, rows, out_stride);
+  }
+  HIP_OK(hipGetLastError());
+}
+
+inline void LaunchMuseExpandSiluPanel(
+    const uint32_t* tiles, const __half* svh, int k, int front_s, int in_dim, int out_dim,
+    int rows, const uint16_t* x_panel, uint16_t* fp16_tile, const __half* gate_half,
+    const __half* down_scale, bool bf16_act, uint16_t* dst_panel, hipStream_t stream) {
+  LaunchMuseExpand(tiles, k, front_s, in_dim, out_dim, fp16_tile, stream);
+  if (out_dim <= 1024 && rows <= 2048) {
+    const int blocks = ((rows + 127) / 128) * (out_dim >> 7);
+    MuseTileSiluPanelKernel<128><<<blocks, 128, 0, stream>>>(
+        x_panel, fp16_tile, svh, gate_half, down_scale, dst_panel, out_dim, in_dim, rows, bf16_act);
+  } else {
+    const int blocks = ((rows + 255) / 256) * (out_dim >> 7);
+    MuseTileSiluPanelKernel<256><<<blocks, 256, 0, stream>>>(
+        x_panel, fp16_tile, svh, gate_half, down_scale, dst_panel, out_dim, in_dim, rows, bf16_act);
   }
   HIP_OK(hipGetLastError());
 }

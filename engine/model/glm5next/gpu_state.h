@@ -1043,6 +1043,29 @@ struct Glm5NextDeviceWorkspace {
   static constexpr int kMaxDecodeGraphs = 16;
   DecodeGraphEntry decode_graphs[kMaxDecodeGraphs]{};
   int decode_graph_next = 0;
+
+  struct BatchedDecodeGraphKey {
+    int B = 0;
+    int T_tot = 0;
+    const void* dw_ptr = nullptr;
+    const void* abl_ptr = nullptr;
+    uint64_t state_uids[8]{};
+    const void* snap_ptrs[8]{};
+    uint8_t slot_cnts[8]{};
+    uint16_t sparse_row_mask = 0;
+    uint16_t sampled_row_mask = 0;
+    uint32_t flags = 0;  // bit0=verify, bit1=splitk, bit2=exact, bits[3..10]=warm, bits[11..15]=head_hint
+    Glm5NextMoeRoute route;
+    bool operator==(const BatchedDecodeGraphKey&) const = default;
+  };
+  struct BatchedDecodeGraphEntry {
+    BatchedDecodeGraphKey key{};
+    hipGraphExec_t exec = nullptr;
+  };
+  static constexpr int kMaxBatchedDecodeGraphs = 16;
+  BatchedDecodeGraphEntry batched_decode_graphs[kMaxBatchedDecodeGraphs]{};
+  int batched_decode_graph_next = 0;
+
   hipStream_t graph_stream = nullptr;
   crucible::runtime::PassWait<crucible::runtime::StreamEvent> pass_wait;
 
@@ -1059,6 +1082,27 @@ struct Glm5NextDeviceWorkspace {
       }
     }
     decode_graph_next = 0;
+    for (int i = 0; i < kMaxBatchedDecodeGraphs; ++i) {
+      if (batched_decode_graphs[i].exec) {
+        (void)hipGraphExecDestroy(batched_decode_graphs[i].exec);
+        batched_decode_graphs[i] = BatchedDecodeGraphEntry{};
+      }
+    }
+    batched_decode_graph_next = 0;
+  }
+
+  hipGraphExec_t FindBatchedDecodeGraph(const BatchedDecodeGraphKey& key) const noexcept {
+    for (int i = 0; i < kMaxBatchedDecodeGraphs; ++i) {
+      if (batched_decode_graphs[i].exec && batched_decode_graphs[i].key == key) return batched_decode_graphs[i].exec;
+    }
+    return nullptr;
+  }
+
+  void StoreBatchedDecodeGraph(const BatchedDecodeGraphKey& key, hipGraphExec_t exec) noexcept {
+    const int idx = batched_decode_graph_next;
+    batched_decode_graph_next = (batched_decode_graph_next + 1) % kMaxBatchedDecodeGraphs;
+    if (batched_decode_graphs[idx].exec) (void)hipGraphExecDestroy(batched_decode_graphs[idx].exec);
+    batched_decode_graphs[idx] = BatchedDecodeGraphEntry{key, exec};
   }
 
   hipGraphExec_t FindDecodeGraph(uint64_t uid, const void* dw_p, const void* snap_p, int T,

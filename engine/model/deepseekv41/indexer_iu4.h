@@ -276,23 +276,50 @@ __global__ void __launch_bounds__(256) Dsv41MarkCandBlocksKernel(
   }
 }
 
+// Vectorized 16-byte chunk scan + block prefix sum (16x fewer barriers, 0-ULP bit-exact ascending ranks).
 __global__ void __launch_bounds__(256) Dsv41CompactUniqueCandBlocksKernel(
     const uint8_t* __restrict__ blk_present, int num_blocks, int max_u_blocks,
     int* __restrict__ blk_map, int* __restrict__ unique_blks, int* __restrict__ meta) {
   const int tid = static_cast<int>(threadIdx.x);
+  const bool aligned16 = (reinterpret_cast<uintptr_t>(blk_present) & 15u) == 0u;
   __shared__ int s_warp[8];
   int total = 0;
-  for (int base = 0; base < num_blocks; base += 256) {
-    const int b = base + tid;
-    const int ok = (b < num_blocks && blk_present[b] != 0u) ? 1 : 0;
+  for (int base = 0; base < num_blocks; base += 4096) {
+    const int b0 = base + tid * 16;
+    uint32_t mask = 0u;
+    if (aligned16 && b0 + 16 <= num_blocks) {
+      const uint4 raw = *reinterpret_cast<const uint4*>(blk_present + b0);
+      if ((raw.x | raw.y | raw.z | raw.w) != 0u) {
+        const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int wi = 0; wi < 4; ++wi) {
+          const uint32_t v = w[wi];
+          if (v != 0u) {
+            if (v & 0x000000FFu) mask |= 1u << (wi * 4 + 0);
+            if (v & 0x0000FF00u) mask |= 1u << (wi * 4 + 1);
+            if (v & 0x00FF0000u) mask |= 1u << (wi * 4 + 2);
+            if (v & 0xFF000000u) mask |= 1u << (wi * 4 + 3);
+          }
+        }
+      }
+    } else {
+      for (int j = 0; j < 16 && b0 + j < num_blocks; ++j) {
+        if (blk_present[b0 + j] != 0u) mask |= 1u << j;
+      }
+    }
+    const int cnt = __popc(mask);
     int chunk_tot = 0;
-    const int inc = Dsv41BlockPrefixSum256(ok, s_warp, chunk_tot);
-    if (ok) {
-      const int u = total + inc - 1;
+    const int inc = Dsv41BlockPrefixSum256(cnt, s_warp, chunk_tot);
+    int u = total + inc - cnt;
+    while (mask != 0u) {
+      const int j = __ffs(mask) - 1;
+      mask &= mask - 1u;
       if (u < max_u_blocks) {
+        const int b = b0 + j;
         unique_blks[u] = b;
         blk_map[b] = u;
       }
+      ++u;
     }
     total += chunk_tot;
   }
