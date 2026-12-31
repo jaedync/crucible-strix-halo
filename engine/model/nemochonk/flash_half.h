@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "flash_fused_ops.h"
 #include "flash_window.h"
 #include "ops.h"
 #include "flash_schema.h"
@@ -174,11 +175,6 @@ using Half16Vec = _Float16 __attribute__((ext_vector_type(16)));
 using Float8Vec = float __attribute__((ext_vector_type(8)));
 using Bf16Vec = short __attribute__((ext_vector_type(16)));
 
-__device__ __forceinline__ uint16_t EncodeBf(float x) {
-  const uint32_t u = __float_as_uint(x);
-  return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
 // WMMA tile of M rows and N outputs for prefill panels (non-exact fast path). One step covers S inputs, and the next step
 // loads into registers during the products. The accumulation order is one 16-input product at a time.
 // FP16 weights use BF16-rounded inputs in FP16. kBf keeps both operands in BF16 (w0 then holds BF16 bits).
@@ -225,7 +221,7 @@ static __global__ void __launch_bounds__(M == 64 ? 128 : 256) HalfPanelKernel(
       __builtin_memcpy(v, &na[i], sizeof(v));
 #pragma unroll
       for (int u = 0; u < 8; ++u)
-        h[u] = kBf ? EncodeBf(v[u]) : __half_as_ushort(__float2half_rn(fminf(fmaxf(RoundBf(v[u]), -65504.f), 65504.f)));
+        h[u] = kBf ? fused::PackBf(v[u]) : __half_as_ushort(__float2half_rn(fminf(fmaxf(RoundBf(v[u]), -65504.f), 65504.f)));
       __builtin_memcpy(&sa[t % kSub][(t + i * kThreads) / kSub], h, sizeof(h));
     }
 #pragma unroll

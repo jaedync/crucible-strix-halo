@@ -424,7 +424,7 @@ static __global__ void __launch_bounds__(kThreads) ValuesWmma(float* y, Cache ca
   const auto& query = scratch[r];
   __shared__ uint4 v_tile[16][32];
   __shared__ float v_scale[2][16];
-  __shared__ uint16_t p_tile[2][2][32][8];  // [half][chunk][head]
+  alignas(16) __shared__ uint16_t p_tile[2][2][32][8];  // [half][chunk][head]
   __shared__ float p_scale[2][32];
 
   // The values and weights of the next 16 keys load during the products of this step.
