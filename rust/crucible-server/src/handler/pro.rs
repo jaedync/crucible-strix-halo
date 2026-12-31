@@ -338,6 +338,8 @@ impl Handler<'_> {
                 let mut output = CompletionResponse::new(service, request, &batch.ids, None)?;
                 output.adapted = adapted.clone();
                 self.output = Some(output);
+                // The upload and the plan are over. A refusal of the first wave keeps its HTTP status.
+                self.wire.last_write = monotonic();
                 self.tracked.set_prompt_tokens(batch.ids.len());
             }
             let rows = self.pro_wave(&wave, batch)?;
@@ -397,12 +399,14 @@ impl Handler<'_> {
         }
         let service = self.service;
         let opening = batch.opening_requests();
-        let jobs = service.backend.submit_choices(&batch.ids, &opening, &options, &mut || self.caller_gone())?;
+        let jobs = service.backend.submit_choices(&batch.ids, &opening, &options, &mut self.gone_in_submit())?;
         let guard = Jobs::default();
         for job in &jobs {
             guard.group.add(job);
             self.tracked.add(job);
         }
+        // Any branch of the wave can show that the engine works (keepalive).
+        self.group = Some(guard.group.clone());
         self.tracked.check()?;
         if jobs.len() != wave.count {
             return Err(ApiError::status("The engine returned an incomplete pro wave.", 503).into());

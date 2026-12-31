@@ -13,6 +13,8 @@ use crucible_chat::{Dict, Value};
 mod fake_plugin;
 #[path = "e3_faults/choices.rs"]
 mod choices;
+#[path = "e3_faults/prefill.rs"]
+mod prefill;
 use crucible_server::cli::native::ServeBackend;
 use crucible_server::cli::plugin_link::PluginServeLineLink;
 use crucible_server::cli::sd_notify::{self, Fatal, Fault, WatchTarget, Watchdog, WatchdogOptions};
@@ -55,8 +57,9 @@ impl Tokenizer for SimpleTokenizer {
     fn flag(&self, _name: &str) -> bool {
         false
     }
-    fn encode(&self, _request: &Request) -> Res<Vec<i64>> {
-        Ok(vec![10, 11, 12, 13])
+    fn encode(&self, request: &Request) -> Res<Vec<i64>> {
+        let given = request.prompt.as_list().map(|ids| ids.iter().filter_map(|id| crucible_server::pyval::as_int(Some(id))));
+        Ok(given.map_or(vec![10, 11, 12, 13], Iterator::collect))
     }
     fn encode_images(&self, request: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
         Ok((self.encode(request)?, vec![]))

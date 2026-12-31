@@ -24,7 +24,11 @@
   "covers": [
     {
       "path": "rust/crucible-server/src/handler.rs",
-      "what": "do_post, post_body, complete, wait_event, idle, keepalive, last_resort, send_api_error"
+      "what": "do_post, post_body, complete, last_resort, send_api_error"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/waiting.rs",
+      "what": "wait_event, idle and keepalive"
     },
     {
       "path": "rust/crucible-server/src/handler/choices.rs",

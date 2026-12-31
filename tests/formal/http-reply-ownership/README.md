@@ -47,7 +47,7 @@ A request goes through these segments. The names are the values of `pc`.
 | `new` | `service.rs:454-469`, `handler.rs:902-903,949` | Takes a place, or gives 429. Puts the request in the list. |
 | `track` | `handler.rs:1000-1011` | Submits the job. A cancel, a full queue or a closed engine refuses it. |
 | `submitted`, `joined` | `handler.rs:1012-1025` | Gives the job to the entry. Sends the 200 of a stream, if the client asked for no grammar. |
-| `wait` | `handler.rs:621-666`, `1027-1175` | Reads events, looks at the client, sends keepalives and tokens. |
+| `wait` | `handler/waiting.rs`, `handler.rs:1027-1175` | Reads events, looks at the client, sends keepalives and tokens. |
 | `relay`, `fanin` | `handler/choices.rs:167-243` | Writes the frames of all choices. After an error, waits for each choice thread. |
 | `concluded` | `handler.rs:1183`, `1230` | Takes the entry out of the list. After this, a cancel gives 404. |
 | `deliver` | `response.rs:955-1148` | Sends the last bytes. |
@@ -211,6 +211,7 @@ The 20 witnesses make sure that the traces contain the rare cases:
 
 These parts are outside the model:
 
+- the headers and keepalives of a stream while a remote prefill holds its submission (`handler/tests/prefill_wait.rs` tests them),
 - pro mode and thought continuations,
 - the tool-call retry (see [tool-loop-retry](../tool-loop-retry/README.md)),
 - the frames of the API adapters,

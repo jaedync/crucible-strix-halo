@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = Path('rust/crucible-server/src')
 HANDLER, RESPONSE = SERVER / 'handler.rs', SERVER / 'response.rs'
+WAITING = SERVER / 'handler/waiting.rs'
 REGISTRY, SERVICE = SERVER / 'active_requests.rs', SERVER / 'service.rs'
 CANCEL = 'job.cancel();'
 STOP_JOB = 'if !ON { job.cancel(); }'
@@ -40,9 +41,9 @@ CHANGES = {
         'if ON || !',
     ),
     'early-keepalive': (
-        HANDLER, '|o| o.headers_sent && !o.is_choice()', 'o.headers_sent', '(ON || o.headers_sent)'),
-    'deaf-to-cancel': (HANDLER, f'fn idle(&mut self) -> Res<()> {{\n        {CHECK}', CHECK, f'if !ON {{ {CHECK} }}'),
-    'deaf-to-leave': (HANDLER, GONE + '\n        }\n        self.keepalive(', 'if ', 'if !ON && '),
+        WAITING, 'if output.headers_sent {\n            self.wire.write_sse(KEEPALIVE)', 'if ', 'if ON || '),
+    'deaf-to-cancel': (WAITING, f'fn idle(&mut self) -> Res<()> {{\n        {CHECK}', CHECK, f'if !ON {{ {CHECK} }}'),
+    'deaf-to-leave': (WAITING, GONE + '\n        }\n        self.keepalive(', 'if ', 'if !ON && '),
     'silent-stream-error': (HANDLER, ERROR, ERROR, f'if !ON {{ {ERROR} }}'),
     'no-done': (RESPONSE, DONE + '\n        wire.close', DONE, f'if !ON {{ {DONE} }}'),
     'no-settle': (

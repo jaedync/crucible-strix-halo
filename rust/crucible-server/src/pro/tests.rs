@@ -4,12 +4,13 @@ use crate::conn::{Conn, Headers};
 use crate::dict;
 use crate::handler::{Handler, Incoming};
 use crate::service::{Log, ServiceOptions};
-use crate::traits::{Backend, EngineIdentity, Job, JobRef, SamplingLimits, StreamState, Tokenizer};
+use crate::pyval::TEST_MONOTONIC;
+use crate::traits::{Backend, EngineIdentity, Job, JobPhase, JobProgress, JobRef, SamplingLimits, StreamState, Tokenizer};
 use crate::wire::Wire;
 use crucible_chat::pyjson;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 mod requests;
 mod scheduler;
@@ -39,6 +40,10 @@ struct State {
     count_evidence: bool,
     calls: AtomicUsize,
     prompts: Mutex<Vec<String>>,
+    /// The first branch decodes. The second one runs its own prompt until the client gets a byte or the test gives up.
+    slow_branch: bool,
+    kept_alive: AtomicBool,
+    written: Condvar,
 }
 
 struct Fake(Arc<State>);
@@ -54,6 +59,12 @@ impl Job for Trial {
     fn next_event(&self, _: f64) -> Res<Option<Value>> {
         if self.state.disconnect > 0 && self.state.waves.lock().unwrap().len() == self.state.disconnect {
             return Ok(None);
+        }
+        if self.state.slow_branch && self.serial == 1 && !self.state.kept_alive.load(SeqCst) {
+            let replies = self.state.replies.lock().unwrap();
+            let patience = std::time::Duration::from_secs(10);
+            let (replies, _) = self.state.written.wait_timeout_while(replies, patience, |r| r.is_empty()).unwrap();
+            self.state.kept_alive.store(!replies.is_empty(), SeqCst);
         }
         self.state.calls.fetch_add(1, SeqCst);
         if self.state.fail_grammar {
@@ -75,6 +86,10 @@ impl Job for Trial {
     }
     fn session_key(&self) -> Option<u64> {
         Some(self.serial as u64)
+    }
+    fn progress(&self) -> Option<JobProgress> {
+        let phase = if self.serial == 0 { JobPhase::Ended } else { JobPhase::Prefilling };
+        self.state.slow_branch.then_some(JobProgress { phase, prefilled: 512 })
     }
 }
 
@@ -250,6 +265,11 @@ impl Log for State {
     fn stderr(&self, _: &str) {}
 }
 
+/// Only a test with its own clock has this time.
+fn pass_time(seconds: f64) {
+    TEST_MONOTONIC.set(TEST_MONOTONIC.get().map(|now| now + seconds));
+}
+
 struct Client(Arc<State>, Vec<u8>);
 impl Conn for Client {
     fn send_response(&mut self, status: u16) {
@@ -261,12 +281,15 @@ impl Conn for Client {
     }
     fn write(&mut self, bytes: &[u8]) -> Res<()> {
         self.0.replies.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap());
+        self.0.written.notify_all();
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
+        pass_time(5.0);
         self.0.disconnect != 0 && self.0.waves.lock().unwrap().len() >= self.0.disconnect
     }
     fn read_body(&mut self, _: usize) -> Res<Vec<u8>> {
+        pass_time(11.0);
         Ok(std::mem::take(&mut self.1))
     }
     fn client_address(&self) -> Option<String> {

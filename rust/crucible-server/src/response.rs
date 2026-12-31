@@ -269,6 +269,18 @@ impl CompletionResponse {
         prompt_ids: &[i64],
         sink: Option<Box<dyn Sink>>,
     ) -> Res<CompletionResponse> {
+        let mut output = CompletionResponse::before_submit(service, request, prompt_ids, sink)?;
+        output.start_text(service)?;
+        Ok(output)
+    }
+
+    /// An output without a job: it can send headers and keepalives. start_text comes before its first token.
+    pub fn before_submit(
+        service: &Service,
+        request: &Request,
+        prompt_ids: &[i64],
+        sink: Option<Box<dyn Sink>>,
+    ) -> Res<CompletionResponse> {
         let chat = request.kind == "chat";
         let mut base = Dict::new();
         base.insert("id".into(), Value::Str(format!("{}{}", if chat { "chatcmpl-" } else { "cmpl-" }, uuid4_hex())));
@@ -276,7 +288,6 @@ impl CompletionResponse {
         base.insert("created".into(), Value::Int(wall_time() as i64));
         base.insert("model".into(), Value::Str(request.model.clone()));
         base.insert("seed".into(), crate::pyval::IntoValue::into_value(request.seed));
-        let stream = service.tokenizer.stream()?;
         let stop = stop_strings(request);
         let stream_calls = request.stream && service.opt.stream_tool_calls;
         let glm5next = service.tokenizer.flag("glm5next");
@@ -331,7 +342,7 @@ impl CompletionResponse {
             prompt_count: prompt_ids.len() as i64,
             base,
             text_frame: String::new(),
-            stream,
+            stream: StreamState::Value(Value::Null),
             ids: vec![],
             text: String::new(),
             raw_text: String::new(),
@@ -437,6 +448,11 @@ impl CompletionResponse {
     }
 
     /// Send the stream's HTTP 200 headers (at admission).
+    pub fn start_text(&mut self, service: &Service) -> Res<()> {
+        self.stream = service.tokenizer.stream()?;
+        Ok(())
+    }
+
     pub fn headers(&mut self, wire: &mut Wire) -> Res<()> {
         if !self.request.stream || self.headers_sent {
             return Ok(());

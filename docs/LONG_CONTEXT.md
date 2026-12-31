@@ -109,3 +109,13 @@ As of Dec 16, 2026 (Radeon 8060S `gfx1151`, ROCm 10.2), an audit checked all `q8
 - Sparse `3,631`-token 64-token greedy completion: `fp16`, `q8`, and `q8-q4_1` produced the exact same output (`md5 b065e00d1af1`).
 
 All `q8-q4_1` kernels match the `Q4_1-g32` format to specification. The 4-bit V cache has about `2x` the median KL of `q8`. On long greedy (`T=0`) code generation, small KV quantization noise can flip an early token and select a different implementation. Use `fp16` or `q8` as the precision floor for coding workloads. Select `q8-q4_1` when session count or context length is the priority.
+
+## Wait limits and keepalives
+
+A prefill can take hours. Each prefill chunk that adds prompt rows starts the wait cap of the request again (`3,600 s` to first token). The cap still ends a request that waits for a slot, and a prefill without new rows. After a lost slot the prompt can run again from its start. The repeated rows of one more run count, and after that only rows above the best run count. The reply is then HTTP 503, or an error event when the stream is open.
+
+- **Streams:** The server sends the SSE comment `: keepalive` every `10 s`. SSE clients skip comments, so read the raw bytes to see them.
+- **Streams with a requested grammar** (`response_format`, a strict tool, or a forced call): The headers wait for the first token, or for the first prompt rows after `10 s`. An earlier error keeps its HTTP status (`400` or `503`).
+- **Requests without `stream`:** The server sends no bytes before the reply. Set the client and proxy timeouts above the prefill time.
+- **`n > 1`:** A choice without a slot also counts the rows of the other choices.
+- **`--serial`:** The full prefill is one engine command, and it can be silent for `300 s` (`1,800 s` while it reads the disk). Use batch mode for long prompts.

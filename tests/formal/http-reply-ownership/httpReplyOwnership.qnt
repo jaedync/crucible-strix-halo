@@ -133,7 +133,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:621-626,643-651. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
+  // handler/waiting.rs, idle and keepalive. The wire is silent for a time, so the owner writes a comment. A cancel ends the poll before that.
   action keepalive(r: int): bool = {
     val x = q.get(r)
     val allowed = x.head
@@ -149,7 +149,7 @@ module httpReplyOwnership {
     }
   }
 
-  // handler.rs:621-627 between two events: an API cancel, or a client that left. After relay() the receiver is closed.
+  // handler/waiting.rs, idle, between two events: an API cancel, or a client that left. After relay() the receiver is closed.
   action poll(r: int): bool = {
     val x = q.get(r)
     all {
