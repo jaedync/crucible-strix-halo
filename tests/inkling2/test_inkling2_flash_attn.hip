@@ -436,9 +436,75 @@ static void TestMsgGateDownMultiRankBitExact() {
   std::printf("PASS: InklingMsgGateDownMultiRank 0-ULP bit-exact parity (d=2304, rank=61,63,64, n=16..128)\n");
 }
 
+// Serial reference of the four-wave rank split: one thread per column, partial sum r % 4, then the same tree.
+__global__ void __launch_bounds__(256) MsgGateApplyReferenceKernel(InklingAttnPrepParams p) {
+  const int b = blockIdx.y, t = blockIdx.x, d = p.hidden;
+  const auto* f = static_cast<const uint16_t*>(p.ctrl[b].forget.data);
+  const auto* g = static_cast<const uint16_t*>(p.ctrl[b].gain.data);
+  const float* row = GateRow(p, b, t);
+  for (int c = threadIdx.x; c < d; c += 256) {
+    float fs[4] = {}, gs[4] = {};
+    for (int r = 0; r < p.rank; ++r) {
+      fs[r & 3] += UnpackBf16Half(f[size_t(r) * d + c], 0) * row[d + 2 + r];
+      gs[r & 3] += UnpackBf16Half(g[size_t(r) * d + c], 0) * row[d + 2 + r];
+    }
+    float* h = p.out[b] + size_t(t) * d + c;
+    *h = (1.0f - tanhf((fs[0] + fs[1]) + (fs[2] + fs[3]))) * *h + tanhf((gs[0] + gs[1]) + (gs[2] + gs[3])) * row[c];
+  }
+}
+
+static void TestMsgGateApplyBitExact() {
+  constexpr int d = 2304, max_rank = 64, branches = 3, max_n = 20;
+  std::mt19937 rng(0x7a11u);
+  std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+  DeviceArena arena(32 << 20);
+  auto floats = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  auto bf16 = [&](size_t n) {
+    std::vector<uint16_t> v(n);
+    for (uint16_t& x : v) x = uint16_t(std::bit_cast<uint32_t>(dist(rng)) >> 16);
+    return arena.UploadVector(v);
+  };
+  const auto host = floats(size_t(branches) * max_n * d);
+  float* ref = arena.UploadVector(host);
+  float* got = arena.UploadVector(host);
+  float* scratch = arena.UploadVector(floats(size_t(branches) * max_n * GateRowStride(d, max_rank)));
+  const uint16_t* forget = bf16(size_t(max_rank) * d);
+  const uint16_t* gain = bf16(size_t(max_rank) * d);
+  for (int rank : {2, 61, 63, 64}) for (int n : {1, 5, 8, max_n}) {
+    HIP_OK(hipMemcpy(ref, host.data(), host.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(got, host.data(), host.size() * sizeof(float), hipMemcpyHostToDevice));
+    InklingAttnPrepParams p{};
+    p.n_tokens = n;
+    p.hidden = d;
+    p.rank = rank;
+    p.scratch = scratch;
+    for (int b = 0; b < branches; ++b) {
+      p.out[b] = ref + size_t(b) * max_n * d;
+      p.ctrl[b].forget = DevicePrepMatrix{forget, PrepType::kBf16};
+      p.ctrl[b].gain = DevicePrepMatrix{gain, PrepType::kBf16};
+    }
+    MsgGateApplyReferenceKernel<<<dim3(n, branches), 256>>>(p);
+    for (int b = 0; b < branches; ++b) p.out[b] = got + size_t(b) * max_n * d;
+    if (n == 1) InklingMsgGateApplyFastBf16Kernel<1, true><<<dim3(d / 64, branches, 1), 128>>>(p);
+    else if (n <= 8) InklingMsgGateApplyFastBf16Kernel<8, true><<<dim3(d / 64, branches, 1), 128>>>(p);
+    else InklingMsgGateApplyFastBf16Kernel<8, false><<<dim3(d / 64, branches, (n + 7) / 8), 128>>>(p);
+    HIP_OK(hipGetLastError());
+    std::vector<uint32_t> a(host.size()), c(host.size());
+    HIP_OK(hipMemcpy(a.data(), ref, a.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(c.data(), got, c.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    Require(a == c, "InklingMsgGateApplyFast 0-ULP mismatch");
+  }
+  std::printf("PASS: InklingMsgGateApplyFast 0-ULP bit-exact parity (d=2304, rank=2,61,63,64, n=1..20)\n");
+}
+
 int main() {
   TestSinkProjBitExact();
   TestMsgGateDownMultiRankBitExact();
+  TestMsgGateApplyBitExact();
   TestSplitKv();
   TestHostIndexMath();
   TestRelOut();
