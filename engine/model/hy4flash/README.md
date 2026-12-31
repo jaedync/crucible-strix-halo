@@ -28,6 +28,8 @@ See [Run Hy4.1-flash](../../../docs/models/hy4flash.md) and [HY4_FLASH_DESIGN.md
 | `gpu_state.h` | Per-slot device KV bindings, rollback buffers, workspace arenas, and head-screen state |
 | `decode_graph.h` | Single-slot HIP Graph capture and replay keyed by allocation generations and bound addresses |
 | `gpu_slice1_kernels.h` | Wave32 target operators, scratch pitch helpers, and EXL3 linear and MoE kernels |
+| `gpu_dense_prefill.h` | Four-tile WMMA prefill kernel for the dense FP16 and BF16 projections |
+| `gpu_wide_kernels.h` | Staged K4 expert kernel for route tiles of 64 rows or fewer |
 | `indexer.h` | Device compressed lightning indexer and compact ascending token selection |
 | `mla_absorbed.h` | Absorbed MLA decode and verification kernels sharing KV loads across 16 heads |
 | `mla_flash.h` | Expanded MLA and sliding-window prefill kernels over 8-head slabs |

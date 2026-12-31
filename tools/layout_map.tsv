@@ -750,6 +750,7 @@ engine/model/hy4flash/engram.h	engine/model/hy4flash/engram.h	model/hy4flash	Str
 engine/model/hy4flash/engram_ssd.h	engine/model/hy4flash/engram_ssd.h	model/hy4flash	Concurrent K4 and BF16 Engram reads from NVMe.	Tests: tests/hy4flash/test_hy4flash_engram_prefetch.cc.
 engine/model/hy4flash/forward_ref.h	engine/model/hy4flash/forward_ref.h	model/hy4flash	Text reference for exact row order.	Hy4.1 Flash; tests/hy4flash/.
 engine/model/hy4flash/geometry.h	engine/model/hy4flash/geometry.h	model/hy4flash	Leaf constants and storage maps for the target, draft and vision layers.	Tests: tests/hy4flash/pr0_contracts_test.cc.
+engine/model/hy4flash/gpu_dense_prefill.h	engine/model/hy4flash/gpu_dense_prefill.h	model/hy4flash	Four-tile WMMA prefill kernel for the dense FP16 and BF16 projections.	Tests: tests/hy4flash/slice1_parity.hip.
 engine/model/hy4flash/gpu_model.h	engine/model/hy4flash/gpu_model.h	model/hy4flash	Target passes, speculative verification and image staging.	Tests: tests/hy4flash/test_hy4flash_dfly2_gpu.hip.
 engine/model/hy4flash/gpu_slice1_kernels.h	engine/model/hy4flash/gpu_slice1_kernels.h	model/hy4flash	EXL3 and dense projections, identity streams, experts and Engram.	Tests: tests/hy4flash/slice1_parity.hip.
 engine/model/hy4flash/gpu_wide_kernels.h	engine/model/hy4flash/gpu_wide_kernels.h	model/hy4flash	Zero-spill 64-row K4 staged MoE projection kernel (Hy4RouteProject64Kernel) for Hy4.1 Flash.	Tests: tests/hy4flash/slice1_parity.hip.

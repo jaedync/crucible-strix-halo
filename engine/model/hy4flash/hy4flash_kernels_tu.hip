@@ -19,13 +19,15 @@ void DenseLinear(Hy4DeviceLinear w, const float* x, int rows, int stride, float*
   if (tiled && !force_gemv && rows >= 16 &&
       (w.weight_bf16 || (scratch.partial && scratch.partial != x && scratch.partial != y &&
                          scratch.partial_bytes >= rows * sizeof(float)))) {
-    const dim3 grid((w.logical_out + 31) / 32, (rows + 15) / 16);
+    const bool narrow = w.logical_out <= 32;
+    const dim3 grid(narrow ? 1 : (w.logical_out + 63) / 64, (rows + 15) / 16);
     if (w.weight_bf16) {
-      Hy4RouterPrefillWmmaKernel<true><<<grid, 128, 0, stream>>>(w, x, rows, stride, y, out_stride, nullptr);
+      auto kernel = narrow ? Hy4DensePrefillKernel<true, false, 2> : Hy4DensePrefillKernel<true>;
+      kernel<<<grid, 128, 0, stream>>>(w, x, rows, stride, y, out_stride, nullptr);
     } else {
       Hy4DenseScaleKernel<<<rows, 256, 0, stream>>>(x, stride, w.in_dim, scratch.partial);
-      auto kernel = w.in_dim == kHidden && w.logical_out == kExperts ? Hy4RouterPrefillWmmaKernel<false, true>
-                                                                    : Hy4RouterPrefillWmmaKernel<false>;
+      auto kernel = w.in_dim == kHidden && w.logical_out == kExperts ? Hy4DensePrefillKernel<false, true>
+                    : narrow ? Hy4DensePrefillKernel<false, false, 2> : Hy4DensePrefillKernel<false>;
       kernel<<<grid, 128, 0, stream>>>(w, x, rows, stride, y, out_stride, scratch.partial);
     }
   } else if (!exact && w.in_dim >= 1024 && w.in_dim % 4 == 0 && (w.weight_f32 || w.logical_out <= 128)) {
@@ -322,9 +324,18 @@ void RunHy4EngramMixTu(const Hy4DeviceEngram& w, const float* input, const Hy4Pa
 }
 
 namespace {
+template <RouteOutput Out>
+void FusedUpProject(ExpertJob j, dim3 grid, int width, Hy4Stream stream) {
+  if (width == 3) Hy4RouteProjectKernel<3, Out><<<grid, 128, 0, stream>>>(j);
+  else {
+    Hy4RouteProject64Kernel<Out><<<grid, 128, 0, stream>>>(j);
+    Hy4RouteProjectKernel<4, Out><<<grid, 128, 0, stream>>>(j);
+  }
+}
+
 template <int Height>
 void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream stream) {
-  constexpr bool packed = Height >= 32;
+  constexpr bool packed = Height == kHy4PairRows;
   const int blocks = j.routes * kLatentMoe / 1024;
   auto pack = j.kind == Projection::Down ? Hy4PackRoutesKernel<true, packed> : Hy4PackRoutesKernel<false, packed>;
   if (!fuse || j.kind != Projection::Down) pack<<<blocks, 256, 0, stream>>>(j);
@@ -332,24 +343,18 @@ void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream st
     Hy4MoeExactGemvKernel<true, false><<<j.routes * (kLatentMoe / 256), 128, 0, stream>>>(j);
   } else {
     if constexpr (packed) {
-      constexpr int columns = Height == kHy4PairRows ? 128 : 64;
-      const dim3 grid(kLatentMoe / columns, capacity);
+      const dim3 grid(kLatentMoe / 128, capacity);
       if (fuse && j.kind == Projection::Up) {
-        if (width == 3) Hy4RouteProjectKernel<3, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
-        else {
-          Hy4RouteProject64Kernel<true><<<grid, 128, 0, stream>>>(j);
-          Hy4RouteProjectKernel<4, kHy4PairRows, true><<<grid, 128, 0, stream>>>(j);
-        }
+        if (j.routes < kHy4SingleRoundRows * kTopK) FusedUpProject<RouteOutput::kPackDownFp32>(j, grid, width, stream);
+        else FusedUpProject<RouteOutput::kPackDown>(j, grid, width, stream);
       } else {
-        if (!width || width == 3) Hy4RouteProjectKernel<3, Height><<<grid, 128, 0, stream>>>(j);
-        if (!width || width == 35) Hy4RouteProjectKernel<35, Height><<<grid, 128, 0, stream>>>(j);
+        if (!width || width == 3) Hy4RouteProjectKernel<3><<<grid, 128, 0, stream>>>(j);
+        if (!width || width == 35) Hy4RouteProjectKernel<35><<<grid, 128, 0, stream>>>(j);
         if (!width || width == 4) {
-          if constexpr (Height == kHy4PairRows) {
-            Hy4RouteProject64Kernel<false><<<grid, 128, 0, stream>>>(j);
-            Hy4RouteProjectKernel<4, kHy4PairRows><<<grid, 128, 0, stream>>>(j);
-          } else Hy4RouteProjectKernel<4, Height><<<grid, 128, 0, stream>>>(j);
+          Hy4RouteProject64Kernel<><<<grid, 128, 0, stream>>>(j);
+          Hy4RouteProjectKernel<4><<<grid, 128, 0, stream>>>(j);
         }
-        if (!width || width == 5) Hy4RouteProjectKernel<5, Height><<<grid, 128, 0, stream>>>(j);
+        if (!width || width == 5) Hy4RouteProjectKernel<5><<<grid, 128, 0, stream>>>(j);
       }
     } else {
       const dim3 grid(kLatentMoe / 128, capacity);
@@ -360,7 +365,7 @@ void RoutedProject(ExpertJob j, int capacity, int width, bool fuse, Hy4Stream st
     }
     if (!width) Hy4MoeExactGemvKernel<false, packed><<<dim3(kLatentMoe / 256, capacity), 128, 0, stream>>>(j);
   }
-  if constexpr (Height == kHy4PairRows) {
+  if constexpr (packed) {
     if (!width) Hy4UnpackFallbackRoutesKernel<<<capacity, 128, 0, stream>>>(j);
   } else Hy4UnpackRoutesKernel<<<blocks, 256, 0, stream>>>(j);
   HIP_OK(hipGetLastError());
@@ -410,14 +415,13 @@ void Experts(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
     if (join && kind == Projection::Up) continue;
     float* result = kind == Projection::Gate ? gate : kind == Projection::Up ? up : down;
     float* partial = kind == Projection::Down ? up : down;
-    // Only a separate unpack can reuse the result for padded input. Paired
-    // blocks write results while others still read the pack. Linear scratch
-    // is idle between reduce and expand, and disjoint from all MoE buffers.
+    // Paired blocks write results while others still read the pack, so padded
+    // input cannot reuse the result. Linear scratch is idle between reduce and
+    // expand, and disjoint from all MoE buffers.
     constexpr bool paired = Height == kHy4PairRows;
-    const auto bytes = paired ? l.linear_partial.bytes : l.moe_down.bytes;
-    const int pitch = Height >= 32 ? Hy4ScratchPitch(routes, kLatentMoe / 16, 32, bytes) : routes;
+    const int pitch = paired ? Hy4ScratchPitch(routes, kLatentMoe / 16, 32, l.linear_partial.bytes) : routes;
     auto* packed = Hy4Ptr<uint16_t>(p, l.moe_packed);
-    if (pitch != routes) packed = paired ? Hy4Ptr<uint16_t>(p, l.linear_partial) : reinterpret_cast<uint16_t*>(result);
+    if (pitch != routes) packed = Hy4Ptr<uint16_t>(p, l.linear_partial);
     // A mixed bank still needs the FP32 up matrix for the fallback kernel.
     const int up_k = moe.uniform_k[int(Projection::Up)];
     const bool fuse = paired && (up_k == 3 || up_k == 4) && moe.uniform_k[int(Projection::Down)] &&
@@ -454,8 +458,7 @@ void RunHy4LatentMoeTu(const Hy4DeviceMoe& moe, const Hy4Pass& p) {
   if (p.exact_mode) Experts<0>(moe, p);
   else if (rows == 1) Experts<1>(moe, p);
   else if (rows < kHy4FlashMinRows || p.verify) Experts<8>(moe, p);
-  else if (rows < kHy4WideRouteRows) Experts<32>(moe, p);
-  else Experts<128>(moe, p);
+  else Experts<kHy4PairRows>(moe, p);
   Project(p, moe.expand, l.latent, l.branch);
   FeedForward(moe.shared, p, l.moe_gate, l.moe_up, l.shared);
 }

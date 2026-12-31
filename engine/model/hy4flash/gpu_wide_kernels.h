@@ -9,9 +9,10 @@ static_assert(kDoubleStage64 * sizeof(uint32_t) <= 20 * 1024);
 static_assert(16 * 128 <= kDoubleStage64);
 
 // Zero-spill 64-row K4 staged MoE kernel handling 1 <= tile.count <= 64 (rm = 4 -> 64 acc VGPRs).
-// Paired with zero-spill Hy4RouteProjectKernel<4, 128> (tile.count > 64) to remove all baseline VGPR spills.
-template <bool PackDown = false>
+// Paired with zero-spill Hy4RouteProjectKernel<4> (tile.count > 64) to remove all baseline VGPR spills.
+template <RouteOutput Out = RouteOutput::kResult>
 __global__ void __launch_bounds__(128) Hy4RouteProject64Kernel(ExpertJob j) {
+  constexpr bool pack_down = Out != RouteOutput::kResult;
   const RouteTile tile = Hy4ReadUniformDesc(j.tiles, blockIdx.y);
   if (!tile.count || tile.count > 64) return;
   const auto w = j.Linear(tile.id);
@@ -56,27 +57,36 @@ __global__ void __launch_bounds__(128) Hy4RouteProject64Kernel(ExpertJob j) {
   __builtin_amdgcn_sched_barrier(0);
   publish(stage, xv, bits);
   GemmGroupSync();
+  // One loop per live row tile count. See Hy4StagedBody.
+  auto accumulate = [&]<int Live>() __attribute__((always_inline)) {
 #pragma clang loop unroll_count(1)
-  for (int a = 0; a < tiles; ++a) {
-    const int cur = a & 1;
-    load(a + 1, xv, bits);
-    __builtin_amdgcn_sched_barrier(0);
-    const uint32_t* st = stage + cur * kStage64Words;
-    const auto* wptr = st + 2 * kPlane64Words + wave * 2 * kGemmWaveWords;
-    const GemmH16 b0 = GemmStoredFragment(wptr, lane);
-    const GemmH16 b1 = GemmStoredFragment(wptr + kGemmWaveWords, lane);
+    for (int a = 0; a < tiles; ++a) {
+      const int cur = a & 1;
+      load(a + 1, xv, bits);
+      __builtin_amdgcn_sched_barrier(0);
+      const uint32_t* st = stage + cur * kStage64Words;
+      const auto* wptr = st + 2 * kPlane64Words + wave * 2 * kGemmWaveWords;
+      const GemmH16 b0 = GemmStoredFragment(wptr, lane);
+      const GemmH16 b1 = GemmStoredFragment(wptr + kGemmWaveWords, lane);
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      const auto* rp = st + 4 * (16 * r + (lane & 15));
-      GemmH16 af;
-      auto* pair = reinterpret_cast<U32x4*>(&af);
-      pair[0] = *reinterpret_cast<const U32x4*>(rp);
-      pair[1] = *reinterpret_cast<const U32x4*>(rp + kPlane64Words);
-      acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, acc[r]);
-      acc[r + 4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, acc[r + 4]);
+      for (int r = 0; r < Live; ++r) {
+        const auto* rp = st + 4 * (16 * r + (lane & 15));
+        GemmH16 af;
+        auto* pair = reinterpret_cast<U32x4*>(&af);
+        pair[0] = *reinterpret_cast<const U32x4*>(rp);
+        pair[1] = *reinterpret_cast<const U32x4*>(rp + kPlane64Words);
+        acc[r] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b0, acc[r]);
+        acc[r + 4] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, b1, acc[r + 4]);
+      }
+      publish(stage + (1 - cur) * kStage64Words, xv, bits);
+      GemmGroupSync();
     }
-    publish(stage + (1 - cur) * kStage64Words, xv, bits);
-    GemmGroupSync();
+  };
+  switch ((tile.count + 15) / 16) {
+    case 1: accumulate.template operator()<1>(); break;
+    case 2: accumulate.template operator()<2>(); break;
+    case 3: accumulate.template operator()<3>(); break;
+    default: accumulate.template operator()<4>();
   }
 
   const int slots = j.order[tile.first + min(4 * lane + wave, tile.count - 1)];
@@ -84,7 +94,7 @@ __global__ void __launch_bounds__(128) Hy4RouteProject64Kernel(ExpertJob j) {
   uint16_t scale[4];
   __builtin_memcpy(scale, w.out_scale + d, sizeof(scale));
   uint16_t down_scale[4];
-  if constexpr (PackDown) {
+  if constexpr (pack_down) {
     const auto down = Hy4ReadUniformDesc(&j.experts[tile.id].down, 0);
     __builtin_memcpy(down_scale, down.in_scale + d, sizeof(down_scale));
   }
@@ -108,11 +118,11 @@ __global__ void __launch_bounds__(128) Hy4RouteProject64Kernel(ExpertJob j) {
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = __uint_as_float(stage[index(local, lane * 4) + i]);
-      if constexpr (PackDown) {
+      if constexpr (pack_down) {
         float xout[4];
         exl3::TransformOut(v, scale, 4, xout);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) xout[i] = SwiGate(j.gate[slot * kLatentMoe + d + i], xout[i], true);
+        for (int i = 0; i < 4; ++i) xout[i] = RoutedSwiGate<Out>(j.gate[slot * kLatentMoe + d + i], xout[i]);
         const int row = tile.first + 16 * r + local;
         const int offset = (d / 16 * j.packed_pitch + row) * 16 + d % 16;
         exl3::TransformInAligned64(xout, down_scale, reinterpret_cast<uint16_t*>(j.result) + offset);

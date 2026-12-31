@@ -86,7 +86,8 @@ void ProjectionPolicy() {
   assert(!PlanPrefill(64, 2049, true, false).expanded_flash);
   assert(!PlanPrefill(64, 2048, true, true).expanded_flash);
   assert(PlanPrefill(1024, kMaxContext, true, false).route_height == 128);
-  assert(PlanPrefill(1023, kMaxContext, true, false).route_height == 32);
+  assert(PlanPrefill(kHy4FlashMinRows, kMaxContext, true, false).route_height == 128);
+  assert(PlanPrefill(kHy4FlashMinRows - 1, kMaxContext, true, false).route_height == kVerifyRows);
 }
 
 void SwaSlabLimits() {

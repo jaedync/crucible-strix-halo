@@ -341,23 +341,54 @@ __global__ void __launch_bounds__(128) Hy4MlaExactScoreKernel(
   scores[(blockIdx.z * gridDim.y + h) * capacity + i] = sum * kAttentionScale;
 }
 
+// Every lane needs the same two exponentials for each key. The running peak is
+// a prefix maximum, so each lane can compute them for one key of a strip and
+// share them through LDS. The accumulation keeps the original key order.
 __global__ void __launch_bounds__(256) Hy4MlaAbsorbedExactKernel(
     Hy4BatchPlan batch, History history, Hy4DeviceVector sinks, MatrixRows absorbed,
     int first_row, int capacity, const float* scores) {
-  const int h = blockIdx.x, row = first_row + blockIdx.y, d = threadIdx.x;
+  constexpr int kStrip = 256;
+  __shared__ float decay[kStrip], prob[kStrip], maxima[8];
+  const int h = blockIdx.x, row = first_row + blockIdx.y, d = threadIdx.x, lane = d & 31, wave = d / 32;
   const auto keys = Select(history, batch, row);
   const float* logits = scores + (blockIdx.y * gridDim.x + h) * capacity;
-  float peak = Read(sinks, h), denom = 1.f, a = 0.f, b = 0.f;
-  for (int i = 0; i < keys.count; ++i) {
-    const int token = keys.Token(i);
-    if (token < 0) continue;
-    const auto src = keys.cache.Row(token);
-    const float x = logits[i], next = fmaxf(peak, x);
-    const float old = expf(peak - next), prob = expf(x - next);
-    a = a * old + prob * src.Bf(d);
-    b = b * old + prob * src.Bf(d + 256);
-    denom = denom * old + prob;
-    peak = next;
+  float peak = Read(sinks, h), a = 0.f, b = 0.f;
+  // fmaxf drops a NaN operand. A corrupt sink must still reach the output.
+  float denom = isnan(peak) ? peak : 1.f;
+  for (int base = 0; base < keys.count; base += kStrip) {
+    const int own = base + d, count = min(kStrip, keys.count - base);
+    const float x = own < keys.count && keys.Token(own) >= 0 ? logits[own] : -INFINITY;
+    float last = x;
+#pragma unroll
+    for (int s = 1; s < 32; s *= 2) {
+      const float left = __shfl_up(last, s);
+      if (lane >= s) last = fmaxf(last, left);
+    }
+    if (lane == 31) maxima[wave] = last;
+    float before = __shfl_up(last, 1);
+    if (!lane) before = -INFINITY;
+    __syncthreads();
+    float carry = peak;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      peak = fmaxf(peak, maxima[w]);
+      if (w < wave) carry = peak;
+    }
+    before = fmaxf(carry, before);
+    const float next = fmaxf(before, x);
+    decay[d] = expf(before - next);
+    prob[d] = expf(x - next);
+    __syncthreads();
+    for (int i = 0; i < count; ++i) {
+      const int token = keys.Token(base + i);
+      if (token < 0) continue;
+      const auto src = keys.cache.Row(token);
+      const float old = decay[i], p = prob[i];
+      a = a * old + p * src.Bf(d);
+      b = b * old + p * src.Bf(d + 256);
+      denom = denom * old + p;
+    }
+    __syncthreads();
   }
   float* dst = absorbed[row] + h * kKvLora;
   dst[d] = a / denom;
