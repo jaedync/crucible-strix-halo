@@ -7,7 +7,9 @@
 //! from direct callers that skip that validation.
 use super::crash;
 use super::pattern_grammar::refusal;
+use super::schema_path::{ref_tokens, Path};
 use crate::error::ApiError;
+use crucible_chat::exact_cache::ProcessTextState;
 use crucible_chat::pyjson::float_repr;
 use crucible_chat::tools::schema::{is_schema_limit, matches, pointer_child, WorkBudget, MAX_SCHEMA_NODES};
 use crucible_chat::tools::{py_items, ToolError};
@@ -113,55 +115,32 @@ const MAX_NUMBER_BOUND: i64 = 1_000_000_000_000_000;
 const CONVERTER_ANNOTATIONS: [&str; 9] =
     ["title", "default", "description", "examples", "deprecated", "readOnly", "writeOnly", "$comment", "$schema"];
 
-type Path = Vec<String>;
-
 /// A path part for a name that is not a str (Python's tuple keeps the object; no node has such a path).
 const NOT_TEXT: &str = "\u{0}not text";
 
-fn join(path: &[String], parts: &[&str]) -> Path {
-    let mut out = path.to_vec();
-    out.extend(parts.iter().map(|p| p.to_string()));
-    out
-}
-
-/// schema_exact.pointer: the JSON pointer of a path.
-pub fn pointer(path: &[String]) -> String {
-    let mut out = String::from("#");
-    for part in path {
-        out.push('/');
-        out.push_str(&part.replace('~', "~0").replace('/', "~1"));
-    }
-    out
-}
-
 /// schema_exact.refuse (param None: check_exact sets it).
-pub(super) fn refuse(keyword: &str, path: &[String], why: &str) -> ApiError {
+pub(super) fn refuse(keyword: &str, path: &Path, why: &str) -> ApiError {
     let detail = if why.is_empty() { String::new() } else { format!(" ({why})") };
     ApiError::new(format!(
         "Structured output does not support the JSON schema keyword {keyword}{detail} at {}.",
-        pointer(path)
+        path.pointer()
     ))
     .with_code("constraint_keyword")
 }
 
 /// schema_exact.impossible: no document matches the schema.
-fn impossible(message: &str, path: &[String]) -> ApiError {
-    ApiError::new(format!("{message} at {}.", pointer(path))).with_code("constraint_impossible")
+fn impossible(message: &str, path: &Path) -> ApiError {
+    ApiError::new(format!("{message} at {}.", path.pointer())).with_code("constraint_impossible")
 }
 
 /// schema_exact.empty_branch: the schema has valid documents, but this node has none.
-fn empty_branch(message: &str, path: &[String]) -> ApiError {
+fn empty_branch(message: &str, path: &Path) -> ApiError {
     ApiError::new(format!(
         "{message} at {}. The schema has other valid documents, but the grammar cannot end a value that enters this \
          node. Remove the node, or make it unreachable.",
-        pointer(path)
+        path.pointer()
     ))
     .with_code("constraint_empty_branch")
-}
-
-/// schema_exact.ref_path: the tokens of a local reference, as tool_schema.resolve reads them.
-pub fn ref_path(reference: &str) -> Path {
-    reference.get(2..).unwrap_or("").split('/').map(|part| part.replace("~1", "/").replace("~0", "~")).collect()
 }
 
 /// A set of type values (Python's set(declared)): the items of a "type" list or the one value.
@@ -226,17 +205,17 @@ type Dead = Vec<(Option<String>, String)>;
 struct Walk<'a> {
     root: &'a Value,
     tool: bool,
-    nodes: IndexMap<Path, &'a Value>,
+    nodes: IndexMap<Path, &'a Value, ProcessTextState>,
     refs: Vec<(&'a str, Path)>,
-    dead: HashMap<Path, Dead>,
+    dead: HashMap<Path, Dead, ProcessTextState>,
     budget: WorkBudget,
 }
 
 impl<'a> Walk<'a> {
     fn run(&mut self) -> Result<(), ApiError> {
-        self.node(self.root, vec![], 0)?;
+        self.node(self.root, Path::default(), 0)?;
         for (reference, path) in std::mem::take(&mut self.refs) {
-            let target = ref_path(reference);
+            let target = Path::of_reference(reference);
             let Some(schema) = self.nodes.get(&target).copied() else {
                 return Err(refuse("$ref", &path, "the pointer does not name a schema of this document"));
             };
@@ -246,7 +225,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk.target: strict mode closes even the plain {"type": "array"} and {"type": "object"} at a reference's target.
-    fn target(schema: &Value, path: &[String]) -> Result<(), ApiError> {
+    fn target(schema: &Value, path: &Path) -> Result<(), ApiError> {
         let Value::Dict(d) = schema else { return Ok(()) };
         let declared = match d.get("type") {
             None => return Ok(()),
@@ -280,18 +259,18 @@ impl<'a> Walk<'a> {
         self.children(d, &path, depth)
     }
 
-    fn common(&mut self, d: &'a Dict, path: &[String]) -> Result<(), ApiError> {
+    fn common(&mut self, d: &'a Dict, path: &Path) -> Result<(), ApiError> {
         for keyword in REFUSED {
             if d.contains_key(keyword) {
                 return Err(refuse(keyword, path, ""));
             }
         }
         for keyword in ROOT_ONLY {
-            if d.contains_key(keyword) && !path.is_empty() {
+            if d.contains_key(keyword) && !path.is_root() {
                 return Err(refuse(keyword, path, "below the root"));
             }
         }
-        if self.tool && !path.is_empty() {
+        if self.tool && !path.is_root() {
             for keyword in DEFINITIONS {
                 if d.contains_key(keyword) {
                     return Err(refuse(keyword, path, "below the root of a strict tool: a reference could bind to it"));
@@ -310,22 +289,22 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    fn reference(&mut self, reference: &'a Value, path: &[String]) -> Result<(), ApiError> {
+    fn reference(&mut self, reference: &'a Value, path: &Path) -> Result<(), ApiError> {
         let Some(text) = reference.as_str().filter(|r| r.starts_with("#/")) else {
             return Err(refuse("$ref", path, "remote"));
         };
         if text.contains('%') {
             return Err(refuse("$ref", path, "percent-encoded"));
         }
-        if self.tool && !path.is_empty() && !text.starts_with("#/$defs/") && !text.starts_with("#/definitions/") {
+        if self.tool && !path.is_root() && !text.starts_with("#/$defs/") && !text.starts_with("#/definitions/") {
             return Err(refuse("$ref", path, "outside $defs in a strict tool"));
         }
-        self.refs.push((text, path.to_vec()));
+        self.refs.push((text, path.clone()));
         Ok(())
     }
 
     /// Walk.branch: the converter's branch of this node must hold every value keyword of the node.
-    fn branch(&mut self, d: &'a Dict, path: &[String]) -> Result<(), ApiError> {
+    fn branch(&mut self, d: &'a Dict, path: &Path) -> Result<(), ApiError> {
         if d.contains_key("$ref") {
             Self::beside(d, path, "$ref")
         } else if d.contains_key("const") || d.contains_key("enum") {
@@ -354,7 +333,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk.beside: $ref and anyOf: no other value keyword may stand beside the head keyword.
-    fn beside(d: &Dict, path: &[String], head: &str) -> Result<(), ApiError> {
+    fn beside(d: &Dict, path: &Path, head: &str) -> Result<(), ApiError> {
         match VALUE.iter().find(|k| d.contains_key(**k) && **k != head) {
             Some(keyword) => Err(refuse(keyword, path, &format!("beside {head}"))),
             None => Ok(()),
@@ -362,7 +341,7 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk.finite: const or enum: each value must match every other keyword of the node.
-    fn finite(&mut self, d: &'a Dict, path: &[String]) -> Result<(), ApiError> {
+    fn finite(&mut self, d: &'a Dict, path: &Path) -> Result<(), ApiError> {
         let head = if d.contains_key("const") { "const" } else { "enum" };
         if let Some(keyword) = uncheckable(d, head, self.root) {
             return Err(refuse(
@@ -407,7 +386,7 @@ impl<'a> Walk<'a> {
                 self.budget = budget.clone();
                 if head == "const" {
                     self.dead.insert(
-                        path.to_vec(),
+                        path.clone(),
                         vec![(None, format!("The JSON schema const fails its {failed}: no value matches it"))],
                     );
                     return Ok(());
@@ -419,7 +398,7 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    fn typed(&mut self, d: &'a Dict, path: &[String], types: &Types) -> Result<(), ApiError> {
+    fn typed(&mut self, d: &'a Dict, path: &Path, types: &Types) -> Result<(), ApiError> {
         if types.has("string") {
             let builtin = d.get("format").and_then(Value::as_str).is_some_and(|f| BUILTIN_FORMATS.contains(&f));
             for length in ["minLength", "maxLength"] {
@@ -451,7 +430,7 @@ impl<'a> Walk<'a> {
             dead.push((Some("number".to_string()), "The JSON schema number range is empty".to_string()));
         }
         if !dead.is_empty() {
-            self.dead.insert(path.to_vec(), dead);
+            self.dead.insert(path.clone(), dead);
         }
         if types.has("object") {
             let empty = Value::Dict(Dict::new());
@@ -484,36 +463,36 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    fn children(&mut self, d: &'a Dict, path: &[String], depth: usize) -> Result<(), ApiError> {
+    fn children(&mut self, d: &'a Dict, path: &Path, depth: usize) -> Result<(), ApiError> {
         for key in ["properties", "$defs", "definitions"] {
             if let Some(Value::Dict(children)) = d.get(key) {
                 for (name, child) in children {
-                    self.node(child, join(path, &[key, name]), depth + 1)?;
+                    self.node(child, path.join(&[key, name]), depth + 1)?;
                 }
             }
         }
         for key in ["anyOf", "prefixItems"] {
             if let Some(Value::List(children)) = d.get(key) {
                 for (index, child) in children.iter().enumerate() {
-                    self.node(child, join(path, &[key, &index.to_string()]), depth + 1)?;
+                    self.node(child, path.join(&[key, &index.to_string()]), depth + 1)?;
                 }
             }
         }
         for key in ["items", "additionalProperties"] {
             if let Some(child @ (Value::Dict(_) | Value::Bool(_))) = d.get(key) {
-                self.node(child, join(path, &[key]), depth + 1)?;
+                self.node(child, path.join(&[key]), depth + 1)?;
             }
         }
         Ok(())
     }
 
     /// Walk.node_types: the types of a node's typed branch; None for a node that is not one.
-    fn node_types(&self, d: &Dict, path: &[String]) -> Result<Option<Types>, ApiError> {
+    fn node_types(&self, d: &Dict, path: &Path) -> Result<Option<Types>, ApiError> {
         if ["$ref", "const", "enum", "anyOf"].iter().any(|k| d.contains_key(*k)) {
             return Ok(None);
         }
         let declared = match d.get("type") {
-            None if d.contains_key("properties") || (self.tool && path.is_empty()) => {
+            None if d.contains_key("properties") || (self.tool && path.is_root()) => {
                 return Ok(Some(Types::named("object")));
             }
             None | Some(Value::Null) => return Ok(None),
@@ -526,12 +505,12 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk.alternatives: the ways to a value of this node, each the list of nodes that it needs.
-    fn alternatives(&self, d: &Dict, path: &[String]) -> Result<Vec<Vec<Path>>, ApiError> {
+    fn alternatives(&self, d: &Dict, path: &Path) -> Result<Vec<Vec<Path>>, ApiError> {
         if let Some(reference) = d.get("$ref").and_then(Value::as_str) {
-            return Ok(vec![vec![ref_path(reference)]]);
+            return Ok(vec![vec![Path::of_reference(reference)]]);
         }
         if let Some(branches) = d.get("anyOf").filter(|_| !d.contains_key("const") && !d.contains_key("enum")) {
-            return Ok((0..py_len(branches)?).map(|i| vec![join(path, &["anyOf", &i.to_string()])]).collect());
+            return Ok((0..py_len(branches)?).map(|i| vec![path.join(&["anyOf", &i.to_string()])]).collect());
         }
         let no_dead = vec![];
         let dead = self.dead.get(path).unwrap_or(&no_dead);
@@ -553,12 +532,12 @@ impl<'a> Walk<'a> {
                         continue;
                     }
                     let text = name.as_str().unwrap_or(NOT_TEXT);
-                    let false_parameter = self.tool && path.is_empty() && {
+                    let false_parameter = self.tool && path.is_root() && {
                         let child = properties.get(text);
                         child.is_some_and(|c| self.false_ref(c))
                     };
                     if !false_parameter {
-                        need.push(join(path, &["properties", text]));
+                        need.push(path.join(&["properties", text]));
                     }
                 }
             } else if kind.as_str() == Some("array") {
@@ -580,9 +559,9 @@ impl<'a> Walk<'a> {
                 } else {
                     prefix
                 };
-                need.extend((0..count).map(|i| join(path, &["prefixItems", &i.to_string()])));
+                need.extend((0..count).map(|i| path.join(&["prefixItems", &i.to_string()])));
                 if order == Ordering::Greater {
-                    need.push(join(path, &["items"]));
+                    need.push(path.join(&["items"]));
                 }
             }
             ways.push(need);
@@ -591,34 +570,34 @@ impl<'a> Walk<'a> {
     }
 
     /// Walk.edges: the nodes whose grammar a value of this node can enter.
-    fn edges(&self, d: &Dict, path: &[String]) -> Result<Vec<Path>, ApiError> {
+    fn edges(&self, d: &Dict, path: &Path) -> Result<Vec<Path>, ApiError> {
         if let Some(reference) = d.get("$ref").and_then(Value::as_str) {
-            return Ok(vec![ref_path(reference)]);
+            return Ok(vec![Path::of_reference(reference)]);
         }
         if d.contains_key("const") || d.contains_key("enum") {
             return Ok(vec![]);
         }
         if let Some(branches) = d.get("anyOf") {
-            return Ok((0..py_len(branches)?).map(|i| join(path, &["anyOf", &i.to_string()])).collect());
+            return Ok((0..py_len(branches)?).map(|i| path.join(&["anyOf", &i.to_string()])).collect());
         }
         let types = self.node_types(d, path)?.unwrap_or(Types(vec![]));
         let mut out = vec![];
         if types.has("object") {
             if let Some(properties) = d.get("properties") {
                 for name in py_iter(properties)? {
-                    out.push(join(path, &["properties", name.as_str().unwrap_or(NOT_TEXT)]));
+                    out.push(path.join(&["properties", name.as_str().unwrap_or(NOT_TEXT)]));
                 }
             }
             if d.contains_key("additionalProperties") {
-                out.push(join(path, &["additionalProperties"]));
+                out.push(path.join(&["additionalProperties"]));
             }
         }
         if types.has("array") {
             if let Some(prefix) = d.get("prefixItems") {
-                out.extend((0..py_len(prefix)?).map(|i| join(path, &["prefixItems", &i.to_string()])));
+                out.extend((0..py_len(prefix)?).map(|i| path.join(&["prefixItems", &i.to_string()])));
             }
             if d.contains_key("items") {
-                out.push(join(path, &["items"]));
+                out.push(path.join(&["items"]));
             }
         }
         Ok(out)
@@ -627,56 +606,43 @@ impl<'a> Walk<'a> {
     /// Walk.productive: with no value at the root, no document matches (constraint_impossible); else a node that the
     /// grammar can enter and that has no value is an empty branch (constraint_empty_branch).
     fn productive(&self) -> Result<(), ApiError> {
-        let mut table: HashMap<Path, bool> = HashMap::new();
-        for (path, schema) in &self.nodes {
-            if let Value::Bool(b) = schema {
-                table.insert(path.clone(), *b);
-            }
-        }
-        let mut rules: HashMap<&Path, Vec<Vec<Path>>> = HashMap::new();
-        let mut users: HashMap<Path, Vec<&Path>> = HashMap::new();
-        for (path, schema) in &self.nodes {
+        // The place of a node in self.nodes names it here. A path without a node has no value, as the schema false.
+        let place = |path: &Path| self.nodes.get_index_of(path);
+        let mut has_value: Vec<bool> = self.nodes.values().map(|schema| matches!(schema, Value::Bool(true))).collect();
+        let mut rules: Vec<Vec<Vec<usize>>> = vec![vec![]; self.nodes.len()];
+        let mut users: Vec<Vec<usize>> = vec![vec![]; self.nodes.len()];
+        for (at, (path, schema)) in self.nodes.iter().enumerate() {
             if let Value::Dict(d) = schema {
                 let ways = self.alternatives(d, path)?;
-                let mut needs: Vec<&Path> = ways.iter().flatten().collect();
-                needs.sort();
-                needs.dedup();
-                for need in needs {
-                    users.entry(need.clone()).or_default().push(path);
-                }
-                rules.insert(path, ways);
-            }
-        }
-        let mut work: Vec<&Path> = self.nodes.keys().filter(|p| rules.contains_key(p)).collect();
-        while let Some(path) = work.pop() {
-            if table.get(path).copied().unwrap_or(false) {
-                continue;
-            }
-            let Some(ways) = rules.get(path) else { continue };
-            if ways.iter().any(|way| way.iter().all(|need| table.get(need).copied().unwrap_or(false))) {
-                table.insert(path.clone(), true);
-                if let Some(next) = users.get(path) {
-                    work.extend(next.iter().copied());
+                rules[at] = ways.iter().filter_map(|way| way.iter().map(place).collect()).collect();
+                for &need in rules[at].iter().flatten() {
+                    // This node uses the other one once, however many ways need it.
+                    if users[need].last() != Some(&at) {
+                        users[need].push(at);
+                    }
                 }
             }
         }
-        let mut reach: HashSet<Path> = HashSet::new();
-        let mut stack: Vec<Path> = vec![vec![]];
-        while let Some(path) = stack.pop() {
-            if reach.contains(&path) {
-                continue;
+        let mut work: Vec<usize> = (0..self.nodes.len()).collect();
+        while let Some(at) = work.pop() {
+            if !has_value[at] && rules[at].iter().any(|way| way.iter().all(|&need| has_value[need])) {
+                has_value[at] = true;
+                work.extend(&users[at]);
             }
-            let Some(Value::Dict(d)) = self.nodes.get(&path).copied() else { continue };
-            stack.extend(self.edges(d, &path)?);
-            reach.insert(path);
         }
-        let has_value = |p: &Path| table.get(p).copied().unwrap_or(false);
-        let root_ok = has_value(&vec![]);
-        for (path, schema) in self.nodes.iter().rev() {
-            if !reach.contains(path) || self.false_ref(schema) {
+        let mut reach = vec![false; self.nodes.len()];
+        let mut stack = vec![0];
+        while let Some(at) = stack.pop() {
+            let Some((path, Value::Dict(d))) = self.nodes.get_index(at).filter(|_| !reach[at]) else { continue };
+            stack.extend(self.edges(d, path)?.iter().filter_map(place));
+            reach[at] = true;
+        }
+        let root_ok = has_value[0];
+        for (at, (path, schema)) in self.nodes.iter().enumerate().rev() {
+            if !reach[at] || self.false_ref(schema) {
                 continue;
             }
-            if !has_value(path) || (root_ok && self.dead.contains_key(path)) {
+            if !has_value[at] || (root_ok && self.dead.contains_key(path)) {
                 let no_dead = vec![];
                 let dead = self.dead.get(path).unwrap_or(&no_dead);
                 let message = dead
@@ -694,7 +660,7 @@ impl<'a> Walk<'a> {
 
     /// Walk.false_ref: a reference (chain) to the schema false.
     fn false_ref(&self, schema: &Value) -> bool {
-        let mut seen: HashSet<Path> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::new();
         let mut schema = Some(schema);
         while let Some(Value::Dict(d)) = schema {
             let only_ref =
@@ -703,11 +669,11 @@ impl<'a> Walk<'a> {
                 break;
             }
             let Some(reference) = d["$ref"].as_str() else { break };
-            let target = ref_path(reference);
-            if !seen.insert(target.clone()) {
+            let Some((at, _, target)) = self.nodes.get_full(&Path::of_reference(reference)) else { return false };
+            if !seen.insert(at) {
                 return false;
             }
-            schema = self.nodes.get(&target).copied();
+            schema = Some(*target);
         }
         matches!(schema, Some(Value::Bool(false)))
     }
@@ -891,7 +857,7 @@ fn number(value: Option<&Value>) -> Option<&Value> {
 
 /// schema_exact.number_range: true when no number lies between the bounds. A range that holds numbers but no point of
 /// the converter's grid is a 400 constraint_range.
-fn number_range(d: &Dict, path: &[String]) -> Result<bool, ApiError> {
+fn number_range(d: &Dict, path: &Path) -> Result<bool, ApiError> {
     for key in ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"] {
         if number(d.get(key)).is_some_and(wide_bound) {
             return Err(refuse(key, path, "a number bound of 1e15 or more: the number grammar cannot hold its range"));
@@ -931,7 +897,7 @@ fn number_range(d: &Dict, path: &[String]) -> Result<bool, ApiError> {
         return Err(ApiError::new(format!(
             "The number grammar writes decimals with at most 6 digits after the point, and none lies between the bounds \
              at {}. Widen the range to hold such a decimal.",
-            pointer(path)
+            path.pointer()
         ))
         .with_code("constraint_range"));
     }
@@ -949,7 +915,7 @@ fn wide_integer(value: &Value) -> bool {
 }
 
 /// schema_exact.check_pattern.
-fn check_pattern(pattern: &Value, path: &[String]) -> Result<(), ApiError> {
+fn check_pattern(pattern: &Value, path: &Path) -> Result<(), ApiError> {
     let Value::Str(pattern) = pattern else { return Err(refuse("pattern", path, "not text")) };
     let chars: Vec<char> = pattern.chars().collect();
     let mut index = 0;
@@ -1020,7 +986,7 @@ fn uncheckable(d: &Dict, head: &str, root: &Value) -> Option<&'static str> {
         }
         if let Some(reference) = get("$ref").and_then(Value::as_str).filter(|r| r.starts_with("#/")) {
             let mut target = Some(root);
-            for part in ref_path(reference) {
+            for part in ref_tokens(reference) {
                 target = target.and_then(|t| pointer_child(t, &part));
             }
             stack.push(target.map(Item::Value));
@@ -1035,9 +1001,9 @@ pub fn check_exact(schema: &Value, field: &str, tool: bool) -> Result<(), ApiErr
     let mut walk = Walk {
         root: schema,
         tool,
-        nodes: IndexMap::new(),
+        nodes: IndexMap::default(),
         refs: vec![],
-        dead: HashMap::new(),
+        dead: HashMap::default(),
         budget: WorkBudget::with_limits(MAX_SCHEMA_NODES, MAX_EXACT_WORK, "MAX_SCHEMA_NODES", "MAX_SCHEMA_WORK"),
     };
     walk.run().map_err(|mut error| {
