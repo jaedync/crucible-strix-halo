@@ -536,7 +536,7 @@ impl NativeTokenizer {
         .map_err(|e| map_chat_err(e, request))?;
         let close_early = add_generation_prompt && thinking && request.in_thinking == Some(false);
         let opts = crucible_chat::deepseekv41::PromptOptions {
-            tools: advertised_tools(request, probe).to_vec(),
+            tools: Cow::Borrowed(advertised_tools(request, probe)),
             response_format: None,
             thinking,
             budget,
