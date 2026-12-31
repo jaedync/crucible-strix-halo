@@ -21,7 +21,9 @@ const DUPLICATE_FIELD: &str = "duplicate JSON field";
 const OUTPUT_TOO_LARGE: &str = "JSON output exceeds the maximum byte limit";
 
 /// Structural heap weight (bytes) charged per parsed JSON value when `max_structural_bytes` is set.
-pub const VALUE_STRUCTURAL_BYTES: usize = std::mem::size_of::<Value>();
+/// This is a limit that a client can see, so it stays when the memory layout of a [Value] gets smaller.
+pub const VALUE_STRUCTURAL_BYTES: usize = 72;
+const _: () = assert!(size_of::<Value>() <= VALUE_STRUCTURAL_BYTES);
 /// Extra structural weight charged when a JSON array becomes non-empty (initial `Vec<Value>` capacity 4).
 pub const NONEMPTY_ARRAY_OVERHEAD_BYTES: usize = 3 * VALUE_STRUCTURAL_BYTES;
 /// Extra structural weight charged when a JSON object becomes non-empty (`IndexMap` and key-set tables).
@@ -348,7 +350,7 @@ fn valid_without_depth_limit(
 /// (round 3 of the M1 review, finding L-3).
 #[derive(Default)]
 struct ObjectKeys {
-    plain: std::collections::HashSet<String>,
+    plain: std::collections::HashSet<String, crate::exact_cache::ProcessTextState>,
     lone: std::collections::HashSet<Vec<u32>>,
 }
 

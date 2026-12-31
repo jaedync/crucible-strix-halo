@@ -45,6 +45,20 @@ impl BuildHasher for SecretTextState {
     }
 }
 
+/// The hashers of the small maps that hold client keys (crate::Dict). All of them start at the one secret value of this
+/// process, so a map keeps no seed and a new map costs nothing.
+#[derive(Clone, Copy, Default)]
+pub struct ProcessTextState;
+
+impl BuildHasher for ProcessTextState {
+    type Hasher = TextHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> TextHasher {
+        TextHasher(FoldHasher::with_seed(*HASH_SEED))
+    }
+}
+
 pub struct TextHasher(FoldHasher);
 
 impl Hasher for TextHasher {

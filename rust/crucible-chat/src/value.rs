@@ -1,9 +1,100 @@
 //! A JSON-like value with Python's semantics: the server (server/) works on Python objects that json.loads made, so
 //! an int and a float stay apart (1 and 1.0 render differently), a float can be NaN or infinite, and a dict keeps
 //! its insertion order.
-use indexmap::IndexMap;
+use crate::exact_cache::ProcessTextState;
+use indexmap::{map, IndexMap};
+use std::ops::{Deref, DerefMut};
 
-pub type Dict = IndexMap<String, Value>;
+type Entries = IndexMap<String, Value, ProcessTextState>;
+
+/// A Python dict with str keys. Clients choose the keys: the hash starts at a secret value of this process.
+#[derive(Clone, Default)]
+pub struct Dict(Entries);
+
+impl Dict {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(entries: usize) -> Self {
+        Self(Entries::with_capacity_and_hasher(entries, ProcessTextState))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn keys(&self) -> map::Keys<'_, String, Value> {
+        self.0.keys()
+    }
+}
+
+impl std::fmt::Debug for Dict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Deref for Dict {
+    type Target = Entries;
+
+    #[inline]
+    fn deref(&self) -> &Entries {
+        &self.0
+    }
+}
+
+impl DerefMut for Dict {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Entries {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> From<[(String, Value); N]> for Dict {
+    fn from(entries: [(String, Value); N]) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+impl FromIterator<(String, Value)> for Dict {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(entries: I) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl Extend<(String, Value)> for Dict {
+    fn extend<I: IntoIterator<Item = (String, Value)>>(&mut self, entries: I) {
+        self.0.extend(entries);
+    }
+}
+
+impl IntoIterator for Dict {
+    type Item = (String, Value);
+    type IntoIter = map::IntoIter<String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Dict {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = map::Iter<'a, String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Dict {
+    type Item = (&'a String, &'a mut Value);
+    type IntoIter = map::IterMut<'a, String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -211,4 +302,35 @@ fn cmp_int_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
         return Some(ii.cmp(&fi));
     }
     Some(if f > floor { Ordering::Less } else { Ordering::Equal })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// A dict with the seeded hash gives the entries, the order and the text of a map with the default hash.
+        #[test]
+        fn a_dict_equals_a_map_with_the_default_hash(
+            steps in prop::collection::vec(("[a-dé\x00]{0,10}", any::<i64>(), any::<bool>()), 0..80),
+        ) {
+            let mut dict = Dict::new();
+            let mut map: IndexMap<String, Value> = IndexMap::new();
+            for (key, number, insert) in steps {
+                if insert {
+                    let old = dict.insert(key.clone(), Value::Int(number)).is_some();
+                    prop_assert_eq!(old, map.insert(key, Value::Int(number)).is_some());
+                } else {
+                    prop_assert_eq!(dict.shift_remove(&key).is_some(), map.shift_remove(&key).is_some());
+                }
+                prop_assert_eq!(format!("{dict:?} {dict:#?}"), format!("{map:?} {map:#?}"));
+            }
+            for (key, value) in &map {
+                prop_assert!(dict.get(key).is_some_and(|other| py_eq(value, other)));
+            }
+            let copy: Dict = map.into_iter().collect();
+            prop_assert_eq!(format!("{copy:?}"), format!("{dict:?}"));
+        }
+    }
 }

@@ -2,8 +2,7 @@
 //! Positions are byte offsets into the text; every tag is ASCII, so they fall on character boundaries.
 use super::schema::{resolve, types, TypeSet, WorkBudget};
 use super::{dict_get, ToolResult, EMPTY_DICT, PY_SPACE};
-use crate::value::Value;
-use indexmap::IndexMap;
+use crate::value::{Dict, Value};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -28,7 +27,7 @@ pub enum Scan {
     Broken,
 }
 
-pub type Definitions = IndexMap<String, Value>;
+pub type Definitions = Dict;
 
 /// A pattern whose \s is the white space of Python. Every reader of tags needs it, or two readers can disagree.
 pub(super) fn re(pattern: &str) -> Regex {
