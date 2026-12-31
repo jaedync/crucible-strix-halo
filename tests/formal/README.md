@@ -29,7 +29,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`slot-lru/`](slot-lru/README.md) | `slotLru.qnt` | Slot selection, heat, prefix marks, admission waits, and cancellation | Rust `crucible-server` (`replay_slot_lru`) |
 | [`spec-decoder-mtp/`](spec-decoder-mtp/README.md) | `specDecoderMtp.qnt` | Batched speculative decoding MTP and DFlash2 warm-up, verification, overlap, fork, close, and cache settlement | C++ headers via `replay.py` (ASan/UBSan) |
 | [`stage-swap/`](stage-swap/README.md) | `stageSwap.qnt` | Bundle update, crash recovery, rollback, snapshot activation and pending ref promotion | Quint and TLC model with ITF traces |
-| [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan) |
+| [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`storage-reload/`](storage-reload/README.md) | `charges.qnt`, `sibling_counts.qnt`, `kv_reload.qnt`, `cold_pages.qnt` | Grouped write-ledger charges, kept sibling folder counts, parallel SSD KV page reload, and cold page counts of each segment | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`tool-loop-retry/`](tool-loop-retry/README.md) | `toolLoopRetry.qnt` | Held tool calls, loop-guard cancellation, single-retry transitions, and implicit grammar recovery | Rust `crucible-server` (`replay_tool_loop_traces`) |
 | [`torchspec-promote-watchdog/`](torchspec-promote-watchdog/README.md) | `torchspecPromoteWatchdog.qnt` | Draft promotion, reload, 50 live turns, pending joins and rollback | Python `tools/spec_train` via [`pytest`](../test_torchspec_promote_watchdog_conformance.py) |
@@ -37,7 +37,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 ## How to run checks
 
 - **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Eleven suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, and `storage-reload`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring` and `storage-reload` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **C++ conformance replay and mutants:** Eleven suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, and `storage-reload`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring`, `state-spill` and `storage-reload` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh

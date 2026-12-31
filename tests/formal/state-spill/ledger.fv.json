@@ -3,6 +3,7 @@
   "quint": "0.33.1",
   "invariants": [
     "ledgerCountsAllWrites",
+    "stopLeavesNothingParked",
     "noOrphanLedgerStaging",
     "totalNeverAhead"
   ],
@@ -10,7 +11,7 @@
   "covers": [
     {
       "path": "engine/runtime/kv_write_ledger.h",
-      "what": "KvWriteLedger: Start, Charge, the lock file, the staging files and the bytes that wait"
+      "what": "KvWriteLedger: Start, Charge, Stop, the lock file, the staging files, the parked names and the bytes that wait"
     }
   ],
   "checks": [
@@ -24,6 +25,10 @@
         {
           "from": "pure val FIX_LEDGER = true",
           "to": "pure val FIX_LEDGER = false"
+        },
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
         }
       ]
     },
@@ -37,6 +42,10 @@
         {
           "from": "pure val FIX_LEDGER = true",
           "to": "pure val FIX_LEDGER = false"
+        },
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
         }
       ]
     },
@@ -51,6 +60,10 @@
         {
           "from": "pure val ENGINES = Set(\"e1\", \"e2\")",
           "to": "pure val ENGINES = Set(\"e1\")"
+        },
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
         }
       ],
       "expect": {
@@ -59,7 +72,7 @@
     },
     {
       "name": "fix-f4-f5",
-      "why": "The code as it is. One flock on a separate lock file covers the read, the add, the staging file and the rename. A kill can come at each step. The holder of the lock removes each orphan.",
+      "why": "The code as it is. One flock on a separate lock file covers the read, the add, the staging file and the rename. A kill can come at each step. The holder of the lock removes each orphan. A stop under a busy lock parks its bytes, and the next holder takes them.",
       "expect": "pass"
     },
     {
@@ -93,10 +106,10 @@
     {
       "name": "mutant-start-keeps-orphan",
       "base": "fix-f4-f5",
-      "mirrors": "kv_write_ledger.h Lock without RemoveStaging at a start",
+      "mirrors": "kv_write_ledger.h Start without Sweep",
       "replace": [
         {
-          "from": "val left = if (FIX_LEDGER and holder == \"\") Set() else staged",
+          "from": "val left = if (free) Set() else staged",
           "to": "val left = staged"
         }
       ],
@@ -116,6 +129,100 @@
       ],
       "expect": {
         "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "faithful-stop",
+      "why": "Finding F8. A stop that finds the lock busy for all its tries loses the bytes that wait.",
+      "replace": [
+        {
+          "from": "pure val FIX_STOP = true",
+          "to": "pure val FIX_STOP = false"
+        }
+      ],
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "three-engines",
+      "why": "The code as it is with three engines: a stop can wait for a holder that is itself at its stop.",
+      "replace": [
+        {
+          "from": "pure val ENGINES = Set(\"e1\", \"e2\")",
+          "to": "pure val ENGINES = Set(\"e1\", \"e2\", \"e3\")"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-park-ends",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Stop that returns after Park",
+      "replace": [
+        {
+          "from": "e' = e.set(x, { ...r, mem: 0, pc: \"check\" }),",
+          "to": "e' = e.set(x, OFF),"
+        }
+      ],
+      "expect": {
+        "violates": "stopLeavesNothingParked"
+      }
+    },
+    {
+      "name": "mutant-stop-looks-once",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Stop with no second round",
+      "replace": [
+        {
+          "from": "pc: if (r.stopping) \"check\" else \"idle\", name: 0, line: 0, mem: if (FIX_LEDGER) 0 else r.mem }),",
+          "to": "pc: if (r.stopping) \"check\" else \"idle\", name: 0, line: 0, mem: if (FIX_LEDGER) 0 else r.mem, up: not(r.stopping), stopping: false }),"
+        }
+      ],
+      "expect": {
+        "violates": "stopLeavesNothingParked"
+      }
+    },
+    {
+      "name": "mutant-idle-stop-does-not-look",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Stop without HasParked",
+      "replace": [
+        {
+          "from": "if (FIX_LEDGER and FIX_STOP) { ...r",
+          "to": "if (FIX_LEDGER and FIX_STOP and wait > 0) { ...r"
+        }
+      ],
+      "expect": {
+        "violates": "stopLeavesNothingParked"
+      }
+    },
+    {
+      "name": "mutant-sweep-takes-parked-for-orphan",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Sweep without the bytes of a parked name",
+      "replace": [
+        {
+          "from": "val got = if (FIX_LEDGER) r.mem + parked else r.mem",
+          "to": "val got = r.mem"
+        }
+      ],
+      "expect": {
+        "violates": "ledgerCountsAllWrites"
+      }
+    },
+    {
+      "name": "mutant-sweep-keeps-parked",
+      "base": "fix-f4-f5",
+      "mirrors": "kv_write_ledger.h Sweep that adds a parked name and does not remove it",
+      "replace": [
+        {
+          "from": "parked' = if (FIX_LEDGER) 0 else parked,",
+          "to": "parked' = parked,"
+        }
+      ],
+      "expect": {
+        "violates": "totalNeverAhead"
       }
     },
     {
@@ -139,13 +246,17 @@
   "traces": {
     "check": "traces-base",
     "out": "ledger.itf.jsonl.gz",
-    "n": 120,
-    "steps": 30,
+    "n": 200,
+    "steps": 40,
     "seed": "0x5eed",
     "witnesses": [
       "witnessTakenName",
       "witnessLateCharge",
-      "witnessStopCharges"
+      "witnessStopCharges",
+      "witnessParkedTakesBack",
+      "witnessStopTakesOther",
+      "witnessNothingLeft",
+      "witnessParkedForStart"
     ]
   }
 }
