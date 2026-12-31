@@ -157,6 +157,79 @@ int RunCase(int R, int replay, int commit, bool with_suh, bool bf16_state, uint3
   return total;
 }
 
+int RunDeferredCase(bool bf16_state, int period, int steps, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+  std::uniform_real_distribution<float> us(0.5f, 1.5f);
+  std::vector<float> conv((size_t)kGdnQkvWidth * 4), A_log(kGdnHeads), dt_bias(kGdnHeads), gamma(kGdnDim);
+  std::vector<__half> ab((size_t)2 * kGdnHeads * kHidden), suh(kGdnValueWidth);
+  std::vector<float> hist(16 * kGdnQkvWidth), pend((size_t)kGdnHeads * kMaxRows * kPend, 0.f);
+  std::vector<float> state_f32((size_t)kGdnHeads * 128 * 128);
+  std::vector<uint16_t> state_bf16((size_t)kGdnHeads * 128 * 128);
+  for (auto& v : ab) v = __float2half(u(rng) * 0.1f);
+  for (auto& v : conv) v = u(rng) * 0.5f;
+  for (auto& v : A_log) v = u(rng) * 0.5f;
+  for (auto& v : dt_bias) v = u(rng) * 0.5f;
+  for (auto& v : gamma) v = us(rng);
+  for (auto& v : hist) v = u(rng);
+  for (auto& v : suh) v = __float2half((rng() & 1) ? 1.f : -1.f);
+  for (size_t i = 0; i < state_f32.size(); ++i) {
+    float v = u(rng) * 0.2f;
+    state_f32[i] = v;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    state_bf16[i] = uint16_t(bits >> 16);
+  }
+  float *d_conv = AllocCopy(conv), *d_A = AllocCopy(A_log), *d_dt = AllocCopy(dt_bias), *d_g = AllocCopy(gamma);
+  __half *d_ab = AllocCopy(ab), *d_suh = AllocCopy(suh);
+  float *d_h0 = AllocCopy(hist), *d_h1 = AllocCopy(hist);
+  float *d_p0 = AllocCopy(pend), *d_p1 = AllocCopy(pend);
+  float *d_st0 = bf16_state ? reinterpret_cast<float*>(AllocCopy(state_bf16)) : AllocCopy(state_f32);
+  float *d_st1 = bf16_state ? reinterpret_cast<float*>(AllocCopy(state_bf16)) : AllocCopy(state_f32);
+  std::vector<float> qkv(kGdnQkvWidth), z(kGdnValueWidth), x(kHidden);
+  std::vector<__half> zeros(kGdnValueWidth, __float2half(0.f));
+  float *d_qkv = AllocCopy(qkv), *d_z = AllocCopy(z), *d_x = AllocCopy(x);
+  __half *d_o0 = AllocCopy(zeros), *d_o1 = AllocCopy(zeros);
+
+  int out_diffs = 0;
+  int d = 0;
+  for (int t = 0; t < steps; ++t) {
+    for (auto& v : qkv) v = u(rng);
+    for (auto& v : z) v = u(rng);
+    for (auto& v : x) v = u(rng) * 0.25f;
+    HIP_OK(hipMemcpy(d_qkv, qkv.data(), qkv.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_z, z.data(), z.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_x, x.data(), x.size() * 4, hipMemcpyHostToDevice));
+    GdnArgs a0{d_qkv, d_z, d_x, d_ab, d_conv, d_A, d_dt, d_g, d_h0, d_st0, d_suh, d_o0, d_p0, 7 + t, 1, 0, 1};
+    LaunchGdnVerify(a0, 1, 0, 0, bf16_state);
+    const int rep = d;
+    const int com = (d + 1 < period) ? 0 : 1;
+    d = com ? 0 : (d + 1);
+    GdnArgs a1{d_qkv, d_z, d_x, d_ab, d_conv, d_A, d_dt, d_g, d_h1, d_st1, d_suh, d_o1, d_p1, 7 + t, 1, rep, com};
+    LaunchGdnVerify(a1, 1, 0, 0, bf16_state);
+    HIP_OK(hipDeviceSynchronize());
+    out_diffs += CountBitDiffsU16(CopyBack(d_o0, kGdnValueWidth), CopyBack(d_o1, kGdnValueWidth));
+  }
+  if (d > 0) LaunchGdnFlushDeferred(d_st1, d_p1, d, bf16_state);
+  HIP_OK(hipDeviceSynchronize());
+  int st_diffs = 0;
+  if (bf16_state) {
+    auto s0 = CopyBack(reinterpret_cast<uint16_t*>(d_st0), state_bf16.size());
+    auto s1 = CopyBack(reinterpret_cast<uint16_t*>(d_st1), state_bf16.size());
+    for (size_t i = 0; i < s0.size(); ++i) st_diffs += (s0[i] != s1[i]);
+  } else {
+    st_diffs = CountBitDiffsU32(CopyBack(d_st0, state_f32.size()), CopyBack(d_st1, state_f32.size()));
+  }
+  HIP_OK(hipFree(d_qkv)); HIP_OK(hipFree(d_z)); HIP_OK(hipFree(d_x)); HIP_OK(hipFree(d_ab)); HIP_OK(hipFree(d_conv));
+  HIP_OK(hipFree(d_A)); HIP_OK(hipFree(d_dt)); HIP_OK(hipFree(d_g)); HIP_OK(hipFree(d_suh));
+  HIP_OK(hipFree(d_h0)); HIP_OK(hipFree(d_h1)); HIP_OK(hipFree(d_p0)); HIP_OK(hipFree(d_p1));
+  HIP_OK(hipFree(d_st0)); HIP_OK(hipFree(d_st1)); HIP_OK(hipFree(d_o0)); HIP_OK(hipFree(d_o1));
+  if (out_diffs || st_diffs) {
+    std::printf("FAIL deferred bf16=%d period=%d steps=%d: out=%d state=%d\n", int(bf16_state), period, steps, out_diffs, st_diffs);
+  }
+  return out_diffs + st_diffs;
+}
+
 }  // namespace
 
 int main() {
@@ -172,9 +245,11 @@ int main() {
         }
       }
     }
+    if (RunDeferredCase(bf16, kGdnDeferPeriod, 7, 777 + uint32_t(bf16)) != 0) ++fails;
+    if (RunDeferredCase(bf16, kGdnDeferPeriod, 8, 888 + uint32_t(bf16)) != 0) ++fails;
   }
   if (fails == 0) {
-    std::printf("gdn_verify_qwen4_gpu_test: PASS (128 cases, 0 bit diffs)\n");
+    std::printf("gdn_verify_qwen4_gpu_test: PASS (132 cases incl. deferred+flush, 0 bit diffs)\n");
     return 0;
   }
   std::printf("gdn_verify_qwen4_gpu_test: FAIL (%d failing cases)\n", fails);

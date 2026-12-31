@@ -20,6 +20,7 @@ using Merge = QsaUnionMerge<Rows, k>;
 
 template<int Rows>
 std::vector<int> Finish(Merge<Rows>& m) {
+  for (int t = 0; t < m.threads; ++t) m.CacheEntries(t);
   for (int t = 0; t < m.threads; ++t) m.Count(t);
   for (int t = 1; t < 16; ++t) m.Scan(t);
   const int count = m.Bases();

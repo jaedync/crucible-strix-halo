@@ -43,6 +43,7 @@ inline constexpr int kDFlashQ4MaxAbs = 7;
 inline constexpr int kDFlashQ4Bias = 8;
 inline constexpr int kDFlashQ4TileK = 512;  // 32 lanes * 16 weights/lane (uint2 = 8 B) = 8 groups of 64
 inline constexpr int kDFlashAttnSplits = 8;
+inline constexpr int kDFlashAttnMaxSplits = 20;
 inline constexpr int kDFlashAttnSplitMinWin = 256;
 // 1 / sqrt(128) * log2(e), so exp2f(dot * kDFlashAttnScaleLog2E) == expf(dot / sqrt(128)).
 inline constexpr float kDFlashAttnScaleLog2E = 0.12751742646624833f;

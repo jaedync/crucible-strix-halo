@@ -21,7 +21,7 @@ namespace crucible {
 #if defined(QWEN4_MODEL_TARGET) && (!defined(MODULAR_BUILD) || defined(MODULAR_HC_TU))
 
 template <int ROW_TILES>
-__global__ void __launch_bounds__(128) HcQ8WmmaHiLoDotsMidKernel(
+__global__ void __launch_bounds__(192) HcQ8WmmaHiLoDotsMidKernel(
     const uint8_t* __restrict__ fnq, const uint8_t* __restrict__ upq, int M,
     const float* __restrict__ H, int R, float* __restrict__ post,
     HcWScratch sc, bool publish) {
@@ -31,10 +31,10 @@ __global__ void __launch_bounds__(128) HcQ8WmmaHiLoDotsMidKernel(
   constexpr int KC = kHidden / KS;     // 512
   constexpr int G = kHc8FnGroup;       // 64
   constexpr int kGrps = KC / G;        // 8
-  constexpr int GT = 4;                // 4 column tiles (64 cols) per dots block
+  constexpr int GT = 6;                // 6 column tiles (96 cols) per dots block -> 3 groups (48 blocks)
   constexpr int PER = KS * kStreams;   // 16 blocks per column group ntg
 
-  const int ntg = blockIdx.x;          // 0..4 (5 groups covering 17 tiles)
+  const int ntg = blockIdx.x;          // 0..2 (3 groups covering 17 tiles: 6 + 6 + 5)
   const int s = blockIdx.y & 3;
   const int kc = blockIdx.y >> 2;
   const int t = threadIdx.x;
@@ -85,29 +85,31 @@ __global__ void __launch_bounds__(128) HcQ8WmmaHiLoDotsMidKernel(
   // Use sc.part32 (allocated 278K floats, unused for R <= 16) for the 4-wave square-sum scratch so
   // LDS stays exactly 16 KiB (ROW_TILES=1, 4 blocks/CU) and 32 KiB (ROW_TILES=2, 2 blocks/CU = all 80 blocks).
   typedef _Float16 H4 __attribute__((ext_vector_type(4)));
-  const float* h_base = H + s * kHidden + kc * KC + t * 4;
-  const int chunk = t >> 1;  // 0..63 (each chunk = 8 _Float16 = 16 B)
-  const int sub = t & 1;     // 0..1 (4 _Float16 = 8 B)
   float* wsq_g = sc.part32 + ((ntg * KS + kc) * kStreams + s) * 64;  // [4 waves][16 rows]
+  if (t < 128) {
+    const float* h_base = H + s * kHidden + kc * KC + t * 4;
+    const int chunk = t >> 1;  // 0..63 (each chunk = 8 _Float16 = 16 B)
+    const int sub = t & 1;     // 0..1 (4 _Float16 = 8 B)
 #pragma unroll 1
-  for (int r = 0; r < R; ++r) {
-    const float4 v = *reinterpret_cast<const float4*>(h_base + (size_t)r * kWide);
-    const float f0 = v.x, f1 = v.y, f2 = v.z, f3 = v.w;
-    const float sq = WaveSum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3);
-    if (lane == 0) wsq_g[w * 16 + r] = sq;
-    const _Float16 h0 = (_Float16)f0, h1 = (_Float16)f1, h2 = (_Float16)f2, h3 = (_Float16)f3;
-    const H4 hi4 = {h0, h1, h2, h3};
-    const H4 lo4 = {
-        (_Float16)((f0 - (float)h0) * prefill::kResidualScale),
-        (_Float16)((f1 - (float)h1) * prefill::kResidualScale),
-        (_Float16)((f2 - (float)h2) * prefill::kResidualScale),
-        (_Float16)((f3 - (float)h3) * prefill::kResidualScale),
-    };
-    const int rt = r >> 3;
-    const int rr = r & 7;
-    const int sc_c = chunk ^ rr;
-    *reinterpret_cast<H4*>(&ahl[rt][rr][sc_c * 8 + sub * 4]) = hi4;
-    *reinterpret_cast<H4*>(&ahl[rt][8 + rr][sc_c * 8 + sub * 4]) = lo4;
+    for (int r = 0; r < R; ++r) {
+      const float4 v = *reinterpret_cast<const float4*>(h_base + (size_t)r * kWide);
+      const float f0 = v.x, f1 = v.y, f2 = v.z, f3 = v.w;
+      const float sq = WaveSum(f0 * f0 + f1 * f1 + f2 * f2 + f3 * f3);
+      if (lane == 0) wsq_g[w * 16 + r] = sq;
+      const _Float16 h0 = (_Float16)f0, h1 = (_Float16)f1, h2 = (_Float16)f2, h3 = (_Float16)f3;
+      const H4 hi4 = {h0, h1, h2, h3};
+      const H4 lo4 = {
+          (_Float16)((f0 - (float)h0) * prefill::kResidualScale),
+          (_Float16)((f1 - (float)h1) * prefill::kResidualScale),
+          (_Float16)((f2 - (float)h2) * prefill::kResidualScale),
+          (_Float16)((f3 - (float)h3) * prefill::kResidualScale),
+      };
+      const int rt = r >> 3;
+      const int rr = r & 7;
+      const int sc_c = chunk ^ rr;
+      *reinterpret_cast<H4*>(&ahl[rt][rr][sc_c * 8 + sub * 4]) = hi4;
+      *reinterpret_cast<H4*>(&ahl[rt][8 + rr][sc_c * 8 + sub * 4]) = lo4;
+    }
   }
   // Ensure every wave's global wsq_g store is visible to wave 0 on gfx1151 before reading.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
@@ -206,7 +208,7 @@ __global__ void __launch_bounds__(128) HcQ8WmmaHiLoDotsMidKernel(
 
   const int m0 = ntg * GT * 16;
   const int MG = min(M, m0 + GT * 16) - m0;
-  for (int idx = t; idx < R * MG; idx += 128) {
+  for (int idx = t; idx < R * MG; idx += 192) {
     const int r = idx / MG;
     const int col = m0 + (idx - r * MG);
     float a = 0.f;
@@ -373,12 +375,12 @@ void HcQ8WmmaHiLoLaunch(int M, const float* w1, const float* H, int R, float* x,
     std::fprintf(stderr, "HcQ8WmmaHiLoLaunch supports R 1..16, got %d\n", R);
     std::abort();
   }
-  const dim3 dgrid((kHcWTiles + 3) / 4, kStreams * kHcWKs);
+  const dim3 dgrid((kHcWTiles + 5) / 6, kStreams * kHcWKs);
   if (R <= 8) {
-    HcQ8WmmaHiLoDotsMidKernel<1><<<dgrid, 128>>>(q8.fn, q8.up, M, H, R, post, sc, publish_dots);
+    HcQ8WmmaHiLoDotsMidKernel<1><<<dgrid, 192>>>(q8.fn, q8.up, M, H, R, post, sc, publish_dots);
     HcQ8WmmaHiLoMixKernel<1><<<kHidden / 16, 256>>>(q8.up, w1, H, R, sc, x, publish_mix);
   } else {
-    HcQ8WmmaHiLoDotsMidKernel<2><<<dgrid, 128>>>(q8.fn, q8.up, M, H, R, post, sc, publish_dots);
+    HcQ8WmmaHiLoDotsMidKernel<2><<<dgrid, 192>>>(q8.fn, q8.up, M, H, R, post, sc, publish_dots);
     HcQ8WmmaHiLoMixKernel<2><<<kHidden / 16, 256>>>(q8.up, w1, H, R, sc, x, publish_mix);
   }
 }

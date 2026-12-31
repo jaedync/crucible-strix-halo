@@ -90,17 +90,22 @@ struct GdnPrepEpi {
   __device__ void Run(const float* dst, int ldd, int m0, int m1, int c0) const {
     if (dst != qkv || c0 >= 4096) return;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, waves = blockDim.x >> 5;
+    const int start = m0 + 3, n = m1 - start;
+    if (n <= 0) return;
+    const int per = (n + waves - 1) / waves, r0 = start + wave * per, r1 = min(m1, r0 + per);
+    if (r0 >= r1) return;
     const int c = c0 + lane * 4;
     float cw[4][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int tap = 0; tap < 4; ++tap) cw[i][tap] = conv[(c + i) * 4 + tap];
-    for (int row = m0 + 3 + wave; row < m1; row += waves) {
-      float4 raw[4];
+    float4 raw[4];
 #pragma unroll
-      for (int tap = 0; tap < 4; ++tap)
-        raw[tap] = *reinterpret_cast<const float4*>(dst + (size_t)(row - 3 + tap) * ldd + c);
+    for (int tap = 0; tap < 3; ++tap)
+      raw[tap] = *reinterpret_cast<const float4*>(dst + (size_t)(r0 - 3 + tap) * ldd + c);
+    for (int row = r0; row < r1; ++row) {
+      raw[3] = *reinterpret_cast<const float4*>(dst + (size_t)row * ldd + c);
       float x[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
@@ -110,6 +115,7 @@ struct GdnPrepEpi {
         x[i] = Silu(x[i]);
       }
       StoreQkNormRow(row, c0, lane, x);
+      raw[0] = raw[1]; raw[1] = raw[2]; raw[2] = raw[3];
     }
   }
 };
@@ -540,7 +546,7 @@ constexpr int kGdnPrepRows = 4;
 // step and xoff: block (x, y) takes rows step*y .. step*y+3 as block kind x+xoff. The halo
 // launch (step = the input GEMM's row tile, xoff 0) fills the q/k rows that GdnPrepEpi leaves
 // out; the g/beta launch has xoff 16.
-template <bool QkFp16 = false>
+template <bool QkFp16 = false, int PrepRows = kGdnPrepRows>
 __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int step = kGdnPrepRows, int xoff = 0) {
   __shared__ float red[8];
   const int r0 = blockIdx.y * step, t = threadIdx.x, bx = blockIdx.x + xoff;
@@ -558,17 +564,17 @@ __global__ void __launch_bounds__(256) GdnLanesPrepQkKernel(GdnPrefill a, int st
   }
   const int kh = bx, j = t & 127, half = t >> 7;
   const int ch = half ? 2048 + kh * 128 + j : kh * 128 + j;
-  float cw[4], raw[kGdnPrepRows + 3];
+  float cw[4], raw[PrepRows + 3];
 #pragma unroll
   for (int tap = 0; tap < 4; ++tap) cw[tap] = a.input.conv[ch * 4 + tap];
 #pragma unroll
-  for (int i = 0; i < kGdnPrepRows + 3; ++i) {
+  for (int i = 0; i < PrepRows + 3; ++i) {
     const int rr = r0 - 3 + i, p = a.input.pos0 + rr;
     raw[i] = rr >= a.input.R ? 0.f : rr >= 0 ? a.input.qkv[(size_t)rr * kGdnQkvWidth + ch]
         : p >= 0 ? a.input.hist[(size_t)(p & 15) * kGdnQkvWidth + ch] : 0.f;
   }
 #pragma unroll
-  for (int u = 0; u < kGdnPrepRows; ++u) {
+  for (int u = 0; u < PrepRows; ++u) {
     const int r = r0 + u;
     const size_t at = ((size_t)kh * rows + r) * 128 + j;
     if (r >= a.input.R) {
@@ -1318,36 +1324,28 @@ inline void LaunchGdnPrepQk(GdnPrefill a,hipStream_t stream,int halo) {
   }
   if (halo>0) {
 #ifndef GDN_PREP_EPI_BENCH_MUTANT
-    // qk_rows: a piece of a part, whose halo rows the host prepped for the whole part (LaunchGdnPrepQkHalo).
     if (!a.qk_rows) {
-      if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
-      else GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+      if (a.qk_fp16) GdnLanesPrepQkKernel<true,3><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+      else GdnLanesPrepQkKernel<false,3><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
     }
-#endif  // the bench mutant drops the halo rows: the check must fail
-    GdnLanesPrepQkKernel<false><<<dim3(1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a,kGdnPrepRows,16);
+#endif
+    GdnLanesPrepQkKernel<false><<<dim3(1,a.chunks*64/kGdnPrepRows),kGdnHeads*kGdnPrepRows,0,stream>>>(a,kGdnPrepRows,16);
   } else {
     RequireGdnDenseQk(a);
     if (a.qk_fp16) GdnLanesPrepQkKernel<true><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
     else GdnLanesPrepQkKernel<false><<<dim3(16+1,a.chunks*64/kGdnPrepRows),256,0,stream>>>(a);
   }
 }
-
-// the halo q/k rows of a whole GdnPrepEpi part (`a` holds the part), before its scan runs as
-// pieces with qk_rows. The rows are those that LaunchGdnPrepQk preps for the part, from the history at its start.
 #ifndef MODULAR_BUILD
 inline
 #endif
 void LaunchGdnPrepQkHalo(GdnPrefill a,hipStream_t stream,int halo) {
   ValidateGdnPrefill(a);
   if (halo<=0 || 2048%halo || a.qk_rows) {
-    std::fprintf(stderr,"GDN prep epilogue: the halo of a part needs a row tile that divides 2,048\n");
-    std::abort();
+    std::fprintf(stderr,"GDN prep epilogue: the halo of a part needs a row tile that divides 2,048\n"); std::abort();
   }
-  if (a.qk_fp16) {
-    GdnLanesPrepQkKernel<true><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
-    return;
-  }
-  GdnLanesPrepQkKernel<false><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+  if (a.qk_fp16) GdnLanesPrepQkKernel<true,3><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
+  else GdnLanesPrepQkKernel<false,3><<<dim3(16,(a.input.R+halo-1)/halo),256,0,stream>>>(a,halo,0);
 }
 
 #ifndef MODULAR_BUILD

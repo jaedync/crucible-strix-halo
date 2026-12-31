@@ -16,7 +16,7 @@
 
 namespace crucible::qwen4 {
 
-template <int BITS>
+template <int BITS, bool TILE_PAIR = false>
 __global__ void __launch_bounds__(64) Bf16DraftQuantizeBlocksKernel(const uint16_t* __restrict__ W_bf16,
                                                                     const int* __restrict__ block_ids,
                                                                     int dst_block0, uint32_t* __restrict__ words,
@@ -80,8 +80,17 @@ __global__ void __launch_bounds__(64) Bf16DraftQuantizeBlocksKernel(const uint16
     w4[wi] |= q << sh;
   }
 
-  reinterpret_cast<uint4*>(words)[dst_row * L + g] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
-  scales[dst_row * L + g] = __float2half(best_s);
+  if constexpr (TILE_PAIR && BITS == 2) {
+    constexpr int kLP = L / 2;
+    const size_t tile = dst_row >> 4;
+    const int r16 = int(dst_row & 15);
+    const size_t dst_idx = (tile * kLP + (g >> 1)) * 32 + (g & 1) * 16 + r16;
+    reinterpret_cast<uint4*>(words)[dst_idx] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+    scales[dst_idx] = __float2half(best_s);
+  } else {
+    reinterpret_cast<uint4*>(words)[dst_row * L + g] = make_uint4(w4[0], w4[1], w4[2], w4[3]);
+    scales[dst_row * L + g] = __float2half(best_s);
+  }
 }
 
 __global__ void __launch_bounds__(256) Bf16DraftPackXKernel(const float* __restrict__ x, __half* __restrict__ xh,
@@ -246,9 +255,9 @@ __global__ void __launch_bounds__(256) Bf16DraftQChoiceKernel(const float* __res
 class Bf16DraftQuantHead {
  public:
   Bf16DraftQuantHead(const uint16_t* W_bf16, const int* dev_ids, int blocks, int cap_blocks, int bits,
-                     ::crucible::huff_bf16::Bf16HuffmanDeviceView W_huff = {})
+                     ::crucible::huff_bf16::Bf16HuffmanDeviceView W_huff = {}, bool use_wmma = false)
       : W_bf16_(W_bf16), W_huff_(W_huff), bits_(bits), blocks_(blocks),
-        cap_blocks_(std::min(cap_blocks, kDraftQMaxBlocks)) {
+        cap_blocks_(std::min(cap_blocks, kDraftQMaxBlocks)), wmma_q2_(use_wmma && bits == 2) {
     if ((bits != 4 && bits != 2) || blocks < 1 || blocks > cap_blocks_) {
       std::fprintf(stderr, "BF16 low-bit draft head needs 2 or 4 bits and 1..%d blocks\n", cap_blocks_);
       std::exit(2);
@@ -274,6 +283,9 @@ class Bf16DraftQuantHead {
     if (float* p = std::exchange(maxima_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (int* p = std::exchange(chosen_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
     if (float* p = std::exchange(rescored_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (uint16_t* p = std::exchange(huff_tmp_w_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    if (int* p = std::exchange(huff_tmp_ids_, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+    huff_tmp_cap_ = 0;
   }
   Bf16DraftQuantHead(const Bf16DraftQuantHead&) = delete;
   Bf16DraftQuantHead& operator=(const Bf16DraftQuantHead&) = delete;
@@ -320,44 +332,64 @@ class Bf16DraftQuantHead {
   }
 
  private:
-  void QuantizeRange(const int* dev_ids, int dst_block0, int count, hipStream_t stream = nullptr) {
+  void LaunchQuantize(const uint16_t* src_w, const int* src_ids, int dst_block0, int count, hipStream_t stream) {
     const int grid = count * 128;
+    if (bits_ == 4) {
+      Bf16DraftQuantizeBlocksKernel<4, false><<<grid, DraftQLoads(kHidden, 4), 0, stream>>>(
+          src_w, src_ids, dst_block0, words_, scales_);
+    } else if (wmma_q2_) {
+      Bf16DraftQuantizeBlocksKernel<2, true><<<grid, DraftQLoads(kHidden, 2), 0, stream>>>(
+          src_w, src_ids, dst_block0, words_, scales_);
+    } else {
+      Bf16DraftQuantizeBlocksKernel<2, false><<<grid, DraftQLoads(kHidden, 2), 0, stream>>>(
+          src_w, src_ids, dst_block0, words_, scales_);
+    }
+  }
+
+  void QuantizeRange(const int* dev_ids, int dst_block0, int count, hipStream_t stream = nullptr) {
     if (!W_bf16_ && W_huff_.Valid()) {
-      struct TmpGuard {
-        uint16_t* w = nullptr;
-        int* ids = nullptr;
-        ~TmpGuard() {
-          if (int* p = std::exchange(ids, nullptr)) HIP_OK_CLEANUP(hipFree(p));
-          if (uint16_t* p = std::exchange(w, nullptr)) HIP_OK_CLEANUP(hipFree(p));
+      constexpr int kHuffChunk = 64;  // 32 MiB persistent scratch; eliminates per-append hipMalloc and stream sync.
+      const int need = std::min(count, kHuffChunk);
+      if (need > huff_tmp_cap_) {
+        if (huff_tmp_w_) HIP_OK(hipStreamSynchronize(stream));
+        uint16_t* new_w = nullptr;
+        int* new_ids = nullptr;
+        try {
+          HIP_OK(hipMalloc(&new_w, static_cast<size_t>(need) * 128 * kHidden * sizeof(uint16_t)));
+          HIP_OK(hipMalloc(&new_ids, static_cast<size_t>(need) * sizeof(int)));
+          std::vector<int> seq_ids(static_cast<size_t>(need));
+          for (int i = 0; i < need; ++i) seq_ids[static_cast<size_t>(i)] = i;
+          HIP_OK(hipMemcpy(new_ids, seq_ids.data(), static_cast<size_t>(need) * sizeof(int), hipMemcpyHostToDevice));
+        } catch (...) {
+          if (new_ids) HIP_OK_CLEANUP(hipFree(new_ids));
+          if (new_w) HIP_OK_CLEANUP(hipFree(new_w));
+          throw;
         }
-      } tmp;
-      HIP_OK(hipMalloc(&tmp.w, static_cast<size_t>(count) * 128 * kHidden * sizeof(uint16_t)));
-      HIP_OK(hipMalloc(&tmp.ids, static_cast<size_t>(count) * sizeof(int)));
-      std::vector<int> seq_ids(static_cast<size_t>(count));
-      for (int i = 0; i < count; ++i) seq_ids[static_cast<size_t>(i)] = i;
-      HIP_OK(hipMemcpyAsync(tmp.ids, seq_ids.data(), static_cast<size_t>(count) * sizeof(int), hipMemcpyHostToDevice,
-                            stream));
-      ::crucible::huff_bf16::LaunchBf16HuffmanUnpackBlocks(W_huff_, dev_ids, count, tmp.w, stream);
-      if (bits_ == 4)
-        Bf16DraftQuantizeBlocksKernel<4><<<grid, DraftQLoads(kHidden, 4), 0, stream>>>(tmp.w, tmp.ids, dst_block0,
-                                                                                       words_, scales_);
-      else
-        Bf16DraftQuantizeBlocksKernel<2><<<grid, DraftQLoads(kHidden, 2), 0, stream>>>(tmp.w, tmp.ids, dst_block0,
-                                                                                       words_, scales_);
-      HIP_OK(hipStreamSynchronize(stream));
+        if (uint16_t* old_w = std::exchange(huff_tmp_w_, new_w)) HIP_OK_CLEANUP(hipFree(old_w));
+        if (int* old_ids = std::exchange(huff_tmp_ids_, new_ids)) HIP_OK_CLEANUP(hipFree(old_ids));
+        huff_tmp_cap_ = need;
+      }
+      for (int off = 0; off < count; off += huff_tmp_cap_) {
+        const int c = std::min(huff_tmp_cap_, count - off);
+        ::crucible::huff_bf16::LaunchBf16HuffmanUnpackBlocks(W_huff_, dev_ids + off, c, huff_tmp_w_, stream);
+        LaunchQuantize(huff_tmp_w_, huff_tmp_ids_, dst_block0 + off, c, stream);
+      }
       return;
     }
-    if (bits_ == 4)
-      Bf16DraftQuantizeBlocksKernel<4><<<grid, DraftQLoads(kHidden, 4), 0, stream>>>(W_bf16_, dev_ids, dst_block0,
-                                                                                     words_, scales_);
-    else
-      Bf16DraftQuantizeBlocksKernel<2><<<grid, DraftQLoads(kHidden, 2), 0, stream>>>(W_bf16_, dev_ids, dst_block0,
-                                                                                     words_, scales_);
+    LaunchQuantize(W_bf16_, dev_ids, dst_block0, count, stream);
   }
 
   template <int BITS>
   void LaunchCoarse(const __half* xh, int n, int V, float* logits, hipStream_t stream) const {
     const auto* w = reinterpret_cast<const uint4*>(words_);
+    if constexpr (BITS == 2) {
+      if (wmma_q2_) {
+        if (n == 1) DraftQ2TileVecKernel<1><<<blocks_, 256, 0, stream>>>(w, scales_, xh, n, V, logits, maxima_);
+        else if (n == 2) DraftQ2TileVecKernel<2><<<blocks_, 256, 0, stream>>>(w, scales_, xh, n, V, logits, maxima_);
+        else DraftQ2WmmaKernel<<<blocks_, 256, 0, stream>>>(w, scales_, xh, n, V, logits, maxima_);
+        return;
+      }
+    }
     // DraftQGemvKernel supports NR <= 8, so chunk n > 8 cleanly in steps of 8 rows (matches DraftQuantHead::Launch).
     for (int r0 = 0; r0 < n; r0 += 8) {
       const int cn = std::min(8, n - r0);
@@ -376,11 +408,15 @@ class Bf16DraftQuantHead {
   const uint16_t* W_bf16_;
   ::crucible::huff_bf16::Bf16HuffmanDeviceView W_huff_;
   int bits_, blocks_, cap_blocks_;
+  bool wmma_q2_ = false;
   uint32_t* words_ = nullptr;
   __half* scales_ = nullptr;
   float* maxima_ = nullptr;
   int* chosen_ = nullptr;
   float* rescored_ = nullptr;
+  uint16_t* huff_tmp_w_ = nullptr;
+  int* huff_tmp_ids_ = nullptr;
+  int huff_tmp_cap_ = 0;
 };
 
 }  // namespace crucible::qwen4

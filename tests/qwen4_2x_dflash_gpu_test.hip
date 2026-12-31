@@ -309,8 +309,8 @@ void TestDFlashSlidingAttnGqa() {
   float *d_Q = AllocCopy(Q), *d_Kb = AllocCopy(Kblk), *d_Vb = AllocCopy(Vblk);
   uint16_t *d_Kc = AllocCopy(Kctx), *d_Vc = AllocCopy(Vctx);
   float *d_out = AllocZero<float>(kB * kDFlashHidden);
-  float *d_pacc = AllocZero<float>(kB * kDFlashQHeads * kDFlashAttnSplits * kDFlashHeadDim);
-  float *d_pml = AllocZero<float>(kB * kDFlashQHeads * kDFlashAttnSplits * 2);
+  float *d_pacc = AllocZero<float>(kB * kDFlashQHeads * kDFlashAttnMaxSplits * kDFlashHeadDim);
+  float *d_pml = AllocZero<float>(kB * kDFlashQHeads * kDFlashAttnMaxSplits * 2);
 
   bool ok = true;
   for (int pos : {128, 1024, 2100}) {
@@ -344,6 +344,52 @@ void TestDFlashSlidingAttnGqa() {
                 pos, splits, mx, us, us * 5.f / 1000.f);
   }
   Check(ok, "DFlashSlidingAttnGqa matches DFlashSlidingAttnRef across pos=128, 1024, 2100");
+  bool ok_wmma = true;
+  for (int pos : {128, 1024, 2100}) {
+    std::vector<float> ref(kB * kDFlashHidden);
+    DFlashSlidingAttnRef(Q.data(), Kctx.data(), Vctx.data(), Kblk.data(), Vblk.data(), ref.data(), pos, pos);
+    DFlashStep st{pos, 0, std::max(0, pos - kDFlashWindow), nullptr};
+    const int sp = DFlash2Drafter::Splits(st);
+    DFlashSlidingAttnWmmaKernel<true><<<dim3(kDFlashKvHeads, 1, sp), 128>>>(
+        d_Q, d_Kc, d_Vc, d_Kb, d_Vb, d_out, d_pacc, d_pml, st, kB, sp);
+    DFlashSlidingAttnReduceKernel<<<dim3(kDFlashQHeads, kB), 32>>>(d_pacc, d_pml, d_out, sp);
+    auto got = CopyBack(d_out, kB * kDFlashHidden);
+    float mx = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) mx = std::max(mx, std::fabs(got[i] - ref[i]));
+    if (mx > 3e-2f) ok_wmma = false;
+    std::printf("  DFlashSlidingAttnWmma pos=%4d splits=%2d: max_abs=%.2e\n", pos, sp, mx);
+  }
+  Check(ok_wmma, "DFlashSlidingAttnWmma matches DFlashSlidingAttnRef across pos=128, 1024, 2100");
+  // Regression check: DFlashQ4ConvSplit4Kernel + DFlashConvPrepareSplit4Kernel (O=512 -> 32x4 blocks)
+  // vs DFlashQ4WmmaKernel + DFlashConvPrepareKernel across all 512 conv projection channels (d0_0/d0_1/d1_0/d1_1).
+  {
+    std::vector<uint16_t> w_bf16(size_t(kDFlashConvProjOut) * kDFlashHidden);
+    std::vector<uint16_t> base0(size_t(2) * kDFlashHidden);
+    for (auto& v : w_bf16) v = DFlashFloatToBf16(u(rng));
+    for (auto& v : base0) v = DFlashFloatToBf16(u(rng));
+    uint16_t *d_wbf = AllocCopy(w_bf16), *d_b0 = AllocCopy(base0);
+    uint4* d_wq = AllocZero<uint4>(DFlashQ4WordsBytes(kDFlashConvProjOut, kDFlashHidden) / sizeof(uint4));
+    __half* d_sq = AllocZero<__half>(DFlashQ4ScalesBytes(kDFlashConvProjOut, kDFlashHidden) / sizeof(__half));
+    DFlashQuantizeBf16ToQ4Kernel<<<kDFlashConvProjOut, 256>>>(d_wbf, kDFlashConvProjOut, kDFlashHidden, d_wq, d_sq);
+    float *d_p0 = AllocZero<float>(kB * kDFlashConvProjOut);
+    float *d_p4 = AllocZero<float>(4 * kB * kDFlashConvProjOut);
+    float *d_y0 = AllocZero<float>(kB * kDFlashHidden), *d_y1 = AllocZero<float>(kB * kDFlashHidden);
+    float *d_d0 = AllocZero<float>(kB * 2 * kDFlashConvGroups), *d_d1 = AllocZero<float>(kB * 2 * kDFlashConvGroups);
+    DFlashQ4WmmaKernel<false><<<kDFlashConvProjOut / 16, 128>>>(d_wq, d_sq, d_Q, kDFlashHidden, kDFlashConvProjOut, kDFlashHidden, kB, d_p0);
+    DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, kB), 256>>>(d_p0, d_Q, d_b0, d_y0, d_d0, kB, kDFlashMaxBlock);
+    DFlashQ4ConvSplit4Kernel<<<dim3(kDFlashConvProjOut / 16, 4), 128>>>(d_wq, d_sq, d_Q, kB, d_p4);
+    DFlashConvPrepareSplit4Kernel<<<dim3(kDFlashHidden / 256, kB), 256>>>(d_p4, d_Q, d_b0, d_y1, d_d1, kB, kDFlashMaxBlock);
+    auto hy0 = CopyBack(d_y0, kB * kDFlashHidden), hy1 = CopyBack(d_y1, kB * kDFlashHidden);
+    auto hd0 = CopyBack(d_d0, kB * 2 * kDFlashConvGroups), hd1 = CopyBack(d_d1, kB * 2 * kDFlashConvGroups);
+    float my = 0.f, md = 0.f;
+    for (size_t i = 0; i < hy0.size(); ++i) my = std::max(my, std::fabs(hy0[i] - hy1[i]));
+    for (size_t i = 0; i < hd0.size(); ++i) md = std::max(md, std::fabs(hd0[i] - hd1[i]));
+    std::printf("  DFlashQ4ConvSplit4+Prepare O=%d: max_y=%.2e max_d1=%.2e\n", kDFlashConvProjOut, my, md);
+    Check(my <= 2e-2f && md <= 2e-2f, "DFlashQ4ConvSplit4+PrepareSplit4 matches DFlashQ4Wmma+Prepare across all 512 channels (<=1 BF16 ULP)");
+    HIP_OK(hipFree(d_wbf)); HIP_OK(hipFree(d_b0)); HIP_OK(hipFree(d_wq)); HIP_OK(hipFree(d_sq));
+    HIP_OK(hipFree(d_p0)); HIP_OK(hipFree(d_p4)); HIP_OK(hipFree(d_y0)); HIP_OK(hipFree(d_y1));
+    HIP_OK(hipFree(d_d0)); HIP_OK(hipFree(d_d1));
+  }
   HIP_OK(hipFree(d_Q)); HIP_OK(hipFree(d_Kb)); HIP_OK(hipFree(d_Vb));
   HIP_OK(hipFree(d_Kc)); HIP_OK(hipFree(d_Vc));
   HIP_OK(hipFree(d_out)); HIP_OK(hipFree(d_pacc)); HIP_OK(hipFree(d_pml));

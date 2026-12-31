@@ -383,7 +383,7 @@ class Engine {
           SequenceState& s = *sequences_.at(size_t(slot));
           if (restore) {
             HIP_OK(hipMemcpy(const_cast<uint8_t*>(s.FixedSlabBase()), host_buf, s.FixedSlabBytes(), hipMemcpyHostToDevice));
-            s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false;
+            s.gdn_lazy = s.gdn_bf16 = s.gdn_bf16_unknown = false; gdn_deferred_.erase(&s);
             return true;
           }
           static_assert(kGdnPendFloats == kPend, "host pending-row fold layout must match GdnKernel");
@@ -412,8 +412,8 @@ class Engine {
           }
           return FoldSequenceSlabPendingGdn(host_buf, s, SequenceState::PendBytes(), fold_rows, was_bf16);
         },
-        [this](int dst_slot, int src_slot) { return CopyPagedSlotState(dst_slot, src_slot); },
-        [this](int slot, uint8_t* host_buf, size_t token_pos) { return SavePagedCut(slot, host_buf, token_pos); });
+        [this](int dst_slot, int src_slot) { FlushGdnDeferred(*sequences_.at(src_slot)); gdn_deferred_.erase(sequences_.at(dst_slot).get()); return CopyPagedSlotState(dst_slot, src_slot); },
+        [this](int slot, uint8_t* host_buf, size_t token_pos) { FlushGdnDeferred(*sequences_.at(slot)); return SavePagedCut(slot, host_buf, token_pos); });
     paged_kv_ctrl_ = std::make_unique<QsaUnifiedKvController>(*paged_kv_slab_, opts);
     AllocatePagedCut();
 
@@ -520,10 +520,10 @@ class Engine {
         return ResolveDraftHeadBits(raw);
       }();
       if (!dense && bf16_q_bits > 0) {
-        const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
-                                     : (int)blocks.size();
+        const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, kVocab / 128) : (int)blocks.size();
         bf16_draft_q_ = std::make_unique<qwen4::Bf16DraftQuantHead>(
-            m_.head.bf16, bf16_draft_blocks_dev_, (int)blocks.size(), cap_blocks, bf16_q_bits, m_.head.huff);
+            m_.head.bf16, bf16_draft_blocks_dev_, (int)blocks.size(), cap_blocks, bf16_q_bits, m_.head.huff,
+            dflash2_ != nullptr && bf16_q_bits == 2);
         HIP_OK(hipDeviceSynchronize());
         std::fprintf(stderr, "draft head q%d (BF16 GPU-quantized): %d tokens, %.2f MB coarse copy, %d blocks rescored\n",
                      bf16_q_bits, bf16_draft_q_->Vocabulary(), bf16_draft_q_->Bytes() / 1e6, kDraftQBlocks);
@@ -565,8 +565,7 @@ class Engine {
       return ResolveDraftHeadBits(raw);
     }();
     if (exl3_q_bits > 0) {
-      const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, std::max((int)blocks.size() + 256, 768))
-                                   : (int)blocks.size();
+      const int cap_blocks = adapt ? std::min(kDraftQMaxBlocks, kVocab / 128) : (int)blocks.size();
       // Use WMMA tile-pair layout for DFlash2 multi-row drafting (n=3..16); keep DraftQGemv for MTP (n=1).
       draft_q_ = std::make_unique<DraftQuantHead>(m_.head, block_head_->Weights(), blocks, exl3_q_bits, cap_blocks,
                                                   !build_front);
@@ -668,13 +667,18 @@ class Engine {
   qwen4::DFlashSelection ReplayDFlash(int slot, qwen4::DFlashStep step, int block_size = qwen4::kDFlashBlock) {
     const int B = std::clamp(block_size, qwen4::kDFlashBlock, qwen4::kDFlashMaxBlock);
     const int rows = B - 1;
-    const Group& hg = PlansFor(rows).head;
-    const int width = draft_q_->Vocabulary();
+    const bool bf16_head = m_.head.IsBf16();
+    const Group* hg = bf16_head ? nullptr : &PlansFor(rows).head;
+    const int width = bf16_head ? bf16_draft_q_->Vocabulary() : draft_q_->Vocabulary();
     const auto stream = draft_graph_.Replay({slot, dflash2_->Splits(step), width, B}, step,
         [&](hipStream_t capture, qwen4::DFlashStep params) {
           dflash2_->ForwardBlock(m_.embed, nullptr, true, slot, params, x_, capture, {}, B);
-          LinInKernel<<<(hg.nin + 7) / 8, 256, 0, capture>>>(hg.d_jobs, hg.d_in, hg.nin);
-          draft_q_->Score(hg.jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          if (bf16_head) {
+            bf16_draft_q_->Score(x_, xh_, rows, logits_, draft_blocks_, nullptr, capture);
+          } else {
+            LinInKernel<<<(hg->nin + 7) / 8, 256, 0, capture>>>(hg->d_jobs, hg->d_in, hg->nin);
+            draft_q_->Score(hg->jobs[0].xh, rows, logits_, draft_blocks_, nullptr, capture);
+          }
           dflash2_->LaunchSelector(x_, logits_, width, width, draft_blocks_, params, capture, {}, rows);
         });
     return dflash2_->ReadSelection(stream, rows);
@@ -700,7 +704,8 @@ class Engine {
     const int proposals = B - 1;
     const auto step = dflash2_->Step(slot, cur_pos, anchor_tok);
     head_screen_ws_.active = false;
-    if (peers.empty() && !prof_ && !full_head && draft_blocks_ && draft_q_ && !m_.head.IsBf16())
+    if (peers.empty() && !prof_ && !full_head && draft_blocks_ &&
+        ((!m_.head.IsBf16() && draft_q_) || (m_.head.IsBf16() && bf16_draft_q_)))
       return ReplayDFlash(slot, step, B);
     profile_scope_ = "dflash2:";
     Mark("start");
@@ -759,7 +764,7 @@ class Engine {
       HIP_OK(hipMemset(const_cast<void*>(span.pointer), 0, span.bytes));
     sequence_->hist.clear();
     sequence_->retained.Reset();
-    sequence_->gdn_lazy = false;
+    sequence_->gdn_lazy = false; gdn_deferred_.erase(sequence_);
     sequence_->gdn_bf16 = false;
     sequence_->gdn_bf16_unknown = false;
     DraftHead({}, true);
@@ -865,7 +870,14 @@ class Engine {
   // S_true in every GDN state of `s` before a small-row forward reads it (a bulk prefill or a restore may
   // have left the lazy form, prefill_gdn.h). Once per request; a no-op kernel for heads whose scale is 1.
   // When CRUCIBLE_GDN_STATE_BF16=1, also packs the materialized state into tight BF16 once before decode/verify.
-  void MaterializeGdn(SequenceState& s) {
+  void FlushGdnDeferred(SequenceState& s) {
+    auto it = gdn_deferred_.find(&s);
+    if (it == gdn_deferred_.end() || it->second <= 0) return;
+    const int n = std::exchange(it->second, 0);
+    for (const auto& [layer, state] : s.gstate) LaunchGdnFlushDeferred(state, s.gpend.at(layer), n, s.gdn_bf16);
+  }
+  void MaterializeGdn(SequenceState& s, bool allow_deferred = false) {
+    if (!allow_deferred) FlushGdnDeferred(s);
     if (NeedGdnMaterializeFp32Unpack(gdn_state_bf16_, s.gdn_bf16, s.gdn_bf16_unknown)) EnsureGdnFp32(s);
     if (s.gdn_lazy) {
       std::vector<float*> states;
@@ -881,6 +893,7 @@ class Engine {
     }
   }
   void EnsureGdnFp32(SequenceState& s) {
+    FlushGdnDeferred(s);
     if (!NeedGdnUnpackToFp32(s.gdn_bf16, s.gdn_bf16_unknown)) return;
     std::vector<float*> states;
     for (const auto& [layer, state] : s.gstate) states.push_back(state);
@@ -920,8 +933,14 @@ class Engine {
       std::exit(1);
     }
     sequence_->hist.insert(sequence_->hist.end(), tokens, tokens + R);
-    MaterializeGdn(*sequence_);
     const Plans& P = PlansFor(R);
+    bool peft_gdn = false;
+    for (int l = 0; l < kLayers && !peft_gdn; ++l) peft_gdn = peft_lora_.HasGdnLayer(l);
+    const bool can_defer = P.policy.blocks == 0 && R == 1 && replay == 0 && commit == 1 && batch_streams_.empty() &&
+                           !VerificationSpansActive() && GdnVerifyOn(1) && !PersistentGdnOn() && !ActivePassLoop() && !peft_gdn;
+    MaterializeGdn(*sequence_, can_defer);
+    int gdn_replay = replay, gdn_commit = commit;
+    if (can_defer) { int& d = gdn_deferred_[sequence_]; gdn_replay = d; gdn_commit = (d + 1 < kGdnDeferPeriod) ? 0 : 1; d = gdn_commit ? 0 : (d + 1); }
     lookahead_.Start(P.policy);
     host_tokens_.CopyTo(tok_, tokens, R);
     host_rows_.FillTo(rows_, R * kPleHeads, [&](int64_t* rows) { PleRows(pos0, R, rows); });
@@ -935,7 +954,7 @@ class Engine {
     LoopPassScope loop_scope(loop_active_passes_, loop_pass_, ActivePassLoop());
     RunActiveTrunk(R, H_, kWide,
                    [&](int) { Ple(R, pos0); Mark("ple"); },
-                   [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, replay, commit); },
+                   [&](int l) { Block(l, m_.L[l], P.L[l], R, pos0, gdn_replay, gdn_commit); },
                    [&](int l) {
                      Dump(dump, l + 1, R);
                    });
@@ -1257,7 +1276,7 @@ class Engine {
                             ldh * sizeof(float), kWide * sizeof(float), rows, hipMemcpyDeviceToDevice, 0));
   }
   void Truncate(size_t n) {
-    overlap_logits_.Clear();
+    FlushGdnDeferred(*sequence_); overlap_logits_.Clear();
     const std::string state_error = sequence_->retained.Truncate(n);
     if (!state_error.empty()) {
       std::fprintf(stderr, "truncate state error: %s; use Reset() to start a new sequence\n", state_error.c_str());
@@ -1286,7 +1305,7 @@ class Engine {
     if (!confidence_ || size_t(row) >= confidence_->Rows().size()) throw std::logic_error("missing target head row");
     return ConfidenceTracker::DeviceConfidence(confidence_->Rows()[row]);
   }
-  SequenceState& ActiveSequence() { return *sequence_; }
+  SequenceState& ActiveSequence() { FlushGdnDeferred(*sequence_); return *sequence_; }
 
   // ---- image input (serve --vision 1) ----
   void EnableVision(const std::string& dir) {
@@ -4545,6 +4564,7 @@ class Engine {
   // CRUCIBLE_GDN_VERIFY (gdn_verify_switch.h): resolved here so a bad value stops the engine at start, not at the first
   // GDN launch. The launch paths read the same value through GdnVerifyOn.
   [[maybe_unused]] const int gdn_verify_ = GdnVerifyMinRows();
+  std::unordered_map<const SequenceState*, int> gdn_deferred_;
   // CRUCIBLE_GDN_STATE_BF16=auto selects BF16 state on Qwen4 and Flash-Next in numerics B.
   // CRUCIBLE_EXACT=1 or CRUCIBLE_PERSISTENT_GDN=1 keeps auto on FP32.
   const bool gdn_state_bf16_ = [this] {

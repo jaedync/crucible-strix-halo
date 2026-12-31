@@ -68,13 +68,12 @@ __global__ void __launch_bounds__(256) QsaUnionBuildKernel(QsaArgs a, QsaUnion u
   // masks of one contiguous span, thread m scans mask m over the spans, and
   // each thread writes its span. Steps of one mask then leave whole WMMA row
   // tiles idle in the flash kernel. The order is deterministic.
-  const int span = (blocks + 255) / 256, b0 = t * span, b1 = min(blocks, b0 + span);
-  for (int m = 0; m < 16; ++m) cnt[m][t] = 0;
-  for (int b = b0; b < b1; ++b) ++cnt[mask[b]][t];
+  const int active = min(256, blocks), span = (blocks + 255) / 256, b0 = t * span, b1 = min(blocks, b0 + span);
+  if (t < active) { for (int m = 0; m < 16; ++m) cnt[m][t] = 0; for (int b = b0; b < b1; ++b) ++cnt[mask[b]][t]; }
   __syncthreads();
   if (t < 16) {
     int run = 0;
-    for (int i = 0; i < 256; ++i) { const int c = cnt[t][i]; cnt[t][i] = run; run += c; }
+    for (int i = 0; i < active; ++i) { const int c = cnt[t][i]; cnt[t][i] = run; run += c; }
     total[t] = run;
   }
   __syncthreads();
@@ -85,7 +84,7 @@ __global__ void __launch_bounds__(256) QsaUnionBuildKernel(QsaArgs a, QsaUnion u
   }
   __syncthreads();
   int* list = u.list + (size_t)tile * kUnionCap;
-  for (int b = b0; b < b1; ++b) {
+  if (t < active) for (int b = b0; b < b1; ++b) {
     const int m = mask[b];
     if (m) list[base[m] + cnt[m][t]++] = b | m << 24;
   }
@@ -1194,13 +1193,12 @@ __global__ void __launch_bounds__(256) QsaUnionBuild8Kernel(QsaArgs a, QsaUnion 
     }
     __syncthreads();
   }
-  const int span = (blocks + 255) / 256, b0 = t * span, b1 = min(blocks, b0 + span);
-  for (int tm = 0; tm < 16; ++tm) cnt[tm][t] = 0;
-  for (int b = b0; b < b1; ++b) ++cnt[QsaUnion8TileMaskOf(mask[b])][t];
+  const int active = min(256, blocks), span = (blocks + 255) / 256, b0 = t * span, b1 = min(blocks, b0 + span);
+  if (t < active) { for (int tm = 0; tm < 16; ++tm) cnt[tm][t] = 0; for (int b = b0; b < b1; ++b) ++cnt[QsaUnion8TileMaskOf(mask[b])][t]; }
   __syncthreads();
   if (t < 16) {
     int run = 0;
-    for (int i = 0; i < 256; ++i) { const int c = cnt[t][i]; cnt[t][i] = run; run += c; }
+    for (int i = 0; i < active; ++i) { const int c = cnt[t][i]; cnt[t][i] = run; run += c; }
     total[t] = run;
   }
   __syncthreads();
@@ -1211,7 +1209,7 @@ __global__ void __launch_bounds__(256) QsaUnionBuild8Kernel(QsaArgs a, QsaUnion 
   }
   __syncthreads();
   int* list = u.list + (size_t)tile * kUnion8Cap;
-  for (int b = b0; b < b1; ++b) {
+  if (t < active) for (int b = b0; b < b1; ++b) {
     const unsigned char m = mask[b];
     if (m) {
       const int tm = QsaUnion8TileMaskOf(m);
@@ -1499,8 +1497,8 @@ __global__ void __launch_bounds__(Rows * 32) QsaUnionMergeKernel(QsaArgs a, QsaU
     merge.MergePairs(t, width);
     __syncthreads();
   }
-  merge.Count(t);
-  __syncthreads();
+  merge.CacheEntries(t); __syncthreads();
+  merge.Count(t); __syncthreads();
   if (t > 0 && t < 16) merge.Scan(t);
   __syncthreads();
   if (t == 0) u.count[tile] = merge.Bases();
@@ -1511,7 +1509,8 @@ __global__ void __launch_bounds__(Rows * 32) QsaUnionMergeKernel(QsaArgs a, QsaU
 template<int Rows>
 inline void LaunchQsaUnionBuild(QsaArgs q, QsaUnion u, hipStream_t stream = nullptr) {
   const int tiles = (q.R + Rows - 1) / Rows, end = q.pos0 + q.R;
-  if (!QsaUnionUseBitmap(end)) {
+  constexpr int kMergeMinEnd = (Rows == kUnion8Rows) ? 49152 : 8192;
+  if (!QsaUnionUseBitmap(end) || end > kMergeMinEnd) {
     constexpr int threads = QsaUnionMerge<Rows, kSelBlocks>::threads;
     QsaUnionMergeKernel<Rows><<<tiles, threads, 0, stream>>>(q, u);
   } else if constexpr (Rows == kUnion8Rows) {
