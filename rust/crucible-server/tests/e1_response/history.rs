@@ -111,7 +111,7 @@ proptest! {
             prop_assert_eq!(err.status, 400);
         } else {
             let request = responses_strict::prompt_request(request.unwrap(), &api);
-            let prompt = request.render_tools.as_ref().unwrap_or(&request.tools);
+            let prompt = request.render_tools.as_deref().unwrap_or(&request.tools);
             prop_assert_eq!(prompt.len(), flags.len());
             for (i, (flag, tagged)) in flags.iter().enumerate() {
                 prop_assert_eq!(strict(&request.tools[i]), Some(flag.unwrap_or(structured && !tagged)));

@@ -1,10 +1,12 @@
 //! Mistral v15 text framing. Inputs are the server's normalized OpenAI messages.
 use super::{control, ARGS, END_THINK, EOS, IMAGE, THINK, TOOL_CALLS};
+use crate::exact_cache::ExactCache;
 use crate::pyjson::{self, DumpOptions};
 use crate::reply_marks::{reply_text, Marks, ReplyMemory};
-use crate::{Dict, Error, Result, Value};
+use crate::{Error, Result, Value};
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Segment {
@@ -104,24 +106,35 @@ fn emit_message_content(
     }
 }
 
-fn available(tools: &[Value]) -> Result<String> {
-    let mut definitions = Vec::with_capacity(tools.len());
-    for tool in tools {
+/// The JSON text of the tool definitions. Agent clients send the same tools with every turn.
+fn available(tools: &[Value]) -> Result<Arc<String>> {
+    static DEFINITIONS: ExactCache<String> = ExactCache::new();
+    DEFINITIONS.get_or_compute("", &[tools], String::len, || definitions_json(tools))
+}
+
+/// json.dumps of [{"type": "function", "function": {"name", "description", "parameters"}}, ...], without a copy of the
+/// schemas.
+fn definitions_json(tools: &[Value]) -> Result<String> {
+    let options = DumpOptions::python(false);
+    let mut out = String::from("[");
+    for (at, tool) in tools.iter().enumerate() {
         let f = tool.get("function").ok_or_else(|| Error::Value("Missing function definition.".into()))?;
-        let spec = Dict::from([
-            ("name".into(), Value::str(field(f, "name")?)),
-            ("description".into(), Value::str(f.get("description").and_then(Value::as_str).unwrap_or_default())),
-            (
-                "parameters".into(),
-                f.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| Value::Dict(Dict::new())),
-            ),
-        ]);
-        definitions.push(Value::Dict(Dict::from([
-            ("type".into(), Value::str("function")),
-            ("function".into(), Value::Dict(spec)),
-        ])));
+        if at > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(r#"{"type": "function", "function": {"name": "#);
+        pyjson::write_string(&mut out, field(f, "name")?, false);
+        out.push_str(r#", "description": "#);
+        pyjson::write_string(&mut out, f.get("description").and_then(Value::as_str).unwrap_or_default(), false);
+        out.push_str(r#", "parameters": "#);
+        match f.get("parameters").filter(|p| !p.is_null()) {
+            Some(schema) => pyjson::dumps_append(&mut out, schema, &options).map_err(|e| Error::Value(e.to_string()))?,
+            None => out.push_str("{}"),
+        }
+        out.push_str("}}");
     }
-    json(&Value::List(definitions))
+    out.push(']');
+    Ok(out)
 }
 
 fn emit_call(out: &mut Vec<Segment>, call: &Value) -> Result<()> {
@@ -206,7 +219,7 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
                 if role == "user" {
                     if first {
                         if !tools.is_empty() {
-                            out.extend([Control(5), Text(available(tools)?), Control(6)]);
+                            out.extend([Control(5), Text(available(tools)?.as_ref().clone()), Control(6)]);
                         }
                         out.extend([Control(36), Text(format!(r#"{{"reasoning_effort": "{effort}"}}"#)), Control(37)]);
                         first = false;
@@ -295,4 +308,49 @@ pub fn prompt_with_replies<M: Borrow<Value>>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Dict;
+    use proptest::prelude::*;
+
+    /// The definitions as values, then their JSON text.
+    fn copied_definitions(tools: &[Value]) -> Result<String> {
+        let definition = |tool: &Value| -> Result<Value> {
+            let f = tool.get("function").ok_or_else(|| Error::Value("Missing function definition.".into()))?;
+            let function = Dict::from([
+                ("name".into(), Value::str(field(f, "name")?)),
+                ("description".into(), Value::str(f.get("description").and_then(Value::as_str).unwrap_or_default())),
+                (
+                    "parameters".into(),
+                    f.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(|| Value::Dict(Dict::new())),
+                ),
+            ]);
+            let tool = [("type".into(), Value::str("function")), ("function".into(), Value::Dict(function))];
+            Ok(Value::Dict(tool.into()))
+        };
+        json(&Value::List(tools.iter().map(definition).collect::<Result<_>>()?))
+    }
+
+    proptest! {
+        #[test]
+        fn definitions_equal_the_dump_of_their_values(tools in prop::collection::vec(prop::sample::select(&[
+            r#"{"type":"function","function":{"name":"a"}}"#,
+            r#"{"type":"function","function":{"name":"b","description":null,"parameters":null}}"#,
+            r#"{"function":{"parameters":{"b":[1,1.0,true,null,-0.0],"a":{}},"description":"é \"q\"\n","name":"c","strict":true}}"#,
+            r#"{"function":{"name":"c","description":"é","parameters":{"a":{},"b":[1,1.0]}}}"#,
+            r#"{"function":{"name":"d","description":7,"parameters":[]}}"#,
+            r#"{"function":{"description":"no name"}}"#,
+            r#"{"type":"function"}"#,
+        ][..]), 0..5)) {
+            let tools: Vec<Value> = tools.into_iter().map(|text| pyjson::loads(text).unwrap()).collect();
+            let expected = copied_definitions(&tools).map_err(|e| e.to_string());
+            // The first request leaves no entry, the second one fills it, and the third one reads it.
+            for _ in 0..3 {
+                prop_assert_eq!(available(&tools).map(|text| text.to_string()).map_err(|e| e.to_string()), expected.clone());
+            }
+        }
+    }
 }
