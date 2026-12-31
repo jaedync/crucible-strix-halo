@@ -1065,6 +1065,15 @@ void UnchangedFoldersKeepTheirCount() {
     hold.reset();
     same();
   }
+  // The count of a folder that something else removed leaves with the next scan.
+  for (const auto& folder : folders) fs::create_directories(folder), Put(folder / "note.txt", 10);
+  const fs::path removed = Unused(root, SlotFolder('8'), 2, 80);
+  kept.Scan(true, true);
+  const size_t counts = kept.KeptCounts();
+  assert(counts > 0);
+  fs::remove_all(removed);
+  same();
+  assert(kept.KeptCounts() == counts - 1);
   // A choice to remove always comes from a full walk: a file that changed in place counts with its size of now.
   const fs::path big = Unused(root, SlotFolder('9'), 2, 90);
   uint64_t total = 0;

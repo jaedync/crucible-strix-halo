@@ -16,6 +16,16 @@
 
 namespace fs = std::filesystem;
 
+// Counts the allocations of this thread down: the one that reaches 0 fails (-1: none fails).
+static thread_local long allocations_left = -1;
+void* operator new(size_t bytes) {
+  if (allocations_left >= 0 && allocations_left-- == 0) throw std::bad_alloc();
+  if (void* p = std::malloc(bytes ? bytes : 1)) return p;
+  throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+
 struct T {
   std::string name, dtype;
   std::vector<int64_t> shape;
@@ -186,6 +196,50 @@ static void PrefetchReadsHeadersAsOneThread() {
     ++(want.empty() ? loaded : refused);
   }
   assert(refused > 8 && loaded > 8);
+}
+
+// Each allocation of Prefetch fails once. No shard stays open that the checkpoint does not count, and a later Prefetch
+// gives all values.
+static void PrefetchWithoutMemoryClosesShards() {
+  const Pack pack;
+  std::string map;
+  std::vector<std::string> names;
+  for (int s = 0; s < 6; ++s) {
+    const std::string file = "part-" + std::to_string(s) + "-of-a-long-shard-name.safetensors";
+    names.push_back("layer." + std::to_string(s) + ".a.long.tensor.name");
+    Write(pack.At(file.c_str()), {{names.back(), "I16", {2}, uint8_t(s + 1)}});
+    map += (map.empty() ? "\"" : ",\"") + names.back() + "\":\"" + file + "\"";
+  }
+  pack.Index("{\"weight_map\":{" + map + "}}");
+  int refused = 0;
+  for (long fail = 0;; ++fail) {
+    const size_t before = OpenFiles();
+    bool done = false;
+    {
+      st::Checkpoint ck(pack.root.string());
+      allocations_left = fail;
+      try {
+        ck.Prefetch(names, 4);
+        done = allocations_left >= 0;  // the call needed fewer allocations
+      } catch (const std::bad_alloc&) {
+        ++refused;
+      }
+      allocations_left = -1;
+      assert(OpenFiles() == before + ck.MappedShardCount());
+      ck.Prefetch(names, 4);
+      for (int s = 0; s < 6; ++s) assert(First(ck, names[size_t(s)]) == s + 1);
+    }
+    assert(OpenFiles() == before);
+    if (done) break;
+  }
+  assert(refused > 20);
+}
+
+static void RunOnThreadsCallCount() {
+  for (const size_t threads : {0, 1, 2, 8}) {
+    std::atomic<size_t> calls{0};
+    assert(crucible::RunOnThreads(threads, [&] { ++calls; }) == threads && calls == threads);
+  }
 }
 
 // The sidecar path is a switch value, so it must name the file itself. A shard may be a link (a Hugging Face snapshot).
@@ -429,6 +483,8 @@ static void OverrideFdBindsSingleOpenAcrossPathSwap() {
 
 int main() {
   PrefetchReadsHeadersAsOneThread();
+  PrefetchWithoutMemoryClosesShards();
+  RunOnThreadsCallCount();
   OverrideFollowsNoLink();
   ReplacedNamesDropHeldValues();
   OverrideReportsItsNames();

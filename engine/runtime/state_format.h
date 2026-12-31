@@ -37,6 +37,7 @@ inline uint64_t StateRoundUp(uint64_t n) { return (n + kStateAlign - 1) / kState
 class StateChecksumStream {
  public:
   void Update(const uint8_t* p, size_t n) {
+    if (!n) return;  // an empty piece can have no address
     bytes_ += n;
     if (held_) {
       const size_t take = std::min(n, sizeof(tail_) - held_);
@@ -85,6 +86,7 @@ inline uint64_t StateChecksum(const uint8_t* p, size_t n) {
 // two describe the same data: a writer that finds the same checksums later writes the bytes of the digest.
 inline StateDigest DigestAndChecksumRanges(const SnapshotBytes& source, std::span<const StreamRange> ranges, size_t chunk,
                                            std::vector<uint64_t>& sums) {
+  if (!chunk) throw std::invalid_argument("a checksum chunk cannot be empty");
   constexpr size_t kSlice = size_t(64) << 10;  // both passes over a slice find it in the core's own cache
   Sha256 hash;
   StateChecksumStream sum;

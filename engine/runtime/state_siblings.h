@@ -18,6 +18,7 @@
 #include <ctime>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -230,6 +231,8 @@ class StateSiblings {
     return hold;
   }
 
+  // How many folders have a count that a scan can use again.
+  size_t KeptCounts() const { return walks_.size(); }
   // The bytes of the folders that no live engine held at the last Trim.
   uint64_t Bytes() const { return bytes_.load(std::memory_order_relaxed); }
 
@@ -250,6 +253,12 @@ class StateSiblings {
     std::sort(folders.begin(), folders.end(), [](const Folder& x, const Folder& y) {
       return x.used_ns != y.used_ns ? x.used_ns < y.used_ns : x.name < y.name;
     });
+    // A folder that something else removed, or that an engine holds now, needs no count.
+    if (kv_pages && !walks_.empty()) {
+      std::set<std::string_view> found;
+      for (const auto& folder : folders) found.insert(folder.name);
+      std::erase_if(walks_, [&](const auto& walk) { return !found.contains(walk.first); });
+    }
     return folders;
   }
 

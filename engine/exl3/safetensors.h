@@ -52,6 +52,16 @@ inline std::string BaseName(const std::string& path) { return path.substr(path.f
 // in its turn, and that read reports the error.
 struct HeaderRefused : std::exception {};
 inline thread_local bool reads_ahead = false;
+class ReadsAheadScope {
+ public:
+  ReadsAheadScope() noexcept : before_(reads_ahead) { reads_ahead = true; }
+  ~ReadsAheadScope() { reads_ahead = before_; }
+  ReadsAheadScope(const ReadsAheadScope&) = delete;
+  ReadsAheadScope& operator=(const ReadsAheadScope&) = delete;
+
+ private:
+  bool before_;
+};
 
 [[noreturn]] inline void Fail(const std::string& file, const std::string& tensor,
                              const std::string& reason) {
@@ -60,6 +70,9 @@ inline thread_local bool reads_ahead = false;
   crucible::LoadFatal("checkpoint error: " + BaseName(file) + ", tensor " + (tensor.empty() ? "<header>" : tensor) +
                       ": " + reason + "; check or replace the checkpoint");
 }
+
+// The text of an errno value. Several threads can call this at the same time; strerror gives no such promise.
+inline std::string ErrnoText(int error) { return std::system_category().message(error); }
 
 // Owns one file descriptor.
 class FdGuard {
@@ -89,7 +102,7 @@ inline std::optional<std::string> ReadRegularFileBounded(const std::string& path
   };
   const FdGuard fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK));
   struct stat sb{};
-  if (fd.Get() < 0 || fstat(fd.Get(), &sb) != 0) return fail(std::strerror(errno));
+  if (fd.Get() < 0 || fstat(fd.Get(), &sb) != 0) return fail(ErrnoText(errno));
   if (!S_ISREG(sb.st_mode)) return fail("not a regular file");
   const std::string too_large = "larger than " + std::to_string(limit) + " bytes";
   if (sb.st_size < 0 || uint64_t(sb.st_size) > limit) return fail(too_large);
@@ -100,7 +113,7 @@ inline std::optional<std::string> ReadRegularFileBounded(const std::string& path
     if (at == text.size()) text.resize(std::min(limit + 1, 2 * text.size()));
     const ssize_t got = read(fd.Get(), text.data() + at, text.size() - at);
     if (got < 0 && errno == EINTR) continue;
-    if (got < 0) return fail(std::strerror(errno));
+    if (got < 0) return fail(ErrnoText(errno));
     if (got == 0) break;
     at += size_t(got);
   }
@@ -452,7 +465,7 @@ class Checkpoint {
     const FdGuard fd(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
     if (fd.Get() < 0) {
       const int err = errno;
-      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+      Fail(path, "", "cannot open shard: " + ErrnoText(err));
     }
     return OverrideFd(fd.Get(), path, prefix, allow_empty, replaced_names);
   }
@@ -494,7 +507,7 @@ class Checkpoint {
     const auto it = maps_.find(file);
     if (it == maps_.end()) Fail(PathOf(file), "", "shard mapping was released");
     const int fd = fcntl(it->second.read_fd(), F_DUPFD_CLOEXEC, 0);
-    if (fd < 0) Fail(PathOf(file), "", "cannot share the shard descriptor: " + std::string(std::strerror(errno)));
+    if (fd < 0) Fail(PathOf(file), "", "cannot share the shard descriptor: " + ErrnoText(errno));
     return fd;
   }
   [[noreturn]] void Error(const std::string& name, const std::string& reason) const {
@@ -625,21 +638,21 @@ class Checkpoint {
       std::vector<std::optional<ParsedShard>> parsed(files.size());
       std::atomic<size_t> next{0};
       const auto work = [&] {
-        reads_ahead = true;
+        const ReadsAheadScope scope;
         for (size_t i; (i = next++) < files.size();) {
           try {
             parsed[i].emplace(ParseShard(*files[i], ck_.dir_ + "/" + *files[i], /*nofollow=*/false));
-          } catch (const std::exception&) {
+          } catch (...) {
             parsed[i].reset();  // LoadHeader reads this shard again and reports the error
           }
         }
-        reads_ahead = false;
       };
       crucible::RunOnThreads(workers, work);
       for (size_t i = 0; i < files.size(); ++i)
-        if (parsed[i]) ck_.ahead_.emplace(*files[i], std::move(*parsed[i]));
+        if (parsed[i]) shards_.emplace(*files[i], std::move(*parsed[i]));
+      ck_.ahead_ = &shards_;
     }
-    ~ReadAhead() { ck_.ahead_.clear(); }
+    ~ReadAhead() { ck_.ahead_ = nullptr; }
     ReadAhead(const ReadAhead&) = delete;
     ReadAhead& operator=(const ReadAhead&) = delete;
 
@@ -662,12 +675,13 @@ class Checkpoint {
       return files;
     }
     Checkpoint& ck_;
+    std::unordered_map<std::string, ParsedShard> shards_;  // by shard name; closes what LoadHeader did not take
   };
   static constexpr int kShortRead = -1, kNoMemory = -2;
   static std::string ReadFailure(int error) {
     if (error == kShortRead) return "short read";
     if (error == kNoMemory) return "cannot allocate memory for the value";
-    return "pread failed: " + std::string(std::strerror(error));
+    return "pread failed: " + ErrnoText(error);
   }
   // 0 on success, errno for a failed read, kShortRead for an early end of file.
   static int PreadAll(int fd, void* dst, size_t n, uint64_t offset) {
@@ -717,6 +731,12 @@ class Checkpoint {
       if (name.starts_with(prefix)) return true;
     return false;
   }
+  // The shard from ReadAhead when it has it, else read now.
+  ParsedShard TakeShard(const std::string& file, const std::string& path) {
+    if (ahead_)
+      if (auto held = ahead_->extract(file)) return std::move(held.mapped());
+    return ParseShard(file, path, /*nofollow=*/false);
+  }
   // Reads and checks the header, then adds the shard and its tensors together: an error changes nothing.
   void LoadHeader(const std::string& file, bool index_shard = true, std::string_view allowed_prefix = {},
                   bool exact_name = false) {
@@ -726,8 +746,7 @@ class Checkpoint {
         if (ti.file == file) CheckScope(path, name, allowed_prefix, exact_name);
       return;
     }
-    auto held_ahead = ahead_.extract(file);
-    ParsedShard parsed = held_ahead ? std::move(held_ahead.mapped()) : ParseShard(file, path, /*nofollow=*/false);
+    ParsedShard parsed = TakeShard(file, path);
     for (const auto* entry : parsed.order) CheckScope(path, entry->first, allowed_prefix, exact_name);
     const auto drop = [&](const std::string& name) { parsed.tensors.erase(parsed.tensors.find(name)); };
     size_t shadowed = 0;
@@ -764,7 +783,7 @@ class Checkpoint {
     struct stat sb{};
     if (fstat(fd, &sb) != 0) {
       const int err = errno;
-      Fail(path, "", "fstat failed: " + std::string(std::strerror(err)));
+      Fail(path, "", "fstat failed: " + ErrnoText(err));
     }
     if (!S_ISREG(sb.st_mode) || sb.st_size < 8)
       Fail(path, "", "shard is not a regular file or is shorter than 8 bytes");
@@ -776,7 +795,7 @@ class Checkpoint {
       read_fd = FdGuard(allow_path_fallback ? open(path.c_str(), fallback_flags) : fcntl(fd, F_DUPFD_CLOEXEC, 0));
     if (read_fd.Get() < 0) {
       const int err = errno;
-      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+      Fail(path, "", "cannot open shard: " + ErrnoText(err));
     }
     struct stat again{};
     if (fstat(read_fd.Get(), &again) != 0 || !S_ISREG(again.st_mode) || again.st_dev != sb.st_dev ||
@@ -785,7 +804,7 @@ class Checkpoint {
     void* p = mmap(nullptr, size_t(sb.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED) {
       const int err = errno;
-      Fail(path, "", "mmap failed: " + std::string(std::strerror(err)));
+      Fail(path, "", "mmap failed: " + ErrnoText(err));
     }
     MappedShard shard(static_cast<const uint8_t*>(p), size_t(sb.st_size), std::move(read_fd));
     posix_fadvise(shard.read_fd(), 0, 0, POSIX_FADV_RANDOM);
@@ -797,7 +816,7 @@ class Checkpoint {
     const FdGuard fd(open(path.c_str(), flags));
     if (fd.Get() < 0) {
       const int err = errno;
-      Fail(path, "", "cannot open shard: " + std::string(std::strerror(err)));
+      Fail(path, "", "cannot open shard: " + ErrnoText(err));
     }
     return MapOpenShard(fd.Get(), path, /*allow_path_fallback=*/true, flags);
   }
@@ -882,7 +901,7 @@ class Checkpoint {
   std::unordered_map<std::string, std::string> shard_of_;
   std::unordered_map<std::string, TensorInfo> tensors_;
   std::map<std::string, MappedShard> maps_;
-  std::unordered_map<std::string, ParsedShard> ahead_;  // headers that ReadAhead read; empty outside Prefetch
+  std::unordered_map<std::string, ParsedShard>* ahead_ = nullptr;  // the headers of ReadAhead, while Prefetch adds them
   std::unordered_set<std::string> wins_;
   std::vector<std::string> replaced_prefixes_;
   bool mixed_ = false;

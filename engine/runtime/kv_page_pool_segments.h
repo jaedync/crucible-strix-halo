@@ -21,23 +21,24 @@ struct KvPagePool::ColdPageScan {
   bool with_expired;
   size_t pid = 0;  // of the last page that Next gave
   size_t next = 0, segment = 0;
-  uint32_t left = 0;  // pages to give before the scan leaves the current segment
+  size_t segment_end = 0;  // of the current segment
+  uint32_t left = 0;       // pages to give before the scan leaves the current segment
 
   bool Next() noexcept {
-    while (left == 0) {
+    for (;;) {
+      for (; left > 0 && next < segment_end; ++next) {
+        const PageDesc& page = pool.pages_[next];
+        if (page.state != PageState::ColdCached || (page.expired && !with_expired)) continue;
+        --left;
+        pid = next++;
+        return true;
+      }
       if (segment == pool.segments_.size()) return false;
       const SegmentDesc& seg = pool.segments_[segment];
       left = seg.pages_cold - (with_expired ? 0 : seg.pages_expired);
       next = segment++ * pool.pages_per_segment_;
+      segment_end = next + pool.pages_per_segment_;
     }
-    for (; next < pool.pages_.size(); ++next) {
-      const PageDesc& page = pool.pages_[next];
-      if (page.state != PageState::ColdCached || (page.expired && !with_expired)) continue;
-      --left;
-      pid = next++;
-      return true;
-    }
-    return false;
   }
 };
 

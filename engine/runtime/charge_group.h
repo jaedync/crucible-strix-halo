@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 namespace crucible {
@@ -14,7 +15,7 @@ class ChargeGroup {
  public:
   // Adds `bytes` through `update(sum)`, which adds `sum` to the counter and returns the new state. One call of `update`
   // runs at a time, on the thread of a member of its group. A failure of `update` (an exception, or a result whose `ok`
-  // is false) goes to that member; each other member then runs its own update, as without a group.
+  // is false) goes to that member; each other member then runs its own update, still one at a time.
   template<class Update>
   Result Run(uint64_t bytes, Update&& update) {
     std::unique_lock lock(mutex_);
@@ -24,30 +25,19 @@ class ChargeGroup {
     changed_.wait(lock, [&] { return mine->state != State::Open ? mine->state != State::Running : !busy_; });
     if (mine->state == State::Done) return mine->result;
     if (mine->state == State::Failed) {
-      lock.unlock();
+      changed_.wait(lock, [&] { return !busy_; });
+      const Turn turn(*this, lock);
       return update(bytes);
     }
-    busy_ = true;
     open_.reset();
     mine->state = State::Running;
     const uint64_t sum = mine->bytes;
-    lock.unlock();
-    try {
-      Result result = update(sum);
-      bool ok = true;
-      if constexpr (requires { result.ok; }) ok = result.ok;
-      lock.lock();
-      if (!ok) {
-        Close(*mine, State::Failed);
-        return result;
-      }
-      mine->result = std::move(result);
-    } catch (...) {
-      if (!lock.owns_lock()) lock.lock();
-      Close(*mine, State::Failed);
-      throw;
-    }
-    Close(*mine, State::Done);
+    Turn turn(*this, lock, mine.get());
+    Result result = update(sum);
+    bool ok = true;
+    if constexpr (requires { result.ok; }) ok = result.ok;
+    if (!ok) return result;
+    turn.Finish(std::move(result));
     return mine->result;
   }
 
@@ -58,15 +48,39 @@ class ChargeGroup {
     uint64_t bytes = 0;
     Result result{};
   };
-  // Holds mutex_.
-  void Close(Group& group, State state) {
-    group.state = state;
-    busy_ = false;
-    changed_.notify_all();
-  }
+  // The right to run one update. It lets the mutex go for the update and takes it again at the end, also after an
+  // exception. A group that did not finish by then has failed.
+  class Turn {
+   public:
+    Turn(ChargeGroup& owner, std::unique_lock<std::mutex>& lock, Group* group = nullptr)
+        : owner_(owner), lock_(lock), group_(group) {
+      owner_.busy_ = true;
+      lock_.unlock();
+    }
+    ~Turn() {
+      if (!lock_.owns_lock()) lock_.lock();
+      if (group_ && group_->state == State::Running) group_->state = State::Failed;
+      owner_.busy_ = false;
+      owner_.changed_.notify_all();
+    }
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    // The move cannot fail, so an update that worked always ends its group as done.
+    void Finish(Result&& result) noexcept {
+      static_assert(std::is_nothrow_move_assignable_v<Result>);
+      lock_.lock();
+      group_->result = std::move(result);
+      group_->state = State::Done;
+    }
+
+   private:
+    ChargeGroup& owner_;
+    std::unique_lock<std::mutex>& lock_;
+    Group* group_;
+  };
   std::mutex mutex_;
   std::condition_variable changed_;
   std::shared_ptr<Group> open_;  // the group that takes new members
-  bool busy_ = false;            // an update of a group runs
+  bool busy_ = false;            // an update runs
 };
 }  // namespace crucible

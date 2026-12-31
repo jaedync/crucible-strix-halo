@@ -44,8 +44,18 @@ int hipStreamSynchronize(int) { return 0; }
 
 // A slow disk: each fsync of this process takes this much longer.
 std::atomic<int> sync_delay_ms{0};
+// The sync of the shared ledger that fails, counted down from this number (0: none).
+std::atomic<int> ledger_sync_fault{0};
 extern "C" int fsync(int fd) {
   if (const int delay = sync_delay_ms.load()) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+  if (ledger_sync_fault.load() > 0) {
+    std::error_code error;
+    const auto name = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), error).filename().string();
+    if (name.starts_with("write-ledger") && ledger_sync_fault.fetch_sub(1) == 1) {
+      errno = EIO;
+      return -1;
+    }
+  }
   return int(::syscall(SYS_fsync, fd));
 }
 
@@ -613,6 +623,10 @@ void ChecksumStreams() {
   for (size_t n = 0; n < bytes.size(); n = n < 200 ? n + 1 : n * 2 + rng() % 7) {
     const uint64_t want = PlainChecksum(bytes.data(), n);
     assert(StateChecksum(bytes.data(), n) == want);
+    StateChecksumStream empty;  // an empty piece can have no address
+    empty.Update(bytes.data(), n);
+    empty.Update(nullptr, 0);
+    assert(empty.Value() == want);
     for (int round = 0; round < 8; ++round) {
       StateChecksumStream sum;
       for (size_t at = 0; at < n;) {
@@ -635,15 +649,24 @@ void ChecksumStreams() {
       for (size_t at = 0; at < total; at += chunk) want.push_back(PlainChecksum(flat.data() + at, std::min<size_t>(chunk, total - at)));
       assert(sums == want);
     }
+    bool refused = false;
+    std::vector<uint64_t> sums;
+    try {
+      DigestAndChecksumRanges(s->bytes, block.ranges, 0, sums);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    assert(refused);
   }
 }
 
 // Threads charge a counter that sometimes fails. A caller comes back only after an update that holds its bytes, each byte
-// counts once, one group update runs at a time, and the caller of a failed update gets its exception.
+// counts once, one update runs at a time, also after a failure, and the caller of a failed update gets its exception.
 void ChargeGroupCountsOnce() {
   for (uint32_t seed = 0; seed < 6; ++seed) {
     ChargeGroup<uint64_t> group;
     std::atomic<uint64_t> total{0}, accepted{0}, updates{0};
+    std::atomic<int> running{0};
     std::vector<std::thread> threads;
     for (uint32_t t = 0; t < 8; ++t)
       threads.emplace_back([&, t] {
@@ -656,8 +679,10 @@ void ChargeGroupCountsOnce() {
           try {
             const uint64_t result = group.Run(bytes, [&](uint64_t sum) {
               assert(std::this_thread::get_id() == caller && sum >= bytes);
+              assert(running.fetch_add(1) == 0);
               ++updates;
               if (rng() % 8 == 0) std::this_thread::yield();
+              running.fetch_sub(1);
               if (fails) throw std::bad_alloc();
               seen = total.fetch_add(sum) + sum;
               return seen;
@@ -677,13 +702,16 @@ void ChargeGroupCountsOnce() {
   struct Update { bool ok = false; uint64_t total = 0; };
   ChargeGroup<Update> failing;
   std::atomic<uint64_t> total{0}, accepted{0}, calls{0}, refused{0}, failed{0};
+  std::atomic<int> running{0};
   std::vector<std::thread> threads;
   for (uint32_t t = 0; t < 8; ++t)
     threads.emplace_back([&, t] {
       for (uint64_t i = 0; i < 300; ++i) {
         const uint64_t bytes = 1 + t * 1000 + i;
         const Update result = failing.Run(bytes, [&](uint64_t sum) {
+          assert(running.fetch_add(1) == 0);
           std::this_thread::yield();
+          running.fetch_sub(1);
           if (++calls % 4 == 0) return ++failed, Update{false, sum};
           return Update{true, total.fetch_add(sum) + sum};
         });
@@ -1890,6 +1918,23 @@ void LedgerWithSlowSyncs() {
   uint64_t total = 0;
   std::ifstream(options.root / "write-ledger") >> day >> total;
   assert(day == "2026-12-30" && total == disk.DayWritten() && total == disk.Stats().written_bytes);
+  // One sync of the ledger fails while a group waits for it. The bytes of that one caller are missing. The others of its
+  // group charge again, one at a time: at the same time they would wait for one lock until the limit.
+  options = Options('u', "ledger-slow-fault");
+  options.io_threads = 8;
+  options.today = [] { return std::string("2026-12-30"); };
+  Disk faulty(options);
+  sync_delay_ms = 60;
+  ledger_sync_fault = 2;
+  const bool again = Spill(faulty, s).empty() && faulty.Drain(kDrainS);
+  sync_delay_ms = 0;
+  assert(again && faulty.Blocks() == 12 && ledger_sync_fault == 0);
+  uint64_t block_file = 0;
+  for (const auto& item : fs::directory_iterator(faulty.Directory()))
+    if (item.path().extension() == ".block") block_file = item.file_size();
+  total = 0;
+  std::ifstream(options.root / "write-ledger") >> day >> total;
+  assert(block_file && faulty.DayWritten() == disk.DayWritten() && total == faulty.DayWritten() - block_file);
 }
 
 // The queue-time daily check subtracts the full blocks of the longest state on disk that the new state extends
