@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <vector>
 
 namespace crucible::glm5next::detail {
 
@@ -103,5 +104,42 @@ inline void SelectDsaDecodeRow(const Glm5NextGeometry& g, const Glm5NextMlaSlotS
   LaunchGlm5NextDsaTopKSelectImpl(ws.dsa_block_scores, plan, g.index_kpool, ws.dsa_radix, ids, count, stream);
 }
 
+// Consecutive positions pos0 .. pos0 + rows - 1 of one slot, in rows first .. of a decode or verify chunk.
+struct DsaRowRun {
+  const Glm5NextMlaSlotState* idx;
+  int first, rows, pos0;
+};
+
+// Selects the pools of all sparse rows of a chunk with one score launch for each run and one select launch.
+// The queries of chunk row 0 are at q_row0. Returns false, with no launch, when a row needs the sampled filter
+// (it uses the rows of the score buffer as scratch).
+inline bool SelectDsaRowRuns(const Glm5NextGeometry& g, const std::vector<DsaRowRun>& runs, int q_row0,
+                             Glm5NextDeviceWorkspace& ws, hipStream_t stream) {
+  Glm5NextDsaRowLens lens{};
+  int rows = 0, max_blocks = 0;
+  for (const auto& run : runs) {
+    rows = std::max(rows, run.first + run.rows);
+    max_blocks = std::max(max_blocks, (run.pos0 + run.rows + g.index_kpool - 1) / g.index_kpool);
+  }
+  if (rows == 0 || rows > kGlm5NextDsaSelectRows || max_blocks >= kDsaSampleMinBlocks ||
+      static_cast<size_t>(max_blocks) > ws.dsa_score_stride) {
+    return false;
+  }
+  const size_t stride = PaddedDsaBatchScoreStride(static_cast<size_t>(max_blocks), rows, ws.dsa_score_stride);
+  for (const auto& run : runs) {
+    const size_t q = static_cast<size_t>(q_row0 + run.first);
+    LaunchDsaScoreBatchPersistent(
+        ws.dsa_q_idx + q * g.IndexerQWidth(), ws.dsa_weights + q * g.index_n_heads, run.idx->idx_kpool_bf16, run.rows,
+        run.pos0, g.index_kpool, (run.pos0 + run.rows + g.index_kpool - 1) / g.index_kpool, stride, g.index_n_heads,
+        g.index_head_dim, ws.dsa_block_scores + static_cast<size_t>(run.first) * stride, nullptr,
+        run.idx->idx_kpool_bf16_segs, run.idx->page_ids, run.idx->pos_shift, stream);
+    for (int i = 0; i < run.rows; ++i) lens.seq_len[run.first + i] = run.pos0 + i + 1;
+  }
+  hipLaunchKernelGGL(Glm5NextDsaTopKSelectRowsKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
+                     ws.dsa_block_scores, stride, lens, g.index_kpool, g.index_topk,
+                     g.index_kpool_always_select_tail ? 1 : 0, ws.dsa_sel_stride, ws.dsa_sel_indices_batch,
+                     ws.dsa_n_sel_batch);
+  return true;
+}
 
 }  // namespace crucible::glm5next::detail

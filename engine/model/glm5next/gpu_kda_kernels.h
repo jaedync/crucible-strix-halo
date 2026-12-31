@@ -6,6 +6,7 @@
 
 #include "../../gfx1151/common.h"
 #include "f16_tiles.h"
+#include "gpu_lane_ops.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -212,10 +213,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
       }
       float aq = yq * yq;
       float ak = yk * yk;
-      for (int off = 16; off > 0; off >>= 1) {
-        aq += __shfl_xor(aq, off, 32);
-        ak += __shfl_xor(ak, off, 32);
-      }
+      aq = LaneSum(aq);
+      ak = LaneSum(ak);
       if (lane == 0) {
         s_rq[warp] = aq;
         s_rk[warp] = ak;
@@ -267,10 +266,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillKer
       aq = fmaf(yq, yq, aq);
       ak = fmaf(yk, yk, ak);
     }
-    for (int off = 16; off > 0; off >>= 1) {
-      aq += __shfl_xor(aq, off, 32);
-      ak += __shfl_xor(ak, off, 32);
-    }
+    aq = LaneSum(aq);
+    ak = LaneSum(ak);
     if (lane == 0) {
       s_rq[warp] = aq;
       s_rk[warp] = ak;
@@ -363,10 +360,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaShortConv4L2NormBetaPrefillBf1
     }
     float aq = yq * yq;
     float ak = yk * yk;
-    for (int off = 16; off > 0; off >>= 1) {
-      aq += __shfl_xor(aq, off, 32);
-      ak += __shfl_xor(ak, off, 32);
-    }
+    aq = LaneSum(aq);
+    ak = LaneSum(ak);
     if (lane == 0) {
       s_rq[warp] = aq;
       s_rk[warp] = ak;
@@ -611,12 +606,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFgaBProjF16Kernel(
       if (nt > 3) a3 = fmaf(w, x3[k], a3);
     }
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    a0 += __shfl_xor(a0, off, 32);
-    if (nt > 1) a1 += __shfl_xor(a1, off, 32);
-    if (nt > 2) a2 += __shfl_xor(a2, off, 32);
-    if (nt > 3) a3 += __shfl_xor(a3, off, 32);
-  }
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     dst[static_cast<size_t>(t0) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = a0;
     if (nt > 1) dst[static_cast<size_t>(t0 + 1) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = a1;
@@ -675,8 +668,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaFgaBProjF16LdsKernel(
   for (int i = 0; i < NT_CAP; ++i) {
     if (i < nt) {
       float s = acc[i];
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+      s = LaneSum(s);
       if (lane == 0) {
         dst[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(local_o)] = s;
       }
@@ -774,12 +766,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Kernel(
       if (nt > 3) a3 = fmaf(w, x3[k], a3);
     }
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    a0 += __shfl_xor(a0, off, 32);
-    if (nt > 1) a1 += __shfl_xor(a1, off, 32);
-    if (nt > 2) a2 += __shfl_xor(a2, off, 32);
-    if (nt > 3) a3 += __shfl_xor(a3, off, 32);
-  }
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     if (is_g) {
       out_g_txkw[static_cast<size_t>(t0) * static_cast<size_t>(kw) + static_cast<size_t>(o)] = a0;
@@ -852,7 +842,7 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Batch16Kernel(
   const float bias = is_g ? 0.0f : (dt_bias_per_head ? dt_bias_hxd[h] : dt_bias_hxd[o]);
   for (int i = 0; i < nt; ++i) {
     float s = acc[i];
-    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off, 32);
+    s = LaneSum(s);
     if (lane == 0) {
       const size_t dst_off = static_cast<size_t>(t0 + i) * static_cast<size_t>(kw) + static_cast<size_t>(o);
       if (is_g) {
@@ -923,10 +913,10 @@ __global__ void __launch_bounds__(256) Glm5NextKdaFbGbLogDecayF16Lds128Kernel(
       const float4 u1 = s_x[i * kStride4 + c4 + 1];
       float s = fmaf(w01.x, u0.x, fmaf(w01.y, u0.y, fmaf(w23.x, u0.z, w23.y * u0.w)));
       s = fmaf(w45.x, u1.x, fmaf(w45.y, u1.y, fmaf(w67.x, u1.z, fmaf(w67.y, u1.w, s))));
-      s += __shfl_xor(s, 8, 16);
-      s += __shfl_xor(s, 4, 16);
-      s += __shfl_xor(s, 2, 16);
-      s += __shfl_xor(s, 1, 16);
+      s += LaneXor<8>(s);
+      s += LaneXor<4>(s);
+      s += LaneXor<2>(s);
+      s += LaneXor<1>(s);
       if (lane16 == 0) {
         const size_t dst_off = static_cast<size_t>(t0 + i) * static_cast<size_t>(kw) + static_cast<size_t>(o);
         if (is_g) {
@@ -1779,7 +1769,7 @@ __device__ __forceinline__ void Glm5NextKdaPrefillWyWmmaBf16Body(
             if (r < C) {
               const float4 v4 = reinterpret_cast<const float4*>(&s_out[rl * D])[lane];
               float sq = fmaf(v4.x, v4.x, fmaf(v4.y, v4.y, fmaf(v4.z, v4.z, v4.w * v4.w)));
-              for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+              sq = LaneSum(sq);
               const float inv = rsqrtf(sq * (1.0f / static_cast<float>(D)) + rms_eps);
               const size_t goff = tok_off(t0 + r) + static_cast<size_t>(lane * 4);
               const float4 g4 = load_g4(goff);
@@ -1923,7 +1913,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaPrefillWyWmmaBf16LowPKernel(
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint32_t my = sl[i];
-      const uint32_t pt = __shfl_xor(my, 16, 32);
+      const uint32_t pt = LaneXor<16>(my);
       const uint32_t ev = half_w ? pt : my;
       const uint32_t od = half_w ? my : pt;
       bu[2 * i] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
@@ -2430,7 +2420,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaGateNormF16Kernel(
         static_cast<size_t>(tid);
     const float y = __half2float(in_y_f16_txhxd[off]);
     float sq = y * y;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) s_red[0] = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) * (1.0f / static_cast<float>(D)) + rms_eps);
@@ -2530,7 +2520,7 @@ __device__ __forceinline__ void Glm5NextKdaDecodeGateNormBf16Body(
     }
 
     float sq = (tid < head_dim) ? (out_v * out_v) : 0.0f;
-    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+    sq = LaneSum(sq);
     if (lane == 0) s_red[warp] = sq;
     __syncthreads();
     if (tid == 0) {

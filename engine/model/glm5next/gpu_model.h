@@ -189,10 +189,8 @@ __global__ void __launch_bounds__(128) Glm5NextKdaL2NormBetaKernel(
     acc_q = fmaf(qv, qv, acc_q);
     acc_k = fmaf(kv, kv, acc_k);
   }
-  for (int off = 16; off > 0; off >>= 1) {
-    acc_q += __shfl_xor(acc_q, off, 32);
-    acc_k += __shfl_xor(acc_k, off, 32);
-  }
+  acc_q = LaneSum(acc_q);
+  acc_k = LaneSum(acc_k);
   if (lane == 0) {
     s_rq[warp] = acc_q;
     s_rk[warp] = acc_k;
@@ -243,7 +241,7 @@ __global__ void __launch_bounds__(128) Glm5NextKdaGateNormKernel(
     const float v = row[d];
     sq = fmaf(v, v, sq);
   }
-  for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor(sq, o, 32);
+  sq = LaneSum(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
@@ -2331,7 +2329,7 @@ __global__ void __launch_bounds__(256) Glm5NextArgmaxRowsKernel(
     const float v = row[i];
     if (isfinite(v)) sum_e += expf(v - max_v);
   }
-  for (int o = 16; o > 0; o >>= 1) sum_e += __shfl_xor(sum_e, o, 32);
+  sum_e = LaneSum(sum_e);
   if (lane == 0) s_v[warp] = sum_e;
   __syncthreads();
   if (tid == 0) {
@@ -3557,6 +3555,15 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
             Glm5NextMlaDecodeBatchArgs bargs{};
             bool chunk_sparse = false;
             int chunk_max_seq = 0;
+            std::vector<detail::DsaRowRun> runs;
+            for (int i = 0; i < chunk; ++i) {
+              const int r = r0 + i, b = row_slot[static_cast<size_t>(r)], pos = row_qpos[static_cast<size_t>(r)];
+              if (pos + 1 <= g.index_topk) continue;
+              const auto* idx = &states[static_cast<size_t>(b)]->mla[static_cast<size_t>(l)];
+              if (runs.empty() || runs.back().idx != idx) runs.push_back({idx, i, 0, pos});
+              ++runs.back().rows;
+            }
+            const bool selected = detail::SelectDsaRowRuns(g, runs, r0, ws, stream);
             for (int i = 0; i < chunk; ++i) {
               const int r = r0 + i;
               const int b = row_slot[static_cast<size_t>(r)];
@@ -3572,7 +3579,10 @@ inline void Glm5NextForwardBatchedVerifyCoreGpu(
               if (seq_len > g.index_topk) {
                 chunk_sparse = true;
                 int* sel_dst = ws.dsa_sel_indices_batch + static_cast<size_t>(i) * ws.dsa_sel_stride;
-                detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, r, ws, sel_dst, ws.dsa_n_sel_batch + i, stream);
+                if (!selected) {
+                  detail::SelectDsaDecodeRow(g, st_mla, seq_len, seq_len, r, ws, sel_dst, ws.dsa_n_sel_batch + i,
+                                             stream);
+                }
                 bargs.sel[i] = sel_dst;
                 bargs.n_sel_dev[i] = ws.dsa_n_sel_batch + i;
                 bargs.fixed_n_sel[i] = 0;
@@ -3962,7 +3972,7 @@ inline Glm5NextMtpDraftBatchChainResult Glm5NextProposeMtpDraftBatchChainWithPro
 
   Glm5NextMtpDraftBatchChainResult res;
   res.tokens.resize(static_cast<size_t>(B));
-  if (compute_probs) res.probs.resize(static_cast<size_t>(B));
+  res.probs.resize(static_cast<size_t>(B));  // empty rows without compute_probs: callers index probs by slot
   std::vector<int> base_pos(static_cast<size_t>(B), 0);
   for (int b = 0; b < B; ++b) {
     base_pos[static_cast<size_t>(b)] = std::max(0, states[static_cast<size_t>(b)]->pos - 1);

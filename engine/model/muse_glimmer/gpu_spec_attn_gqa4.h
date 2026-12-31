@@ -102,8 +102,10 @@ __device__ __forceinline__ void Softmax(Tiles& t, int wave, int tile, int live, 
       s[i] = r < live && visible ? scores[i][z] : -INFINITY;
     }
     float peak = fmaxf(s[0], s[1]);
-#pragma unroll
-    for (int delta = 8; delta; delta >>= 1) peak = fmaxf(peak, __shfl_xor(peak, delta));
+    peak = fmaxf(peak, LaneXor<8>(peak));
+    peak = fmaxf(peak, LaneXor<4>(peak));
+    peak = fmaxf(peak, LaneXor<2>(peak));
+    peak = fmaxf(peak, LaneXor<1>(peak));
     peak = fmaxf(maxima[z], peak);
     const float alpha = sums[z] > 0.0f && peak > -INFINITY ? expf(maxima[z] - peak) : 0.0f;
     float psum[2];
@@ -111,10 +113,12 @@ __device__ __forceinline__ void Softmax(Tiles& t, int wave, int tile, int live, 
     for (int i = 0; i < 2; ++i) {
       const float p = peak > -INFINITY ? expf(s[i] - peak) : 0.0f;
       t.prob[wave][r][i * 16 + col] = (_Float16)p;
-      // WaveSum pairs lanes in ascending XOR order. Add key 16 last.
+      // MuseWaveSum pairs lanes in ascending XOR order. Add key 16 last.
       psum[i] = p;
-#pragma unroll
-      for (int delta = 1; delta < 16; delta <<= 1) psum[i] += __shfl_xor(psum[i], delta);
+      psum[i] += LaneXor<1>(psum[i]);
+      psum[i] += LaneXor<2>(psum[i]);
+      psum[i] += LaneXor<4>(psum[i]);
+      psum[i] += LaneXor<8>(psum[i]);
     }
     maxima[z] = peak;
     sums[z] = sums[z] * alpha + (psum[0] + psum[1]);

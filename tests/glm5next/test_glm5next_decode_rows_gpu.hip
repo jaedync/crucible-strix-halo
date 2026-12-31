@@ -4,10 +4,15 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #include "../../engine/model/glm5next/gpu_model.h"
 
+#include "dsa_long_cases.h"
+#include "dsa_oracle.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <random>
 #include <string>
 #include <utility>
@@ -193,9 +198,12 @@ void CheckProjection(int in, int out, bool bias) {
   }
 }
 
+#include "decode_attention_cases.h"
+
 }  // namespace
 
 int main() {
+  CheckDecodeAttention();
   CheckGroups();
   CheckExperts<2>(512, 256);
   CheckExperts<3>(512, 256);

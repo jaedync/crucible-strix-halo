@@ -15,6 +15,7 @@
 #include "../../gfx1151/common.h"
 #include "../../gfx1151/fp16_clamp.h"
 #include "dflash_geometry.h"
+#include "gpu_lane_ops.h"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -41,12 +42,6 @@ __device__ __forceinline__ MuseProductCoord MuseProductTile(unsigned block, int 
   }
   const int tile = int(block) / group;
   return {tile % columns, (tile / columns) * group + int(block) % group};
-}
-
-__device__ __forceinline__ void MusePanelLocalSync() {
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-  __builtin_amdgcn_s_barrier();
-  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
 template <int Rows>
@@ -302,13 +297,13 @@ __device__ __forceinline__ void MuseTileProductBody(
   read(0);
 #pragma unroll 1
   for (int j = 0; j < k_steps; ++j) {
-    MusePanelLocalSync();
+    MuseLocalSync();
 #pragma unroll
     for (int i = 0; i < 4; ++i) a[i / group][((t + i * Rows) % 512) >> 7][t & 127] = ra[i];
 #pragma unroll
     for (int i = 0; i < group; ++i) b[(t + i * Rows) >> 7][t & 127] = rb[i];
     read(j + 1);
-    MusePanelLocalSync();
+    MuseLocalSync();
 #pragma unroll
     for (int p = 0; p < 4; p += 2) {
       crucible::GemmH16 bb[4];
@@ -337,7 +332,7 @@ __device__ __forceinline__ void MuseTileProductBody(
 
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    MusePanelLocalSync();
+    MuseLocalSync();
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
       const int row = 2 * r + (lane >> 4);
@@ -346,7 +341,7 @@ __device__ __forceinline__ void MuseTileProductBody(
         stage[row * 128 + ((side * 64 + h * 16 + (lane & 15)) ^ ((row & 1) << 4))] = acc[i >> 1][h][(i & 1) * 4 + r];
       }
     }
-    MusePanelLocalSync();
+    MuseLocalSync();
 #pragma unroll
     for (int r = 0; r < 8; r += 2) {
       const int row = first + i * 8 + r + side;
@@ -409,7 +404,7 @@ __device__ __forceinline__ void MuseTileProductBody(
       }
     }
     if constexpr (kPanelOut) {
-      MusePanelLocalSync();
+      MuseLocalSync();
       const int row = first + i * 8 + (t & 7);
       if (row < ((rows + 127) & ~127)) {
         const int group_col = (t & 63) >> 3;

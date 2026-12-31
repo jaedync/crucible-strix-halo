@@ -133,8 +133,8 @@ __device__ __forceinline__ void Glm5NextMoeRowsSlab(
   for (int r = 0; r < R; ++r) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      sum[r][h] += __shfl_xor(sum[r][h], 1);
-      sum[r][h] += __shfl_xor(sum[r][h], 2);
+      sum[r][h] += LaneXor<1>(sum[r][h]);
+      sum[r][h] += LaneXor<2>(sum[r][h]);
     }
   }
 }

@@ -5,6 +5,7 @@
 
 #include "f16_tiles.h"
 #include "geometry.h"
+#include "gpu_lane_ops.h"
 #include "projection_policy.h"
 
 #include <hip/hip_fp16.h>
@@ -14,13 +15,6 @@
 #include <cstdint>
 
 namespace crucible::glm5next {
-
-__device__ __forceinline__ float MoeWarpReduceSumF(float v) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor(v, offset, 32);
-  }
-  return v;
-}
 
 __device__ __forceinline__ float MoeSigmoidF(float x) {
   return 1.0f / (1.0f + expf(-x));
@@ -60,7 +54,7 @@ __global__ void __launch_bounds__(256) Glm5NextRmsNormKernel(
       sq = fmaf(v, v, sq);
     }
   }
-  sq = MoeWarpReduceSumF(sq);
+  sq = LaneSum(sq);
   if (lane == 0) s_red[warp] = sq;
   __syncthreads();
   if (tid == 0) {
@@ -108,7 +102,7 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasKernel(
       acc = fmaf(row[k], x[k], acc);
     }
   }
-  acc = MoeWarpReduceSumF(acc);
+  acc = LaneSum(acc);
   if (lane == 0) {
     if (bias_o) acc += bias_o[o];
     out_txo[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = acc;
@@ -205,10 +199,10 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16Kernel(
       if (nt > 3) a3 = fmaf(wv, x3[k], a3);
     }
   }
-  a0 = MoeWarpReduceSumF(a0);
-  if (nt > 1) a1 = MoeWarpReduceSumF(a1);
-  if (nt > 2) a2 = MoeWarpReduceSumF(a2);
-  if (nt > 3) a3 = MoeWarpReduceSumF(a3);
+  a0 = LaneSum(a0);
+  if (nt > 1) a1 = LaneSum(a1);
+  if (nt > 2) a2 = LaneSum(a2);
+  if (nt > 3) a3 = LaneSum(a3);
   if (lane == 0) {
     const float b = bias_o ? bias_o[o] : 0.0f;
     out_txo[static_cast<size_t>(t0) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = a0 + b;
@@ -264,7 +258,7 @@ __global__ void __launch_bounds__(256) Glm5NextLinearBiasF16PrefillKernel(
   }
   const float b = bias_o ? bias_o[o] : 0.0f;
   for (int i = 0; i < nt; ++i) {
-    const float s = MoeWarpReduceSumF(acc[i]);
+    const float s = LaneSum(acc[i]);
     if (lane == 0) {
       out_txo[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = s + b;
     }
@@ -299,7 +293,7 @@ __global__ void __launch_bounds__(128) Glm5NextLinearBiasF16LdsKernel(
 #pragma unroll
   for (int i = 0; i < NT_CAP; ++i) {
     if (i < nt) {
-      const float s = MoeWarpReduceSumF(acc[i]);
+      const float s = LaneSum(acc[i]);
       if (lane == 0) {
         out_txo[static_cast<size_t>(t0 + i) * static_cast<size_t>(out_dim) + static_cast<size_t>(o)] = s + b;
       }
@@ -656,8 +650,8 @@ __global__ void __launch_bounds__(256) Glm5NextMtpConcatNormKernel(
     sq_e = fmaf(ve, ve, sq_e);
     sq_h = fmaf(vh, vh, sq_h);
   }
-  sq_e = MoeWarpReduceSumF(sq_e);
-  sq_h = MoeWarpReduceSumF(sq_h);
+  sq_e = LaneSum(sq_e);
+  sq_h = LaneSum(sq_h);
   if (lane == 0) {
     s_red_e[warp] = sq_e;
     s_red_h[warp] = sq_h;

@@ -4,6 +4,8 @@
 //   - 2x2 spatial patch merge + LayerNorm + residual add
 #pragma once
 
+#include "gpu_lane_ops.h"
+
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -12,13 +14,6 @@
 namespace crucible::glm5next {
 
 inline constexpr int kVisionMaxHeadDim = 128;
-
-__device__ __forceinline__ float VisWarpReduceSumF(float v) {
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v += __shfl_xor(v, offset, 32);
-  }
-  return v;
-}
 
 // 3D patch embedding: extracts (grid_h * grid_w) patches of [in_channels, temporal_patch, patch_size, patch_size]
 // and projects via weight [hidden, patch_dim] + optional bias [hidden] -> out [N, hidden].
@@ -61,7 +56,7 @@ __global__ void __launch_bounds__(256) Glm5NextVisionPatchEmbed3DKernel(
         static_cast<size_t>(x);
     acc = fmaf(wrow[k], pixels_cthw[pidx], acc);
   }
-  acc = VisWarpReduceSumF(acc);
+  acc = LaneSum(acc);
   if (lane == 0) {
     if (bias_h) acc += bias_h[o];
     out_nxh[static_cast<size_t>(tok) * static_cast<size_t>(hidden) + static_cast<size_t>(o)] = acc;
@@ -123,8 +118,8 @@ __global__ void __launch_bounds__(64) Glm5NextVisionQkvNorm2DRopeKernel(
     sq_q += qv * qv;
     sq_k += kv * kv;
   }
-  sq_q = VisWarpReduceSumF(sq_q);
-  sq_k = VisWarpReduceSumF(sq_k);
+  sq_q = LaneSum(sq_q);
+  sq_k = LaneSum(sq_k);
   if (lane == 0) {
     s_red_q[warp] = sq_q;
     s_red_k[warp] = sq_k;
@@ -234,7 +229,7 @@ __global__ void __launch_bounds__(256) Glm5NextLayerNormKernel(
   __shared__ float s_red[8];
   float sum = 0.0f;
   for (int i = tid; i < dim; i += 256) sum += src[i];
-  sum = VisWarpReduceSumF(sum);
+  sum = LaneSum(sum);
   if (lane == 0) s_red[warp] = sum;
   __syncthreads();
   if (tid == 0) {
@@ -252,7 +247,7 @@ __global__ void __launch_bounds__(256) Glm5NextLayerNormKernel(
     const float diff = src[i] - mean;
     var = fmaf(diff, diff, var);
   }
-  var = VisWarpReduceSumF(var);
+  var = LaneSum(var);
   if (lane == 0) s_red[warp] = var;
   __syncthreads();
   if (tid == 0) {

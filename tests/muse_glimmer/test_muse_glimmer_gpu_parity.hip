@@ -413,9 +413,53 @@ static void TestVerifyFront(hipStream_t stream) {
   std::puts("FrontTile verify: QKVGate, output, down and gate/up");
 }
 
+// Page tables that end at an unmapped address: a read past the last entry stops the test with a GPU fault.
+class GuardedPageTables {
+ public:
+  GuardedPageTables() = default;
+  GuardedPageTables(const GuardedPageTables&) = delete;
+  GuardedPageTables& operator=(const GuardedPageTables&) = delete;
+  ~GuardedPageTables() {
+    for (const auto& r : regions_) {
+      HIP_OK(hipMemUnmap(r.base, r.size));
+      HIP_OK(hipMemRelease(r.memory));
+      HIP_OK(hipMemAddressFree(r.base, 2 * r.size));
+    }
+  }
+
+  uint8_t** Upload(const std::vector<uint8_t*>& pages) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    size_t unit = 0;
+    HIP_OK(hipMemGetAllocationGranularity(&unit, &prop, hipMemAllocationGranularityMinimum));
+    const size_t bytes = pages.size() * sizeof(uint8_t*);
+    Region r{.size = (bytes + unit - 1) / unit * unit};
+    HIP_OK(hipMemAddressReserve(&r.base, 2 * r.size, 0, nullptr, 0));
+    HIP_OK(hipMemCreate(&r.memory, r.size, &prop, 0));
+    HIP_OK(hipMemMap(r.base, r.size, 0, r.memory, 0));
+    hipMemAccessDesc access{};
+    access.location = prop.location;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    HIP_OK(hipMemSetAccess(r.base, r.size, &access, 1));
+    regions_.push_back(r);
+    auto* table = static_cast<uint8_t*>(r.base) + r.size - bytes;
+    HIP_OK(hipMemcpy(table, pages.data(), bytes, hipMemcpyHostToDevice));
+    return reinterpret_cast<uint8_t**>(table);
+  }
+
+ private:
+  struct Region {
+    void* base = nullptr;
+    size_t size = 0;
+    hipMemGenericAllocationHandle_t memory = nullptr;
+  };
+  std::vector<Region> regions_;
+};
+
 // Reverse the pages to expose any assumption that adjacent token blocks share a base.
 template <class Kv>
-static MuseKvView<Kv> PagedCopy(DeviceArena& pool, MuseKvView<Kv> flat, int rows, int dim) {
+static MuseKvView<Kv> PagedCopy(DeviceArena& pool, GuardedPageTables& tables, MuseKvView<Kv> flat, int rows, int dim) {
   const size_t plane = size_t(64) * dim * sizeof(Kv);
   std::vector<uint8_t*> pages((rows + 63) / 64);
   for (int i = int(pages.size()) - 1; i >= 0; --i) {
@@ -425,12 +469,12 @@ static MuseKvView<Kv> PagedCopy(DeviceArena& pool, MuseKvView<Kv> flat, int rows
     HIP_OK(hipMemcpy(pages[i], flat.k + off, bytes, hipMemcpyDeviceToDevice));
     HIP_OK(hipMemcpy(pages[i] + plane, flat.v + off, bytes, hipMemcpyDeviceToDevice));
   }
-  return {nullptr, nullptr, pool.UploadVector(pages), 0};
+  return {nullptr, nullptr, tables.Upload(pages), 0};
 }
 
 template <class Kv>
-static void TestSpecGqa4(hipStream_t stream) {
-  constexpr int Q = 32, H = 2, D = 128, window = 9, max_pos = 97;
+static void TestSpecGqa4(hipStream_t stream, int window) {
+  constexpr int Q = 32, H = 2, D = 128, max_pos = 197;
   constexpr float scale = 0.342f;
   uint32_t seed = 131;
   auto next = [&] {
@@ -440,7 +484,8 @@ static void TestSpecGqa4(hipStream_t stream) {
   for (const int rows : {16, 17, 31, 32}) {
     const int slots = rows == 16 ? 5 : 4;
     const size_t n = size_t(slots) * rows * Q * D;
-    DeviceArena pool(32u << 20);
+    DeviceArena pool(48u << 20);
+    GuardedPageTables tables;
     SlotMeta8 meta{};
     SlotKvViews8<Kv> flat{}, paged{}, stages{};
     std::vector<crucible::dflash::TreePaths> paths;
@@ -453,11 +498,12 @@ static void TestSpecGqa4(hipStream_t stream) {
       return pool.UploadVector(data);
     };
     for (int b = 0; b < slots; ++b) {
-      constexpr int prefix[] = {0, 31, 32, 62, max_pos};
-      meta.pos[b] = prefix[b];
+      // With 16 rows, slots 1 and 2 fill their last page.
+      constexpr int prefix[] = {0, 31, 32, 62, max_pos}, page_end[] = {0, 48, 112, 62, max_pos};
+      meta.pos[b] = rows == 16 ? page_end[b] : prefix[b];
       meta.swa_cap[b] = window;
       flat.slot[b] = {kv(max_pos + rows), kv(max_pos + rows)};
-      paged.slot[b] = PagedCopy(pool, flat.slot[b], max_pos + rows, H * D);
+      paged.slot[b] = PagedCopy(pool, tables, flat.slot[b], (b ? meta.pos[b] : max_pos) + rows, H * D);
       stages.slot[b] = {kv(rows), kv(rows)};
       crucible::dflash::Tree tree;
       for (int i = 1; i < rows - (b & 1); ++i) {
@@ -503,11 +549,19 @@ static void TestSpecGqa4(hipStream_t stream) {
         CHECK(a == b);
       };
       check(flat);
-      if (full) check(paged);
+      if (!full) continue;
+      check(paged);
+      MuseAttnSpecSlotsWmmaKernel<Kv><<<grid, 128, 0, stream>>>(
+          q, gate, paged, stages, meta, rows, Q, H, scale, window, full, bf16_act, out, trees);
+      HIP_OK(hipMemcpyAsync(b.data(), out, n * sizeof(float), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      CHECK(a == b);
     }
   }
-  std::puts("Speculative GQA-4: linear, tree, root padding, SWA wrap and full KV");
+  std::printf("Speculative GQA-4: linear, tree, root padding, SWA %d wrap and full KV\n", window);
 }
+
+#include "attention_gpu_cases.h"
 
 static int ArgMaxRow(const float* p, int n) {
   int best = 0;
@@ -1292,7 +1346,8 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
       uint16_t* dkk = aa.UploadVector(hkk);
       uint16_t* dkv = aa.UploadVector(hkv);
       const MuseKvView<uint16_t> flat{dkk, dkv};
-      const auto paged = PagedCopy(aa, flat, PRE + R_PF, KVH * HD);
+      GuardedPageTables tables;
+      const auto paged = PagedCopy(aa, tables, flat, PRE + R_PF, KVH * HD);
       float* dout_e = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
       float* dout_f = reinterpret_cast<float*>(aa.AllocBytes(hq.size() * sizeof(float)));
 
@@ -1946,11 +2001,15 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
   kv.k = dk;
   kv.v = dv;
   MuseKvView<Kv> empty_stage{};
+  // The one-head kernels read the flat cache. For full layers the shared kernels read a paged copy.
+  DeviceArena pages(16u << 20);
+  GuardedPageTables tables;
+  const MuseKvView<Kv> paged = PagedCopy(pages, tables, kv, kMaxLen, kKvHeads * kHeadDim);
 
   std::vector<float> href(hq.size()), hnew(hq.size());
 
   // 1. MuseAttnDecode1Gqa16Kernel<Kv, false/true> vs MuseAttnDecode1Kernel (fast) and MuseAttnExactKernel (exact).
-  for (int seq_len : {1, 15, 31, 32, 33, 127, 256, 1024}) {
+  for (int seq_len : {1, 15, 31, 32, 33, 127, 256, 321, 1024}) {
     const int pos = seq_len - 1;
     HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
     for (bool is_full : {true, false}) {
@@ -1962,7 +2021,7 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
                            dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
                            dout_ref, pdev);
         hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, false>), dim3(kQHeads / 16), dim3(512), 0, stream,
-                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dq, dgate, is_full ? paged : kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
                            dout_new, pdev);
         HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
         HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -1975,7 +2034,7 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
                            swa_cap, swa_win, is_full, true, dout_ref,
                            static_cast<const crucible::dflash::TreePaths*>(nullptr), pdev);
         hipLaunchKernelGGL((MuseAttnDecode1Gqa16Kernel<Kv, true>), dim3(kQHeads / 16), dim3(512), 0, stream,
-                           dq, dgate, kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
+                           dq, dgate, is_full ? paged : kv, kQHeads, kKvHeads, kScale, pos, swa_cap, swa_win, is_full, true,
                            dout_new, pdev);
         HIP_OK(hipMemcpyAsync(href.data(), dout_ref, href.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
         HIP_OK(hipMemcpyAsync(hnew.data(), dout_new, hnew.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -1986,7 +2045,8 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
   }
 
   // 2. MuseAttnSplitKvGqa16Kernel<Kv> vs MuseAttnSplitKvKernel<Kv> (combined via MuseAttnSplitKvReduceKernel).
-  for (int seq_len : {64, 513, 1024}) {
+  // With fewer keys than splits, some splits are empty. The first empty split starts at key 0.
+  for (int seq_len : {1, 4, 64, 321, 513, 1024}) {
     const int pos = seq_len - 1;
     HIP_OK(hipMemcpyAsync(dpos, &pos, sizeof(int), hipMemcpyHostToDevice, stream));
     for (int n_splits : {2, 8, 16}) {
@@ -2000,7 +2060,7 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
                            do_ref, dm_ref, dl_ref, dgate, kHeadDim, n_splits, true, dout_ref);
 
         hipLaunchKernelGGL((MuseAttnSplitKvGqa16Kernel<Kv>), dim3(kQHeads / 16, n_splits), dim3(512), 0, stream,
-                           dq, kv, kQHeads, kKvHeads, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
+                           dq, is_full ? paged : kv, kQHeads, kKvHeads, kScale, k_min, seq_len, swa_cap, is_full, n_splits,
                            do_new, dm_new, dl_new, dpos, swa_win);
         hipLaunchKernelGGL(MuseAttnSplitKvReduceKernel, dim3(kQHeads), dim3(32), 0, stream,
                            do_new, dm_new, dl_new, dgate, kHeadDim, n_splits, true, dout_new);
@@ -2024,11 +2084,12 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
     HIP_OK(hipMemcpyAsync(dq4 + size_t(b) * hq.size(), hq.data(), hq.size() * sizeof(float), hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemcpyAsync(dg4 + size_t(b) * hgate.size(), hgate.data(), hgate.size() * sizeof(float), hipMemcpyHostToDevice, stream));
   }
-  SlotKvViews8<Kv> kvs{}, stages{};
+  SlotKvViews8<Kv> kvs{}, paged_kvs{}, stages{};
   SlotMeta8 meta{};
-  const int lens[kSlots] = {1, 33, 255, 512};
+  const int lens[kSlots] = {1, 33, 321, 512};
   for (int b = 0; b < kSlots; ++b) {
     kvs.slot[b] = kv;
+    paged_kvs.slot[b] = paged;
     meta.pos[b] = lens[b] - 1;
     meta.swa_cap[b] = 256;
     meta.max_ctx[b] = kMaxLen;
@@ -2039,7 +2100,7 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
                        do4_ref, static_cast<const crucible::dflash::TreePaths*>(nullptr),
                        static_cast<const SlotMeta8*>(nullptr));
     hipLaunchKernelGGL((MuseAttnSlotsExactGqa16Kernel<Kv>), dim3(kQHeads / 16, kSlots), dim3(512), 0, stream,
-                       dq4, dg4, kvs, meta, kQHeads, kKvHeads, kScale, 128, is_full, true, do4_new,
+                       dq4, dg4, is_full ? paged_kvs : kvs, meta, kQHeads, kKvHeads, kScale, 128, is_full, true, do4_new,
                        static_cast<const SlotMeta8*>(nullptr));
     std::vector<float> href4(size_t(kSlots) * hq.size()), hnew4(size_t(kSlots) * hq.size());
     HIP_OK(hipMemcpyAsync(href4.data(), do4_ref, href4.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
@@ -2111,8 +2172,10 @@ int main(int argc, char** argv) {
   TestVisionGpu(tmp, false, stream);
   TestVisionGpu(tmp, true, stream);
   TestVerifyFront(stream);
-  TestSpecGqa4<uint16_t>(stream);
-  TestSpecGqa4<float>(stream);
+  TestLaneMoves(stream);
+  TestDFlashSharedAttention(stream);
+  for (const int window : {9, 71}) TestSpecGqa4<uint16_t>(stream, window);
+  for (const int window : {9, 71}) TestSpecGqa4<float>(stream, window);
   TestDecodeGqa16Parity<uint16_t>(stream);
   TestDecodeGqa16Parity<float>(stream);
   // 0-ULP parity of VisionResidualNormKernel (including delta == y aliasing and d=1536 / d=2048).
@@ -2288,19 +2351,36 @@ int main(int argc, char** argv) {
     kv_view.k = dk;
     kv_view.v = dv;
     const float scale = 1.0f / std::sqrt(float(HD));
-    for (bool is_full : {true, false}) {
+    DeviceArena pool(16u << 20);
+    GuardedPageTables tables;
+    const auto paged = PagedCopy(pool, tables, kv_view, k_total, KVH * HD);
+    // Rows of the current chunk. Any other values than the ring show which source a kernel reads.
+    const auto* chunk_k = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
+    const auto* chunk_v = pool.UploadVector(RandomFloats(size_t(R) * KVH * HD, 0.35f));
+    struct Case {
+      bool full, chunk;
+      int window, cap;
+    };
+    for (const Case c : {Case{true, false, SWA, k_total}, Case{false, false, SWA, k_total}, Case{false, true, SWA, k_total},
+                         Case{false, false, 300, 700}, Case{false, true, 300, 700},
+                         // The keys of 16 query rows can wrap the ring more than once.
+                         Case{false, false, 300, 300}, Case{false, true, 300, 300}, Case{false, false, 20, 20},
+                         Case{false, false, 7, 7}, Case{false, true, 7, 7}}) {
       for (bool bf16_act : {false, true}) {
+        const float* rows_k = c.chunk ? chunk_k : nullptr;
+        const float* rows_v = c.chunk ? chunk_v : nullptr;
         MuseAttnPrefillGqa4Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 4), 128>>>(
-            dq, dgate, kv_view, nullptr, nullptr, R, pos0, QH, KVH, scale, SWA, k_total, is_full, bf16_act, do4);
+            dq, dgate, kv_view, rows_k, rows_v, R, pos0, QH, KVH, scale, c.window, c.cap, c.full, bf16_act, do4);
         MuseAttnPrefillGqa8Kernel<uint16_t><<<dim3((R + 15) / 16, QH / 8), 256>>>(
-            dq, dgate, kv_view, nullptr, nullptr, R, pos0, QH, KVH, scale, SWA, k_total, is_full, bf16_act, do16);
+            dq, dgate, c.full ? paged : kv_view, rows_k, rows_v, R, pos0, QH, KVH, scale, c.window, c.cap, c.full,
+            bf16_act, do16);
         HIP_OK(hipDeviceSynchronize());
         std::vector<float> ho4(hq.size()), ho16(hq.size());
         HIP_OK(hipMemcpy(ho4.data(), do4, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
         HIP_OK(hipMemcpy(ho16.data(), do16, hq.size() * sizeof(float), hipMemcpyDeviceToHost));
         if (std::memcmp(ho4.data(), ho16.data(), hq.size() * sizeof(float)) != 0) {
-          std::fprintf(stderr, "FAIL: MuseAttnPrefillGqa8 0-ULP parity mismatch (is_full=%d bf16=%d)\n",
-                       int(is_full), int(bf16_act));
+          std::fprintf(stderr, "FAIL: MuseAttnPrefillGqa8 0-ULP parity mismatch (full=%d chunk=%d cap=%d bf16=%d)\n",
+                       int(c.full), int(c.chunk), c.cap, int(bf16_act));
           ++g_failures;
         }
       }
@@ -2311,7 +2391,7 @@ int main(int argc, char** argv) {
     HIP_OK(hipFree(do16));
     HIP_OK(hipFree(dk));
     HIP_OK(hipFree(dv));
-    std::printf("  [PASS] MuseAttnPrefillGqa8Kernel 0-ULP parity (full & SWA, bf16=0/1)\n");
+    std::printf("  [PASS] MuseAttnPrefillGqa8Kernel 0-ULP parity (paged full, SWA, ring wrap, chunk rows, bf16=0/1)\n");
   }
 
   if (g_failures == 0) {

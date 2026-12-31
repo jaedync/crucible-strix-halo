@@ -2275,6 +2275,12 @@ int main(int argc, char** argv) {
           CHECK(std::fabs(ch_b.probs[1][static_cast<size_t>(j)] - ch_sb1.probs[static_cast<size_t>(j)]) < 1e-4f);
         }
 
+        // Without probabilities the chain still has one (empty) row per slot, and the same tokens.
+        const auto ch_np = Glm5NextProposeMtpDraftBatchChainWithProbsGpu(
+            dw, {&sc2, &sb2}, {31, 37}, 3, ws, /*compute_probs=*/false, nullptr);
+        CHECK(ch_np.tokens == ch_b.tokens && ch_np.probs.size() == 2u);
+        CHECK(std::all_of(ch_np.probs.begin(), ch_np.probs.end(), [](const auto& row) { return row.empty(); }));
+
         // Batched multi-slot warm matches single-slot warm!
         Glm5NextDeviceState wm_a(cfg, 32), wm_b(cfg, 32), wr_a(cfg, 32), wr_b(cfg, 32);
         (void)Glm5NextForwardTokensGpu(dw, {5, 13, 19, 23}, nullptr, nullptr, wm_a, ws, true, true);

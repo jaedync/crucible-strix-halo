@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_lane_ops.h"
 #include "gpu_state.h"
 #include "../../gfx1151/fp16_clamp.h"
 
@@ -67,12 +68,13 @@ __device__ __forceinline__ uint2 Glm5NextGatePack4(
     sq[j] = f[j] * f[j];
   }
 #pragma unroll
-  for (int m = 4; m; m >>= 1) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) sq[j] += __shfl_xor(sq[j], m, 32);
+  for (int j = 0; j < 4; ++j) {
+    sq[j] += LaneXor<4>(sq[j]);
+    sq[j] += LaneXor<2>(sq[j]);
+    sq[j] += LaneXor<1>(sq[j]);
   }
   const float s = (sq[0] + sq[2]) + (sq[1] + sq[3]);
-  const float sum = __shfl(s, 0, 32) + __shfl(s, 8, 32) + __shfl(s, 16, 32) + __shfl(s, 24, 32);
+  const float sum = ((LaneValue<0>(s) + LaneValue<8>(s)) + LaneValue<16>(s)) + LaneValue<24>(s);
   const float inv = rsqrtf(sum * (1.0f / 128.0f) + eps);
 #pragma unroll
   for (int j = 0; j < 4; ++j) {

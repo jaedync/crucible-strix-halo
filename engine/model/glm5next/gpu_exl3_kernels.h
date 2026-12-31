@@ -11,6 +11,7 @@
 #include "../../gfx1151/common.h"
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
+#include "gpu_lane_ops.h"
 #include "gpu_moe_kernels.h"
 #include "gpu_prefill_pack.h"
 #include "gpu_state.h"
@@ -178,8 +179,8 @@ __device__ __forceinline__ void Glm5NextExl3HalfGemvBody(const crucible::LinJob&
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         float v = acc[r][c];
-        v = v + __shfl_xor(v, 1);
-        v = v + __shfl_xor(v, 2);
+        v = v + LaneXor<1>(v);
+        v = v + LaneXor<2>(v);
         acc[r][c] = v;
       }
     }
@@ -420,8 +421,8 @@ __device__ __forceinline__ void Glm5NextExl3StreamGemvBody(
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
       float v = acc[r][c];
-      v = v + __shfl_xor(v, 1);
-      v = v + __shfl_xor(v, 2);
+      v = v + LaneXor<1>(v);
+      v = v + LaneXor<2>(v);
       acc[r][c] = v;
     }
   }
@@ -950,8 +951,7 @@ __device__ __forceinline__ void Glm5NextStoreFused128(
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = stage[offset(lr, lane * 4) + i];
-      if constexpr (PIPELINED) crucible::Wht128Lane(v, lane);
-      else crucible::Wht128(v);
+      crucible::Wht128Lane(v, lane);
       if constexpr (HALF_OUT) {
         float out4[4];
 #pragma unroll
@@ -1243,7 +1243,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagDecodeWmmaK6Kernel(
 // Output transform of the columns c .. c + 3 of one row: one lane of the 128-point Hadamard, svh and bias.
 __device__ __forceinline__ void Glm5NextCoopOutLane(const float* s, const __half* svh, const float* bias, int c, float* d) {
   float v[4] = {s[0], s[1], s[2], s[3]};
-  crucible::Wht128(v);
+  crucible::Wht128(v);  // the DPP form raises the scratch of Glm5NextExl3CoopWideK6Kernel (452 -> 472 B)
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const float y = v[i] * crucible::kHadNorm * __half2float(svh[c + i]);
@@ -1450,8 +1450,8 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagB128K6Kernel(
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         float v = acc[r][c];
-        v += __shfl_xor(v, 1);
-        v += __shfl_xor(v, 2);
+        v += LaneXor<1>(v);
+        v += LaneXor<2>(v);
         acc[r][c] = v;
       }
       if (q == 0) {
@@ -1474,7 +1474,7 @@ __global__ void __launch_bounds__(256) Glm5NextExl3StagB128K6Kernel(
         float v[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = s_out[r][lane * 4 + i];
-        crucible::Wht128(v);
+        crucible::Wht128Lane(v, lane);
         float* d = dst + static_cast<size_t>(r) * static_cast<size_t>(out_stride) + c0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1618,8 +1618,8 @@ __global__ void __launch_bounds__(256) Glm5NextSharedGateUpStagB128K6Kernel(
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
         float v = acc[r][c];
-        v += __shfl_xor(v, 1);
-        v += __shfl_xor(v, 2);
+        v += LaneXor<1>(v);
+        v += LaneXor<2>(v);
         acc[r][c] = v;
       }
       if (q == 0) {
@@ -1633,7 +1633,7 @@ __global__ void __launch_bounds__(256) Glm5NextSharedGateUpStagB128K6Kernel(
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = s_out[r][lane * 4 + i];
-      crucible::Wht128(v);
+      crucible::Wht128Lane(v, lane);
       float* d = dst + static_cast<size_t>(r) * static_cast<size_t>(out_dim) + c0;
 #pragma unroll
       for (int i = 0; i < 4; ++i) d[i] = v[i] * crucible::kHadNorm * __half2float(svh[c0 + i]);
@@ -1704,7 +1704,7 @@ __global__ void __launch_bounds__(256) Glm5NextBuildDraftHeadQ2Kernel(
       float v[4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] = s_mat[lane * 4 + i][col];
-      crucible::Wht128(v);
+      crucible::Wht128Lane(v, lane);
 #pragma unroll
       for (int i = 0; i < 4; ++i) s_mat[lane * 4 + i][col] = v[i] * svh_lane[i];
     }
@@ -1834,8 +1834,7 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2GemvKernel(
 #pragma unroll
     for (int r = 0; r < NR; ++r) {
       float v = acc[r];
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) v += __shfl_xor(v, off, 32);
+      v = LaneSum(v);
       if (lane == 0) logits[static_cast<size_t>(r) * static_cast<size_t>(vocab_size) + row] = v;
       best[r] = fmaxf(best[r], v);
     }
@@ -1925,8 +1924,7 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2ArgmaxKernel(
       }
     }
   }
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1) sum_e += __shfl_xor(sum_e, off, 32);
+  sum_e = LaneSum(sum_e);
   if (lane == 0) s_val[wave] = sum_e;
   __syncthreads();
   if (tid == 0) {
@@ -2032,10 +2030,10 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2RescoreK6Kernel(
     acc1 = crucible::Dot2(P[2], ha, acc1);
     acc1 = crucible::Dot2(P[3], hb, acc1);
   }
-  acc0 += __shfl_xor(acc0, 1);
-  acc0 += __shfl_xor(acc0, 2);
-  acc1 += __shfl_xor(acc1, 1);
-  acc1 += __shfl_xor(acc1, 2);
+  acc0 += LaneXor<1>(acc0);
+  acc0 += LaneXor<2>(acc0);
+  acc1 += LaneXor<1>(acc1);
+  acc1 += LaneXor<2>(acc1);
   if (q == 0) {
     const int lcol = wave * 16 + (lane >> 2);
     part_slot[s * 128 + lcol] = acc0;
@@ -2057,7 +2055,7 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2RescoreK6Kernel(
 #pragma unroll
       for (int i = 0; i < 4; ++i) v[i] += part_slot[ss * 128 + lane * 4 + i];
     }
-    crucible::Wht128(v);
+    crucible::Wht128Lane(v, lane);
     const int c0 = g * 128 + lane * 4;
     float* dst_row = logits + static_cast<size_t>(r) * static_cast<size_t>(vocab_size) + c0;
 #pragma unroll
@@ -2525,8 +2523,8 @@ done_dots:
 #pragma unroll
     for (int c = 0; c < 2; ++c) {
       float v = acc[r][c];
-      v = v + __shfl_xor(v, 1);
-      v = v + __shfl_xor(v, 2);
+      v = v + LaneXor<1>(v);
+      v = v + LaneXor<2>(v);
       acc[r][c] = v;
     }
   }
@@ -2714,8 +2712,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25ArFastKernel(
       }
       crucible::GemmWaveSync();
     }
-    a0 += __shfl_xor(a0, 1); a0 += __shfl_xor(a0, 2);
-    a1 += __shfl_xor(a1, 1); a1 += __shfl_xor(a1, 2);
+    a0 += LaneXor<1>(a0); a0 += LaneXor<2>(a0);
+    a1 += LaneXor<1>(a1); a1 += LaneXor<2>(a1);
     if (q == 0) {
       const int col = 16 * b + (lane >> 2);
       float* dst = part_base + static_cast<size_t>(row) * static_cast<size_t>(out_dim);
@@ -2828,8 +2826,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25DedupFastKernel(
           }
           crucible::GemmWaveSync();
         }
-        a0 += __shfl_xor(a0, 1); a0 += __shfl_xor(a0, 2);
-        a1 += __shfl_xor(a1, 1); a1 += __shfl_xor(a1, 2);
+        a0 += LaneXor<1>(a0); a0 += LaneXor<2>(a0);
+        a1 += LaneXor<1>(a1); a1 += LaneXor<2>(a1);
         if (q == 0) {
           const int col = 16 * b + (lane >> 2);
           float* dst = part_base + static_cast<size_t>(row0) * static_cast<size_t>(out_dim);
@@ -2894,8 +2892,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeK25DedupFastKernel(
         const int col = 16 * b + (lane >> 2);
         auto flush_r = [&](int r, int row) {
           float v0 = acc[r][0], v1 = acc[r][1];
-          v0 += __shfl_xor(v0, 1); v0 += __shfl_xor(v0, 2);
-          v1 += __shfl_xor(v1, 1); v1 += __shfl_xor(v1, 2);
+          v0 += LaneXor<1>(v0); v0 += LaneXor<2>(v0);
+          v1 += LaneXor<1>(v1); v1 += LaneXor<2>(v1);
           if (q == 0) {
             float* dst = part_base + static_cast<size_t>(row) * static_cast<size_t>(out_dim);
             dst[col] = v0;
@@ -3006,8 +3004,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntArFastKernel(
       }
       crucible::GemmWaveSync();
     }
-    a0 += __shfl_xor(a0, 1); a0 += __shfl_xor(a0, 2);
-    a1 += __shfl_xor(a1, 1); a1 += __shfl_xor(a1, 2);
+    a0 += LaneXor<1>(a0); a0 += LaneXor<2>(a0);
+    a1 += LaneXor<1>(a1); a1 += LaneXor<2>(a1);
     if (q == 0) {
       const int col = 16 * b + (lane >> 2);
       float* dst = part_base + static_cast<size_t>(row) * static_cast<size_t>(out_dim);
@@ -3126,8 +3124,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntDedupFastKernel(
           }
           crucible::GemmWaveSync();
         }
-        a0 += __shfl_xor(a0, 1); a0 += __shfl_xor(a0, 2);
-        a1 += __shfl_xor(a1, 1); a1 += __shfl_xor(a1, 2);
+        a0 += LaneXor<1>(a0); a0 += LaneXor<2>(a0);
+        a1 += LaneXor<1>(a1); a1 += LaneXor<2>(a1);
         if (q == 0) {
           const int col = 16 * b + (lane >> 2);
           float* dst = part_base + static_cast<size_t>(row0) * static_cast<size_t>(out_dim);
@@ -3184,8 +3182,8 @@ __global__ void __launch_bounds__(256) Glm5NextMoeIntDedupFastKernel(
         const int col = 16 * b + (lane >> 2);
         auto flush_r = [&](int r, int row) {
           float v0 = acc[r][0], v1 = acc[r][1];
-          v0 += __shfl_xor(v0, 1); v0 += __shfl_xor(v0, 2);
-          v1 += __shfl_xor(v1, 1); v1 += __shfl_xor(v1, 2);
+          v0 += LaneXor<1>(v0); v0 += LaneXor<2>(v0);
+          v1 += LaneXor<1>(v1); v1 += LaneXor<2>(v1);
           if (q == 0) {
             float* dst = part_base + static_cast<size_t>(row) * static_cast<size_t>(out_dim);
             dst[col] = v0;
@@ -3312,7 +3310,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeOutSwiGluDownInKernel(
     const float mid = (g / (1.0f + expf(-g))) * u;
     vm[i] = crucible::RoundH(crucible::RoundH(mid) * __half2float(sd[i]));
   }
-  crucible::Wht128(vm);
+  crucible::Wht128Lane(vm, lane);
 
   __half* dst = out_xh_down + static_cast<size_t>(tk) * static_cast<size_t>(I) + c0;
 #pragma unroll
@@ -4008,7 +4006,7 @@ __global__ void __launch_bounds__(256) Glm5NextMoeGroupedMidKernel(
       const float mid = (g / (1.0f + expf(-g))) * u;
       vm[i] = crucible::RoundH(crucible::RoundH(mid) * __half2float(sd[i]));
     }
-    crucible::Wht128(vm);
+    crucible::Wht128Lane(vm, lane);
     const __half2 m01 = __floats2half2_rn(vm[0] * crucible::kHadNorm, vm[1] * crucible::kHadNorm);
     const __half2 m23 = __floats2half2_rn(vm[2] * crucible::kHadNorm, vm[3] * crucible::kHadNorm);
     mp = make_uint2(*reinterpret_cast<const uint32_t*>(&m01), *reinterpret_cast<const uint32_t*>(&m23));

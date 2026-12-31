@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
         maximum = fmaxf(maximum, scores[j][i]);
       }
     }
-    maximum = fmaxf(maximum, __shfl_xor(maximum, 16));
+    maximum = fmaxf(maximum, LaneXor<16>(maximum));
     const float alpha = exp2f(peak - maximum);
     peak = maximum;
     float mass = 0.f;
@@ -87,7 +87,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
       for (int i = 0; i < 8; ++i) {
         const float p = exp2f(scores[j][i] - peak);
         const unsigned lo = __builtin_bit_cast(unsigned short, _Float16(p * kProbabilityScale));
-        const unsigned hi = __shfl_xor(lo, 16);
+        const unsigned hi = LaneXor<16>(lo);
         reinterpret_cast<unsigned*>(&prob)[i] = odd ? (lo << 16) | hi : (hi << 16) | lo;
         mass += p;
       }
@@ -97,7 +97,7 @@ __global__ void __launch_bounds__(256) AttentionWmma(const float* __restrict__ q
         value[i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(val, prob, j ? value[i] : value[i] * alpha);
       }
     }
-    denom = denom * alpha + (mass + __shfl_xor(mass, 16));
+    denom = denom * alpha + (mass + LaneXor<16>(mass));
     panel[s ^ 1][tid] = next;
   }
   if (t >= n) return;
@@ -152,7 +152,9 @@ __global__ void __launch_bounds__(128) AttentionFp32(const float* __restrict__ q
         score[i][j] = key + 4 * lane + j < n ? score[i][j] * kLog2Scale : -INFINITY;
         maximum = fmaxf(maximum, score[i][j]);
       }
-      for (int x = 4; x; x >>= 1) maximum = fmaxf(maximum, __shfl_xor(maximum, x));
+      maximum = fmaxf(maximum, LaneXor<4>(maximum));
+      maximum = fmaxf(maximum, LaneXor<2>(maximum));
+      maximum = fmaxf(maximum, LaneXor<1>(maximum));
       const float alpha = exp2f(peak[i] - maximum);
       peak[i] = maximum;
       float mass = 0.f;
@@ -189,7 +191,9 @@ __global__ void __launch_bounds__(128) AttentionFp32(const float* __restrict__ q
   for (int i = 0; i < 4; ++i) {
     const int t = start + qi * 4 + i;
     float sum = denom[i];
-    for (int x = 4; x; x >>= 1) sum += __shfl_xor(sum, x);
+    sum += LaneXor<4>(sum);
+    sum += LaneXor<2>(sum);
+    sum += LaneXor<1>(sum);
     if (t < n) {
       auto* dst = reinterpret_cast<F4*>(out + (size_t(t) * heads + h) * 64);
       dst[lane] = value[i][0] / sum;
@@ -256,7 +260,7 @@ __global__ void __launch_bounds__(256) AttentionVariableDim(
           const int d = lane + c * 32;
           if (r < tile_len && d < head_dim) dot = fmaf(q_reg[c], s_k[r][d], dot);
         }
-        score[r] = r < tile_len ? VisWarpReduceSumF(dot) * scale : -INFINITY;
+        score[r] = r < tile_len ? LaneSum(dot) * scale : -INFINITY;
         peak = fmaxf(peak, score[r]);
       }
       const float alpha = expf(m_val - peak);

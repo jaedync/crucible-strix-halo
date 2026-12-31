@@ -28,6 +28,7 @@
 #include "dflash_geometry.h"
 #include "gpu_arena.h"
 #include "gpu_exl3_panel.h"
+#include "gpu_lane_ops.h"
 #include "verify_plan.h"
 
 #include <hip/hip_fp16.h>
@@ -326,11 +327,11 @@ __global__ void __launch_bounds__(256) MuseFrontDecodeKernel(
     for (int r = 0; r < R; ++r) {
       if (r >= rows_live) break;
       float v0 = acc[r][0];
-      v0 += __shfl_xor(v0, 1);
-      v0 += __shfl_xor(v0, 2);
+      v0 += LaneXor<1>(v0);
+      v0 += LaneXor<2>(v0);
       float v1 = acc[r][1];
-      v1 += __shfl_xor(v1, 1);
-      v1 += __shfl_xor(v1, 2);
+      v1 += LaneXor<1>(v1);
+      v1 += LaneXor<2>(v1);
       if (q == 0) {
         const int c128 = wave * 16 + (lane >> 2);
         out_smem[r * 128 + c128] = v0;
@@ -355,11 +356,11 @@ __global__ void __launch_bounds__(256) MuseFrontDecodeKernel(
   for (int r = 0; r < R; ++r) {
     if (r >= rows_live) break;
     float v0 = acc[r][0];
-    v0 += __shfl_xor(v0, 1);
-    v0 += __shfl_xor(v0, 2);
+    v0 += LaneXor<1>(v0);
+    v0 += LaneXor<2>(v0);
     float v1 = acc[r][1];
-    v1 += __shfl_xor(v1, 1);
-    v1 += __shfl_xor(v1, 2);
+    v1 += LaneXor<1>(v1);
+    v1 += LaneXor<2>(v1);
     if (q == 0) {
       float* dst_p = partial + (size_t(split_id) * size_t(rows_live) + size_t(r)) * total_o + col_base;
       dst_p[0] = v0;
@@ -782,11 +783,11 @@ __device__ __forceinline__ void MuseExl3GemvBody(
   for (int r = 0; r < R; ++r) {
     if (r >= rows_live) break;
     float v0 = acc[r][0];
-    v0 = v0 + __shfl_xor(v0, 1);
-    v0 = v0 + __shfl_xor(v0, 2);
+    v0 = v0 + LaneXor<1>(v0);
+    v0 = v0 + LaneXor<2>(v0);
     float v1 = acc[r][1];
-    v1 = v1 + __shfl_xor(v1, 1);
-    v1 = v1 + __shfl_xor(v1, 2);
+    v1 = v1 + LaneXor<1>(v1);
+    v1 = v1 + LaneXor<2>(v1);
     if (q == 0) {
       const int col = wave * 16 + (lane >> 2);
       out_smem[r * 128 + col] = v0;
@@ -1026,7 +1027,7 @@ __global__ void __launch_bounds__(256) MuseDenseBf16LinearKernel(
   }
 #pragma unroll
   for (int r = 0; r < kMaxR; ++r) {
-    const float s = crucible::WaveSum(acc[r]);
+    const float s = MuseWaveSum(acc[r]);
     if (lane == 0 && r < rows) out[size_t(r) * out_stride + o] = RoundBf16Out ? DFlashRoundBf16(s) : s;
   }
 }
@@ -1059,7 +1060,7 @@ __global__ void __launch_bounds__(256) MuseDenseBf16WmmaKernel(
       const uint32_t words[] = {cur_w[0], cur_w[1], cur_w[2], cur_w[3]};
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const unsigned peer = __shfl_xor(words[j], 16);
+        const unsigned peer = LaneXor<16>(words[j]);
         const unsigned lo = half ? peer : words[j], hi = half ? words[j] : peer;
         b[2 * j] = short(lo); b[2 * j + 1] = short(lo >> 16);
         b[2 * j + 8] = short(hi); b[2 * j + 9] = short(hi >> 16);
@@ -1115,7 +1116,7 @@ __global__ void __launch_bounds__(256) MuseDenseF32LinearKernel(
   const float* wr = w + size_t(o) * in_dim;
   float acc = 0.0f;
   for (int i = lane; i < in_dim; i += 32) acc = fmaf(xr[i], wr[i], acc);
-  const float s = crucible::WaveSum(acc);
+  const float s = MuseWaveSum(acc);
   if (lane == 0) out[size_t(r) * out_stride + o] = RoundBf16Out ? DFlashRoundBf16(s) : s;
 }
 
@@ -1142,7 +1143,7 @@ __global__ void __launch_bounds__(256) VisionPatchLinearKernel(
   for (int i = 0; i < 8; ++i) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float result = crucible::WaveSum(sums[i][j]);
+      const float result = MuseWaveSum(sums[i][j]);
       if (!lane && row + i < rows) out[(row + i) * hidden + col + j] = result;
     }
   }
