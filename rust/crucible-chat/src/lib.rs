@@ -6,6 +6,7 @@
 
 pub mod content;
 pub mod deepseekv41;
+mod fold_hasher;
 pub mod fs_bounded;
 pub mod glm5next;
 pub mod inkling2;
