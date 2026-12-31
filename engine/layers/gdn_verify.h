@@ -215,9 +215,8 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
       const int ry = max(r, 0);
       GdnVerifyUpdate<true>(S, L.k[i], L.q[ry], delta, y0, y1);
       L.u.out.y[ry][j] = y0 + y1;
-      // commit == 0 with replay > 0 would store the last replay row here, which GdnKernel never does. It cannot happen:
-      // RetainedPrefix::Forward rejects commit < 1 (engine/runtime/retained_prefix.h:14) and every GDN launch goes through it.
-      if (r == a.commit - 1 + (MUT == 2 ? 1 : 0)) {
+      // Guard r >= 0 so deferred-commit calls (commit == 0 with replay >= 0) never overwrite state with a replay row.
+      if (r >= 0 && r == a.commit - 1 + (MUT == 2 ? 1 : 0)) {
         if constexpr (kBf16State) {
 #pragma unroll
           for (int g = 0; g < 16; ++g) {
@@ -397,8 +396,10 @@ __global__ void __launch_bounds__(kGdnVerifyThreads) GdnVerifyKernel(Args args) 
   }
   GdnVerifyBarrier();  // B2: the state waves run the recurrence from here
   // Pending rows of this forward (GdnKernel: pe[t] = ks[t], pe[128 + t] = cv, decay, beta).
+  // When commit == 0 (deferred AR state write), preserve pend[0..replay-1] and append at replay + r.
   for (int r = a.commit; r < a.R; ++r) {
-    float* pe = a.pend + ((size_t)h * kMaxRows + (r - a.commit)) * kPend;
+    const int dst = (a.commit == 0 ? a.replay : 0) + (r - a.commit);
+    float* pe = a.pend + ((size_t)h * kMaxRows + dst) * kPend;
     const int i = a.replay + r;
     pe[j] = L.k[i][j];
     pe[128 + j] = L.v[i][j];
@@ -491,6 +492,78 @@ inline int GdnVerifyMinRows() {
   return v;
 }
 inline bool GdnVerifyOn(int rows) { return GdnVerifyUses(GdnVerifyMinRows(), rows); }
+
+// Deferred R=1 AR GDN state write inspired by gufo-org/gufo (MIT, #2426 / #2429,
+// https://github.com/gufo-org/gufo/pull/2426, https://github.com/gufo-org/gufo/pull/2429).
+// Folds count (1..kMaxRows) deferred AR pending rows into state with bitwise parity to GdnVerifyKernel.
+template <class StateT>
+__global__ void __launch_bounds__(128) GdnFlushDeferredKernel(void* __restrict__ state_ptr,
+                                                              const float* __restrict__ pend, int count) {
+  constexpr bool kBf16State = sizeof(StateT) == sizeof(uint16_t);
+  __shared__ float ks[128];
+  const int h = blockIdx.x, j = threadIdx.x;
+  float S[128];
+  const auto state_rs = StreamRsrc(
+      reinterpret_cast<const uint32_t*>(reinterpret_cast<StateT*>(state_ptr) + (size_t)h * 128 * 128),
+      128 * 128 * (kBf16State ? 2u : 4u));
+  const int jo = j * (kBf16State ? 16 : 4);
+  if constexpr (kBf16State) {
+    GdnBf16x8 raw[16];
+#pragma unroll
+    for (int g = 0; g < 16; ++g)
+      raw[g] = __builtin_amdgcn_raw_buffer_load_b128(state_rs, jo + (g & 1) * 2048, (g >> 1) * 4096, 4);
+#pragma unroll
+    for (int g = 0; g < 16; ++g) UnpackBf16x8(raw[g], S + g * 8);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 128; ++i)
+      S[i] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(state_rs, jo + (i & 7) * 512, (i >> 3) * 4096, 4));
+  }
+  for (int i = 0; i < count; ++i) {
+    const float* pe = pend + ((size_t)h * kMaxRows + i) * kPend;
+    ks[j] = pe[j];
+    const float cv = pe[128 + j], decay = pe[256], beta = pe[257];
+    __syncthreads();
+    float m0 = 0.f, m1 = 0.f;
+    GdnVerifyMem<0>(S, ks, decay, m0, m1);
+    asm volatile("" ::: "memory");
+    const float delta = beta * (cv - (m0 + m1));
+    float y0 = 0.f, y1 = 0.f;
+    GdnVerifyUpdate<false>(S, ks, ks, delta, y0, y1);
+    if constexpr (kBf16State) {
+      if (i < count - 1) {
+#pragma unroll
+        for (int ii = 0; ii < 128; ii += 4) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) S[ii + e] = RoundBf16Rne(S[ii + e]);
+          asm volatile("" ::: "memory");
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if constexpr (kBf16State) {
+#pragma unroll
+    for (int g = 0; g < 16; ++g)
+      __builtin_amdgcn_raw_buffer_store_b128(PackBf16x8Rne(S + g * 8), state_rs, jo + (g & 1) * 2048,
+                                             (g >> 1) * 4096, 0);
+  } else {
+#pragma unroll
+    for (int ii = 0; ii < 128; ++ii)
+      __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(S[ii]), state_rs, jo + (ii & 7) * 512,
+                                            (ii >> 3) * 4096, 0);
+  }
+}
+
+inline void LaunchGdnFlushDeferred(void* state, const float* pend, int count, bool state_bf16,
+                                   hipStream_t stream = 0) {
+  if (count <= 0) return;
+  if (state_bf16) GdnFlushDeferredKernel<uint16_t><<<kGdnHeads, 128, 0, stream>>>(state, pend, count);
+  else GdnFlushDeferredKernel<float><<<kGdnHeads, 128, 0, stream>>>(state, pend, count);
+}
+
+// R=1 AR GDN state write cadence (write every 3 steps when lookahead is inactive; replays pending rows 0-ULP).
+inline constexpr int kGdnDeferPeriod = 3;
 
 template <class Args>
 inline void LaunchGdnVerify(const Args& a, unsigned spans, int state_cache, hipStream_t stream = 0,

@@ -66,6 +66,94 @@ bool Check(int width, bool mapped) {
   }
   return true;
 }
+// Verify both WaveChunk (32t) and Chunk (256t) when >=5 Top-16 winners belong to one lane across
+// head, float4 middle {j..j+3}, and tail at non-multiple-of-N offsets (including ties and V=160).
+bool CheckSameLaneOverflow(bool wave_kernel, int width, int extra_stride) {
+  const int stride = width + extra_stride;
+  std::vector<float> rows(size_t(stride) * kDFlashProposals, -10.f);
+  const int step = wave_kernel ? 128 : 1024;
+  auto set_if = [&](int r, int col, float val) {
+    if (col >= 0 && col < width) rows[size_t(r) * stride + col] = val;
+  };
+  const int chunk = (width + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
+  // Row 0: >=5 winners in lane/tid 0 inside chunk 0 at non-multiple-of-N offsets (middle {0..3} + step..step+3, or tail col 4 when V=160).
+  for (int i = 0; i < 4; ++i) set_if(0, i, 100.f - float(i));
+  if (chunk >= step + 4) {
+    for (int i = 0; i < 4; ++i) set_if(0, step + i, 96.f - float(i));
+    if (chunk >= step * 2 + 4) {
+      set_if(0, step * 2 + 1, 92.f);
+      set_if(0, step * 2 + 3, 91.f);
+    }
+  } else {
+    set_if(0, 4, 96.f);
+  }
+  // Row 1: tied values across a single lane's float4 stripes (and unaligned chunk 1 for small V).
+  for (int i = 0; i < 4; ++i) set_if(1, i, 50.f);
+  if (chunk >= step + 4) {
+    for (int i = 0; i < 4; ++i) set_if(1, step + i, 50.f);
+  } else {
+    set_if(1, 4, 50.f);
+    for (int i = 5; i < 10; ++i) set_if(1, i, 49.f);
+  }
+  // Row 2: >=6 winners in a non-zero lane (lane 5) across two float4 stripes inside chunk 0.
+  for (int i = 0; i < 4; ++i) set_if(2, 20 + i, 80.f - float(i));
+  if (chunk >= step + 24) {
+    set_if(2, step + 21, 76.f);
+    set_if(2, step + 23, 75.f);
+  }
+  // Row 3: winners in chunk 1 (non-zero begin, potentially unaligned when extra_stride is odd or chunk % 4 != 0).
+  for (int i = 0; i < 10 && chunk + i < width; ++i) set_if(3, chunk + i, 60.f - float(i));
+  if (chunk >= step + 4 && chunk + step + 3 < width) {
+    for (int i = 0; i < 4; ++i) set_if(3, chunk + step + i, 55.f - float(i));
+  }
+  // Row 4: mix of NaNs, -INF, and >=5 winners in lane 0 inside chunk 0.
+  for (int i = 0; i < width; ++i) rows[size_t(4) * stride + i] = (i & 1) ? NAN : -INFINITY;
+  for (int i = 0; i < 4; ++i) set_if(4, i, 10.f - float(i));
+  if (chunk >= step + 4) {
+    set_if(4, step + 1, 6.f);
+    set_if(4, step + 3, 5.f);
+  } else {
+    set_if(4, 4, 6.f);
+  }
+  // Rows 5..6: deterministic stress with ties and negative values.
+  std::mt19937 rng(width * 17 + extra_stride + (wave_kernel ? 1 : 2));
+  for (int i = 0; i < width; ++i) {
+    rows[size_t(5) * stride + i] = float(int(rng() % 5) - 2);
+    rows[size_t(6) * stride + i] = -float(i % 19);
+  }
+
+  Buffer<float> logits(rows.size()), partial(kCandidates * kDFlashTopKChunks), scores(kCandidates);
+  Buffer<int> indices(kCandidates * kDFlashTopKChunks), ids(kCandidates);
+  HIP_OK(hipMemcpy(logits.ptr, rows.data(), rows.size() * sizeof(float), hipMemcpyHostToDevice));
+  if (wave_kernel) {
+    DFlashTopK16WaveChunkKernel<<<dim3(kDFlashTopKChunks, kDFlashProposals), 32>>>(
+        logits.ptr, stride, width, indices.ptr, partial.ptr);
+  } else {
+    DFlashTopK16ChunkKernel<<<dim3(kDFlashTopKChunks, kDFlashProposals), 256>>>(
+        logits.ptr, stride, width, indices.ptr, partial.ptr);
+  }
+  DFlashTopK16MergeKernel<<<kDFlashProposals, 32>>>(indices.ptr, partial.ptr, nullptr, ids.ptr, scores.ptr);
+  int actual[kCandidates];
+  float values[kCandidates];
+  HIP_OK(hipMemcpy(actual, ids.ptr, sizeof(actual), hipMemcpyDeviceToHost));
+  HIP_OK(hipMemcpy(values, scores.ptr, sizeof(values), hipMemcpyDeviceToHost));
+  for (int r = 0; r < kDFlashProposals; ++r) {
+    int expected[kDFlashSelTopK];
+    float ref[kDFlashSelTopK];
+    DFlashTopK16TwoStageRef(rows.data() + size_t(r) * stride, width, nullptr, expected, ref);
+    for (int k = 0; k < kDFlashSelTopK; ++k) {
+      const int j = r * kDFlashSelTopK + k;
+      if (actual[j] != expected[k] || std::bit_cast<uint32_t>(values[j]) != std::bit_cast<uint32_t>(ref[k])) {
+        std::fprintf(stderr, "overflow %s width=%d extra=%d row=%d k=%d: %d:%g vs %d:%g\n",
+                     wave_kernel ? "wave" : "chunk", width, extra_stride, r, k,
+                     actual[j], values[j], expected[k], ref[k]);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Compare both packed layouts against solo proposals across wrap and split boundaries.
 bool CheckPacked(const char* dir) {
   DFlash2Drafter drafter(dir, true, 4);
@@ -138,6 +226,12 @@ bool CheckPacked(const char* dir) {
 int main(int argc, char** argv) {
   for (int width : {128, 65536, 66816, 98304, kVocab})
     if (!Check(width, width != kVocab)) return 1;
+  for (int extra : {0, 32, 33}) {
+    if (!CheckSameLaneOverflow(true, 160, extra)) return 1;
+    if (!CheckSameLaneOverflow(false, 160, extra)) return 1;
+    if (!CheckSameLaneOverflow(true, 16384, extra)) return 1;
+    if (!CheckSameLaneOverflow(false, 65536, extra)) return 1;
+  }
   if (argc == 2 && !CheckPacked(argv[1])) return 1;
   std::puts("qwen4_dflash2_selector_test: PASS");
 }

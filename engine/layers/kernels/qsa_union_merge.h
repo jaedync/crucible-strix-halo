@@ -70,11 +70,14 @@ struct QsaUnionMerge {
     return block | (mask << 24);
   }
 
-  // Reuse the dead merge buffer. One padding word per nonempty bucket
-  // places the 15 simultaneous scans in distinct LDS banks.
+  // Cache each Entry(i) once in dead scratch[], then reuse dead sorted[] for bucket offsets.
+  QSA_MERGE_HD void CacheEntries(int t) {
+    for (int i = t * pitch / 32; i < (t + 1) * pitch / 32; ++i) scratch[i] = Entry(i);
+  }
+  // One padding word per nonempty bucket places the 15 simultaneous scans in distinct LDS banks.
   static_assert(15 * (threads + 1) <= capacity);
   QSA_MERGE_HD unsigned& Offset(int bucket, int t) {
-    return scratch[(bucket - 1) * (threads + 1) + t];
+    return sorted[(bucket - 1) * (threads + 1) + t];
   }
   QSA_MERGE_HD static int Bucket(unsigned entry) {
     const unsigned char mask = entry >> 24;
@@ -83,7 +86,7 @@ struct QsaUnionMerge {
   QSA_MERGE_HD void Count(int t) {
     for (int m = 1; m < 16; ++m) Offset(m, t) = 0;
     for (int i = t * pitch / 32; i < (t + 1) * pitch / 32; ++i) {
-      const unsigned e = Entry(i);
+      const unsigned e = scratch[i];
       if (e) ++Offset(Bucket(e), t);
     }
   }
@@ -107,7 +110,7 @@ struct QsaUnionMerge {
   }
   QSA_MERGE_HD void Emit(int t, int* list) {
     for (int i = t * pitch / 32; i < (t + 1) * pitch / 32; ++i) {
-      const unsigned e = Entry(i);
+      const unsigned e = scratch[i];
       if (e) {
         const int m = Bucket(e);
         list[base[m] + Offset(m, t)++] = int(e);

@@ -904,113 +904,9 @@ __global__ void __launch_bounds__(32) DFlashSlidingAttnReduceKernel(const float*
                   DFlashRoundBf16(acc[2] * inv_l), DFlashRoundBf16(acc[3] * inv_l));
 }
 
-// Two-stage parallel exact top-16 per row across all 40 CUs:
-// Stage 1: Grid (kDFlashTopKChunks=32, kDFlashProposals=7) = 224 blocks; each scans V/32 floats (L1/L2-resident).
-__global__ void __launch_bounds__(256) DFlashTopK16ChunkKernel(const float* __restrict__ logits, int stride, int V,
-                                                               int* __restrict__ tmp_ids, float* __restrict__ tmp_vals) {
-  __shared__ float wv[8];
-  __shared__ int wi[8];
-  __shared__ int winner;
-  const int ch = blockIdx.x, r = blockIdx.y;
-  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-  const int chunk = (V + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
-  const int begin = ch * chunk;
-  const int end = min(V, begin + chunk);
-  const float* row = logits + (size_t)r * stride;
-  const int out_base = (r * kDFlashTopKChunks + ch) * kDFlashSelTopK;
-  // Each lane owns at most 31 logits. Only the winning lane needs to find a new
-  // maximum. A local bit mask avoids rescanning 16 shared IDs for every logit.
-  static_assert(kVocab <= 32 * 256 * kDFlashTopKChunks);
-  uint32_t removed = 0;
-  float local = -INFINITY;
-  int index = -1;
-  bool refresh = true;
-  for (int k = 0; k < kDFlashSelTopK; ++k) {
-    if (refresh) {
-      local = -INFINITY;
-      index = -1;
-      for (int j = begin + tid; j < end; j += 256) {
-        if (removed & (1u << ((j - begin) / 256))) continue;
-        const float v = row[j];
-        if (v > local || (v == local && index < 0)) local = v, index = j;
-      }
-    }
-    float bv = local;
-    int bi = index;
-#pragma unroll
-    for (int s = 1; s < 32; s <<= 1) {
-      const float ov = __shfl_xor(bv, s);
-      const int oi = __shfl_xor(bi, s);
-      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
-    }
-    if (lane == 0) wv[wave] = bv, wi[wave] = bi;
-    __syncthreads();
-    if (tid == 0) {
-      float mb = wv[0];
-      int mi = wi[0];
-      for (int w = 1; w < 8; ++w)
-        if (wi[w] >= 0 && (mi < 0 || wv[w] > mb || (wv[w] == mb && wi[w] < mi))) mb = wv[w], mi = wi[w];
-      winner = mi;
-      tmp_ids[out_base + k] = mi;
-      tmp_vals[out_base + k] = mb;
-    }
-    __syncthreads();
-    refresh = index >= 0 && index == winner;
-    if (refresh) removed |= 1u << ((index - begin) / 256);
-  }
-}
+#include "qwen4_dflash2_fast.h"
 
-// Stage 2: Grid (kDFlashProposals=7), 256 threads; merges 32 * 16 = 512 chunk candidates into final top-16.
-__global__ void __launch_bounds__(256) DFlashTopK16MergeKernel(const int* __restrict__ tmp_ids,
-                                                               const float* __restrict__ tmp_vals,
-                                                               const int* __restrict__ block_ids,
-                                                               int* __restrict__ cand_ids, float* __restrict__ cand_vals) {
-  constexpr int M = kDFlashTopKChunks * kDFlashSelTopK;  // 512
-  static_assert(M == 512);
-  __shared__ float wv[8];
-  __shared__ int wi[8];
-  __shared__ int wp[8];
-  __shared__ int winner;
-  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-  const int base = r * M;
-  const int i0 = tmp_ids[base + tid];
-  const float v0 = tmp_vals[base + tid];
-  const int i1 = tmp_ids[base + tid + 256];
-  const float v1 = tmp_vals[base + tid + 256];
-  bool skip0 = i0 < 0, skip1 = i1 < 0;
-  for (int k = 0; k < kDFlashSelTopK; ++k) {
-    float bv = -INFINITY;
-    int bi = -1, bp = -1;
-    if (!skip0) bv = v0, bi = i0, bp = tid;
-    if (!skip1 && (bi < 0 || v1 > bv || (v1 == bv && i1 < bi))) bv = v1, bi = i1, bp = tid + 256;
-#pragma unroll
-    for (int s = 1; s < 32; s <<= 1) {
-      const float ov = __shfl_xor(bv, s);
-      const int oi = __shfl_xor(bi, s);
-      const int op = __shfl_xor(bp, s);
-      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi, bp = op;
-    }
-    if (lane == 0) wv[wave] = bv, wi[wave] = bi, wp[wave] = bp;
-    __syncthreads();
-    if (tid == 0) {
-      float mb = wv[0];
-      int mi = wi[0], mp = wp[0];
-      for (int w = 1; w < 8; ++w)
-        if (wi[w] >= 0 && (mi < 0 || wv[w] > mb || (wv[w] == mb && wi[w] < mi))) mb = wv[w], mi = wi[w], mp = wp[w];
-      winner = mp;
-      const int tok = (mi >= 0 && block_ids) ? (block_ids[mi >> 7] * 128 + (mi & 127)) : mi;
-      cand_ids[r * kDFlashSelTopK + k] = tok;
-      cand_vals[r * kDFlashSelTopK + k] = mb;
-    }
-    __syncthreads();
-    skip0 |= winner == tid;
-    skip1 |= winner == tid + 256;
-  }
-}
-
-// Greedy left-to-right CandidateSelector walk across `proposals` (7..15) slots using rank-256 codebooks.
-// Exports per-slot unary+bigram score margins alongside selected token IDs for adaptive verify depth.
-// Grid (1 or 2), 256 threads (1 thread per rank dimension). Zero spills, <5 us!
+// 8-wave parallel CandidateSelector walk (each wave scores 2 of the 16 candidates simultaneously -> 2 barriers/slot!).
 __global__ void __launch_bounds__(256) DFlashSelectorWalkKernel(const int* __restrict__ cand_ids,
                                                                 const float* __restrict__ cand_vals,
                                                                 const float* __restrict__ hidden_proj,
@@ -1018,67 +914,60 @@ __global__ void __launch_bounds__(256) DFlashSelectorWalkKernel(const int* __res
                                                                 const uint16_t* __restrict__ succ_cb,
                                                                 DFlashStep step, DFlashExtras anchors, int proposals,
                                                                 DFlashWalkOut* __restrict__ out) {
-  __shared__ float wsum[8];
+  __shared__ float pv_s[kDFlashSelRank];
+  __shared__ float sc_s[kDFlashSelTopK];
   __shared__ int prev_tok;
   __shared__ int stop;
-  const int r = threadIdx.x, lane = r & 31, wave = r >> 5;
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int width = anchors.Width();
   const int first = blockIdx.x * width;
   const int end = anchors.Count() == 1 ? proposals : first + width - 1;
-  if (r == 0) {
+  if (tid == 0) {
     prev_tok = first ? anchors.At(blockIdx.x) : step.Anchor();
     stop = 0;
-    if (end < proposals) {
-      out->tokens[end] = -1;
-      out->margins[end] = 0.f;
-    }
+    if (end < proposals) { out->tokens[end] = -1; out->margins[end] = 0.f; }
     if (!first) {
-      for (int f = proposals; f < kDFlashMaxProposals; ++f) {
-        out->tokens[f] = -1;
-        out->margins[f] = 0.f;
-      }
+      for (int f = proposals; f < kDFlashMaxProposals; ++f) { out->tokens[f] = -1; out->margins[f] = 0.f; }
     }
   }
   __syncthreads();
   for (int e = first; e < end; ++e) {
-    const float pv = DFlashBf16ToFloat(pred_cb[(size_t)prev_tok * kDFlashSelRank + r]) *
-                     hidden_proj[e * kDFlashSelRank + r];
-    float best_score = -INFINITY;
-    float second_score = -INFINITY;
-    int best_tok = -1;
-    bool saw_nan = false;
-    for (int c = 0; c < kDFlashSelTopK; ++c) {
+    pv_s[tid] = DFlashBf16ToFloat(pred_cb[(size_t)prev_tok * kDFlashSelRank + tid]) *
+                hidden_proj[e * kDFlashSelRank + tid];
+    __syncthreads();
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int c = wave + pass * 8;
       const int cid = cand_ids[e * kDFlashSelTopK + c];
-      if (cid < 0) continue;
-      const float prod = pv * DFlashBf16ToFloat(succ_cb[(size_t)cid * kDFlashSelRank + r]);
-      const float ws = WaveSum(prod);
-      if (lane == 0) wsum[wave] = ws;
-      __syncthreads();
-      if (r == 0) {
-        float dot = wsum[0] + wsum[1] + wsum[2] + wsum[3] + wsum[4] + wsum[5] + wsum[6] + wsum[7];
-        const float sc = cand_vals[e * kDFlashSelTopK + c] + dot;
-        if (sc != sc) saw_nan = true;
-        if (sc > best_score) {
-          second_score = best_score;
-          best_score = sc;
-          best_tok = cid;
-        } else {
-          if (sc > second_score) second_score = sc;
-          if (best_tok < 0) best_tok = cid;
+      float acc = 0.f;
+      if (cid >= 0) {
+        const uint16_t* sr = succ_cb + (size_t)cid * kDFlashSelRank;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const int d = j * 32 + lane;
+          acc = fmaf(pv_s[d], DFlashBf16ToFloat(sr[d]), acc);
         }
       }
-      __syncthreads();
+      const float dot = WaveSum(acc);
+      if (lane == 0) sc_s[c] = (cid >= 0) ? (cand_vals[e * kDFlashSelTopK + c] + dot) : -INFINITY;
     }
-    if (r == 0) {
+    __syncthreads();
+    if (tid == 0) {
+      float best_score = -INFINITY, second_score = -INFINITY;
+      int best_tok = -1;
+      bool saw_nan = false;
+      for (int c = 0; c < kDFlashSelTopK; ++c) {
+        const int cid = cand_ids[e * kDFlashSelTopK + c];
+        if (cid < 0) continue;
+        const float sc = sc_s[c];
+        if (sc != sc) saw_nan = true;
+        if (sc > best_score) { second_score = best_score; best_score = sc; best_tok = cid; }
+        else { if (sc > second_score) second_score = sc; if (best_tok < 0) best_tok = cid; }
+      }
       out->tokens[e] = best_tok;
       if (best_tok < 0) {
-        // No candidate (NaN row): write -1 for this and every later slot. The host cuts the list there.
-        // prev_tok keeps a valid id, so no thread reads the codebooks at a negative row.
         out->margins[e] = 0.f;
-        for (int f = e + 1; f < end; ++f) {
-          out->tokens[f] = -1;
-          out->margins[f] = 0.f;
-        }
+        for (int f = e + 1; f < end; ++f) { out->tokens[f] = -1; out->margins[f] = 0.f; }
         stop = 1;
       } else {
         out->margins[e] = saw_nan ? 0.f : DFlashComputeMargin(best_score, second_score);
@@ -1129,7 +1018,11 @@ class DFlash2Drafter {
     return {pos, anchor, pos - windows_.at(slot).Rows(pos), device};
   }
   static int Splits(const DFlashStep& step) {
-    return step.pos - step.start >= kDFlashAttnSplitMinWin ? kDFlashAttnSplits : 1;
+    const int w = step.pos - step.start;
+    if (w >= 1536) return kDFlashAttnMaxSplits;
+    if (w >= 384) return 16;
+    if (w >= 64) return kDFlashAttnSplits;
+    return 1;
   }
 
   // Captures the post-HC mixed attention input x_[R, 2048] from layer[target_layer + 1].hca (%next_mixed).
@@ -1172,10 +1065,27 @@ class DFlash2Drafter {
     for (int off = 0; off < count; off += kCtxChunk) {
       const int n = std::min(kCtxChunk, count - off);
       const float* src = aux + (size_t)(row_offset + off) * kDFlashAuxWidth;
-      ProjectContext(src, n, [&](int l) {
-        DFlashCtxKvWriteKernel<<<dim3(kDFlashKvHeads, n), 64>>>(
-            ctx_k_, ctx_v_, layers_[l].k_norm, rope_inv_freq_, kv.k[l], kv.v[l], pos0 + off, n);
-      });
+      if (use_quant_ && n <= 8) {
+        LaunchDFlashQ8Linear<false>(q8_fc_, src, kDFlashAuxWidth, ctx_proj_, n);
+        DFlashRmsNormKernel<true><<<n, 256>>>(ctx_proj_, w_hidden_norm_, ctx_hidden_, n, kDFlashRmsEps);
+        DFlash5KvArgs kv5{};
+        for (int l = 0; l < kDFlashLayers; ++l) {
+          kv5.wk[l] = q8_layers_[l].k_proj.words; kv5.sk[l] = q8_layers_[l].k_proj.scales;
+          kv5.wv[l] = q8_layers_[l].v_proj.words; kv5.sv[l] = q8_layers_[l].v_proj.scales;
+          kv5.k_norm[l] = layers_[l].k_norm; kv5.k_cache[l] = kv.k[l]; kv5.v_cache[l] = kv.v[l];
+        }
+        if (n <= 1) DFlashQ8FusedKvAll5Kernel<1><<<dim3(128, kDFlashLayers), 128>>>(kv5, ctx_hidden_, n, ctx_k_, ctx_v_);
+        else if (n <= 2) DFlashQ8FusedKvAll5Kernel<2><<<dim3(128, kDFlashLayers), 128>>>(kv5, ctx_hidden_, n, ctx_k_, ctx_v_);
+        else if (n <= 4) DFlashQ8FusedKvAll5Kernel<4><<<dim3(128, kDFlashLayers), 128>>>(kv5, ctx_hidden_, n, ctx_k_, ctx_v_);
+        else DFlashQ8FusedKvAll5Kernel<8><<<dim3(128, kDFlashLayers), 128>>>(kv5, ctx_hidden_, n, ctx_k_, ctx_v_);
+        DFlashCtxKvWriteAll5Kernel<<<dim3(kDFlashKvHeads, n, kDFlashLayers), 64>>>(
+            kv5, ctx_k_, ctx_v_, rope_inv_freq_, pos0 + off, n);
+      } else {
+        ProjectContext(src, n, [&](int l) {
+          DFlashCtxKvWriteKernel<<<dim3(kDFlashKvHeads, n), 64>>>(
+              ctx_k_, ctx_v_, layers_[l].k_norm, rope_inv_freq_, kv.k[l], kv.v[l], pos0 + off, n);
+        });
+      }
     }
     windows_[slot].Commit(pos0, count);
   }
@@ -1204,13 +1114,14 @@ class DFlash2Drafter {
     const float* k = blk_k_ + first * kDFlashKvWidth;
     const float* v = blk_v_ + first * kDFlashKvWidth;
     float* out = blk_attn_ + first * kDFlashHidden;
-    const int r_groups = (rows + 3) / 4;
     if (splits > 1) {
-      DFlashSlidingAttnGqaKernel<true><<<dim3(kDFlashKvHeads, r_groups, splits), 256, 0, stream>>>(
+      const int w_groups = (rows + 7) / 8;
+      DFlashSlidingAttnWmmaKernel<true><<<dim3(kDFlashKvHeads, w_groups, splits), 128, 0, stream>>>(
           q, kv.k[l], kv.v[l], k, v, out, attn_part_acc_, attn_part_ml_, step, rows, splits);
       DFlashSlidingAttnReduceKernel<<<dim3(kDFlashQHeads, rows), 32, 0, stream>>>(
           attn_part_acc_, attn_part_ml_, out, splits);
     } else {
+      const int r_groups = (rows + 3) / 4;
       DFlashSlidingAttnGqaKernel<false><<<dim3(kDFlashKvHeads, r_groups, 1), 256, 0, stream>>>(
           q, kv.k[l], kv.v[l], k, v, out, nullptr, nullptr, step, rows, 1);
     }
@@ -1233,18 +1144,25 @@ class DFlash2Drafter {
       const LayerQ8& Q = q8_layers_[l];
       const LayerQ4& Q4 = q4_layers_[l];
       // Attention grouped conv prepare
-      if (use_q4_body_) {
-        LaunchDFlashQ4Linear<false>(Q4.attn_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
-      } else if (use_quant_) {
-        LaunchDFlashQ8Linear<false>(Q.attn_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+      if (use_q4_body_ && B <= 8) {
+        DFlashQ4ConvSplit4Kernel<<<dim3(kDFlashConvProjOut / 16, 4), 128, 0, stream>>>(
+            Q4.attn_conv_proj.words, Q4.attn_conv_proj.scales, blk_h_, B, blk_conv_p_);
+        DFlashConvPrepareSplit4Kernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
+            blk_conv_p_, blk_h_, L.attn_conv_base, blk_tmp_, blk_d1_, B, width);
       } else {
-        LaunchBf16Linear(L.attn_conv_proj, kDFlashConvProjOut, kDFlashHidden,
-                         blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, B, false, false);
+        if (use_q4_body_) LaunchDFlashQ4Linear<false>(Q4.attn_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+        else if (use_quant_) LaunchDFlashQ8Linear<false>(Q.attn_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+        else LaunchBf16Linear(L.attn_conv_proj, kDFlashConvProjOut, kDFlashHidden,
+                              blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, B, false, false);
+        DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
+            blk_conv_p_, blk_h_, L.attn_conv_base, blk_tmp_, blk_d1_, B, width);
       }
-      DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
-          blk_conv_p_, blk_h_, L.attn_conv_base, blk_tmp_, blk_d1_, B, width);
       // Q, K, V projections (Hybrid Q4_64 Q + Q8_64 K/V when q4_body is enabled)
-      if (use_q4_body_) {
+      if (use_q4_body_ && B <= 8) {
+        DFlashQ4Q8TrueFusedQkvR8Kernel<<<256, 128, 0, stream>>>(
+            Q4.q_proj.words, Q4.q_proj.scales, Q.k_proj.words, Q.k_proj.scales,
+            Q.v_proj.words, Q.v_proj.scales, blk_tmp_, B, blk_q_, blk_k_, blk_v_);
+      } else if (use_q4_body_) {
         LaunchDFlashQ4Q8FusedQkv(Q4.q_proj, Q.k_proj, Q.v_proj, blk_tmp_, B, blk_q_, blk_k_, blk_v_, stream);
       } else if (use_quant_) {
         if (B == kDFlashBlock) {
@@ -1280,19 +1198,24 @@ class DFlash2Drafter {
           blk_tmp_, blk_d1_, L.attn_conv_base + 2 * kDFlashHidden, blk_res_, L.post_attn_ln,
           blk_h_, blk_res_, kDFlashRmsEps, width);
       // MLP grouped conv prepare + fused Gate/Up SwiGLU + Down
-      if (use_q4_body_) {
-        LaunchDFlashQ4Linear<false>(Q4.mlp_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
-      } else if (use_quant_) {
-        LaunchDFlashQ8Linear<false>(Q.mlp_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+      if (use_q4_body_ && B <= 8) {
+        DFlashQ4ConvSplit4Kernel<<<dim3(kDFlashConvProjOut / 16, 4), 128, 0, stream>>>(
+            Q4.mlp_conv_proj.words, Q4.mlp_conv_proj.scales, blk_h_, B, blk_conv_p_);
+        DFlashConvPrepareSplit4Kernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
+            blk_conv_p_, blk_h_, L.mlp_conv_base, blk_tmp_, blk_d1_, B, width);
       } else {
-        LaunchBf16Linear(L.mlp_conv_proj, kDFlashConvProjOut, kDFlashHidden,
-                         blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, B, false, false);
+        if (use_q4_body_) LaunchDFlashQ4Linear<false>(Q4.mlp_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+        else if (use_quant_) LaunchDFlashQ8Linear<false>(Q.mlp_conv_proj, blk_h_, kDFlashHidden, blk_conv_p_, B, stream);
+        else LaunchBf16Linear(L.mlp_conv_proj, kDFlashConvProjOut, kDFlashHidden,
+                              blk_h_, kDFlashHidden, blk_conv_p_, kDFlashConvProjOut, nullptr, B, false, false);
+        DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
+            blk_conv_p_, blk_h_, L.mlp_conv_base, blk_tmp_, blk_d1_, B, width);
       }
-      DFlashConvPrepareKernel<<<dim3(kDFlashHidden / 256, B), 256, 0, stream>>>(
-          blk_conv_p_, blk_h_, L.mlp_conv_base, blk_tmp_, blk_d1_, B, width);
       if (use_q4_body_) {
         LaunchDFlashQ4GateUpSwiglu(Q4.gate_proj, Q4.up_proj, blk_tmp_, B, blk_mlp_mid_, stream);
-        LaunchDFlashQ4Linear<false>(Q4.down_proj, blk_mlp_mid_, kDFlashInter, blk_tmp_, B, stream);
+        if (B <= 8) DFlashQ4WmmaR8DbKernel<false><<<Q4.down_proj.O / 16, 128, 0, stream>>>(
+            Q4.down_proj.words, Q4.down_proj.scales, blk_mlp_mid_, kDFlashInter, Q4.down_proj.O, Q4.down_proj.I, B, blk_tmp_);
+        else LaunchDFlashQ4Linear<false>(Q4.down_proj, blk_mlp_mid_, kDFlashInter, blk_tmp_, B, stream);
       } else if (use_quant_) {
         if (B == kDFlashBlock) {
           LaunchDFlashQ8GateUpSwigluR8(Q.gate_proj, Q.up_proj, blk_tmp_, blk_mlp_mid_, stream);
@@ -1328,9 +1251,14 @@ class DFlash2Drafter {
                       std::span<const DFlashPartner> peers = {}, int proposals = kDFlashProposals) {
     const auto anchors = DFlashValues(peers, &DFlashStep::anchor);
     const int P = peers.empty() ? std::clamp(proposals, 1, kDFlashMaxProposals) : kDFlashProposals;
-    DFlashTopK16ChunkKernel<<<dim3(kDFlashTopKChunks, P), 256, 0, stream>>>(
-        logits, stride, V, topk_tmp_ids_, topk_tmp_vals_);
-    DFlashTopK16MergeKernel<<<P, 256, 0, stream>>>(
+    if (V <= 32768) {
+      DFlashTopK16WaveChunkKernel<<<dim3(kDFlashTopKChunks, P), 32, 0, stream>>>(
+          logits, stride, V, topk_tmp_ids_, topk_tmp_vals_);
+    } else {
+      DFlashTopK16ChunkKernel<<<dim3(kDFlashTopKChunks, P), 256, 0, stream>>>(
+          logits, stride, V, topk_tmp_ids_, topk_tmp_vals_);
+    }
+    DFlashTopK16MergeKernel<<<P, 32, 0, stream>>>(
         topk_tmp_ids_, topk_tmp_vals_, block_ids, cand_ids_, cand_vals_);
     if (use_quant_) {
       LaunchDFlashQ8Linear<false>(q8_sel_proj_, proposal_hidden, kDFlashHidden, sel_proj_, P, stream);
@@ -1625,7 +1553,7 @@ class DFlash2Drafter {
     const size_t o_blk_res = alloc_f((size_t)kDFlashMaxBlock * kDFlashHidden);
     const size_t o_blk_h = alloc_f((size_t)kDFlashMaxBlock * kDFlashHidden);
     const size_t o_blk_tmp = alloc_f((size_t)kDFlashMaxBlock * kDFlashHidden);
-    const size_t o_blk_cp = alloc_f((size_t)kDFlashMaxBlock * kDFlashConvProjOut);
+    const size_t o_blk_cp = alloc_f((size_t)4 * kDFlashMaxBlock * kDFlashConvProjOut);
     const size_t o_blk_d1 = alloc_f((size_t)kDFlashMaxBlock * kDFlashTaps * kDFlashConvGroups);
     const size_t o_blk_q = alloc_f((size_t)kDFlashMaxBlock * kDFlashHidden);
     const size_t o_blk_k = alloc_f((size_t)kDFlashMaxBlock * kDFlashKvWidth);
@@ -1640,8 +1568,8 @@ class DFlash2Drafter {
     const size_t o_out = alloc_f(32);
     const size_t o_decode_aux = alloc_f(size_t(kPackedRows) * kDFlashAuxWidth);
     const size_t o_rope = alloc_f(kDFlashRopePairs);
-    const size_t o_attn_acc = alloc_f((size_t)kDFlashMaxBlock * kDFlashQHeads * kDFlashAttnSplits * kDFlashHeadDim);
-    const size_t o_attn_ml = alloc_f((size_t)kDFlashMaxBlock * kDFlashQHeads * kDFlashAttnSplits * 2);
+    const size_t o_attn_acc = alloc_f((size_t)kDFlashMaxBlock * kDFlashQHeads * kDFlashAttnMaxSplits * kDFlashHeadDim);
+    const size_t o_attn_ml = alloc_f((size_t)kDFlashMaxBlock * kDFlashQHeads * kDFlashAttnMaxSplits * 2);
     HIP_OK(hipMalloc(&work_arena_, work_floats * sizeof(float)));
     float* wf = static_cast<float*>(work_arena_);
     ctx_proj_ = wf + o_ctx_proj;

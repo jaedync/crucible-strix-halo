@@ -35,22 +35,44 @@ inline void LaunchQsaPrefill(QsaPrefill a, hipStream_t stream = nullptr) {
   LaunchQsaPrefillCb(a, nullptr, nullptr, stream, 0);
 }
 #else
-// Completion interval includes a block that started in an earlier chunk.
+// Completion interval includes a block that started in an earlier chunk (128 active threads, 4 waves).
 template <bool PoolBf16 = kQsaPoolBf16>
-__global__ void __launch_bounds__(256) QsaPrefillPoolKernel(QsaArgs a) {
-  __shared__ float x[256], red[8];
+__global__ void __launch_bounds__(128) QsaPrefillPoolKernel(QsaArgs a) {
+  __shared__ float rot[64], red[4];
   const int b = a.pos0 / 4 + blockIdx.x, j = threadIdx.x;
   if (b >= (a.pos0 + a.R) / 4) return;
-  if (j < 128) {
-    float m = 0.f;
+  float m = 0.f;
 #pragma unroll
-    for (int t = 0; t < 4; ++t) m += QsaRawValue(a, b * 4 + t, j);
-    x[j] = RoundH(m * .25f);
+  for (int t = 0; t < 4; ++t) m += QsaRawValue(a, b * 4 + t, j);
+  const float v = RoundH(m * .25f);
+  const float ws = WaveSum(v * v);
+  if ((j & 31) == 0) red[j >> 5] = ws;
+  __syncthreads();
+  float ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) ss += red[i];
+  float val = v * rsqrtf(ss / 128.f + kEps) * a.ik_norm1[j];
+  if (j < 64) rot[j] = val;
+  float c = 0.f, s = 0.f;
+  if (j < kRotDim / 2) {
+    int rp = b * 4;
+    if (a.mrope) {
+      const int pt = a.mrope[4 * rp], ph = a.mrope[4 * rp + 1], pw = a.mrope[4 * rp + 2];
+      rp = j % 3 == 1 && j < 33 ? ph : j % 3 == 2 && j < 30 ? pw : pt;
+    }
+    const float inv = a.rope[j], mul = a.rope[kRopeMul], ang = (float)rp * inv;
+    c = cosf(ang) * mul;
+    s = sinf(ang) * mul;
   }
   __syncthreads();
-  CNormLds(x, 128, a.ik_norm1, red);
-  RopeAt(x, a.rope, a.mrope, b * 4);
-  if (j < 128) QsaCachePoolStoreOf<PoolBf16>(a.c, b, j, x[j]);
+  if (j < kRotDim / 2) {
+    const float x0 = rot[j], x1 = rot[j + 32];
+    rot[j] = x0 * c - x1 * s;
+    rot[j + 32] = x1 * c + x0 * s;
+  }
+  __syncthreads();
+  if (j < 64) val = rot[j];
+  QsaCachePoolStoreOf<PoolBf16>(a.c, b, j, val);
 }
 
 __device__ __forceinline__ H16 HalfFragment(const __half* x) {
@@ -350,28 +372,78 @@ __global__ void __launch_bounds__(256) QsaPrefillGateKernel(QsaPrefill a) {
 // conversion of the value that QsaPrepKernel would store. Rows below `skip`
 // have no output. HPB heads per block, the next head's value loaded early
 // (bench/qsa_prep_half.hip: HPB 2 is the fastest, 0.42 of the default path).
+template <int HPB> struct QsaQueryLds { float x[256], red[8]; };
+template <> struct QsaQueryLds<2> { float rot[2][64], red[2][8]; };
+
 template <int HPB = 1>
 __global__ void __launch_bounds__(256) QsaPrefillQueryKernel(QsaPrefill f, int skip) {
   static_assert(kQHeads % HPB == 0);
   const QsaArgs a = f.input;
   PublishWeights(a.q_norm1);
-  __shared__ float x[256], red[8];
+  __shared__ QsaQueryLds<HPB> lds;
   const int o = blockIdx.y, r = skip + o, j = threadIdx.x, p = a.pos0 + r;
   const float* src = a.q + ((size_t)r * kQHeads + blockIdx.x * HPB) * 512 + j;
-  float next = src[0];
-#pragma unroll
-  for (int k = 0; k < HPB; ++k) {
-    const int u = blockIdx.x * HPB + k;
-    if (k) __syncthreads();
-    x[j] = next;
-    if (k + 1 < HPB) next = src[(k + 1) * 512];
+  if constexpr (HPB == 2) {
+    const int u0 = blockIdx.x * 2, u1 = u0 + 1;
+    const float v0 = src[0], v1 = src[512], w1 = a.q_norm1[j];
+    const float s0 = WaveSum(v0 * v0), s1 = WaveSum(v1 * v1);
+    const int wave = j >> 5;
+    if ((j & 31) == 0) { lds.red[0][wave] = s0; lds.red[1][wave] = s1; }
     __syncthreads();
-    CNormLds(x, 256, a.q_norm1, red);
-    RopeAt(x, a.rope, a.mrope, p);
-    const size_t i = ((size_t)o * kQHeads + u) * 256 + j;
-    const __half h = __float2half(x[j]);
-    f.q_hi[i] = h;
-    if (f.q_lo) f.q_lo[i] = __float2half((x[j] - __half2float(h)) * kResidualScale);
+    float ss0 = 0.f, ss1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { ss0 += lds.red[0][i]; ss1 += lds.red[1][i]; }
+    float n0 = v0 * rsqrtf(ss0 / 256.f + kEps) * w1;
+    float n1 = v1 * rsqrtf(ss1 / 256.f + kEps) * w1;
+    if (j < 64) { lds.rot[0][j] = n0; lds.rot[1][j] = n1; }
+    float c = 0.f, s = 0.f;
+    if (j < kRotDim / 2) {
+      int rp = p;
+      if (a.mrope) {
+        const int pt = a.mrope[4 * p], ph = a.mrope[4 * p + 1], pw = a.mrope[4 * p + 2];
+        rp = j % 3 == 1 && j < 33 ? ph : j % 3 == 2 && j < 30 ? pw : pt;
+      }
+      const float inv = a.rope[j], mul = a.rope[kRopeMul], ang = (float)rp * inv;
+      c = cosf(ang) * mul;
+      s = sinf(ang) * mul;
+    }
+    __syncthreads();
+    if (j < kRotDim / 2) {
+      const float a0 = lds.rot[0][j], b0 = lds.rot[0][j + 32];
+      const float a1 = lds.rot[1][j], b1 = lds.rot[1][j + 32];
+      lds.rot[0][j] = a0 * c - b0 * s;
+      lds.rot[0][j + 32] = b0 * c + a0 * s;
+      lds.rot[1][j] = a1 * c - b1 * s;
+      lds.rot[1][j + 32] = b1 * c + a1 * s;
+    }
+    __syncthreads();
+    if (j < 64) { n0 = lds.rot[0][j]; n1 = lds.rot[1][j]; }
+    const size_t i0 = ((size_t)o * kQHeads + u0) * 256 + j;
+    const size_t i1 = ((size_t)o * kQHeads + u1) * 256 + j;
+    const __half h0 = __float2half(n0), h1 = __float2half(n1);
+    f.q_hi[i0] = h0;
+    f.q_hi[i1] = h1;
+    if (f.q_lo) {
+      f.q_lo[i0] = __float2half((n0 - __half2float(h0)) * kResidualScale);
+      f.q_lo[i1] = __float2half((n1 - __half2float(h1)) * kResidualScale);
+    }
+    return;
+  } else {
+    float next = src[0];
+#pragma unroll
+    for (int k = 0; k < HPB; ++k) {
+      const int u = blockIdx.x * HPB + k;
+      if (k) __syncthreads();
+      lds.x[j] = next;
+      if (k + 1 < HPB) next = src[(k + 1) * 512];
+      __syncthreads();
+      CNormLds(lds.x, 256, a.q_norm1, lds.red);
+      RopeAt(lds.x, a.rope, a.mrope, p);
+      const size_t i = ((size_t)o * kQHeads + u) * 256 + j;
+      const __half h = __float2half(lds.x[j]);
+      f.q_hi[i] = h;
+      if (f.q_lo) f.q_lo[i] = __float2half((lds.x[j] - __half2float(h)) * kResidualScale);
+    }
   }
 }
 
@@ -405,8 +477,8 @@ void LaunchQsaPrefillCache(const QsaArgs& q, hipStream_t stream = nullptr, bool 
   }
   const int completed = (q.pos0 + q.R) / 4 - q.pos0 / 4;
   if (completed) {
-    if (q.c.pool_bf16) QsaPrefillPoolKernel<true><<<completed, 256, 0, stream>>>(q);
-    else QsaPrefillPoolKernel<false><<<completed, 256, 0, stream>>>(q);
+    if (q.c.pool_bf16) QsaPrefillPoolKernel<true><<<completed, 128, 0, stream>>>(q);
+    else QsaPrefillPoolKernel<false><<<completed, 128, 0, stream>>>(q);
   }
   LaunchQsaRetainRaw(q, stream);
 }
