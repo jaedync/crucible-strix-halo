@@ -140,17 +140,15 @@ inline void ZeroTrailingHalfTileInSnapshot(const PagedQsaLayout& layout, size_t 
 }
 
 // Gathers one 64-token paged QSA page (logical `page_idx`) across all trunk QSA layers from contiguous
-// ConversationSnapshot storage into `page_buf` (which is zero-initialized first for clean partial tails).
+// ConversationSnapshot storage into `page_buf`. A partial page retains zero padding.
 inline void GatherSnapshotToPagedQsaPage(const PagedQsaLayout& layout, size_t page_idx, size_t total_tokens,
                                          std::span<const PagedQsaLayerOffsets> layers, const SnapshotBytes& src,
                                          uint8_t* page_buf) {
   if (static_cast<int>(layers.size()) != layout.trunk_layers) {
     throw std::invalid_argument("GatherSnapshotToPagedQsaPage layer count mismatch");
   }
-  std::memset(page_buf, 0, layout.page_payload_bytes);
   const size_t token_base = page_idx * size_t(64);
-  if (token_base >= total_tokens) return;
-  const size_t rows = std::min<size_t>(64, total_tokens - token_base);
+  const size_t rows = token_base < total_tokens ? std::min<size_t>(64, total_tokens - token_base) : 0;
   const size_t k_bytes = rows * layout.k_pos_bytes;
   const size_t v_bytes = rows * layout.v_pos_bytes;
   const size_t tile_idx = page_idx / 2;
@@ -158,6 +156,14 @@ inline void GatherSnapshotToPagedQsaPage(const PagedQsaLayout& layout, size_t pa
   const int words = layout.PoolWordsPerDim();
   const size_t tile_words = size_t(words) * 32;
   const size_t half_row_bytes = size_t(16) * sizeof(uint32_t);
+  // Only packed FP32 pages showed a consistent gain. Odd BF16 dimensions also leave
+  // half a word of padding per row, which must stay zero.
+  if (layout.pool_bf16 || rows != 64 || k_bytes != layout.k_page_bytes || v_bytes != layout.v_page_bytes ||
+      k_bytes + v_bytes + size_t(words) * half_row_bytes != layout.layer_page_bytes ||
+      size_t(layout.trunk_layers) * layout.layer_page_bytes != layout.page_payload_bytes) {
+    std::memset(page_buf, 0, layout.page_payload_bytes);
+    if (!rows) return;
+  }
 
   for (int qi = 0; qi < layout.trunk_layers; ++qi) {
     uint8_t* layer_flat = page_buf + size_t(qi) * layout.layer_page_bytes;
