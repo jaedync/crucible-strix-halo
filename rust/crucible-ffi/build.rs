@@ -25,8 +25,11 @@ const FFI_FILES: [&str; 15] = [
 const ENGINE_LIBS: [&str; 4] = ["crucible_engine", "crucible_constraint", "crucible_xgr_core", "crucible_host"];
 
 /// The patches of one source apply in the order of the list.
-const XGR_PATCHES: [(&str, &[&str]); 6] = [
-    ("json_schema_converter.cc", &["0001-bounded-string-control-characters.patch"]),
+const XGR_PATCHES: [(&str, &[&str]); 8] = [
+    (
+        "json_schema_converter.cc",
+        &["0001-bounded-string-control-characters.patch", "0010-optional-property-separator.patch"],
+    ),
     (
         "grammar_matcher.cc",
         &["0002-single-leaf-replay.patch", "0007-accepted-mask-in-output.patch", "0008-configuration-mask-cache.patch"],
@@ -35,6 +38,8 @@ const XGR_PATCHES: [(&str, &[&str]); 6] = [
     ("compiled_grammar.cc", &["0004-xml-bounded-repeat-bitsets.patch"]),
     ("grammar_parser.cc", &["0005-repeat-bound-overflow.patch"]),
     ("grammar_compiler.cc", &["0006-compile-dfa-and-parser-reuse.patch"]),
+    ("tokenizer_info.cc", &["0009-trie-subtree-prefix.patch"]),
+    ("structural_tag.cc", &["0011-shared-tag-prefix.patch"]),
 ];
 
 fn main() {

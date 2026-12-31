@@ -414,13 +414,16 @@ function(patch_xgrammar source)
   list(APPEND XGR_ALL_SRCS "${output}")
   set(XGR_ALL_SRCS "${XGR_ALL_SRCS}" PARENT_SCOPE)
 endfunction()
-patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch)
+patch_xgrammar(json_schema_converter.cc 0001-bounded-string-control-characters.patch
+  0010-optional-property-separator.patch)
 patch_xgrammar(grammar_matcher.cc 0002-single-leaf-replay.patch 0007-accepted-mask-in-output.patch
   0008-configuration-mask-cache.patch)
 patch_xgrammar(grammar_functor.cc 0003-xml-bounded-repeat-functor.patch)
 patch_xgrammar(compiled_grammar.cc 0004-xml-bounded-repeat-bitsets.patch)
 patch_xgrammar(grammar_parser.cc 0005-repeat-bound-overflow.patch)
 patch_xgrammar(grammar_compiler.cc 0006-compile-dfa-and-parser-reuse.patch)
+patch_xgrammar(tokenizer_info.cc 0009-trie-subtree-prefix.patch)
+patch_xgrammar(structural_tag.cc 0011-shared-tag-prefix.patch)
 
 add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS})
 set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

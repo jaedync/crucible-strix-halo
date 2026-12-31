@@ -1,0 +1,91 @@
+Crucible patch 10 for xgrammar v0.2.9: match the separator and the key quote once before a choice of
+optional JSON properties. Applies after patch 1. Needs patch 9 for equal masks. Adapted from xgrammar PR #1052
+(https://github.com/mlc-ai/xgrammar/pull/1052), commits 4cc82fa5de9df47c664bc2d58f260aadff85db20
+and 3c80206a78edc9c88b42ca5b80e140f8d099f4fc (Apache-2.0).
+Crucible changes: the code is local to one function, so the header stays as it is. It applies only to the keys of
+closed objects without minProperties and with bounded whitespace. In the other cases a lookahead holds a
+character class, and the form of the PR changes some masks.
+Test: tests/constraint_backport_test.cpp.
+
+--- a/third_party/xgrammar/cpp/json_schema_converter.cc
++++ b/third_party/xgrammar/cpp/json_schema_converter.cc
+@@ -3072,6 +3072,42 @@
+     std::vector<int32_t> tails(properties.size(), Empty());
+     std::vector<uint8_t> is_required(properties.size(), false);
+ 
++    // What may follow a separator: each property after the first, without the opening quote of its
++    // key. The separator before a choice of properties then matches the quote too, so the parser
++    // holds one state after the separator instead of one per property. Empty when this does not
++    // apply. Objects with additional properties and unbounded whitespace keep their form: they put
++    // a character class into the lookahead of a rule, and there the grammar form changes which
++    // tokens the compiler decides.
++    std::vector<int32_t> followers;
++    auto split_quote = [&](int32_t expr_id) {
++      std::vector<int32_t> rest;
++      for (;;) {
++        // Copy the data: a new expression may move the builder's storage.
++        const auto expr = builder_.GetGrammarExpr(expr_id);
++        const std::vector<int32_t> data(expr.begin(), expr.end());
++        if (data.empty()) return false;
++        if (expr.type == Grammar::Impl::GrammarExprType::kSequence) {
++          rest.insert(rest.begin(), data.begin() + 1, data.end());
++          expr_id = data[0];
++          continue;
++        }
++        if (expr.type != Grammar::Impl::GrammarExprType::kByteString || data[0] != '"') return false;
++        if (data.size() > 1) {
++          rest.insert(rest.begin(), ByteString(std::string(data.begin() + 1, data.end())));
++        }
++        followers.push_back(Sequence(rest));
++        return true;
++      }
++    };
++    bool has_choice = false;  // an optional property that has a property before and after it
++    for (size_t index = 1; index + 1 < properties.size(); ++index) {
++      has_choice = has_choice || !required.count(properties[index].name);
++    }
++    if (!allow_additional && any_whitespace_ && max_whitespace_cnt_.has_value() && has_choice &&
++        !std::all_of(property_patterns.begin() + 1, property_patterns.end(), split_quote)) {
++      followers.clear();
++    }
++
+     if (allow_additional) {
+       int32_t repeated_additional = Repeat(
+           rule_name + "_additional_properties",
+@@ -3086,7 +3122,35 @@
+       tails.back() = RuleRef(tail_rule_id);
+     }
+ 
+-    for (int index = static_cast<int>(properties.size()) - 2; index >= 0; --index) {
++    if (!followers.empty()) {
++      const int32_t separator_and_quote = Sequence({middle_separator, ByteString("\"")});
++      // What may follow the separator after the current property, or -1 if nothing may.
++      int32_t after_separator = -1;
++      bool tail_can_be_empty = true;
++      for (int index = static_cast<int>(properties.size()) - 2; index >= 0; --index) {
++        const bool property_required = required.count(properties[index + 1].name);
++        const int32_t next = Sequence({followers[index], tails[index + 1]});
++        int32_t body;
++        if (!property_required && after_separator != -1) {
++          after_separator = RuleRef(builder_.AddRuleWithHint(
++              rule_name + "_part_" + std::to_string(index) + "_next",
++              Choice({next, after_separator})
++          ));
++          body = Sequence({separator_and_quote, after_separator});
++        } else {
++          after_separator = next;
++          body = Sequence({middle_separator, property_patterns[index + 1], tails[index + 1]});
++        }
++        is_required[index + 1] = property_required;
++        tail_can_be_empty = tail_can_be_empty && !property_required;
++        if (tail_can_be_empty) body = Choice({Empty(), body});
++        tails[index] = RuleRef(
++            builder_.AddRuleWithHint(rule_name + "_part_" + std::to_string(index), body)
++        );
++      }
++    }
++    for (int index = static_cast<int>(properties.size()) - 2; followers.empty() && index >= 0;
++         --index) {
+       int32_t with_property =
+           Sequence({middle_separator, property_patterns[index + 1], tails[index + 1]});
+       int32_t body = with_property;
