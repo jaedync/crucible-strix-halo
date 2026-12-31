@@ -248,7 +248,7 @@ void TestUpload(const fs::path& dir, bool hybrid) {
     }
   }
   // End-to-end wide prefill (n_tokens = 65 >= 64, bf16_act_rounding = true) exercises
-  // LaunchExl3Wmma128Projections, LaunchExl3Wmma128Routed, and InklingMoeGroupWmmaKernel vs serial R=1.
+  // LaunchExl3WmmaPacked<128>, LaunchExl3Wmma128Routed, and InklingMoeGroupWmmaKernel vs serial R=1.
   if (!hybrid) {
     constexpr int kWideN = 65;
     std::vector<int> wide_prompt(kWideN);
@@ -494,7 +494,7 @@ void TestSplitProjectionKernels(const fs::path& dir) {
 static void CheckWmmaBatch(const std::vector<ink::Inkling2LinearRef>& weights, const float* input,
                            ink::DeviceArena& arena) {
   constexpr int jobs = 5, width = 256, guard = 128;
-  for (int rows : {40, 48, 129}) {
+  for (int rows : {7, 16, 31, 40, 48, 129}) {
     const size_t count = size_t(jobs) * rows * width;
     auto* scratch = reinterpret_cast<__half*>(arena.AllocBytes((count + guard) * sizeof(__half)));
     auto* ref = reinterpret_cast<float*>(arena.AllocBytes(count * sizeof(float)));
@@ -507,19 +507,27 @@ static void CheckWmmaBatch(const std::vector<ink::Inkling2LinearRef>& weights, c
     HIP_OK(hipMemset(scratch, 0xff, (count + guard) * sizeof(__half)));
     HIP_OK(hipMemset(got, 0xff, count * sizeof(float)));
     ink::LaunchExl3Wmma32Projections(a, rows, nullptr);
-    if (rows <= 64) ink::LaunchExl3Wmma64Projections(b, rows, scratch, nullptr);
-    else ink::LaunchExl3Wmma128Projections(b, rows, scratch, nullptr);
-    std::vector<float> expected(count), actual(count);
+    const size_t bytes = count * sizeof(__half);
+    ink::LaunchExl3WmmaProjections(b, rows, reinterpret_cast<float*>(scratch), bytes, nullptr);
+    std::vector<float> expected(count), actual(count), inlined(count);
     std::vector<uint16_t> padding(guard);
     HIP_OK(hipMemcpy(expected.data(), ref, count * sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(actual.data(), got, count * sizeof(float), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(padding.data(), scratch + count, guard * sizeof(__half), hipMemcpyDeviceToHost));
     assert(std::memcmp(expected.data(), actual.data(), count * sizeof(float)) == 0);
     for (auto word : padding) assert(word == 0xffff);
+    // A scratch that is one element short stays untouched, and the inline kernel gives the same bits.
+    HIP_OK(hipMemset(scratch, 0xff, (count + guard) * sizeof(__half)));
+    HIP_OK(hipMemset(got, 0xff, count * sizeof(float)));
+    ink::LaunchExl3WmmaProjections(b, rows, reinterpret_cast<float*>(scratch), bytes - sizeof(__half), nullptr);
+    HIP_OK(hipMemcpy(inlined.data(), got, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(padding.data(), scratch, guard * sizeof(__half), hipMemcpyDeviceToHost));
+    assert(std::memcmp(expected.data(), inlined.data(), count * sizeof(float)) == 0);
+    for (auto word : padding) assert(word == 0xffff);
   }
 }
 
-// Exercise LaunchExl3Wmma128Projections and LaunchExl3Wmma128Routed across K=2..8, tail row counts,
+// Exercise LaunchExl3WmmaPacked<128> and LaunchExl3Wmma128Routed across K=2..8, tail row counts,
 // poisoned scratch/output buffers, and fail-closed invalid-argument checks.
 void TestWmma128ProjectionAndRoutedParity() {
   constexpr int kIn = 256;
@@ -568,7 +576,7 @@ void TestWmma128ProjectionAndRoutedParity() {
   auto* d_experts = reinterpret_cast<ink::DeviceExl3Expert*>(
       io_arena.UploadRaw(h_experts.data(), h_experts.size() * sizeof(ink::DeviceExl3Expert)));
 
-  // 1. LaunchExl3Wmma128Projections vs LaunchExl3Projections across K=2..8 and tail rows.
+  // 1. LaunchExl3WmmaPacked<128> vs LaunchExl3Projections across K=2..8 and tail rows.
   std::vector<float> h_x(size_t(kMaxRows) * kIn);
   for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = float(int(rng() % 31) - 15) * 0.0625f;
   float* d_x = reinterpret_cast<float*>(io_arena.UploadRaw(h_x.data(), h_x.size() * sizeof(float)));
@@ -576,7 +584,7 @@ void TestWmma128ProjectionAndRoutedParity() {
   float* d_got = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(kMaxRows) * kOut * sizeof(float)));
   __half* d_xh = reinterpret_cast<__half*>(io_arena.AllocBytes(size_t(kMaxRows) * kIn * sizeof(__half)));
 
-  // Fail-closed guard checks on LaunchExl3Wmma128Projections.
+  // Fail-closed guard checks on LaunchExl3WmmaPacked<128>.
   auto expect_throw = [](auto fn) {
     bool threw = false;
     try { fn(); } catch (const std::invalid_argument&) { threw = true; }
@@ -585,10 +593,10 @@ void TestWmma128ProjectionAndRoutedParity() {
   {
     ink::Exl3ProjectionBatch bad_b;
     bad_b.Add(proj_w[4], d_x, d_got, kIn, kOut);
-    expect_throw([&] { ink::LaunchExl3Wmma128Projections(bad_b, 64, nullptr, nullptr); });
-    expect_throw([&] { ink::LaunchExl3Wmma128Projections(bad_b, 0, d_xh, nullptr); });
+    expect_throw([&] { ink::LaunchExl3WmmaPacked<128>(bad_b, 64, nullptr, nullptr); });
+    expect_throw([&] { ink::LaunchExl3WmmaPacked<128>(bad_b, 0, d_xh, nullptr); });
     ink::Exl3ProjectionBatch empty_b;
-    expect_throw([&] { ink::LaunchExl3Wmma128Projections(empty_b, 64, d_xh, nullptr); });
+    expect_throw([&] { ink::LaunchExl3WmmaPacked<128>(empty_b, 64, d_xh, nullptr); });
   }
 
   for (int k = 2; k <= 8; ++k) {
@@ -599,7 +607,7 @@ void TestWmma128ProjectionAndRoutedParity() {
       HIP_OK(hipMemset(d_got, 0xA5, size_t(rows) * kOut * sizeof(float)));
       HIP_OK(hipMemset(d_xh, 0xA5, size_t(rows) * kIn * sizeof(__half)));
       ink::LaunchExl3Projections(ref_b, rows, nullptr);
-      ink::LaunchExl3Wmma128Projections(got_b, rows, d_xh, nullptr);
+      ink::LaunchExl3WmmaPacked<128>(got_b, rows, d_xh, nullptr);
       HIP_OK(hipDeviceSynchronize());
       std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
       HIP_OK(hipMemcpy(a.data(), d_ref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -630,7 +638,9 @@ void TestWmma128ProjectionAndRoutedParity() {
   float* d_rx = reinterpret_cast<float*>(io_arena.UploadRaw(h_rx.data(), h_rx.size() * sizeof(float)));
   float* d_rref = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(2 * total_slots) * kOut * sizeof(float)));
   float* d_rgot = reinterpret_cast<float*>(io_arena.AllocBytes(size_t(2 * total_slots) * kOut * sizeof(float)));
-  __half* d_rxh = reinterpret_cast<__half*>(io_arena.AllocBytes(size_t(total_slots) * kIn * sizeof(__half)));
+  // Gate and up share one launch, so the scratch holds both packed inputs. A guard follows each used span.
+  const size_t xh_bytes = size_t(2 * total_slots) * kIn * sizeof(__half);
+  __half* d_rxh = reinterpret_cast<__half*>(io_arena.AllocBytes(xh_bytes + 256));
   auto* d_tasks = reinterpret_cast<ink::ExpertGroup*>(
       io_arena.AllocBytes(group_sizes.size() * sizeof(ink::ExpertGroup)));
   auto* d_ref_tasks = reinterpret_cast<ink::ExpertGroup*>(
@@ -674,7 +684,7 @@ void TestWmma128ProjectionAndRoutedParity() {
     for (bool down : {false, true}) {
       const size_t y_elems = size_t(down ? 1 : 2) * size_t(total_slots) * kOut;
       HIP_OK(hipMemset(d_rgot, 0xA5, y_elems * sizeof(float)));
-      HIP_OK(hipMemset(d_rxh, 0xA5, size_t(total_slots) * kIn * sizeof(__half)));
+      HIP_OK(hipMemset(d_rxh, 0xA5, xh_bytes + 256));
       ink::LaunchRoutedExl3(d_experts, nullptr, d_rx, d_rref, total_slots, 1, kIn, kOut, down, nullptr,
                             d_ref_tasks, int(h_ref_tasks.size()), false);
       ink::LaunchExl3Wmma128Routed(d_experts, d_rx, d_rgot, d_rxh, total_slots, kIn, kOut, down, d_tasks,
@@ -683,6 +693,10 @@ void TestWmma128ProjectionAndRoutedParity() {
       std::vector<float> a(y_elems), b(y_elems);
       HIP_OK(hipMemcpy(a.data(), d_rref, y_elems * sizeof(float), hipMemcpyDeviceToHost));
       HIP_OK(hipMemcpy(b.data(), d_rgot, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+      std::vector<uint8_t> guard(256);
+      HIP_OK(hipMemcpy(guard.data(), reinterpret_cast<const uint8_t*>(d_rxh) + (down ? xh_bytes / 2 : xh_bytes),
+                       guard.size(), hipMemcpyDeviceToHost));
+      for (auto byte : guard) assert(byte == 0xA5);
       double diff2 = 0.0, ref2 = 0.0;
       for (size_t i = 0; i < y_elems; ++i) {
         assert(std::isfinite(a[i]) && std::isfinite(b[i]));
@@ -709,10 +723,10 @@ void TestWmma128ProjectionAndRoutedParity() {
   std::puts("PASS: TestWmma128ProjectionAndRoutedParity (K=2..8, tail rows/groups, poisoned buffers, guards)");
 }
 
-// Exercise LaunchExl3Wmma64Projections, K=4 specialized MoE kernels (Row1 + Grouped72 + fused SoftcapAct),
+// Exercise LaunchExl3WmmaPacked<64>, K=4 specialized MoE kernels (Row1 + Grouped72 + fused SoftcapAct),
 // and exact GPU argmax / keyed-noise sampler (including NaN / +Inf / -Inf fail-closed cases).
 void TestApexKernelsAndGpuSampler() {
-  // 1. LaunchExl3Wmma64Projections across K=2..8 and row counts 33..65 + fail-closed guards.
+  // 1. LaunchExl3WmmaPacked<64> across K=2..8 and row counts 33..65 + fail-closed guards.
   {
     constexpr int kIn = 256, kOut = 256, kMaxR = 65;
     std::map<std::string, RawTensor> tensors;
@@ -750,18 +764,18 @@ void TestApexKernelsAndGpuSampler() {
     try {
       ink::Exl3ProjectionBatch b;
       b.Add(ws_m[6], dx, dgot, kIn, kOut);
-      ink::LaunchExl3Wmma64Projections(b, 56, nullptr, nullptr);
+      ink::LaunchExl3WmmaPacked<64>(b, 56, nullptr, nullptr);
     } catch (const std::invalid_argument&) { threw = true; }
     assert(threw);
     for (int k = 2; k <= 8; ++k) {
-      for (int rows : {33, 48, 56, 63, 64, 65}) {
+      for (int rows : {7, 16, 17, 32, 33, 48, 56, 63, 64, 65}) {
         ink::Exl3ProjectionBatch rb, gb;
         rb.Add(ws_m[k], dx, dref, kIn, kOut);
         gb.Add(ws_m[k], dx, dgot, kIn, kOut);
         HIP_OK(hipMemset(dgot, 0xA5, size_t(rows) * kOut * sizeof(float)));
         ink::LaunchExl3Projections(rb, rows, nullptr);
         HIP_OK(hipMemset(dxh, 0xff, size_t(rows) * kIn * sizeof(__half)));
-        ink::LaunchExl3Wmma64Projections(gb, rows, dxh, nullptr);
+        ink::LaunchExl3WmmaPacked<64>(gb, rows, dxh, nullptr);
         HIP_OK(hipDeviceSynchronize());
         std::vector<float> a(size_t(rows) * kOut), b(size_t(rows) * kOut);
         HIP_OK(hipMemcpy(a.data(), dref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -775,6 +789,11 @@ void TestApexKernelsAndGpuSampler() {
         assert(std::sqrt(d2 / std::max(r2, 1e-12)) < 2e-3);
         ink::LaunchExl3Wmma32Projections(rb, rows, nullptr);
         HIP_OK(hipMemcpy(a.data(), dref, a.size() * sizeof(float), hipMemcpyDeviceToHost));
+        assert(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+        // The 32-row tiles split the same rows into more groups.
+        HIP_OK(hipMemset(dgot, 0xA5, size_t(rows) * kOut * sizeof(float)));
+        ink::LaunchExl3WmmaPacked<32>(gb, rows, dxh, nullptr);
+        HIP_OK(hipMemcpy(b.data(), dgot, b.size() * sizeof(float), hipMemcpyDeviceToHost));
         assert(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
       }
     }

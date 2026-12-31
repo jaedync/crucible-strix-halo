@@ -71,8 +71,8 @@ inline void LaunchVerifySlotsFlash(
   }
 }
 
-// Keep the eight original reduction stripes. Each wave processes two or three
-// stripes and uses each loaded key and value for all three heads in registers.
+// Keep the eight original reduction stripes, one per wave. A wave uses each loaded
+// key and value for all three heads in registers. Three waves then join the stripes.
 struct Gqa3Stripe {
   float4 value[32];
   float peak, sum;
@@ -145,7 +145,7 @@ __device__ __forceinline__ void FinishGqa3(const Gqa3Stripe* stripes, float sink
 }
 
 template <bool Full>
-__global__ void __launch_bounds__(96) InklingAttnGatedSlotsGqa3Kernel(
+__global__ void __launch_bounds__(256) InklingAttnGatedSlotsGqa3Kernel(
     const float* q, SlotPointers<uint16_t> ks, SlotPointers<uint16_t> vs, const float* bias,
     const float* sinks, const float* gate, SlotBatchMeta8 meta, const int* positions,
     int extent, int window, float* out) {
@@ -166,40 +166,39 @@ __global__ void __launch_bounds__(96) InklingAttnGatedSlotsGqa3Kernel(
     query[h] = make_float4(x[0], x[32], x[64], x[96]);
   }
   __shared__ Gqa3Stripe stripes[3][8];
-  for (int s = wave; s < 8; s += 3) {
-    AttentionWave a[3]{};
-    for (int pk = start + s; pk <= pos;) {
-      const auto run = AttentionSpan(pk, pos, pos + 1, cap, Full, false, pages.table);
-      const auto row = pages.Row(k, v, run.offset, dim);
-      const uint16_t* kr = row.k + kvh * 128;
-      const uint16_t* vr = row.v + kvh * 128;
-      const float* bt = bias + first * extent;
-      Gqa3Key current = LoadGqa3Key(kr, vr);
-      int i = 0;
-      for (; i + 2 < run.keys; i += 2) {
-        const auto second = LoadGqa3Key(kr + (i + 1) * stride, vr + (i + 1) * stride);
-        const auto next = LoadGqa3Key(kr + (i + 2) * stride, vr + (i + 2) * stride);
-        __builtin_amdgcn_sched_barrier(0);
-        AttendGqa3(a, query, current, bt, pos - pk - 8 * i, extent);
-        AttendGqa3(a, query, second, bt, pos - pk - 8 * (i + 1), extent);
-        current = next;
-      }
+  AttentionWave a[3]{};
+  for (int pk = start + wave; pk <= pos;) {
+    const auto run = AttentionSpan(pk, pos, pos + 1, cap, Full, false, pages.table);
+    const auto row = pages.Row(k, v, run.offset, dim);
+    const uint16_t* kr = row.k + kvh * 128;
+    const uint16_t* vr = row.v + kvh * 128;
+    const float* bt = bias + first * extent;
+    Gqa3Key current = LoadGqa3Key(kr, vr);
+    int i = 0;
+    for (; i + 2 < run.keys; i += 2) {
+      const auto second = LoadGqa3Key(kr + (i + 1) * stride, vr + (i + 1) * stride);
+      const auto next = LoadGqa3Key(kr + (i + 2) * stride, vr + (i + 2) * stride);
+      __builtin_amdgcn_sched_barrier(0);
       AttendGqa3(a, query, current, bt, pos - pk - 8 * i, extent);
-      if (++i < run.keys) {
-        AttendGqa3(a, query, LoadGqa3Key(kr + i * stride, vr + i * stride), bt, pos - pk - 8 * i, extent);
-      }
-      pk += run.keys * 8;
+      AttendGqa3(a, query, second, bt, pos - pk - 8 * (i + 1), extent);
+      current = next;
     }
+    AttendGqa3(a, query, current, bt, pos - pk - 8 * i, extent);
+    if (++i < run.keys) {
+      AttendGqa3(a, query, LoadGqa3Key(kr + i * stride, vr + i * stride), bt, pos - pk - 8 * i, extent);
+    }
+    pk += run.keys * 8;
+  }
 #pragma unroll
-    for (int h = 0; h < 3; ++h) {
-      if (!lane) {
-        stripes[h][s].peak = a[h].peak;
-        stripes[h][s].sum = a[h].sum;
-      }
-      stripes[h][s].value[lane] = a[h].output;
+  for (int h = 0; h < 3; ++h) {
+    if (!lane) {
+      stripes[h][wave].peak = a[h].peak;
+      stripes[h][wave].sum = a[h].sum;
     }
+    stripes[h][wave].value[lane] = a[h].output;
   }
   __syncthreads();
+  if (wave >= 3) return;
   const size_t head = first + wave;
   FinishGqa3(stripes[wave], sinks[head], gate + head * 128, out + head * 128);
 }
@@ -210,10 +209,10 @@ inline void LaunchGatedSlotsGqa3(const float* q, SlotPointers<uint16_t> ks, Slot
                                  bool full, float* out, hipStream_t stream) {
   const dim3 grid(kv_heads, slots);
   if (full) {
-    InklingAttnGatedSlotsGqa3Kernel<true><<<grid, 96, 0, stream>>>(
+    InklingAttnGatedSlotsGqa3Kernel<true><<<grid, 256, 0, stream>>>(
         q, ks, vs, bias, sinks, gate, meta, positions, extent, window, out);
   } else {
-    InklingAttnGatedSlotsGqa3Kernel<false><<<grid, 96, 0, stream>>>(
+    InklingAttnGatedSlotsGqa3Kernel<false><<<grid, 256, 0, stream>>>(
         q, ks, vs, bias, sinks, gate, meta, positions, extent, window, out);
   }
   HIP_OK(hipGetLastError());

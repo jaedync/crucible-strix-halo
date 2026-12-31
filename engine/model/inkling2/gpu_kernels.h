@@ -175,27 +175,9 @@ __global__ void __launch_bounds__(256) InklingDenseEmbedNormKernel(
 // ---------------------------------------------------------------------------
 // Device helpers for AttnRes and FP32 MessageGate (shared by Kernels 2, 7, 9)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void DevComputeSrcInvRms(
-    const float* blocks, int n_blocks, const float* cur, int t, int n_tokens, int hidden,
-    float eps, float* s_inv, float* s_red) {
-  const int tid = threadIdx.x;
-  for (int s = 0; s <= n_blocks; ++s) {
-    const float* sp = (s < n_blocks)
-                          ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                          : (cur + size_t(t) * size_t(hidden));
-    float sq = 0.0f;
-    for (int i = tid; i < hidden; i += 256) {
-      const float v = sp[i];
-      sq += v * v;
-    }
-    const float total_sq = crucible::BlockSum<256>(sq, s_red);
-    if (tid == 0) s_inv[s] = rsqrtf(total_sq / float(hidden) + eps);
-    __syncthreads();
-  }
-}
 
-// Fuses DevComputeSrcInvRms + DevAttnResMixSingle dot loops in one pass over blocks/cur
-// (exact same per-lane FP32 accumulation order, half the reads and half the barriers).
+// Attention residual mix: softmax over the query dot of each RMS-normalized source, then the weighted sum.
+// One pass over blocks/cur gives both the mean square and the dot of every source.
 __device__ __forceinline__ void DevAttnResMixFused(
     const float* blocks, int n_blocks, const float* cur, const float* query, int t, int n_tokens,
     int hidden, float eps, float* s_inv, float* s_p, float* s_red, float* dst) {
@@ -301,48 +283,6 @@ __device__ __forceinline__ void DevAttnResMixFused(
   __syncthreads();
 }
 
-__device__ __forceinline__ void DevAttnResMixSingle(
-    const float* blocks, int n_blocks, const float* cur, const float* s_inv,
-    const float* query, int t, int n_tokens, int hidden,
-    float* s_p, float* s_red, float* dst) {
-  const int tid = threadIdx.x;
-  const int n_src = n_blocks + 1;
-  const float scale = rsqrtf(float(hidden));
-  for (int s = 0; s < n_src; ++s) {
-    const float* sp = (s < n_blocks)
-                          ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                          : (cur + size_t(t) * size_t(hidden));
-    float dot = 0.0f;
-    for (int i = tid; i < hidden; i += 256) dot += query[i] * sp[i];
-    const float total_dot = crucible::BlockSum<256>(dot, s_red);
-    if (tid == 0) s_p[s] = total_dot * s_inv[s] * scale;
-    __syncthreads();
-  }
-  if (tid == 0) {
-    float max_s = s_p[0];
-    for (int s = 1; s < n_src; ++s) max_s = fmaxf(max_s, s_p[s]);
-    float sum_e = 0.0f;
-    for (int s = 0; s < n_src; ++s) {
-      s_p[s] = expf(s_p[s] - max_s);
-      sum_e += s_p[s];
-    }
-    const float inv_sum = 1.0f / sum_e;
-    for (int s = 0; s < n_src; ++s) s_p[s] = (s_p[s] * inv_sum) * s_inv[s];
-  }
-  __syncthreads();
-  for (int i = tid; i < hidden; i += 256) {
-    float acc = 0.0f;
-    for (int s = 0; s < n_src; ++s) {
-      const float* sp = (s < n_blocks)
-                            ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                            : (cur + size_t(t) * size_t(hidden));
-      acc += s_p[s] * sp[i];
-    }
-    dst[i] = acc;
-  }
-  __syncthreads();
-}
-
 __device__ __forceinline__ void NormalizePrep(const InklingAttnPrepParams& p, int b, int t,
                                               const float* h, float* red) {
   const int d = p.hidden;
@@ -381,7 +321,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   const int hidden = p->hidden;
   const float eps = p->eps;
 
-  extern __shared__ float smem[];
+  extern __shared__ __align__(16) float smem[];  // DevAttnResMixFused stores float4.
   float* s_h = smem;
   float* s_m = smem + hidden;
 
