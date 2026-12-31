@@ -12,6 +12,9 @@ const MAX_ENTRIES: usize = 16;
 /// The most bytes of one input with its result, and of all entries.
 const MAX_ENTRY_BYTES: usize = 1 << 20;
 const MAX_BYTES: usize = 8 << 20;
+/// The most entries that a lookup compares before it takes the hash of the input. More of them would make an input
+/// without an entry slow when many entries differ from it only near their end.
+const LIKELY_ENTRIES: usize = 4;
 
 /// The input: options as text, then lists of values.
 struct Entry<V> {
@@ -210,10 +213,13 @@ fn identical_lists(a: &[Value], b: &[Value]) -> bool {
 }
 
 impl<V> Entry<V> {
-    fn has_input(&self, options: &str, lists: &[&[Value]]) -> bool {
-        self.options == options
-            && self.lists.len() == lists.len()
-            && self.lists.iter().zip(lists).all(|(a, b)| identical_lists(a, b))
+    /// None: the entry has this input. Else the number of equal items before the first difference.
+    fn first_difference(&self, options: &str, lists: &[&[Value]]) -> Option<usize> {
+        let same_shape = self.lists.len() == lists.len() && self.lists.iter().zip(lists).all(|(a, b)| a.len() == b.len());
+        if self.options != options || !same_shape {
+            return Some(0);
+        }
+        self.lists.iter().flatten().zip(lists.iter().copied().flatten()).position(|(a, b)| !identical(a, b))
     }
 }
 
@@ -282,10 +288,10 @@ impl<V> ExactCache<V> {
         false
     }
 
-    /// The hash of a tool list costs more than its comparison, and most requests repeat the last list of their client. So
-    /// compare first with the last entry of this shape. Another input stops at its first difference.
+    /// The hash of a tool list costs more than its comparison, and most requests repeat the last list of one of a few
+    /// clients. So compare first with the last entries of this shape. Another input stops at its first difference.
     fn find_likely(&self, options: &str, lists: &[&[Value]]) -> Option<Arc<V>> {
-        self.find_entry(options, lists, |entry| {
+        self.find_entry(options, lists, LIKELY_ENTRIES, |entry| {
             entry.options == options
                 && entry.lists.len() == lists.len()
                 && entry.lists.iter().zip(lists).all(|(a, b)| a.len() == b.len())
@@ -293,16 +299,35 @@ impl<V> ExactCache<V> {
     }
 
     fn find(&self, options: &str, lists: &[&[Value]], input_hash: u64) -> Option<Arc<V>> {
-        self.find_entry(options, lists, |entry| entry.input_hash == input_hash)
+        self.find_entry(options, lists, 1, |entry| entry.input_hash == input_hash)
     }
 
-    /// The result of the last used entry that is a candidate, when it has this input.
-    fn find_entry(&self, options: &str, lists: &[&[Value]], candidate: impl Fn(&Entry<V>) -> bool) -> Option<Arc<V>> {
+    /// The result of the entry with this input, among the last used entries that are candidates.
+    fn find_entry(
+        &self,
+        options: &str,
+        lists: &[&[Value]],
+        most: usize,
+        candidate: impl Fn(&Entry<V>) -> bool,
+    ) -> Option<Arc<V>> {
         // Compare outside the lock: a request with other tools does not wait for it.
-        let found = self.state().entries.iter().rev().find(|entry| candidate(entry)).cloned()?;
-        if !found.has_input(options, lists) {
-            return None;
+        let candidates: Vec<_> =
+            self.state().entries.iter().rev().filter(|entry| candidate(entry)).take(most).cloned().collect();
+        let items: usize = lists.iter().map(|list| list.len()).sum();
+        let mut equal_items = 0;
+        let mut found = None;
+        for entry in candidates {
+            match entry.first_difference(options, lists) {
+                None => {
+                    found = Some(entry);
+                    break;
+                }
+                // An almost equal entry cost as much as the hash. The hash finds the entry of this input at once.
+                Some(at) if 4 * (equal_items + at) > items => return None,
+                Some(at) => equal_items += at,
+            }
         }
+        let found = found?;
         let entries = &mut self.state().entries;
         if let Some(entry) =
             entries.iter().position(|entry| Arc::ptr_eq(entry, &found)).and_then(|at| entries.remove(at))
@@ -445,7 +470,6 @@ mod tests {
         assert_eq!(kept(&cache).0, MAX_ENTRIES);
     }
 
-    /// The entries here have one shape, so the comparison without a hash meets only the last used one.
     #[test]
     fn inputs_of_one_shape_get_their_own_results_in_each_order() {
         let cache = ExactCache::new();
@@ -471,6 +495,47 @@ mod tests {
         cache.keep(Entry { options: "o".into(), lists: vec![vec![input.clone()]], input_hash: wrong, bytes: 1, result });
         assert_eq!(lookup(&cache, "o", &input), ("kept".to_string(), false));
         assert!(lookup(&cache, "p", &input).1 && lookup(&cache, "o", &json(r#"{"a": 2}"#)).1);
+    }
+
+    /// Entries with the wrong hash: only the comparison without a hash can find them.
+    fn cache_without_hashes(inputs: &[Vec<Value>]) -> ExactCache<String> {
+        let cache = ExactCache::new();
+        for (i, input) in inputs.iter().enumerate() {
+            let entry = Entry {
+                options: String::new(),
+                lists: vec![input.clone()],
+                input_hash: i as u64,
+                bytes: 1,
+                result: Arc::new(i.to_string()),
+            };
+            cache.keep(entry);
+        }
+        cache
+    }
+
+    fn found_without_a_hash(cache: &ExactCache<String>, input: &[Value]) -> Option<String> {
+        cache.find_likely("", &[input]).map(|result| result.to_string())
+    }
+
+    #[test]
+    fn clients_that_take_turns_need_no_hash() {
+        let inputs: Vec<Vec<Value>> = (0..5).map(|i| vec![Value::Int(i), Value::Null]).collect();
+        let cache = cache_without_hashes(&inputs[..LIKELY_ENTRIES]);
+        for i in (0..LIKELY_ENTRIES).chain((0..LIKELY_ENTRIES).rev()) {
+            assert_eq!(found_without_a_hash(&cache, &inputs[i]), Some(i.to_string()));
+        }
+        assert_eq!(found_without_a_hash(&cache, &inputs[LIKELY_ENTRIES]), None);
+        let cache = cache_without_hashes(&inputs);
+        assert_eq!(found_without_a_hash(&cache, &inputs[0]), None, "a lookup compares a few entries only");
+    }
+
+    #[test]
+    fn an_almost_equal_entry_ends_the_comparisons() {
+        let input = |last| (0..8).map(|i| Value::Int(if i == 7 { last } else { i })).collect::<Vec<_>>();
+        let cache = cache_without_hashes(&[input(100), input(101)]);
+        assert_eq!(found_without_a_hash(&cache, &input(101)), Some("1".into()));
+        assert_eq!(found_without_a_hash(&cache, &input(100)), None);
+        assert_eq!(cache.find("", &[&input(100)], 0).map(|result| result.to_string()), Some("0".into()));
     }
 
     #[test]
