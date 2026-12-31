@@ -226,7 +226,10 @@ __global__ void __launch_bounds__(256) Hy4IdxRotateQueryKernel(
   const int s = IndexSlot(batch, row), off = batch.row_off[s];
   const auto a = Hy4RowAxes(batch.slot[s], row - off, axes ? axes + off : nullptr);
   float* q = x.q + row * x.q_stride + h * kIdxDim;
-  Hy4RotatePair(q + kIdxDim - kRope, lane, a, freq);
+  __shared__ float2 trig[32];
+  if (threadIdx.x < 32) trig[lane] = Hy4RopeTrig(lane, a, freq);
+  __syncthreads();
+  Hy4RotatePair(q + kIdxDim - kRope, lane, trig[lane]);
   if (!exact && !half) return;
   __syncthreads();
   if (exact) {

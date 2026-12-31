@@ -536,6 +536,44 @@ void TestIhc(const Device& gpu, bool head) {
   std::cout << (head ? "head" : "layer") << " iHC C=1..16 T=64..4096 passed\n";
 }
 
+// The head mix has no fused kernel. With the same weights, its long passes must
+// give the same bits as the fused layer mix. The values are not dyadic, so that
+// a different sum order changes the bits.
+void TestFusedMixBits(const Device& gpu) {
+  if (gpu.exact) return;  // exact mode runs the separate kernels for both
+  Buffers mem;
+  std::mt19937 rng(302);
+  const auto real = [&](int n, float scale, float offset = 0) {
+    std::uniform_real_distribution<float> unit(-1.f, 1.f);
+    Vec v(n);
+    for (auto& x : v) x = unit(rng) * scale + offset;
+    return v;
+  };
+  const Hy4DeviceIhc hc{mem.Put(real(kFlat * 2 * kStreams, 1.f / 64)), mem.Put(real(2 * kStreams, 1.f)),
+                        mem.Put(real(2, .25f, .75f))};
+  const auto* norm = mem.Put(Encode(real(kHidden, .5f, 1.f), true));
+  Rows streams;
+  for (int i = 0; i < 5; ++i) streams.push_back(real(kFlat, 1.f));
+  const auto& w = gpu.w;
+  const int stride = Stride(w.normalized);
+  for (int rows : {kHy4FlashMinRows, 131, 1024}) {
+    const Batch b{rows, 1};
+    const auto pass = gpu.Pass(b);
+    const auto mix = [&](bool head) {
+      gpu.Stage(w.streams, streams, b);
+      gpu.Poison(w.normalized, b);
+      RunHy4IhcPreTu(hc, norm, head, pass);
+      return gpu.Get(gpu.Ptr(w.normalized), size_t(stride) * rows);
+    };
+    const auto fused = mix(false), separate = mix(true);
+    for (int r = 0; r < rows; ++r) {
+      const size_t at = size_t(r) * stride;
+      Compare("fused layer mix", View(fused).subspan(at, kHidden), View(separate).subspan(at, kHidden), 0, rows, r);
+    }
+  }
+  std::cout << "fused layer mix equals the separate kernels bit for bit\n";
+}
+
 constexpr std::array<int, 5> kTokens{kVocab - 1, kPad, kImage, 0, kMask};
 
 std::vector<int> Tokens(Batch b) {
@@ -1406,6 +1444,7 @@ int main(int argc, char** argv) try {
   test([&] { TestLinear(gpu); });
   if (!gpu.exact) test([&] { TestDenseTiles(gpu); });
   for (bool head : {false, true}) test([&] { TestIhc(gpu, head); });
+  test([&] { TestFusedMixBits(gpu); });
   test([&] { TestEmbed(gpu); });
   test([&] { TestHead(gpu); });
   test([&] { TestEngram(gpu); });

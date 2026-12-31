@@ -964,6 +964,8 @@ __global__ void __launch_bounds__(256) Hy4IhcPostNormResidualKernel(
   }
 }
 
+#include "gpu_ihc_prefill.h"
+
 __device__ inline float SwiGate(float gate, float up, bool routed) {
   if (routed) {
     gate = Hy4ClampGate(gate);
