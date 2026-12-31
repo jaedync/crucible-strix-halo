@@ -298,13 +298,9 @@
     };
   }
   void CheckBatch(const std::vector<int>& tokens, const std::vector<int>& streams) const {
-    std::vector<size_t> lengths;
-    std::vector<int> capacities;
-    for (size_t s = 0; s < sequences_.size(); ++s) {
-      lengths.push_back(sequences_[s]->hist.size());
-      capacities.push_back(sequences_[s]->EffectiveCapacity(StreamLoop(int(s))));
-    }
-    const std::string error = BatchError(streams, tokens, lengths, capacities, kMaxStreams, kVocab);
+    const std::string error = BatchError(
+        std::span(streams), std::span(tokens), sequences_.size(), [&](size_t s) { return sequences_[s]->hist.size(); },
+        [&](size_t s) { return sequences_[s]->EffectiveCapacity(StreamLoop(int(s))); }, kMaxStreams, kVocab);
     if (!error.empty()) {
       std::fprintf(stderr, "%s\n", error.c_str());
       std::exit(2);
@@ -322,14 +318,13 @@
 
   std::vector<int64_t> PrepareBatch(const std::vector<int>& tokens, const std::vector<int>& streams) {
     SequenceState* saved = sequence_;
-    std::vector<int64_t> rows;
+    std::vector<int64_t> rows(tokens.size() * kPleHeads);
     for (size_t r = 0; r < tokens.size(); ++r) {
       sequence_ = sequences_[streams[r]].get();
       const int pos = (int)sequence_->hist.size();
       sequence_->retained.Forward(1, 0, 1);
       sequence_->hist.push_back(tokens[r]);
-      const auto one = PleRows(pos, 1);
-      rows.insert(rows.end(), one.begin(), one.end());
+      PleRows(pos, 1, rows.data() + r * kPleHeads);
     }
     sequence_ = saved;
     return rows;
