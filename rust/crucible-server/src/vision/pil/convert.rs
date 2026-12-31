@@ -106,30 +106,25 @@ pub fn convert_transparent(im: &Im, transparency: &Transparency) -> Res<Im> {
     Ok(out)
 }
 
+/// ImagingAlphaComposite over opaque white. The alpha of the result is always 255, so the two weights of Pillow are
+/// alpha and 255 - alpha, and the sum of each channel fits in 16 bits: the compiler can use vector instructions.
+fn pixel_on_white(pixel: [u8; 4]) -> [u8; 4] {
+    let alpha = u16::from(pixel[3]);
+    let channel = |c: u8| {
+        let sum = u16::from(c) * alpha + 255 * (255 - alpha) + 0x80;
+        (((sum >> 8) + sum) >> 8) as u8
+    };
+    [channel(pixel[0]), channel(pixel[1]), channel(pixel[2]), 255]
+}
+
 /// Image.alpha_composite(white RGBA, im) (ImagingAlphaComposite with an opaque white destination).
 pub fn composite_on_white(im: &Im) -> Res<Im> {
     if im.mode != Mode::Rgba {
         return fail("image has wrong mode");
     }
-    const PRECISION_BITS: u32 = 7;
-    let shift = |a: u32| ((a >> 8) + a) >> 8;
     let mut out = Im::new(Mode::Rgba, im.xsize, im.ysize)?;
-    let dst = [255u32, 255, 255, 255];
     for (o, s) in out.data.as_chunks_mut::<4>().0.iter_mut().zip(im.data.as_chunks::<4>().0) {
-        let sa = u32::from(s[3]);
-        if sa == 0 {
-            o.copy_from_slice(&[255, 255, 255, 255]);
-            continue;
-        }
-        let blend = dst[3] * (255 - sa);
-        let outa255 = sa * 255 + blend;
-        let coef1 = sa * 255 * 255 * (1 << PRECISION_BITS) / outa255;
-        let coef2 = 255 * (1 << PRECISION_BITS) - coef1;
-        for c in 0..3 {
-            let tmp = u32::from(s[c]) * coef1 + dst[c] * coef2;
-            o[c] = (shift(tmp + (0x80 << PRECISION_BITS)) >> PRECISION_BITS) as u8;
-        }
-        o[3] = shift(outa255 + 0x80) as u8;
+        *o = pixel_on_white(*s);
     }
     Ok(out)
 }
