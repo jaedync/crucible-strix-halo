@@ -189,7 +189,10 @@ class Run:
         flags = server["effective_runtime_flags"]
         require(flags["crucible_exact"] is exact, "The exact mode differs")
         require(flags["thinking_loop_guard"] is (guard == "on"), "The thinking guard differs")
-        require(health["sessions"] == streams and health["context"] >= self.ctx, "The fitted layout differs")
+        # A server with a paged KV pool has no fixed session count, so /health leaves the field out.
+        sessions = health.get("sessions")
+        paged = sessions is None and server["model"].get("kv_pool") is True
+        require((paged or sessions == streams) and health["context"] >= self.ctx, "The fitted layout differs")
         require(server["model"]["id"] == self.model, "The model ID differs")
         require(server["model"].get("arch") == ARCH.get(self.family, self.family), "The architecture differs")
         require(not flags.get("lookup"), "Turn off prompt lookup")
