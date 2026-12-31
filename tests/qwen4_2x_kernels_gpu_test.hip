@@ -1,6 +1,7 @@
 // Standalone GPU parity, row-invariance, and latency benchmark for Qwen4 v0.44.26 breakthroughs:
 //   1. HcQ8WmmaHiLoLaunch (fused 2-launch hi+lo FP16 WMMA INT8 HC, R = 1..16) vs LaunchHcQ8Rows
 //   2. LaunchGdnVerifySplit (R = 1..16) vs GdnKernel / GdnVerifyKernel
+//   3. Packed LaunchGdnVerifySplit (2 or 3 spans) vs one solo launch per span, bit for bit
 // Build:
 //   hipcc -DQWEN4_MODEL_TARGET=1 --offload-arch=gfx1151 -O3 -std=c++20 -I. \
 //         tests/qwen4_2x_kernels_gpu_test.hip -o build/qwen4_2x_kernels_gpu_test
@@ -409,11 +410,132 @@ void TestGdnVerifySplit() {
   HIP_OK(hipFree(sc.y)); HIP_OK(hipFree(sc.yy)); HIP_OK(hipFree(sc.cnt));
 }
 
+// Several spans run the packed kernel (one block per head). One span alone runs the
+// split kernel (four blocks per head). Both must give the same bits.
+void TestGdnPackedSpansMatchSolo() {
+  constexpr int kSpans = 3, kHistRows = 19;
+  constexpr size_t kPendFloats = 16ull * kGdnHeads * 512, kStateValues = size_t(kGdnHeads) * 128 * 128;
+  std::mt19937 rng(2901);
+  std::uniform_real_distribution<float> unit(-1.f, 1.f);
+  auto floats = [&](size_t n, float scale) {
+    std::vector<float> v(n);
+    for (auto& x : v) x = unit(rng) * scale;
+    return v;
+  };
+  auto halves = [&](size_t n, float scale) {
+    std::vector<__half> v(n);
+    for (auto& x : v) x = __float2half(unit(rng) * scale);
+    return v;
+  };
+  const auto hist = floats(kSpans * kHistRows * size_t(kGdnQkvWidth), .5f);
+  const auto pend = floats(kSpans * kPendFloats, .5f);
+  const auto state = floats(kSpans * kStateValues, 1.f);
+  std::vector<uint16_t> state_bf16(state.size());
+  for (size_t i = 0; i < state.size(); ++i) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &state[i], 4);
+    state_bf16[i] = uint16_t(bits >> 16);
+  }
+  state_bf16[5] = 0x7fc0;                     // NaN
+  state_bf16[kStateValues + 77777] = 0x7f80;  // infinity
+  state_bf16[2 * kStateValues + 3] = 0x7f7f;  // largest finite value
+
+  float *d_qkv = AllocCopy(floats(32 * size_t(kGdnQkvWidth), .5f)), *d_x = AllocCopy(floats(32 * size_t(kHidden), 1.f));
+  float *d_z = AllocCopy(floats(32 * size_t(kGdnValueWidth), 1.f)), *d_conv = AllocCopy(floats(4 * size_t(kGdnQkvWidth), .25f));
+  float *d_A = AllocCopy(floats(kGdnHeads, 1.f)), *d_dt = AllocCopy(floats(kGdnHeads, .5f));
+  float* d_gamma = AllocCopy(floats(kGdnDim, 1.f));
+  __half *d_ab = AllocCopy(halves(2 * size_t(kGdnHeads) * kHidden, .02f)), *d_suh = AllocCopy(halves(kGdnValueWidth, 1.f));
+  float *d_hist = AllocCopy(hist), *d_pend = AllocCopy(pend), *d_state = AllocCopy(state);
+  __half* d_out = AllocZero<__half>(32 * size_t(kGdnValueWidth));
+  auto scratch = GdnSplitAlloc();
+  scratch.xh_base = d_out;
+
+  struct Result {
+    std::vector<__half> out;
+    std::vector<uint32_t> hist, pend;
+    std::vector<uint16_t> state;
+  };
+  // The spans of one pass differ in rows, replay and commit. The shape holds the largest values.
+  struct Shape {
+    int rows, replay, commit, spans;
+    bool bf16;
+    int cache = 4;
+    bool scale_out = true;
+  };
+  auto run = [&](const Shape& c, bool packed) {
+    HIP_OK(hipMemcpy(d_hist, hist.data(), hist.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(d_pend, pend.data(), pend.size() * 4, hipMemcpyHostToDevice));
+    if (c.bf16) HIP_OK(hipMemcpy(d_state, state_bf16.data(), state_bf16.size() * 2, hipMemcpyHostToDevice));
+    else HIP_OK(hipMemcpy(d_state, state.data(), state.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemset(d_out, 0, 32 * size_t(kGdnValueWidth) * sizeof(__half)));
+    PackedStateArgs<GdnArgs, kMaxStreams> p{};
+    for (int s = 0; s < c.spans; ++s) {
+      GdnArgs& g = p.rows[s];
+      const size_t first = size_t(s) * c.rows;
+      g.R = std::max(1, c.rows - s), g.replay = std::max(0, c.replay - 2 * s), g.commit = std::min(c.commit, g.R);
+      g.qkv = d_qkv + first * kGdnQkvWidth;
+      g.x = d_x + first * kHidden;
+      g.z = d_z + first * kGdnValueWidth;
+      g.xh_out = d_out + first * kGdnValueWidth;
+      g.conv = d_conv, g.A_log = d_A, g.dt_bias = d_dt, g.gamma = d_gamma, g.ab = d_ab;
+      g.suh_out = c.scale_out ? d_suh : nullptr;
+      g.hist = d_hist + size_t(s) * kHistRows * kGdnQkvWidth;
+      if (g.R > 13) g.hist_side = g.hist + 16 * size_t(kGdnQkvWidth);
+      g.pend = d_pend + s * kPendFloats;
+      g.state = c.bf16 ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(d_state) + s * kStateValues)
+                       : d_state + s * kStateValues;
+      g.pos0 = s == 2 ? 1 : 4099 + s;
+    }
+    const int updates = c.rows + c.replay;
+    auto launch = [&](const auto& args, int spans) {
+      LaunchGdnVerifySplit(args, spans, c.rows, updates, c.cache, scratch, 0, c.bf16);
+    };
+    const bool wide = c.rows > 8 || c.replay >= 8;
+    if (packed && wide) launch(GdnSpanPackedArgs{p}, c.spans);
+    else if (packed) launch(p, c.spans);
+    else for (int s = 0; s < c.spans; ++s) {
+      if (wide) launch(GdnSpanArgs{p.rows[s]}, 1);
+      else launch(p.rows[s], 1);
+    }
+    return Result{CopyBack(d_out, 32 * size_t(kGdnValueWidth)),
+                  CopyBack(reinterpret_cast<uint32_t*>(d_hist), hist.size()),
+                  CopyBack(reinterpret_cast<uint32_t*>(d_pend), pend.size()),
+                  CopyBack(reinterpret_cast<uint16_t*>(d_state), state.size() * (c.bf16 ? 1 : 2))};
+  };
+  auto same = [](const auto& a, const auto& b) { return !std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])); };
+  bool all = true;
+  auto check = [&](const Shape& c) {
+    const Result solo = run(c, false), packed = run(c, true);
+    if (same(solo.out, packed.out) && same(solo.hist, packed.hist) && same(solo.pend, packed.pend) &&
+        same(solo.state, packed.state)) return;
+    std::printf("  bf16=%d rows=%d replay=%d commit=%d spans=%d cache=%d scale_out=%d differs\n", c.bf16, c.rows,
+                c.replay, c.commit, c.spans, c.cache, c.scale_out);
+    all = false;
+  };
+  for (bool bf16 : {true, false}) {
+    for (int rows : {2, 4, 5, 8, 9, 16})
+      for (int replay : {0, 3, 7, 15})
+        for (int commit : {1, rows})
+          for (int spans : {2, kSpans}) {
+            if (replay + rows > 31 || spans * rows > 32) continue;
+            check({rows, replay, commit, spans, bf16});
+          }
+    for (int rows : {8, 10})
+      for (int cache : {0, 4, 6})
+        for (bool scale_out : {true, false}) check({rows, 5, rows - 2, kSpans, bf16, cache, scale_out});
+  }
+  Check(all, "packed GDN spans match the solo kernel bit for bit (FP32 and BF16 state, NaN, infinity, replay 0..15)");
+  for (float* p : {d_qkv, d_x, d_z, d_conv, d_A, d_dt, d_gamma, d_hist, d_pend, d_state}) HIP_OK(hipFree(p));
+  for (__half* p : {d_ab, d_suh, d_out}) HIP_OK(hipFree(p));
+  GdnSplitFree(scratch);
+}
+
 }  // namespace
 
 int main() {
   TestHcQ8WmmaHiLo();
   TestGdnVerifySplit();
+  TestGdnPackedSpansMatchSolo();
   if (g_fails == 0) {
     std::printf("\nqwen4_2x_kernels_gpu_test: PASS (0 failed)\n");
     return 0;
