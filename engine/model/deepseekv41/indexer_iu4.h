@@ -166,7 +166,7 @@ __global__ void __launch_bounds__(256) Dsv41PackIu4IndexKernel(
   }
 }
 
-// Row-fastest INT4 WMMA Lightning Indexer (W5-38): blockIdx.x = row, blockIdx.y = key tile (grid-strided).
+// Row-fastest INT4 WMMA Lightning Indexer: blockIdx.x = row, blockIdx.y = key tile (grid-strided).
 // Keeps each 16 KiB packed key tile hot in L1/L2/MALL across all query rows in the chunk. 0-ULP identical.
 // Grid: (rows, ClampGridDimY((cols + 255) / 256)), Block: 256.
 __global__ void __launch_bounds__(256) Dsv41Iu4IndexReuseKernel(
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(256) Dsv41Iu4IndexReuseKernel(
   }
 }
 
-// Candidate-only IU4 helpers (abs-2 Rank 3): mark, compact, pack, score, and fallback ONLY active candidate blocks.
+// Candidate-only IU4 helpers: mark, compact, pack, score, and fallback ONLY active candidate blocks.
 __global__ void __launch_bounds__(256) Dsv41MarkCandBlocksKernel(
     const int* __restrict__ cand_blocks, const int* __restrict__ cand_counts, int cand_stride,
     int r0, int rows, int num_blocks, uint8_t* __restrict__ blk_present) {

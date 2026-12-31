@@ -11,7 +11,7 @@ constexpr int kThreads = 256, kWaves = kThreads / 32;
 constexpr int kKvWidth = kKvLora + kRope;
 constexpr int kDflyKvbBatchTile = 16;
 constexpr int kDflyLcBatchSlots = 4;
-// Batched DFly2 projections stay on the GEMV path via RunHy4DflyBatchLinearTu (W10-02).
+// Batched DFly2 projections stay on the GEMV path via RunHy4DflyBatchLinearTu.
 
 struct DflyRows {
   float* data;
@@ -225,7 +225,7 @@ __device__ __forceinline__ void ReadLatent(const uint8_t* row, int d, bool local
   }
 }
 
-// Multi-row selected-prefix KV sharing for DFly2 causal MLA (W5-21).
+// Multi-row selected-prefix KV sharing for DFly2 causal MLA.
 // Shares each selected prefix latent/rope load across up to R draft rows per block while keeping
 // the exact 8-wave key order, online softmax, and reduction order of CausalMlaCore.
 template<Hy4KvTier Tier, int R>
@@ -267,7 +267,7 @@ __device__ __forceinline__ void CausalMlaCoreMulti(DflyPrefix cache, DflyRows qu
 #pragma unroll
     for (int i = 0; i < 8; ++i) dot += ql1[i] * latent[8 + i];
     const float score = WaveSum(dot) * (1.f / 16.f);
-    // Exact peak branch removes one expf per key while preserving expf(0)=1 and -inf/NaN bits (W19-20).
+    // Exact peak branch removes one expf per key while preserving expf(0)=1 and -inf/NaN bits.
     float next, scale, weight;
     if (score > peak[k]) {
       scale = expf(peak[k] - score);
@@ -362,7 +362,7 @@ Hy4DflyCausalMlaKernel(DflyPrefix cache, DflyRows query, DflyRows absorbed, Hy4D
 }
 
 
-// Stage absorbed head state once in LDS across value-column tiles (W16-29).
+// Stage absorbed head state once in LDS across value-column tiles.
 // Preserves the exact i = lane; i < kKvLora; i += 32 dot order and WaveSum reduction.
 __global__ void __launch_bounds__(kThreads)
 Hy4DflyValueKernel(Hy4DeviceVector kvb, DflyRows state, DflyRows gate, int rows, DflyRows out) {

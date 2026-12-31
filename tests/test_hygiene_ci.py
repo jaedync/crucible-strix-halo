@@ -163,6 +163,36 @@ class HygieneScanTests(unittest.TestCase):
         res = hygiene_scan.scan_repo(ROOT, ancestry=not self._is_shallow_repo(ROOT))
         self.assertEqual(res["findings"], [], f"unexpected hygiene findings: {res['findings'][:10]}")
 
+    def test_cleanroom_tracker_and_copyleft_ref_rules_catch_leaks_and_allow_normal_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Construct synthetic strings dynamically so this test stays hygiene-clean itself.
+            (t / "bad_wave.h").write_text("// fast path (" + "W14" + "-28) and (" + "W2" + "-20)\n")
+            (t / "bad_abs.h").write_text("// scout note (" + "abs" + "-7 Rank 1, " + "Abs" + "3)\n")
+            (t / "bad_copyleft.h").write_text("// from " + "Cheblan" + "/faf and " + "faf-" + "archive\n")
+            (t / "bad_proprietary.h").write_text("// from " + "peonist-" + "ai/" + "halogen-" + "flash-server\n")
+            (t / "ok_code.h").write_text(
+                "// W1 W2 W4A16 abs(x) abs_diff H2D FP16\n"
+                "int w = abs(-42); // w1_proj W2_norm\n"
+            )
+            (t / "tools/rival").mkdir(parents=True)
+            (t / "tools/rival/README.md").write_text("Compare against " + "Cheblan" + "/faf.\n")
+
+            res = hygiene_scan.scan_repo(
+                t,
+                allow_path=ROOT / "tools/ci/hygiene_allow.toml",
+                vendored_path=None,
+                ancestry=False,
+            )
+            by_file = {(f["path"], f["rule"]) for f in res["findings"]}
+            self.assertIn(("bad_wave.h", "internal-tracker-id"), by_file)
+            self.assertIn(("bad_abs.h", "internal-tracker-id"), by_file)
+            self.assertIn(("bad_copyleft.h", "copyleft-or-proprietary-ref"), by_file)
+            self.assertIn(("bad_proprietary.h", "copyleft-or-proprietary-ref"), by_file)
+            self.assertNotIn(("ok_code.h", "internal-tracker-id"), by_file)
+            self.assertNotIn(("ok_code.h", "copyleft-or-proprietary-ref"), by_file)
+            self.assertNotIn(("tools/rival/README.md", "copyleft-or-proprietary-ref"), by_file)
+
 
 class LinkAndImportTests(unittest.TestCase):
     def test_check_links_catches_broken_and_ignores_code_fence(self):

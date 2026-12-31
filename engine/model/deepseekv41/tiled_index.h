@@ -5,7 +5,7 @@
 
 namespace crucible::deepseekv41 {
 
-// Row-reusing tiled FP32 indexer (W2-20): loads each 8-key tile ONCE into registers and
+// Row-reusing tiled FP32 indexer: loads each 8-key tile ONCE into registers and
 // scores up to 8 query rows per workgroup, with row-group fastest grid order.
 // 0-ULP bitwise identical to Dsv41IndexerScoreKernel.
 // Grid: (ceil(rows / 8), ClampGridDimY((cols + 7) / 8)), Block: 256.
@@ -90,7 +90,7 @@ __global__ void __launch_bounds__(256) Dsv41TiledIndexReuseKernel(
   }
 }
 
-// Persistent compacted fallback for IU4/Byte indexers (W5-29): launches <= 160 CTAs instead of
+// Persistent compacted fallback for IU4/Byte indexers: launches <= 160 CTAs instead of
 // key_blocks * rows empty CTAs. Exits immediately when both key_any and query_any are 0.
 // 0-ULP bitwise identical to Dsv41TiledIndexReuseKernel on fallback tiles.
 // Grid: min(key_blocks, 160), Block: 256.
@@ -295,7 +295,7 @@ __global__ void __launch_bounds__(256) Dsv41PackIndexKernel(
   }
 }
 
-// Row-fastest ByteIndex kernel (W2-20): blockIdx.x = row, blockIdx.y = 128-key tile (grid-strided).
+// Row-fastest ByteIndex kernel: blockIdx.x = row, blockIdx.y = 128-key tile (grid-strided).
 // Keeps packed byte keys hot in L2/MALL across query rows.
 // Grid: (rows, ClampGridDimY((cols + 127) / 128)), Block: 256.
 __global__ void __launch_bounds__(256) Dsv41ByteIndexReuseKernel(

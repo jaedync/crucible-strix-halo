@@ -122,6 +122,19 @@ RULES: tuple[Rule, ...] = (
         ),
         "non-example email address",
     ),
+    Rule(
+        "internal-tracker-id",
+        re.compile(r"\b(?:W[1-9]\d?-\d{2,3}|abs-?\d+)\b", re.IGNORECASE),
+        "internal agent tracker ID",
+    ),
+    Rule(
+        "copyleft-or-proprietary-ref",
+        re.compile(
+            r"\b(?:Cheblan/faf(?:-archive)?|faf-archive|peonist-ai(?:/halogen-[A-Za-z0-9._-]+)?|halogen-flash-server)\b",
+            re.IGNORECASE,
+        ),
+        "unallowlisted copyleft or proprietary repository reference",
+    ),
 )
 
 # Files that define scanner rules themselves are excluded from self-matching their regex literals.

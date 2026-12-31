@@ -838,7 +838,7 @@ template <bool Bf, bool Router = false>
 __global__ void __launch_bounds__(128) Hy4RouterPrefillWmmaKernel(
     Hy4DeviceLinear w, const float* src, int rows, int stride, float* dst, int out_stride, const float* scales) {
   __shared__ GemmF8 part[4][2][32];
-  // 2D band supertile groups 8 row blocks (128 rows) so weights are reused 8x and source stays in L2/MALL (W10-04).
+  // 2D band supertile groups 8 row blocks (128 rows) so weights are reused 8x and source stays in L2/MALL.
   constexpr int kRowGroup = 8;
   const int n_cols = int(gridDim.x), n_rows = int(gridDim.y);
   const int linear = int(blockIdx.y) * n_cols + int(blockIdx.x);

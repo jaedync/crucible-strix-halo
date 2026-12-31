@@ -4827,8 +4827,8 @@ int main() {
     }
   }
 
-  // 0-ULP parity for W2-21 persistent DSA decode, W5-31 register-cached verify, W5-40 score pitch,
-  // abs-5 Rank 2 16 KiB XOR-swizzled WMMA DSA scorer, and abs-7 Rank 1 sampled-threshold decode filter.
+  // 0-ULP parity for persistent DSA decode, register-cached verify, bank-cliff-free score pitch,
+  // 16 KiB XOR-swizzled WMMA DSA scorer, and exact sampled-threshold decode filter.
   {
     std::mt19937 rng_dsa(20261230);
     constexpr int kIdxH = 32, kIdxD = 128, kKpool = 4, kTopK = 2048;
@@ -4848,7 +4848,7 @@ int main() {
     DevBuf<float> dq(hq), dw(hw);
     DevBuf<uint16_t> dk(hk_bf16);
 
-    // (1) W5-31 Glm5NextDsaScoreBlocksBatchRegBf16Kernel<1,4,8> vs baseline Glm5NextDsaScoreBlocksBatchBf16Kernel (0-ULP).
+    // (1) Glm5NextDsaScoreBlocksBatchRegBf16Kernel<1,4,8> vs baseline Glm5NextDsaScoreBlocksBatchBf16Kernel (0-ULP).
     for (int qb : {1, 3, 4, 7, 8}) {
       const int pos0 = 4096;
       const int nb = (pos0 + qb + kKpool - 1) / kKpool;
@@ -4866,7 +4866,7 @@ int main() {
       CheckPrefillBits(lbl, dref, dnew);
     }
 
-    // (2) abs-5 Rank 2 16 KiB XOR-swizzled Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> vs BatchBf16!
+    // (2) 16 KiB XOR-swizzled Glm5NextDsaScoreBlocksWmmaBf16BatchedKernel<8> vs BatchBf16!
     {
       const int qb = 13, pos0 = 1024;
       const int nb = (pos0 + qb + kKpool - 1) / kKpool;
@@ -4891,7 +4891,7 @@ int main() {
       CheckParity("DSA WMMA vs F32 ref", max_e, 1.5e-2f);
     }
 
-    // (3) abs-7 Rank 1 + W2-21 Exact sampled-threshold decode filter (normal + overflow + pos0_dev) == dense radix (0-ULP)!
+    // (3) Exact sampled-threshold decode filter (normal + overflow + pos0_dev) == dense radix (0-ULP)!
     {
       Glm5NextConfig dcfg{};
       dcfg.geom = kGlm5NextTiny;

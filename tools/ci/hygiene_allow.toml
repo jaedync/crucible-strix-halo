@@ -108,3 +108,15 @@ globs = [
 ]
 match = 'fc00::/7'
 reason = "RFC 4193 IPv6 ULA CIDR range definition for private-network API key policy and docs"
+
+[[allow]]
+rule = "copyleft-or-proprietary-ref"
+globs = ["tools/rival/README.md", "tools/rival/patches/*.patch"]
+match = '(?i)Cheblan/faf'
+reason = "Public rival benchmark harness documentation and published upstream patch provenance"
+
+[[allow]]
+rule = "copyleft-or-proprietary-ref"
+globs = ["tools/repro/README.md", "tools/repro/readme_rows.py"]
+match = '(?i)(?:peonist-ai(?:/halogen-[A-Za-z0-9._-]+)?|halogen-flash-server)'
+reason = "Public rival benchmark reproduction inputs and prompt-shape provenance"
