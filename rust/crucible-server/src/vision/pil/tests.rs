@@ -3,6 +3,7 @@
 use super::zlib::{crc32, decompress_bounded, Bounded, Inflater};
 use super::*;
 
+mod canvas;
 mod input;
 
 #[test]

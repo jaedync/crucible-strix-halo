@@ -152,6 +152,35 @@ impl Im {
         Ok(Im { mode: self.mode, xsize: self.xsize, ysize: self.ysize, data, palette: self.palette.clone() })
     }
 
+    /// The image on a canvas of one color, with its first pixel at (x, y). Each byte of the canvas is written one time.
+    pub fn pad(&self, xsize: usize, ysize: usize, (x, y): (usize, usize), color: [u8; 4]) -> Res<Im> {
+        let after = |size: usize, at: usize, own: usize| size.checked_sub(at)?.checked_sub(own);
+        let (Some(right), Some(below)) = (after(xsize, x, self.xsize), after(ysize, y, self.ysize)) else {
+            return fail("the image does not fit the canvas");
+        };
+        let pixel = &color[..self.mode.pixelsize()];
+        let size = xsize
+            .checked_mul(ysize)
+            .and_then(|n| n.checked_mul(pixel.len()))
+            .ok_or_else(|| PilError::Fail("image too large".into()))?;
+        let mut canvas = Im { mode: self.mode, xsize, ysize, data: Vec::new(), palette: self.palette.clone() };
+        canvas.data.try_reserve_exact(size).map_err(|_| PilError::Fail("out of memory".into()))?;
+        let blank = pixel.repeat(xsize);
+        let (left, right) = (&blank[..x * pixel.len()], &blank[..right * pixel.len()]);
+        for _ in 0..y {
+            canvas.data.extend_from_slice(&blank);
+        }
+        for row in 0..self.ysize {
+            canvas.data.extend_from_slice(left);
+            canvas.data.extend_from_slice(self.row(row));
+            canvas.data.extend_from_slice(right);
+        }
+        for _ in 0..below {
+            canvas.data.extend_from_slice(&blank);
+        }
+        Ok(canvas)
+    }
+
     pub fn linesize(&self) -> usize {
         self.xsize * self.mode.pixelsize()
     }
