@@ -159,13 +159,22 @@ impl Im {
             return fail("the image does not fit the canvas");
         };
         let pixel = &color[..self.mode.pixelsize()];
-        let size = xsize
-            .checked_mul(ysize)
-            .and_then(|n| n.checked_mul(pixel.len()))
-            .ok_or_else(|| PilError::Fail("image too large".into()))?;
+        let row_bytes = xsize.checked_mul(pixel.len());
+        let (Some(row_bytes), Some(size)) = (row_bytes, row_bytes.and_then(|row| row.checked_mul(ysize))) else {
+            return fail("image too large");
+        };
         let mut canvas = Im { mode: self.mode, xsize, ysize, data: Vec::new(), palette: self.palette.clone() };
-        canvas.data.try_reserve_exact(size).map_err(|_| PilError::Fail("out of memory".into()))?;
-        let blank = pixel.repeat(xsize);
+        // One side can be 0 while the other one is too long for a row or for the loops below.
+        if size == 0 {
+            return Ok(canvas);
+        }
+        let mut blank = Vec::new();
+        for (buffer, bytes) in [(&mut canvas.data, size), (&mut blank, row_bytes)] {
+            buffer.try_reserve_exact(bytes).map_err(|_| PilError::Fail("out of memory".into()))?;
+        }
+        for _ in 0..xsize {
+            blank.extend_from_slice(pixel);
+        }
         let (left, right) = (&blank[..x * pixel.len()], &blank[..right * pixel.len()]);
         for _ in 0..y {
             canvas.data.extend_from_slice(&blank);

@@ -322,8 +322,11 @@ fn holds_surrogate(value: &Value) -> bool {
                 false
             }
             Value::Dict(map) => {
+                if map.keys().any(|key| has_surrogate(key)) {
+                    return true;
+                }
                 pending.extend(map.values());
-                map.keys().any(|key| has_surrogate(key))
+                false
             }
             _ => false,
         };
