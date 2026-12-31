@@ -135,26 +135,6 @@ __device__ __forceinline__ T Hy4ReadUniformDesc(const T* p, int index) {
 #endif
 }
 
-__device__ __forceinline__ void Hy4TransformIn64(float (&x)[4], const uint16_t* scale, uint16_t* dst) {
-#pragma unroll
-  for (int i = 0; i < 4; ++i) x[i] = RoundH(RoundH(x[i]) * Fp16ToFloat(scale[i]));
-  Wht128Dpp(x);
-  uint16_t h[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    float s = x[i] * kHadNorm;
-    asm volatile("" : "+v"(s));
-    h[i] = __half_as_ushort(__float2half_rn(s));
-  }
-  if (!(uintptr_t(dst) & 7u)) *reinterpret_cast<uint2*>(dst) = {uint32_t(h[0]) | (uint32_t(h[1]) << 16), uint32_t(h[2]) | (uint32_t(h[3]) << 16)};
-  else { for (int i = 0; i < 4; ++i) dst[i] = h[i]; }
-}
-__device__ __forceinline__ void Hy4TransformOut128(float (&x)[4], const uint16_t* scale, int valid, float* dst) {
-  Wht128Dpp(x);
-  if (valid >= 4 && !(uintptr_t(dst) & 15u)) *reinterpret_cast<float4*>(dst) = make_float4((x[0] * kHadNorm) * Fp16ToFloat(scale[0]), (x[1] * kHadNorm) * Fp16ToFloat(scale[1]), (x[2] * kHadNorm) * Fp16ToFloat(scale[2]), (x[3] * kHadNorm) * Fp16ToFloat(scale[3]));
-  else { for (int i = 0; i < 4; ++i) if (i < valid) dst[i] = (x[i] * kHadNorm) * Fp16ToFloat(scale[i]); }
-}
-
 __global__ void __launch_bounds__(256) Hy4LinearInputKernel(
     const float* src, int stride, const uint16_t* scale, int width, Hy4LinearLayout layout, uint16_t* dst) {
   const int col = (blockIdx.x * 256 + threadIdx.x) * 4, row = blockIdx.y;
@@ -164,7 +144,7 @@ __global__ void __launch_bounds__(256) Hy4LinearInputKernel(
   for (int i = 0; i < 4; ++i) v[i] = src[size_t(row) * stride + col + i];
   const int index = layout.packed ? (col / 16 * layout.x_pitch + row) * 16 + col % 16
                                   : row * layout.x_pitch + col;
-  Hy4TransformIn64(v, scale + col, dst + index);
+  exl3::TransformInAligned64(v, scale + col, dst + index);
 }
 
 __global__ void __launch_bounds__(256) Hy4LinearOutputKernel(
@@ -178,7 +158,8 @@ __global__ void __launch_bounds__(256) Hy4LinearOutputKernel(
     for (int i = 0; i < 4; ++i) v[i] += p[i];
   }
   // All 32 lanes must participate, including the padded half of KV-A.
-  Hy4TransformOut128(v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
+  exl3::TransformOutAligned128(
+      v, w.out_scale + col, w.logical_out - col, dst + size_t(row) * stride + min(col, w.logical_out));
 }
 
 template <int K>
@@ -1269,7 +1250,7 @@ __global__ void __launch_bounds__(256) Hy4PackRoutesKernel(ExpertJob j) {
   }
   if (w.exl3_k) {
     const int offset = Packed ? (d / 16 * j.packed_pitch + row) * 16 + d % 16 : row * kLatentMoe + d;
-    Hy4TransformIn64(x, w.in_scale + d, j.packed + offset);
+    exl3::TransformInAligned64(x, w.in_scale + d, j.packed + offset);
   }
 }
 
@@ -1284,8 +1265,8 @@ __global__ void __launch_bounds__(256) Hy4PackDecodePairKernel(ExpertJob j) {
   for (int i = 0; i < 4; ++i) g[i] = u[i] = j.latent[slot / kTopK * j.latent_stride + d + i];
   const auto* expert = j.experts + id;
   const int offset = row * kLatentMoe + d;
-  Hy4TransformIn64(g, expert->gate.in_scale + d, j.packed + offset);
-  Hy4TransformIn64(u, expert->up.in_scale + d, reinterpret_cast<uint16_t*>(j.up) + offset);
+  exl3::TransformInAligned64(g, expert->gate.in_scale + d, j.packed + offset);
+  exl3::TransformInAligned64(u, expert->up.in_scale + d, reinterpret_cast<uint16_t*>(j.up) + offset);
 }
 
 template <int K, int R, bool GateUp = false>
@@ -1383,8 +1364,8 @@ __global__ void __launch_bounds__(128) Hy4RouteProjectKernel(ExpertJob j) {
           for (int i = 0; i < 4; ++i) x[i] = SwiGate(j.gate[slot * kLatentMoe + d + i], x[i], true);
           const int row = tile.first + 16 * r + local;
           const int offset = (d / 16 * j.packed_pitch + row) * 16 + d % 16;
-          Hy4TransformIn64(x, down_scale, reinterpret_cast<uint16_t*>(j.result) + offset);
-        } else Hy4TransformOut128(v, scale, 4, j.result + slot * kLatentMoe + d);
+          exl3::TransformInAligned64(x, down_scale, reinterpret_cast<uint16_t*>(j.result) + offset);
+        } else exl3::TransformOutAligned128(v, scale, 4, j.result + slot * kLatentMoe + d);
       }
     }
   } else {

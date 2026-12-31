@@ -115,9 +115,9 @@ __global__ void __launch_bounds__(128) Hy4RouteProject64Kernel(ExpertJob j) {
         for (int i = 0; i < 4; ++i) xout[i] = SwiGate(j.gate[slot * kLatentMoe + d + i], xout[i], true);
         const int row = tile.first + 16 * r + local;
         const int offset = (d / 16 * j.packed_pitch + row) * 16 + d % 16;
-        Hy4TransformIn64(xout, down_scale, reinterpret_cast<uint16_t*>(j.result) + offset);
+        exl3::TransformInAligned64(xout, down_scale, reinterpret_cast<uint16_t*>(j.result) + offset);
       } else {
-        Hy4TransformOut128(v, scale, 4, j.result + slot * kLatentMoe + d);
+        exl3::TransformOutAligned128(v, scale, 4, j.result + slot * kLatentMoe + d);
       }
     }
   }
