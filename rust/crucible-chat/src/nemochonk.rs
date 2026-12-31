@@ -9,7 +9,7 @@ pub use prompt::{append_empty_think, prompt, prompt_with_replies, render, Segmen
 use crate::fs_bounded::{
     is_file_too_large, read_regular_file_bounded, MAX_CONFIG_BYTES, MAX_PARAMS_BYTES, MAX_TOKENIZER_JSON_BYTES,
 };
-use crate::tiktoken::Tiktoken;
+use crate::tiktoken::{Tiktoken, MEAN_TOKEN_BYTES};
 use crate::{Error, Result};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -261,17 +261,17 @@ impl Tekken {
         Ok(crate::parallel::map_ordered(segments, bytes, encode)?.concat())
     }
 
-    pub fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+    pub fn token_bytes(&self, id: u32) -> Result<&[u8]> {
         if let Some(s) = self.specials.get(id as usize) {
-            return Ok(s.as_bytes().to_vec());
+            return Ok(s.as_bytes());
         }
         self.bpe.token_bytes(id).ok_or_else(|| Error::Tokenizer(format!("invalid Tekken ID: {id}")))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(ids.len() * MEAN_TOKEN_BYTES);
         for &id in ids {
-            bytes.extend(self.token_bytes(id)?);
+            bytes.extend_from_slice(self.token_bytes(id)?);
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }

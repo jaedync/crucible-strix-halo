@@ -1015,7 +1015,7 @@ impl Tokenizer for NativeTokenizer {
                     if id == nemochonk::EOS {
                         return Ok(String::from_utf8_lossy(&std::mem::take(buf)).into_owned());
                     }
-                    buf.extend(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
+                    buf.extend_from_slice(tokenizer.token_bytes(id).map_err(|e| Fail::unexpected("RuntimeError", &e.to_string()))?);
                     return Ok(drain_utf8(buf));
                 }
                 if let Kind::Qwen4 { segment, .. } = &self.kind {
@@ -1030,7 +1030,7 @@ impl Tokenizer for NativeTokenizer {
                     }
                     if let SegBackend::Tiktoken(enc) = &segment.backend {
                         if let Some(bytes) = enc.token_bytes(id) {
-                            buf.extend_from_slice(&bytes);
+                            buf.extend_from_slice(bytes);
                             return Ok(drain_utf8(buf));
                         }
                     }
