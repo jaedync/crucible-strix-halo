@@ -58,7 +58,7 @@ template <OffGridCheckpoint OffGridEntry>
 class HostCheckpointStore {
  public:
   struct GridEntry {
-    std::vector<uint8_t> data;
+    CheckpointPayload data;
     uint32_t node = kInvalidTreeNode;
     CheckpointRecord record;
   };
@@ -86,7 +86,7 @@ class HostCheckpointStore {
   uint64_t NextGridId() noexcept { return ++last_grid_id_; }
   const std::vector<uint8_t>* FindGrid(uint64_t cid) const noexcept {
     const auto it = grid_.find(cid);
-    return it == grid_.end() ? nullptr : &it->second.data;
+    return it == grid_.end() ? nullptr : &it->second.data.Bytes();
   }
   // A resume is a use. Without this a shared prefix that every request resumes from gets old like one that none does.
   void TouchGrid(uint64_t cid) noexcept {
@@ -120,7 +120,7 @@ class HostCheckpointStore {
     const auto it = grid_.find(cid);
     if (it == grid_.end()) return;
     if (recycle_armed_ && recycled_buf_.empty() && it->second.data.size() == grid_entry_bytes_) {
-      recycled_buf_ = std::move(it->second.data);
+      recycled_buf_ = it->second.data.Recycle();
     }
     const CheckpointRecord gone = it->second.record;
     grid_.erase(it);
@@ -142,7 +142,7 @@ class HostCheckpointStore {
     EvictFor(grid_entry_bytes_, budget, place, pinned, protected_off);
     if (optional && TotalBytes() + grid_entry_bytes_ > budget) return false;
     const auto ranked = Rank(place);
-    grid_.emplace(cid, GridEntry{std::move(payload), node, NewRecord(ranked)});
+    grid_.emplace(cid, GridEntry{CheckpointPayload(std::move(payload)), node, NewRecord(ranked)});
     EndSave(ranked);
     return true;
   }

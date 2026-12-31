@@ -1147,7 +1147,7 @@ class KvPagePool {
                                      bool allow_spill_retiring);
   inline int32_t PopLowestFreePage() noexcept;
   inline int32_t AllocateOneFreePageOutsideRetiring(PoolClock clock);
-  inline void RelocateActivePage(int32_t src_pid, int32_t dst_pid, std::unordered_set<uint64_t>& remapped_set);
+  inline void RelocateActivePage(int32_t src_pid, int32_t dst_pid);
   inline void RelocateColdPage(int32_t src_pid, int32_t dst_pid);
 
   // kv_page_pool_invariants.h: private invariant verifier sub-checks.

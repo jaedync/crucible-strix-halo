@@ -4,8 +4,10 @@
 #include "fatal.h"
 #include "kv_spill_io.h"
 
+#include <atomic>
 #include <exception>
 #include <list>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -79,6 +81,39 @@ inline void ReturnEnqueuedSpills(KvPagePool& pool) {
   for (const auto& item : pool.DrainEnqueuedSpills()) pool.CompleteSpill(item.page_id, false);
 }
 
+// The controller alone can start a spill or recycle a buffer. The worker can release it
+// concurrently. Count leases, not shared_ptr references: use_count() is not a read barrier.
+class CheckpointPayload {
+  struct Storage {
+    explicit Storage(std::vector<uint8_t> data) : bytes(std::move(data)) {}
+    std::vector<uint8_t> bytes;
+    std::atomic<size_t> readers{0};
+  };
+
+ public:
+  CheckpointPayload() = default;
+  CheckpointPayload(CheckpointPayload&&) noexcept = default;
+  CheckpointPayload& operator=(CheckpointPayload&&) noexcept = default;
+  explicit CheckpointPayload(std::vector<uint8_t> bytes)
+      : storage_(std::make_shared<Storage>(std::move(bytes))) {}
+  const std::vector<uint8_t>& Bytes() const { return storage_->bytes; }
+  const uint8_t* data() const { return Bytes().data(); }
+  size_t size() const { return Bytes().size(); }
+  std::shared_ptr<const std::vector<uint8_t>> Share() const {
+    ++storage_->readers;
+    // The deleter also runs if allocation of the lease fails. The captured owner keeps
+    // evicted bytes alive until the last reader has finished.
+    return {&storage_->bytes, [owner = storage_](const auto*) { --owner->readers; }};
+  }
+  std::vector<uint8_t> Recycle() {
+    if (!storage_ || storage_->readers.load()) return {};
+    return std::move(storage_->bytes);
+  }
+
+ private:
+  std::shared_ptr<Storage> storage_;
+};
+
 template<class Backend, class Checkpoints>
 struct KvSpillWriter {
   KvPagePool& pool;
@@ -107,7 +142,13 @@ struct KvSpillWriter {
         in_flight_upgrades->insert_or_assign(ticket.ticket_id, id);
         tracked_upgrade = true;
       }
-      store.EnqueueGdpSpill(item.key, bytes, ticket, clock.day_id, item.is_protected);
+      // FullKvPool credits the resident allocation to its host reserve on eviction. Its
+      // writer must own a separate allocation even when the write is still pending.
+      if constexpr (requires { backend.AvailableHostBytes(); }) {
+        store.EnqueueGdpSpill(item.key, bytes.Bytes(), ticket, clock.day_id, item.is_protected);
+      } else {
+        store.EnqueueSharedGdp(item.key, bytes.Share(), ticket, clock.day_id, item.is_protected);
+      }
       if (replace) upgrades->erase(id);
     } catch (...) {
       if (tracked_upgrade) in_flight_upgrades->erase(ticket.ticket_id);

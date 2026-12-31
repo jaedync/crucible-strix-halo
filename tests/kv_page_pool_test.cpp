@@ -1530,6 +1530,31 @@ void TestExpiryScansReachEachColdPage() {
   CHECK(aged > 500 && stranded > 500 && partial > 100);
 }
 
+void TestSharedTailRemapsEachBinding() {
+  KvPagePoolConfig cfg;
+  cfg.pages_per_segment = 8;
+  cfg.initial_segments = cfg.max_segments = 2;
+  KvPagePool pool(cfg);
+  const auto ids = MakeTokens(2000, 7 * kKvPageTokens + 9);
+  CHECK(pool.OpenSequence(1, kLocalTenant, MakeTokens(100, 8 * kKvPageTokens), {}, {}, 1));
+  CHECK(pool.OpenSequence(2, kLocalTenant, ids, {}, {}, 2));
+  CHECK(pool.ForkSequence(2, 3, 3));
+  CHECK(pool.ReleaseSequence(1, false));
+  const auto before = pool.GetPageTableView(3).mapping_generation;
+  const auto result = pool.BeginShrinkTailSegment({}, false);
+  CHECK(result.ready_to_finalize && result.relocations.size() == 8);
+  CHECK(result.remapped_seq_ids == std::vector<uint64_t>({2, 3}));
+  const auto a = pool.GetPageTableView(2), b = pool.GetPageTableView(3);
+  CHECK(std::min(a.mapping_generation, b.mapping_generation) == before + 15);
+  CHECK(std::max(a.mapping_generation, b.mapping_generation) == before + 16);
+  for (int i = 0; i < 8; ++i) {
+    CHECK(a.page_ids[i] == b.page_ids[i] && a.page_ids[i] < 8);
+    CHECK(result.relocations[i].src_page_id == 8 + i);
+  }
+  CHECK(pool.FinalizeShrinkTailSegment(1));
+  pool.CheckInvariants();
+}
+
 void TestDynamicSegmentExpandShrinkAndRelocation() {
   static_assert(kKvDefaultPagesPerSegment == 1024);
   static_assert(kKvMaxSegments == 256);
@@ -2166,6 +2191,7 @@ int main() {
   TestColdMaxIdle();
   TestColdMaxIdleReload();
   TestExpiryScansReachEachColdPage();
+  TestSharedTailRemapsEachBinding();
   TestDynamicSegmentExpandShrinkAndRelocation();
   TestDynamicSegmentRandomizedFuzzer(0.0);
   TestDynamicSegmentRandomizedFuzzer(2.0);

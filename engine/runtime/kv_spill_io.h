@@ -493,11 +493,18 @@ class KvPageSpillStore {
   // Enqueues an async O(1) GDP checkpoint write charged through SpillBudget's auxiliary write path.
   void EnqueueGdpSpill(const PageKey& key, std::vector<uint8_t> payload, SpillTicket aux_ticket, uint64_t day_id = 0,
                        bool is_protected = false) {
+    EnqueueSharedGdp(key, std::make_shared<const std::vector<uint8_t>>(std::move(payload)), aux_ticket, day_id,
+                     is_protected);
+  }
+
+  void EnqueueSharedGdp(const PageKey& key, std::shared_ptr<const std::vector<uint8_t>> bytes,
+                        SpillTicket aux_ticket, uint64_t day_id, bool is_protected) {
+    const auto& payload = *bytes;
     const bool mtp_valid = cfg_.checkpoint_mtp_valid && cfg_.checkpoint_mtp_valid(payload);
     const bool decoder_valid = cfg_.checkpoint_decoder_valid && payload.size() >= kWindowTrailerBytes &&
                                cfg_.checkpoint_decoder_valid(std::span(payload).last(kWindowTrailerBytes));
-    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, std::move(payload),
-                     mtp_valid, decoder_valid});
+    Enqueue(SpillJob{kInvalidPageId, /*is_gdp=*/true, is_protected, aux_ticket, day_id, key, {},
+                     mtp_valid, decoder_valid, std::move(bytes)});
   }
 
   // Drains finished async spills while preserving reserved capacity so WorkerLoop never allocates on completion.
@@ -635,8 +642,30 @@ class KvPageSpillStore {
   };
 
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
-    const auto copy = [&](std::span<const uint8_t> payload) { out.assign(payload.begin(), payload.end()); };
-    return ReloadFile(PageFileStem(key) + ".gdp", kGdpMagic, key, expected_bytes, copy);
+    const auto name = PageFileStem(key) + ".gdp";
+    // Above the fixed-read arena limit, read the payload into its final allocation. Keep the old
+    // output until the header, identity, key and digest all match, including on a short read.
+    constexpr size_t kLargeCheckpoint = 16u << 20;
+    if (expected_bytes < kLargeCheckpoint) {
+      const auto copy = [&](std::span<const uint8_t> payload) { out.assign(payload.begin(), payload.end()); };
+      return ReloadFile(name, kGdpMagic, key, expected_bytes, copy);
+    }
+    return ReloadIndexed(name, expected_bytes, [&] {
+      std::array<uint8_t, kHeaderBytes> header;
+      std::array<uint8_t, kDigestBytes> digest;
+      std::vector<uint8_t> bytes(expected_bytes);
+      const auto read = [&](int fd) {
+        reload_.buffered.fetch_add(1, std::memory_order_relaxed);
+        return ReadAll(fd, header.data(), header.size()) && ReadAll(fd, bytes.data(), bytes.size()) &&
+               ReadAll(fd, digest.data(), digest.size());
+      };
+      const auto state = ReadVerifiedFile(name, kGdpMagic, key, {header, bytes, digest}, read);
+      if (state == FileState::Good) {
+        TouchDiskEntry(name);
+        out = std::move(bytes);
+      }
+      return state;
+    });
   }
 
   uint64_t DiskUsedBytes() {
@@ -696,9 +725,10 @@ class KvPageSpillStore {
     SpillTicket aux_ticket{};
     uint64_t day_id = 0;
     PageKey key{};
-    std::vector<uint8_t> payload;
+    std::vector<uint8_t> page;
     bool mtp_valid = false;
     bool decoder_valid = false;
+    std::shared_ptr<const std::vector<uint8_t>> checkpoint{};
   };
 
   // Window flags describe the file, not its LRU place, so they live in the list node: a promotion or a demotion moves
@@ -977,7 +1007,7 @@ class KvPageSpillStore {
     const std::string name = PageFileStem(key) + ".kvp";
     if (!DiskGeneration(name)) return false;
     const auto file = blocks.first(kHeaderBytes + payload_bytes + kDigestBytes);
-    return ReadVerifiedFile(name, kKvMagic, key, payload_bytes, file, [&](int fd) {
+    return ReadVerifiedFile(name, kKvMagic, key, FileParts::Of(file), [&](int fd) {
              return ReadDirect(fd, blocks, file.size()) || ReadAll(fd, file.data(), file.size());
            }) == FileState::Good;
   }
@@ -997,24 +1027,33 @@ class KvPageSpillStore {
     return got == bytes || (::fcntl(fd, F_SETFL, flags), false);
   }
 
-  template <class Publish>
-  bool ReloadFile(const std::string& name, const char magic[8], const PageKey& key, size_t payload_bytes,
-                  Publish publish) {
+  template <class Read>
+  bool ReloadIndexed(const std::string& name, size_t payload_bytes, Read read) {
     if (payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
     const auto generation = DiskGeneration(name);
     if (!generation) return false;
-    KvReloadBuffer::Lease lease(reload_, kHeaderBytes + payload_bytes + kDigestBytes);
-    const FileState state = ReadVerifiedFile(name, magic, key, payload_bytes, lease.Bytes(), [&](int fd) {
-      if (lease.ReadFixed(fd)) return true;
-      errno = EIO;  // no bytes: a lost read can still write to the lease
-      return !lease.Bytes().empty() && ReadAll(fd, lease.Bytes().data(), lease.Bytes().size());
-    });
-    if (state == FileState::Good) {
-      TouchDiskEntry(name);
-      publish(lease.Bytes().subspan(kHeaderBytes, payload_bytes));
-    }
+    const FileState state = read();
     if (state == FileState::GoneOrWrong) RemoveDiskEntry(name, *generation);
     return state == FileState::Good;
+  }
+
+  template <class Publish>
+  bool ReloadFile(const std::string& name, const char magic[8], const PageKey& key, size_t payload_bytes,
+                  Publish publish) {
+    return ReloadIndexed(name, payload_bytes, [&] {
+      KvReloadBuffer::Lease lease(reload_, kHeaderBytes + payload_bytes + kDigestBytes);
+      const auto parts = FileParts::Of(lease.Bytes());
+      const auto state = ReadVerifiedFile(name, magic, key, parts, [&](int fd) {
+        if (lease.ReadFixed(fd)) return true;
+        errno = EIO;  // no bytes: a lost read can still write to the lease
+        return !lease.Bytes().empty() && ReadAll(fd, lease.Bytes().data(), lease.Bytes().size());
+      });
+      if (state == FileState::Good) {
+        TouchDiskEntry(name);
+        publish(parts.payload);
+      }
+      return state;
+    });
   }
 
   bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
@@ -1089,17 +1128,28 @@ class KvPageSpillStore {
   // Unread: an error of the system says nothing about the file.
   enum class FileState { Good, GoneOrWrong, Unread };
 
-  // read_file(fd) fills buf. false with errno, or with errno 0 when the file ends early.
+  struct FileParts {
+    std::span<const uint8_t> header, payload, digest;
+    static FileParts Of(std::span<const uint8_t> file) {
+      return {file.first(kHeaderBytes), file.subspan(kHeaderBytes, file.size() - kHeaderBytes - kDigestBytes),
+              file.last(kDigestBytes)};
+    }
+  };
+
+  // read_file(fd) fills all three spans. false with errno, or with errno 0 when the file ends early.
   template <class ReadFile>
   FileState ReadVerifiedFile(const std::string& name, const char magic[8], const PageKey& expected_key,
-                             size_t expected_payload_bytes, std::span<uint8_t> buf, ReadFile read_file) {
+                             FileParts parts, ReadFile read_file) {
+    const auto buf = parts.header;
+    const size_t expected_payload_bytes = parts.payload.size();
     const int fd = ::openat(dir_fd_.Get(), name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     // ELOOP: a link has the name.
     if (fd < 0) return errno == ENOENT || errno == ELOOP ? FileState::GoneOrWrong : FileState::Unread;
     StateFd owned(fd);
     struct stat st{};
     if (::fstat(fd, &st) != 0) return FileState::Unread;
-    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) != buf.size()) {
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || static_cast<uint64_t>(st.st_size) !=
+        kHeaderBytes + expected_payload_bytes + kDigestBytes) {
       return FileState::GoneOrWrong;
     }
     if (!read_file(fd)) return errno ? FileState::Unread : FileState::GoneOrWrong;
@@ -1112,9 +1162,10 @@ class KvPageSpillStore {
       return FileState::GoneOrWrong;
     }
     Sha256 sha;
-    sha.Update(buf.data(), kHeaderBytes + expected_payload_bytes);
+    sha.Update(buf.data(), kHeaderBytes);
+    sha.Update(parts.payload.data(), expected_payload_bytes);
     const auto digest = sha.Digest();
-    return std::memcmp(digest.data(), buf.data() + kHeaderBytes + expected_payload_bytes, kDigestBytes) == 0
+    return std::memcmp(digest.data(), parts.digest.data(), kDigestBytes) == 0
                ? FileState::Good
                : FileState::GoneOrWrong;
   }
@@ -1136,7 +1187,8 @@ class KvPageSpillStore {
       }
       bool ok = false;
       KvDayWrites day_writes;
-      const uint64_t payload_bytes = job.payload.size();
+      const auto& payload = job.checkpoint ? *job.checkpoint : job.page;
+      const uint64_t payload_bytes = payload.size();
       try {
         if (cfg_.write_delay_ms > 0) {
           std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.write_delay_ms));
@@ -1144,7 +1196,7 @@ class KvPageSpillStore {
         const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, job.payload.data(), job.payload.size(), job.is_protected,
+        ok = WriteVerifiedFile(name, magic, job.key, payload.data(), payload_bytes, job.is_protected,
                                job.mtp_valid, job.decoder_valid);
         if (ok) {
           day_writes = ledger_->Charge(job.day_id, payload_bytes);
@@ -1153,6 +1205,8 @@ class KvPageSpillStore {
       } catch (...) {
         ok = false;
       }
+      // A controller that observes completion can immediately reuse the old buffer.
+      job.checkpoint.reset();
       {
         std::lock_guard<std::mutex> lock(mu_);
         completed_.push_back(
