@@ -1200,7 +1200,30 @@ class ConstraintService {
 
   CompileStatus Compile(const ConstraintSpec& spec) {
     if (spec.spec.size() > kMaxSpecBytes) return {CompileState::kRefused, kSpecTooLargeMessage};
+    return Compile(spec, ConstraintVocab::GrammarDigest(spec));
+  }
+
+  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
+    if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
+    return Open(spec, ConstraintVocab::GrammarDigest(spec), think_end, think_start);
+  }
+
+  // Compile, then Open, with one hash of the spec text, which can be 1 MiB long.
+  std::shared_ptr<Constraint> CompileAndOpen(const ConstraintSpec& spec, int think_end, int think_start) {
+    if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
     const auto digest = ConstraintVocab::GrammarDigest(spec);
+    const auto status = Compile(spec, digest);
+    if (status.state == CompileState::kRefused) throw ConstraintError(status.message);
+    if (status.state == CompileState::kCompiling) throw ConstraintError(kPendingMessage);
+    // Ready now; an eviction between the two calls is pending again (the next open compiles it again).
+    return Open(spec, digest, think_end, think_start);
+  }
+
+ private:
+  using Digest = ConstraintVocab::Digest;
+
+  // digest: GrammarDigest(spec), of a spec within kMaxSpecBytes.
+  CompileStatus Compile(const ConstraintSpec& spec, const Digest& digest) {
     std::lock_guard lock(mutex_);
     auto [grammar, refusal] = Lookup(digest);
     if (grammar) return {CompileState::kReady, ""};
@@ -1231,9 +1254,7 @@ class ConstraintService {
     return {CompileState::kCompiling, ""};
   }
 
-  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, int think_end, int think_start = -1) {
-    if (spec.spec.size() > kMaxSpecBytes) throw ConstraintError(kSpecTooLargeMessage);
-    const auto digest = ConstraintVocab::GrammarDigest(spec);
+  std::shared_ptr<Constraint> Open(const ConstraintSpec& spec, const Digest& digest, int think_end, int think_start) {
     std::unique_lock lock(mutex_);
     auto [grammar, refusal] = Lookup(digest);
     if (!grammar) throw ConstraintError(refusal.empty() ? kPendingMessage : refusal);
@@ -1244,8 +1265,6 @@ class ConstraintService {
     return constraint;
   }
 
- private:
-  using Digest = ConstraintVocab::Digest;
   struct Failure {
     Digest digest;
     std::string message;
@@ -1367,11 +1386,7 @@ std::shared_ptr<Constraint> OpenCompiledConstraint(ConstraintService& service, c
 }
 ConstraintFactory ServeConstraintFactory(std::shared_ptr<ConstraintService> service, int think_end, int think_start) {
   return [service = std::move(service), think_end, think_start](const ConstraintSpec& spec) {
-    const auto status = service->Compile(spec);
-    if (status.state == CompileState::kRefused) throw ConstraintError(status.message);
-    if (status.state == CompileState::kCompiling) throw ConstraintError(kPendingMessage);
-    // Ready now; an eviction between the two calls is pending again (the next open compiles it again).
-    return service->Open(spec, think_end, think_start);
+    return service->CompileAndOpen(spec, think_end, think_start);
   };
 }
 

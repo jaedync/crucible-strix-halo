@@ -218,6 +218,37 @@ void OutstandingFailures() {
   std::puts("PASS: each outstanding failure reaches one poll, then the same grammar compiles");
 }
 
+// The factory of the serve loop answers as a compile and then an open: pending, a refusal, or a grammar of the cache.
+void ServeFactory() {
+  auto service = StartConstraintService([] { return MakeConstraintVocab(CharTokens(), kStop); });
+  const auto open = ServeConstraintFactory(service);
+  const auto refusal = [&](const ConstraintSpec& spec) -> std::string {
+    try {
+      open(spec);
+    } catch (const ConstraintError& error) {
+      return error.what();
+    }
+    return "";
+  };
+  const ConstraintSpec good{"json_schema", R"({"type":"string","pattern":"b+"})", false}, bad{"json_schema", "{not json"};
+  assert(refusal({"json_schema", std::string(kMaxSpecBytes + 1, ' '), false}) ==
+         "constraint_spec: the spec exceeds kMaxSpecBytes = 1 MiB");
+  assert(refusal(good) == kPendingMessage && refusal(bad) == kPendingMessage);
+  assert(AwaitCompile(*service, good).state == CompileState::kReady);
+  // Another kind or prefix of the same text is another grammar.
+  assert(refusal({"structural_tag", good.spec, false}) == kPendingMessage);
+  assert(refusal({good.kind, good.spec, true}) == kPendingMessage);
+  for (int turn = 0; turn < 2; ++turn) {
+    const auto constraint = open(good);
+    assert(constraint->counts.cache_hit == 1);
+    for (const char ch : std::string("\"bb\"")) assert(constraint->Accept(Id(ch)));
+    assert(constraint->Accept(kStop) && constraint->Terminated());
+  }
+  assert(AwaitCompile(*service, bad).state == CompileState::kRefused);
+  assert(refusal(bad) == HelperMessage(HelperStatus::kSchema));
+  std::puts("PASS: the serve factory answers as a compile and then an open");
+}
+
 void RetryLoad() {
   const ConstraintSpec warm{"json_schema", R"({"const":1})", false};
   auto service = StartConstraintService([warm, attempt = 0]() mutable {
@@ -805,6 +836,7 @@ int main(int argc, char** argv) {
   SubstringRange();
   ReplayMasks();
   RefusalCache();
+  ServeFactory();
   UnrelatedLoaderError();
   OutstandingFailures();
   RetryLoad();

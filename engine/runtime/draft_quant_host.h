@@ -77,20 +77,23 @@ inline constexpr std::array<float, kDraftQTrials> kDraftQClip = [] {
 }();
 
 // Quantizes rows: per load, the scale with the least squared error among 16 clip ratios of the absolute maximum.
-// The engine builds for plain x86-64, so the choice of the AVX2 code is at run time. Both paths do the same float32
-// operations on each element and add the errors of a trial in element order: words and scales are bit-equal.
+// The engine builds for plain x86-64, so the choice of the AVX2 or AVX-512 code is at run time. All paths do the same
+// float32 operations on each element and add the errors of a trial in element order: words and scales are bit-equal.
 struct DraftQuantizer {
-  // Tests: off forces the plain path, so a test can compare both paths on one host.
-  static std::atomic<bool>& UseVector() {
-    static std::atomic<bool> use{true};
-    return use;
+  // Tests: 1 or 8 forces a path with fewer trials side by side, so a test can compare the paths on one host.
+  static std::atomic<int>& MostLanes() {
+    static std::atomic<int> most{kDraftQTrials};
+    return most;
   }
-  static bool Vectorized() {
+  // The trials that run side by side: 16 (AVX-512), 8 (AVX2) or 1 (the plain path).
+  static int Lanes() {
 #ifdef DRAFTQ_X86_VECTOR
-    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
-    return supported && UseVector().load(std::memory_order_relaxed);
+    static const int supported = !__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("f16c") ? 1
+                                 : __builtin_cpu_supports("avx512f")                                ? 16
+                                                                                                    : 8;
+    return std::min(supported, MostLanes().load(std::memory_order_relaxed));
 #else
-    return false;
+    return 1;
 #endif
   }
 
@@ -129,15 +132,72 @@ struct DraftQuantizer {
   }
 
 #ifdef DRAFTQ_X86_VECTOR
-  // Runs the 16 trials side by side, one lane for each, so each lane adds its errors in element order. q4 and q2 only.
-  // max(0, v) and min(top, v) give v back for a NaN, as std::clamp does. No FMA here or in the
-  // build flags (-ffp-contract with an FMA target): it rounds differently.
+  // The first scale with the least error, or 0 when no trial has a usable scale.
+  static float LeastError(const float* s, const float* err) noexcept {
+    float best_s = 0.f, best_err = std::numeric_limits<float>::infinity();
+    for (int k = 0; k < kDraftQTrials; ++k)
+      if (s[k] > 0.f && err[k] < best_err) best_err = err[k], best_s = s[k];
+    return best_s;
+  }
+  // The trials of one load of n elements, with a lane for each, so each lane adds its errors in element order.
+  // full: the scale of clip ratio 1. max(0, v) and min(top, v) give v back for a NaN, as std::clamp does.
+  // No FMA here or in the build flags (-ffp-contract with an FMA target): it rounds differently.
+  [[gnu::target("avx2,f16c")]] static float BestScale8(const float* x, int n, int bits, float full) noexcept {
+    const __m256 c = _mm256_set1_ps(DraftQCenter(bits)), top = _mm256_set1_ps(float((1 << bits) - 1));
+    const __m256 zero = _mm256_setzero_ps(), peak = _mm256_set1_ps(full);
+    const __m256 clip0 = _mm256_loadu_ps(kDraftQClip.data()), clip1 = _mm256_loadu_ps(kDraftQClip.data() + 8);
+    constexpr int kNearest = _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC;
+    constexpr int kToHalf = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    const __m256 s0 = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_mul_ps(peak, clip0), kToHalf));
+    const __m256 s1 = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_mul_ps(peak, clip1), kToHalf));
+    __m256 err0 = zero, err1 = zero;
+    for (int i = 0; i < n; ++i) {
+      const __m256 v = _mm256_broadcast_ss(x + i);
+      __m256 q0 = _mm256_round_ps(_mm256_add_ps(_mm256_div_ps(v, s0), c), kNearest);
+      __m256 q1 = _mm256_round_ps(_mm256_add_ps(_mm256_div_ps(v, s1), c), kNearest);
+      q0 = _mm256_min_ps(top, _mm256_max_ps(zero, q0));
+      q1 = _mm256_min_ps(top, _mm256_max_ps(zero, q1));
+      const __m256 d0 = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_sub_ps(q0, c), s0));
+      const __m256 d1 = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_sub_ps(q1, c), s1));
+      err0 = _mm256_add_ps(err0, _mm256_mul_ps(d0, d0));
+      err1 = _mm256_add_ps(err1, _mm256_mul_ps(d1, d1));
+    }
+    alignas(32) float s[kDraftQTrials], err[kDraftQTrials];
+    _mm256_store_ps(s, s0), _mm256_store_ps(s + 8, s1);
+    _mm256_store_ps(err, err0), _mm256_store_ps(err + 8, err1);
+    return LeastError(s, err);
+  }
+  // As BestScale8. An AVX-512 target has FMA, and compilers can join a product and a sum of intrinsics. The empty asm
+  // after each product stops that for every compiler and flag.
+  [[gnu::target("avx512f")]] static float BestScale16(const float* x, int n, int bits, float full) noexcept {
+    const __m512 c = _mm512_set1_ps(DraftQCenter(bits)), top = _mm512_set1_ps(float((1 << bits) - 1));
+    const __m512 zero = _mm512_setzero_ps();
+    constexpr int kNearest = _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC;
+    constexpr int kToHalf = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+    const __m512 s = _mm512_cvtph_ps(
+        _mm512_cvtps_ph(_mm512_mul_ps(_mm512_set1_ps(full), _mm512_loadu_ps(kDraftQClip.data())), kToHalf));
+    __m512 err = zero;
+    for (int i = 0; i < n; ++i) {
+      const __m512 v = _mm512_set1_ps(x[i]);
+      __m512 q = _mm512_roundscale_ps(_mm512_add_ps(_mm512_div_ps(v, s), c), kNearest);
+      q = _mm512_min_ps(top, _mm512_max_ps(zero, q));
+      __m512 level = _mm512_mul_ps(_mm512_sub_ps(q, c), s);
+      asm("" : "+v"(level));
+      const __m512 d = _mm512_sub_ps(v, level);
+      __m512 square = _mm512_mul_ps(d, d);
+      asm("" : "+v"(square));
+      err = _mm512_add_ps(err, square);
+    }
+    alignas(64) float scales[kDraftQTrials], errors[kDraftQTrials];
+    _mm512_store_ps(scales, s), _mm512_store_ps(errors, err);
+    return LeastError(scales, errors);
+  }
+  // q4 and q2 only.
   [[gnu::target("avx2,f16c")]] static void VectorRow(const float* w, int I, int bits, uint32_t* words,
-                                                     _Float16* scales) noexcept {
+                                                     _Float16* scales, bool wide) noexcept {
     const int L = DraftQLoads(I, bits), n = 128 / bits;
     const float center = DraftQCenter(bits);
     const __m256 c = _mm256_set1_ps(center), zero = _mm256_setzero_ps(), top = _mm256_set1_ps(float((1 << bits) - 1));
-    const __m256 clip0 = _mm256_loadu_ps(kDraftQClip.data()), clip1 = _mm256_loadu_ps(kDraftQClip.data() + 8);
     constexpr int kNearest = _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC;
     constexpr int kToHalf = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
     // Shifts of 8 elements in a row (4 pairs, the odd element 16 bits up); in q2, a word takes two such vectors.
@@ -145,7 +205,7 @@ struct DraftQuantizer {
     const __m256i shift = _mm256_add_epi32(_mm256_mullo_epi32(pair, _mm256_set1_epi32(bits)), odd);
     const int per_word = 32 / bits;
     std::fill(words, words + DraftQWords(I, bits), 0u);
-    alignas(32) float x[64], s[kDraftQTrials], err[kDraftQTrials];
+    alignas(32) float x[64];
     for (int g = 0; g < L; ++g) {
       for (int q = 0; q < n / 2; ++q) std::memcpy(x + 2 * q, w + 2 * (q * L + g), 2 * sizeof(float));
       __m256 peak = zero;
@@ -154,28 +214,9 @@ struct DraftQuantizer {
       alignas(32) float lanes[8];
       _mm256_store_ps(lanes, peak);
       const float amax = *std::max_element(lanes, lanes + 8);
-      float best_s = 0.f, best_err = std::numeric_limits<float>::infinity();
-      if (amax > 0.f && std::isfinite(amax)) {
-        const __m256 full = _mm256_set1_ps(amax / center);
-        const __m256 s0 = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_mul_ps(full, clip0), kToHalf));
-        const __m256 s1 = _mm256_cvtph_ps(_mm256_cvtps_ph(_mm256_mul_ps(full, clip1), kToHalf));
-        __m256 err0 = zero, err1 = zero;
-        for (int i = 0; i < n; ++i) {
-          const __m256 v = _mm256_broadcast_ss(x + i);
-          __m256 q0 = _mm256_round_ps(_mm256_add_ps(_mm256_div_ps(v, s0), c), kNearest);
-          __m256 q1 = _mm256_round_ps(_mm256_add_ps(_mm256_div_ps(v, s1), c), kNearest);
-          q0 = _mm256_min_ps(top, _mm256_max_ps(zero, q0));
-          q1 = _mm256_min_ps(top, _mm256_max_ps(zero, q1));
-          const __m256 d0 = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_sub_ps(q0, c), s0));
-          const __m256 d1 = _mm256_sub_ps(v, _mm256_mul_ps(_mm256_sub_ps(q1, c), s1));
-          err0 = _mm256_add_ps(err0, _mm256_mul_ps(d0, d0));
-          err1 = _mm256_add_ps(err1, _mm256_mul_ps(d1, d1));
-        }
-        _mm256_store_ps(s, s0), _mm256_store_ps(s + 8, s1);
-        _mm256_store_ps(err, err0), _mm256_store_ps(err + 8, err1);
-        for (int k = 0; k < kDraftQTrials; ++k)
-          if (s[k] > 0.f && err[k] < best_err) best_err = err[k], best_s = s[k];
-      }
+      float best_s = 0.f;
+      if (amax > 0.f && std::isfinite(amax))
+        best_s = wide ? BestScale16(x, n, bits, amax / center) : BestScale8(x, n, bits, amax / center);
       const __m128i half = _mm_cvtps_ph(_mm_set_ss(best_s), kToHalf);
       std::memcpy(scales + g, &half, sizeof(_Float16));
       const __m256 best = _mm256_set1_ps(best_s);
@@ -203,13 +244,14 @@ struct DraftQuantizer {
 
   static void Row(const float* w, int I, int bits, uint32_t* words, _Float16* scales) noexcept {
 #ifdef DRAFTQ_X86_VECTOR
-    if ((bits == 4 || bits == 2) && Vectorized()) return VectorRow(w, I, bits, words, scales);
+    if (const int lanes = Lanes(); (bits == 4 || bits == 2) && lanes > 1)
+      return VectorRow(w, I, bits, words, scales, lanes == 16);
 #endif
     PlainRow(w, I, bits, words, scales);
   }
   static void Floats(const _Float16* in, int n, float* out) noexcept {
 #ifdef DRAFTQ_X86_VECTOR
-    if (Vectorized()) return VectorFloats(in, n, out);
+    if (Lanes() > 1) return VectorFloats(in, n, out);
 #endif
     for (int i = 0; i < n; ++i) out[i] = float(in[i]);
   }
