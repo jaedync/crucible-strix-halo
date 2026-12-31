@@ -919,10 +919,19 @@ class KvPagePool {
     size_t suffix_rows = 0;
     double bytes = 0;
   };
-  using TailAncestors = std::function<void(std::span<const uint32_t>, size_t, size_t&, size_t&)>;
-  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe, TailAncestors ancestors) {
+  // A partial state of the host store: `full_pages` pages of a text, of which the last one has the key, and then `suffix`.
+  struct TailState {
+    const PageKey* last_full_key;
+    size_t full_pages;
+    std::span<const int32_t> suffix;
+    std::optional<uint32_t> node{};  // of the key, from its first lookup
+  };
+  using TailStates = std::vector<TailState>;
+  // `list` appends each partial state that has a full page. The pool calls it at most once for each victim and uses the
+  // keys and tokens before it returns, so the store can change between two evictions.
+  void SetTailCharge(std::function<TailCharge(const PageKey&)> probe, std::function<void(TailStates&)> list) {
     tail_charge_ = std::move(probe);
-    tail_ancestors_ = std::move(ancestors);
+    list_tail_states_ = std::move(list);
   }
 
   // A fixed window of leaves bounds the number of checkpoint probes.
@@ -1062,7 +1071,7 @@ class KvPagePool {
   };
 
   inline CheckpointRetention Retention(const TreeNode& node) const;
-  inline double RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails) const;
+  inline double RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails, std::optional<TailStates>& states) const;
   inline std::list<uint32_t>::iterator AllocationVictim(std::list<uint32_t>& leaves) const;
 
   bool NextVictimIsUnproven(EvictOrder order) const {
@@ -1418,7 +1427,7 @@ class KvPagePool {
 
   std::function<CheckpointRetention(uint64_t)> checkpoint_retention_;
   std::function<TailCharge(const PageKey&)> tail_charge_;
-  TailAncestors tail_ancestors_;
+  std::function<void(TailStates&)> list_tail_states_;
   KvPagePoolConfig config_{};
   SpillBudget spill_budget_;
   PoolCounts counts_{};

@@ -131,14 +131,23 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
   const int32_t seg_end = seg_begin + static_cast<int32_t>(pages_per_segment_);
   // Each destination is outside the tail. The page tables stay at fixed addresses throughout
   // retirement. Keep sequence order within each source page for identical generation numbers.
+  // One array holds the bindings of all pages: those of page p of the tail are at ends[p] .. ends[p + 1].
   struct Binding { ActiveSequence* seq; int32_t* page; };
-  std::vector<std::vector<Binding>> bindings;
+  std::vector<Binding> bindings;
+  std::vector<uint32_t> ends;
   if (segments_[tail_id].pages_active) {
-    bindings.resize(pages_per_segment_);
-    for (auto& [id, seq] : sequences_) {
-      for (int32_t& pid : seq.page_ids)
-        if (pid >= seg_begin && pid < seg_end) bindings[pid - seg_begin].push_back({&seq, &pid});
-    }
+    ends.resize(size_t(pages_per_segment_) + 1);
+    const auto in_tail = [&](auto&& bind) {
+      for (auto& [id, seq] : sequences_)
+        for (int32_t& pid : seq.page_ids)
+          if (const uint32_t at = uint32_t(pid - seg_begin); at < pages_per_segment_) bind(seq, pid, ends[at + 1]);
+    };
+    in_tail([](ActiveSequence&, int32_t&, uint32_t& count) { ++count; });
+    // Each count becomes the start of its page. The second pass then moves it to the end.
+    uint32_t total = 0;
+    for (uint32_t& count : ends) total += std::exchange(count, total);
+    bindings.resize(total);
+    in_tail([&](ActiveSequence& seq, int32_t& pid, uint32_t& next) { bindings[next++] = {&seq, &pid}; });
   }
   segments_[tail_id].state = SegmentState::Retiring;
   retiring_seg_ = tail_id;
@@ -168,7 +177,9 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
   }
 
   // Step 2: Relocate every Active page in the retiring segment into free pages in segments < tail_id.
-  std::unordered_set<uint64_t> remapped_set;
+  // A sequence gets a newer generation with its first moved page, so each ID enters the list once.
+  const uint64_t generation_before = mapping_nonce_;
+  res.relocations.reserve(size_t(retiring.pages_active) + retiring.pages_cold);
   for (int32_t src_pid = seg_begin; src_pid < seg_end; ++src_pid) {
     if (pages_[static_cast<size_t>(src_pid)].state != PageState::Active) continue;
     const int32_t dst_pid = AllocateOneFreePageOutsideRetiring(clock);
@@ -177,10 +188,12 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
       break;
     }
     RelocateActivePage(src_pid, dst_pid);
-    for (const auto& [seq, page] : bindings[src_pid - seg_begin]) {
+    const size_t tail_page = size_t(src_pid - seg_begin);
+    for (size_t at = ends[tail_page]; at < ends[tail_page + 1]; ++at) {
+      const auto& [seq, page] = bindings[at];
+      if (seq->mapping_generation <= generation_before) res.remapped_seq_ids.push_back(seq->request_id);
       *page = dst_pid;
       seq->mapping_generation = ++mapping_nonce_;
-      remapped_set.insert(seq->request_id);
     }
     res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});
   }
@@ -194,7 +207,6 @@ inline ShrinkResult KvPagePool::BeginShrinkTailSegment(PoolClock clock, bool all
     RelocateColdPage(src_pid, dst_pid);
     res.relocations.push_back(PageRelocationDesc{src_pid, dst_pid, kKvPageTokens});
   }
-  res.remapped_seq_ids.assign(remapped_set.begin(), remapped_set.end());
   std::sort(res.remapped_seq_ids.begin(), res.remapped_seq_ids.end());
 
   const SegmentDesc& tail = segments_[tail_id];

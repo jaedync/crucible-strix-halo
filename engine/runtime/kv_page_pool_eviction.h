@@ -3,8 +3,10 @@
 
 #include "kv_page_pool.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
+#include <optional>
 
 namespace crucible {
 
@@ -16,7 +18,9 @@ inline KvPagePool::CheckpointRetention KvPagePool::Retention(const TreeNode& nod
 
 // Price the suffix back to the previous checkpoint. A branch or an active
 // lease still needs the common pages. Bound the walk to 65,536 tokens.
-inline double KvPagePool::RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails) const {
+// `states` holds the partial states for all prices of one victim, from the first price that needs them.
+inline double KvPagePool::RecoveryPrice(uint32_t node_id, bool grid, const TailCharge& tails,
+                                        std::optional<TailStates>& states) const {
   const auto& leaf = nodes_[node_id];
   constexpr size_t kMaxPages = 1024;
   std::array<uint32_t, kMaxPages> path;
@@ -29,9 +33,21 @@ inline double KvPagePool::RecoveryPrice(uint32_t node_id, bool grid, const TailC
     path[pages++] = at;
   }
   size_t rows = pages * kKvPageTokens;
-  if (tail_ancestors_ && pages > 1) {
+  if (list_tail_states_ && pages > 1) {
+    if (!states) list_tail_states_(states.emplace());
     const size_t depth = grid ? leaf.gdp_checkpoint->token_pos / kKvPageTokens : tails.full_pages;
-    tail_ancestors_(std::span(path).first(pages), depth, rows, exclusive);
+    for (TailState& state : *states) {
+      if (state.full_pages >= depth || depth - state.full_pages >= pages) continue;
+      const size_t distance = depth - state.full_pages;
+      if (!state.node) state.node = FindNode(*state.last_full_key);
+      if (*state.node != path[distance]) continue;
+      exclusive = std::min(exclusive, distance);
+      // A longer suffix would read past the tokens of the page.
+      if (state.suffix.size() < kKvPageTokens &&
+          std::equal(state.suffix.begin(), state.suffix.end(), nodes_[path[distance - 1]].tokens.begin())) {
+        rows = std::min(rows, distance * kKvPageTokens - state.suffix.size());
+      }
+    }
   }
   // Each off-grid continuation also loses its restore point when its last full page leaves.
   const double bytes = double(exclusive) * double(PageBytes()) + tails.bytes +
@@ -82,9 +98,10 @@ inline std::list<uint32_t>::iterator KvPagePool::AllocationVictim(std::list<uint
   if (only_hinted && free_hint != leaves.end()) return free_hint;
   if (count == 1) return candidates[0].it;
   double best = std::numeric_limits<double>::infinity();
+  std::optional<TailStates> states;
   for (size_t i = 0; i < count; ++i) {
     const auto& c = candidates[i];
-    const double price = RecoveryPrice(*c.it, c.grid, c.tails);
+    const double price = RecoveryPrice(*c.it, c.grid, c.tails, states);
     if (price < best) {
       best = price;
       victim = c.it;

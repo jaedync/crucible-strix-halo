@@ -145,20 +145,11 @@ class KvSegmentController {
         cost.bytes += double(entry.charge);
       }
       return cost;
-    }, [this](std::span<const uint32_t> path, size_t depth, size_t& rows, size_t& exclusive) {
-      // The path starts at the leaf. Check each partial state once, even
-      // when the walk crosses many pages without a checkpoint.
+    }, [this](KvPagePool::TailStates& states) {
+      states.reserve(checkpoints_.OffGridCount());
       for (const auto& entry : checkpoints_.OffGrid()) {
-        const size_t block = entry.TokenCount() / kKvPageTokens;
-        if (!entry.last_full_key || block >= depth || depth - block >= path.size()) continue;
-        const size_t distance = depth - block;
-        if (pool_.FindNode(*entry.last_full_key) != path[distance]) continue;
-        exclusive = std::min(exclusive, distance);
-        const auto suffix = entry.Suffix();
-        // A longer suffix would read past the tokens of the page.
-        if (suffix.size() < kKvPageTokens &&
-            std::equal(suffix.begin(), suffix.end(), pool_.NodeTokens(path[distance - 1]).begin())) {
-          rows = std::min(rows, distance * kKvPageTokens - suffix.size());
+        if (entry.last_full_key) {
+          states.push_back({&*entry.last_full_key, entry.TokenCount() / kKvPageTokens, entry.Suffix()});
         }
       }
     });
