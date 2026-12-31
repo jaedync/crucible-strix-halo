@@ -2,8 +2,13 @@
 //! costs much more than the integer, especially when a stage poll copies a long request.
 use super::backend::{dumps_line, EngineConfig};
 use super::lines::{advance_seq_match, int_of};
+use crucible_chat::exact_cache::ExactCache;
+use crucible_chat::pyjson::{self, DumpOptions};
 use crucible_chat::{Dict, Value};
 use std::sync::OnceLock;
+
+/// The shortest constraint spec whose JSON text is kept. The escapes of a shorter one cost less than the lookup.
+const KEPT_SPEC_BYTES: usize = 4096;
 
 pub(super) struct Prompt {
     ids: Box<[i64]>,
@@ -126,6 +131,32 @@ fn has_routed_thinking(fields: &Dict, config: &EngineConfig) -> bool {
                 || fields.contains_key("think_moe_end")))
 }
 
+/// dumps_line(fields, false). Clients repeat a response format or a list of strict tools, so the text of a long
+/// constraint, with all its escaped quotes, comes from the last request that had it.
+fn fields_line(fields: &Value) -> Option<String> {
+    static CONSTRAINTS: ExactCache<String> = ExactCache::new();
+    let spec_bytes = |constraint: &Value| constraint.get("spec").and_then(Value::as_str).map_or(0, str::len);
+    let Some(constraint) = fields.get("constraint").filter(|c| spec_bytes(c) >= KEPT_SPEC_BYTES) else {
+        return dumps_line(fields, false);
+    };
+    let text = || dumps_line(constraint, false).ok_or(());
+    let constraint = CONSTRAINTS.get_or_compute("", &[std::slice::from_ref(constraint)], String::len, text).ok()?;
+    let options = DumpOptions { ensure_ascii: true, ..DumpOptions::compact() };
+    let mut line = String::with_capacity(constraint.len() + 1024);
+    for (key, value) in fields.as_dict()? {
+        line.push(if line.is_empty() { '{' } else { ',' });
+        pyjson::write_string(&mut line, key, true);
+        line.push(':');
+        if key == "constraint" {
+            line.push_str(&constraint);
+        } else {
+            pyjson::dumps_append(&mut line, value, &options).ok()?;
+        }
+    }
+    line.push('}');
+    Some(line)
+}
+
 impl Payload {
     /// Other fields for the same prompt.
     fn with_fields(&self, fields: Dict) -> Self {
@@ -235,7 +266,7 @@ impl Payload {
     /// bypass pyjson; it still handles all strings, floats, constraints and schemas.
     pub(super) fn prepare(fields: Dict, ids: &[i64]) -> (Self, usize) {
         let value = Value::Dict(fields);
-        let encoded = dumps_line(&value, false);
+        let encoded = fields_line(&value);
         let Value::Dict(mut fields) = value else { unreachable!() };
         let Some(encoded) = encoded else {
             // Preserve serial allow_nan and batch rejection for non-finite test inputs.
@@ -649,6 +680,28 @@ mod tests {
             prop_assert_eq!(prompt.line(), expected.as_str());
             prop_assert!(prompt.expanded.get().is_none());
             prop_assert_eq!(dumps_line(&Value::Dict(payload.clone()),false).unwrap(),expected);
+        }
+
+        /// The constraint can have any place, and its kept text must not go to another constraint.
+        #[test]
+        fn a_line_with_a_kept_constraint_matches_pyjson(
+            spec in prop::sample::select(&["\"", "é\\", "\u{1}😀", "x"][..]),
+            bytes in KEPT_SPEC_BYTES - 6..KEPT_SPEC_BYTES + 6,
+            flags in any::<[bool; 2]>(),
+            place in 0usize..3,
+            temperature in prop::sample::select(&[0.5, f64::NAN][..]),
+        ) {
+            let mut constraint = crate::dict! {"kind" => "json_schema", "spec" => spec.repeat(bytes / spec.len() + 1), "reasoning" => 1i64};
+            if flags[0] {
+                constraint.insert("require_answer".into(), Value::Int(1));
+            }
+            let constraint = if flags[1] { Value::Dict(constraint) } else { constraint["spec"].clone() };
+            let mut fields = crate::dict! {"sé\"ed" => 1i64, "temperature" => temperature};
+            fields.shift_insert(place, "constraint".into(), constraint);
+            let fields = Value::Dict(fields);
+            for _ in 0..3 {
+                prop_assert_eq!(fields_line(&fields), dumps_line(&fields, false));
+            }
         }
 
         /// A paused reply must equal an uninterrupted one, for each rule of a family and after one or two pauses.
