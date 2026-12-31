@@ -46,9 +46,20 @@ The radar plots the lowest ratio per cell, inverts lower-is-better metrics, and 
 | llama.cpp b13710 ROCm | UD-Q4_K_XL, MTP Q8_0 | Speed and BOS quality |
 | llama.cpp b13710 Vulkan | Same weights | Measured speed subset |
 
-FAF used the upstream binary for stage 1 and the four-site `strip_n` guard alignment for later stages and KLD.
+FAF used the upstream `3f0a8a1` binary (`7b5e114a`) for stage 1 speed cells.
+At `T=512` (`kld_dataset` `pos_id=112`), `3f0a8a1` returned HTTP 500 (`linear_ht4_from_packed_rot declined gdp_in_proj`).
+Later stages and KLD used the local four-site `strip_n` guard patch in [patches/faf_3f0a8a1_strip_n_guard.patch](patches/faf_3f0a8a1_strip_n_guard.patch) (`9385d9ca`, created `2026-12-25 09:16 UTC` from `kernels/linear_ht4.hip:839-843`).
+Upstream author `@yukij3` opened the same fix earlier in [`Cheblan/faf#29`](https://github.com/Cheblan/faf/pull/29) (`2026-12-25 05:16 UTC`, commit `1b13104`, merged `14:59 UTC` as `0439c0dd`).
+Use upstream `Cheblan/faf` at `0439c0dd` or later for new runs.
 Leaders: FAF default copy (215.23 tok/s), Gufo no-think copy (224.16 tok/s), FAF 512 sampled (84.41 tok/s).
 Tests use the public projection of Crucible v0.58.2; set `RIVAL_V2` to the full archive root to verify raw files.
+
+### LM-head screening disclosure (`logprobs`)
+
+Requesting OpenAI `logprobs` disables Crucible's default `CRUCIBLE_HEAD_SCREEN=auto` Q2 LM-head shortlist (`engine/exl3/head_screen.h`, `engine/switches.h`).
+As a result, `kld.py` scores the full unscreened LM head for Crucible rather than the screened LM head that runs on default requests without `logprobs`.
+FAF similarly disables `lm-head-2stage` when `req.logprobs` is true (`serve/engine.cpp:1411-1412,1829`).
+Measure default screened LM-head parity with standalone head-screen parity tests rather than OpenAI `logprobs` endpoints.
 
 ## Run without a GPU
 
@@ -94,6 +105,9 @@ Short arms require full 256 or 512 tokens; natural-stop requires at least 3,000 
 Restart the same server and repeat the command to resume at the first incomplete cell.
 
 ## Verify quality
+
+Note: OpenAI `logprobs` requests bypass Crucible's default `CRUCIBLE_HEAD_SCREEN=auto` shortlist (`engine/exl3/head_screen.h`, `engine/switches.h`) and evaluate the full unscreened LM head.
+`kld.py` therefore verifies trunk, quant, and forward-pass quality rather than `CRUCIBLE_HEAD_SCREEN=auto` shortlist behavior.
 
 Set `TEKKEN` to the model's Tekken v15 JSON file (digest verified by the collector).
 Start one stream, 4096 context, `--lookup 0 --no-vision --log-prefix-cache`, and a fresh 150 MiB conversation cache.

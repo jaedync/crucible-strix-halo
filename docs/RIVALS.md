@@ -78,7 +78,7 @@ computed 2,058 rows. Halogen computes each row faster; Crucible computes fewer r
 
 - **Weight format.** Halogen uses its own pack at 4.16 bits per weight. Gufo uses GGUF UD-Q4_K_XL. Crucible uses the EXL3 packs at 3.05 and 4.05 bits per weight.
   A rate difference is not an engine-only difference. [Quality](QUALITY.md) shows the quality of each pack.
-- **Quality.** KL from the BF16 model on 896 positions (Oct 24 to 25, 2026): Crucible 4.05 0.0230, Crucible 3.05 0.0513, Halogen 0.0648. Gufo 0.22.0 returned no log-probabilities.
+- **Quality.** KL from the BF16 model on 896 positions (Oct 24 to 25, 2026): Crucible 4.05 0.0230, Crucible 3.05 0.0513, Halogen 0.0648. Gufo 0.22.0 returned no log-probabilities. Note that OpenAI `logprobs` disables Crucible's default `CRUCIBLE_HEAD_SCREEN=auto` shortlist (`engine/exl3/head_screen.h`, `engine/switches.h`), so `logprobs`-based KLD measurements evaluate the full unscreened LM head.
 - **Pack of Crucible.** In a separate run of Oct 25 to 26 (an Oct 25 engine build, plain server settings, not the daily settings; Halogen 1 round, Crucible 2 rounds),
   Crucible gave these rates with other packs. D1 is decode of mixed text with 1 session, D3 is serial decode, P1 is cold prefill at 32K:
 

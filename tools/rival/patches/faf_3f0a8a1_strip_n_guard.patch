@@ -1,0 +1,79 @@
+# Benchmark reproduction patch against external repository Cheblan/faf (AGPL-3.0-only).
+# Not compiled, linked, or redistributed as part of Crucible (Apache-2.0).
+#
+# Provenance:
+# - Created 2026-12-25 09:16:01 UTC during local rival benchmarking when Cheblan/faf
+#   abb28fc (and later 3f0a8a1 at 14:18 UTC) returned HTTP 500 at T=512 with:
+#   "mistral5: linear_ht4_from_packed_rot declined gdp_in_proj".
+# - Aligned the four HT4 packing guards in runtime/mistral5.cpp with the balanced strip
+#   calculation in kernels/linear_ht4.hip:839-843 so KLD and Stages 2-4 could complete.
+# - Upstream fix and credit: @yukij3 opened Cheblan/faf#29 (commit 1b13104) earlier on
+#   2026-12-25 at 05:16:44 UTC, merged at 14:59:32 UTC (0439c0dd). Use upstream
+#   Cheblan/faf >= 0439c0dd rather than this legacy reproduction diff.
+#
+diff --git a/runtime/mistral5.cpp b/runtime/mistral5.cpp
+index 846863b..04a7e5a 100644
+--- a/runtime/mistral5.cpp
++++ b/runtime/mistral5.cpp
+@@ -1362,10 +1362,16 @@ void Mistral5Session::run_moe_ffn(const Mistral5Model::Block &b, const void *s_i
+             run_ht4(b.shared_w2.ht4);
+         } else {
+             PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+-            const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.shared_w2.ht4.K * 2)) & ~int64_t(127);
+-            const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.shared_w2.ht4.N & 127) == 0 &&
+-                                   (b.shared_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
+-                                   (std::min(w2_max_ns, b.shared_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
++            const auto ht4_strip_ok = [](int64_t N, int64_t K, int64_t M) {
++                if (M < 512 || (M & 15) != 0 || (N & 127) != 0 || (K & 127) != 0) return false;
++                const int64_t max_ns = ((24LL * 1024 * 1024) / ((size_t)K * 2)) & ~int64_t(127);
++                if (max_ns < 512) return false;
++                const int64_t n_strips = (N + max_ns - 1) / max_ns;
++                int64_t strip_n = (((N + n_strips - 1) / n_strips) + 127) & ~int64_t(127);
++                if (strip_n > max_ns) strip_n = max_ns;
++                return strip_n >= 512 && (strip_n / 128) * ((M + 127) / 128) >= 120;
++            };
++            const bool can_pack = ht4_strip_ok(b.shared_w2.ht4.N, b.shared_w2.ht4.K, T);
+             const bool packed = ht4_x_packed_
+                 ? (ht4_x_packed_ = false,
+                    linear_ht4_clamped_relu2_rot_from_packed_rot(
+@@ -1506,9 +1512,12 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
+             };
+             if (b.gdp_wo.bits == 10 && dm.gdp_dv == 64 && (dm.gdp_hv % 2) == 0) {
+                 const int64_t wo_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.gdp_wo.ht4.K * 2)) & ~int64_t(127);
++                const int64_t wo_n_strips = wo_max_ns >= 512 ? (b.gdp_wo.ht4.N + wo_max_ns - 1) / wo_max_ns : 1;
++                int64_t wo_strip_n = (((b.gdp_wo.ht4.N + wo_n_strips - 1) / wo_n_strips) + 127) & ~int64_t(127);
++                if (wo_strip_n > wo_max_ns) wo_strip_n = wo_max_ns;
+                 const bool use_packed_wo = (T >= 512 && (T & 15) == 0 && (b.gdp_wo.ht4.N & 127) == 0 &&
+                                             (b.gdp_wo.ht4.K & 127) == 0 && wo_max_ns >= 512 &&
+-                                            (std::min(wo_max_ns, b.gdp_wo.ht4.N) / 128) * ((T + 127) / 128) >= 120);
++                                            wo_strip_n >= 512 && (wo_strip_n / 128) * ((T + 127) / 128) >= 120);
+                 {
+                     PrefillSpanGuard pg(prof_, PrefillProfiler::kGdn);
+                     run_gdp_prefill(nullptr);
+@@ -1663,7 +1672,11 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
+             (dm.d % 128) != 0 || dm.d > 4096 || (w.N & 127) != 0 || (w.K & 127) != 0)
+             return false;
+         const int64_t max_ns = ((24LL * 1024 * 1024) / ((size_t)w.K * 2)) & ~int64_t(127);
+-        return max_ns >= 512 && (std::min(max_ns, w.N) / 128) * ((T + 127) / 128) >= 120;
++        if (max_ns < 512) return false;
++        const int64_t n_strips = (w.N + max_ns - 1) / max_ns;
++        int64_t strip_n = (((w.N + n_strips - 1) / n_strips) + 127) & ~int64_t(127);
++        if (strip_n > max_ns) strip_n = max_ns;
++        return strip_n >= 512 && (strip_n / 128) * ((T + 127) / 128) >= 120;
+     };
+ 
+     if (fused_mixer_to_ffn) {
+@@ -1759,9 +1772,12 @@ void Mistral5Session::run_block(Segments runs, int64_t b_idx, int64_t T, bool sa
+                 {
+                     PrefillSpanGuard pg(prof_, PrefillProfiler::kDenseLin);
+                     const int64_t w2_max_ns = ((24LL * 1024 * 1024) / ((size_t)b.ffn_w2.ht4.K * 2)) & ~int64_t(127);
++                    const int64_t w2_n_strips = w2_max_ns >= 512 ? (b.ffn_w2.ht4.N + w2_max_ns - 1) / w2_max_ns : 1;
++                    int64_t w2_strip_n = (((b.ffn_w2.ht4.N + w2_n_strips - 1) / w2_n_strips) + 127) & ~int64_t(127);
++                    if (w2_strip_n > w2_max_ns) w2_strip_n = w2_max_ns;
+                     const bool can_pack = (T >= 512 && (T & 15) == 0 && (b.ffn_w2.ht4.N & 127) == 0 &&
+                                            (b.ffn_w2.ht4.K & 127) == 0 && w2_max_ns >= 512 &&
+-                                           (std::min(w2_max_ns, b.ffn_w2.ht4.N) / 128) * ((T + 127) / 128) >= 120);
++                                           w2_strip_n >= 512 && (w2_strip_n / 128) * ((T + 127) / 128) >= 120);
+                     const bool packed = ht4_x_packed_
+                         ? (ht4_x_packed_ = false,
+                            linear_ht4_clamped_relu2_rot_from_packed_rot(

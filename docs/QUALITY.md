@@ -2,6 +2,11 @@
 
 How much of the 16-bit model each weight file keeps. Speed is in [Results](RESULTS.md).
 
+**Disclosure on `logprobs` and `CRUCIBLE_HEAD_SCREEN`.**
+Requesting OpenAI `logprobs` disables Crucible's default `CRUCIBLE_HEAD_SCREEN=auto` Q2 LM-head shortlist ([`engine/exl3/head_screen.h`](../engine/exl3/head_screen.h), [`engine/switches.h`](../engine/switches.h)).
+Quality tables built from OpenAI `logprobs` therefore measure the full unscreened LM head rather than the screened LM head that runs on default requests without `logprobs`.
+Set `CRUCIBLE_HEAD_SCREEN=0` or `CRUCIBLE_EXACT=1` to force the full unscreened LM head during normal generation.
+
 ## Mistral 5 Nano (NemoChonk Nano)
 
 The 28 target `layers.*.routed_expert_down_proj` matrices use the `Q8_G64` panel layout.
