@@ -136,7 +136,7 @@ DEPFILES_CONSTRAINT := $(addsuffix .d,$(CONSTRAINT_OBJECTS))
 # with more than one patch takes them in the order of the list. The
 # copy compiles with the include dir of its upstream folder and the upstream path in __FILE__, so its object is the object
 # of the patched file in place.
-XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc grammar_functor.cc compiled_grammar.cc grammar_parser.cc grammar_compiler.cc tokenizer_info.cc structural_tag.cc)
+XGR_PATCHED := $(addprefix $(XGR_DIR)/cpp/,json_schema_converter.cc grammar_matcher.cc grammar_functor.cc compiled_grammar.cc grammar_parser.cc grammar_compiler.cc tokenizer_info.cc structural_tag.cc grammar_printer.cc)
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch third_party/patches/xgrammar/0010-optional-property-separator.patch
 XGR_PATCH_grammar_matcher := third_party/patches/xgrammar/0002-single-leaf-replay.patch third_party/patches/xgrammar/0007-accepted-mask-in-output.patch third_party/patches/xgrammar/0008-configuration-mask-cache.patch
 XGR_PATCH_grammar_functor := third_party/patches/xgrammar/0003-xml-bounded-repeat-functor.patch
@@ -145,6 +145,7 @@ XGR_PATCH_grammar_parser := third_party/patches/xgrammar/0005-repeat-bound-overf
 XGR_PATCH_grammar_compiler := third_party/patches/xgrammar/0006-compile-dfa-and-parser-reuse.patch
 XGR_PATCH_tokenizer_info := third_party/patches/xgrammar/0009-trie-subtree-prefix.patch
 XGR_PATCH_structural_tag := third_party/patches/xgrammar/0011-shared-tag-prefix.patch
+XGR_PATCH_grammar_printer := third_party/patches/xgrammar/0012-ebnf-hex-escapes.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
@@ -164,6 +165,8 @@ build/patched/$(XGR_DIR)/cpp/tokenizer_info.cc: $(XGR_DIR)/cpp/tokenizer_info.cc
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_tokenizer_info) $@ --path $<
 build/patched/$(XGR_DIR)/cpp/structural_tag.cc: $(XGR_DIR)/cpp/structural_tag.cc $(XGR_PATCH_structural_tag) tools/vendor_patch.py Makefile
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_structural_tag) $@ --path $<
+build/patched/$(XGR_DIR)/cpp/grammar_printer.cc: $(XGR_DIR)/cpp/grammar_printer.cc $(XGR_PATCH_grammar_printer) tools/vendor_patch.py Makefile
+	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_grammar_printer) $@ --path $<
 $(patsubst %.cc,build/%.o,$(XGR_PATCHED)): build/%.o: build/patched/%.cc Makefile
 	@mkdir -p $(@D)
 	$(CPU_CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@

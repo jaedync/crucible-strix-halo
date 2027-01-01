@@ -1,0 +1,66 @@
+Crucible patch 12 for xgrammar v0.2.9: preserve literal hex digits in the compiler cache.
+Adapted from mlc-ai/xgrammar PR #1108 (https://github.com/mlc-ai/xgrammar/pull/1108),
+commit fa88f9b02ec66998d5600ebe8dce1dd0f4f30109 (Apache-2.0).
+The cache prints EBNF and parses it again. Use a fixed-width escape where the parser
+would otherwise consume the next character. Keep the upstream lookahead in the printer
+instead of changing the inline functions in the shared support/encoding.h header.
+Tests: tests/constraint_backport_test.cpp and tests/nemochonk/test_tool_grammar.cc.
+
+--- a/third_party/xgrammar/cpp/grammar_printer.cc
++++ b/third_party/xgrammar/cpp/grammar_printer.cc
+@@ -123,1 +123,14 @@
++// EBNF consumes all hex digits after \x. Widen only that escape before a hex digit.
++static std::string EscapeForEBNF(
++    TCodepoint codepoint,
++    TCodepoint next,
++    const std::unordered_map<TCodepoint, std::string>& extra = {}
++) {
++  auto escaped = EscapeString(codepoint, extra);
++  if (escaped.compare(0, 2, "\\x") == 0 && next <= 0x7F && HexCharToInt(static_cast<char>(next)) >= 0) {
++    escaped.replace(0, 2, "\\u00");
++  }
++  return escaped;
++}
++
+ std::string GrammarPrinter::PrintByteString(const GrammarExpr& grammar_expr) {
+@@ -128,3 +141,3 @@
+   }
+-  return "\"" + EscapeString(internal_str) + "\"";
++  return PrintString(internal_str);
+ }
+@@ -141,8 +154,8 @@
+   for (auto i = 1; i < grammar_expr.data_len; i += 2) {
+-    result += EscapeString(grammar_expr[i], kCustomEscapeMap);
+-    if (grammar_expr[i] == grammar_expr[i + 1]) {
+-      continue;
++    if (grammar_expr[i] != grammar_expr[i + 1]) {
++      result += EscapeString(grammar_expr[i], kCustomEscapeMap);
++      result += "-";
+     }
+-    result += "-";
+-    result += EscapeString(grammar_expr[i + 1], kCustomEscapeMap);
++    auto next = i + 2 < grammar_expr.data_len ? grammar_expr[i + 2] : 0;
++    result += EscapeForEBNF(grammar_expr[i + 1], next, kCustomEscapeMap);
+   }
+@@ -211,8 +224,7 @@
+       if (codepoint == CharHandlingError::kInvalidUTF8) {
+-        result += EscapeString(static_cast<uint8_t>(chunk[offset]));
+-        ++offset;
+-        continue;
++        codepoint = static_cast<uint8_t>(chunk[offset]);
++        length = 1;
+       }
+-      result += EscapeString(codepoint);
+       offset += static_cast<size_t>(length);
++      result += EscapeForEBNF(codepoint, static_cast<uint8_t>(chunk[offset]));
+     }
+@@ -233,3 +245,8 @@
+ std::string GrammarPrinter::PrintString(const std::string& str) {
+-  return "\"" + EscapeString(str) + "\"";
++  std::string result = "\"";
++  auto codepoints = ParseUTF8(str.c_str(), true);
++  for (size_t i = 0; i < codepoints.size(); ++i) {
++    result += EscapeForEBNF(codepoints[i], i + 1 < codepoints.size() ? codepoints[i + 1] : 0);
++  }
++  return result + "\"";
+ }
