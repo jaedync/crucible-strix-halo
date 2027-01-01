@@ -762,12 +762,11 @@ void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
   for (const Family family : kFamilies) {
     auto run = Start(family, checkpoints.For(family));
     // The command reports the end itself: no later line has to find it.
-    const auto ended = run->Send(R"({"op":"shutdown"})");
-    CHECK((family == Family::kNemo ? !ended : ended == 0) && run->lines.size() == 1);
+    CHECK(run->Send(R"({"op":"shutdown"})") == 0 && run->lines.size() == 1);
     CHECK(run->lines[0].starts_with(R"({"event":"batch_end","op":"shutdown",)"));
-    const auto exit = run->Send(R"({"op":"ping"})");
-    if (family == Family::kNemo) CHECK(!exit && run->lines.size() == 2 && Has(run->lines[0], "has ended"));
-    else CHECK(exit == 0 && run->lines.empty());
+    CHECK(run->Send(R"({"op":"ping"})") == 0);
+    if (family == Family::kNemo) CHECK(run->lines.size() == 2 && Has(run->lines[0], "has ended"));
+    else CHECK(run->lines.empty());
     CHECK(run->serve->Finish() == 0);
 
     // A poisoned loop keeps its own status.

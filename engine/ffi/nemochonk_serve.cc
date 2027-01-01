@@ -444,9 +444,7 @@ class NemoServe final : public ServeBackend {
     }
     sink_(FormatBatchEndJson(cmd.op, cursor, pass_rows, SteadyNowSeconds() - start));
     if (session_->Poisoned()) exit_ = 1;
-    // The C layer treats any returned status as a poisoned loop, including zero.
-    if (exit_ && *exit_) return exit_;
-    return std::nullopt;
+    return exit_;
   }
 
   int Finish() override {
