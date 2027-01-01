@@ -102,6 +102,7 @@ struct FaultControl {
   std::atomic<int> live_serves{0};
   std::atomic<int> serve_finishes{0};
   int serve_exit = 0;
+  bool serve_answers = false;  // kServeEndsInCommand gives its batch_end line first, as a shutdown command does
 };
 
 FaultControl g_ctrl;
@@ -222,7 +223,10 @@ class MockServe final : public crucible::ffi::ServeBackend {
     if (g_ctrl.mode == FaultMode::kServeEmitLineInCommand) {
       sink_(R"({"event":"batch_end","op":"ping"})");
     }
-    if (g_ctrl.mode == FaultMode::kServeEndsInCommand) return g_ctrl.serve_exit;
+    if (g_ctrl.mode == FaultMode::kServeEndsInCommand) {
+      if (g_ctrl.serve_answers) sink_(R"({"event":"batch_end","op":"shutdown"})");
+      return g_ctrl.serve_exit;
+    }
     return std::nullopt;
   }
 
@@ -432,24 +436,46 @@ void TestCommandsOfAnEndedLoop() {
   cfg.checkpoint = "mock";
   cfg.args = args;
   cfg.n_args = 2;
-  for (const int exit : {0, 1}) {
+  // A shutdown, a poisoned session, and a loop that ended without an answer.
+  const struct { int exit; bool answers; } ends[] = {{0, true}, {1, true}, {0, false}};
+  for (const auto& [exit, answers] : ends) {
+    const bool shutdown = exit == 0 && answers;
     g_ctrl.mode = FaultMode::kNone;
     g_ctrl.serve_finishes = 0;
     g_ctrl.serve_exit = exit;
+    g_ctrl.serve_answers = answers;
     crucible_serve_t* serve = nullptr;
     CHECK_RC(crucible_serve_start(&cfg, NoopLineCb, nullptr, &serve, nullptr), CRUCIBLE_OK);
     CHECK_RC(crucible_serve_command(serve, "{\n}", 3), CRUCIBLE_E_INVALID_ARGUMENT);
     CHECK_RC(crucible_serve_command(serve, nullptr, 1), CRUCIBLE_E_INVALID_ARGUMENT);
     g_ctrl.mode = FaultMode::kServeEndsInCommand;
-    CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
-    CHECK((LastError().find("poisoned") != std::string::npos) == (exit != 0));
-    CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
+    CHECK_RC(crucible_serve_command(serve, "{}", 2), shutdown ? CRUCIBLE_OK : CRUCIBLE_E_POISONED);
+    // The malformed lines come first: no valid line has to tell the handle that the loop ended.
     CHECK_RC(crucible_serve_command(serve, "{\n}", 3), CRUCIBLE_E_POISONED);
+    CHECK((LastError().find("shutdown") != std::string::npos) == shutdown);
     CHECK_RC(crucible_serve_command(serve, nullptr, 1), CRUCIBLE_E_POISONED);
+    CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
     int32_t status = -1;
-    CHECK_RC(crucible_serve_stop(serve, &status), exit ? CRUCIBLE_E_POISONED : CRUCIBLE_OK);
-    CHECK(status == exit && g_ctrl.serve_finishes.load() == (exit ? 0 : 1) && g_ctrl.live_serves.load() == 0);
+    CHECK_RC(crucible_serve_stop(serve, &status), shutdown ? CRUCIBLE_OK : CRUCIBLE_E_POISONED);
+    CHECK(status == exit && g_ctrl.serve_finishes.load() == (shutdown ? 1 : 0) && g_ctrl.live_serves.load() == 0);
   }
+
+  // A sink that throws in the shutdown command: the loop ended all the same, and the stop still flushes.
+  g_ctrl.mode = FaultMode::kNone;
+  g_ctrl.serve_finishes = g_ctrl.serve_exit = 0;
+  g_ctrl.serve_answers = true;
+  crucible_serve_t* serve = nullptr;
+  const auto throwing = [](const char* line, size_t length, void*) {
+    if (std::string_view(line, length).find("shutdown") != std::string_view::npos) throw std::runtime_error("sink");
+  };
+  CHECK_RC(crucible_serve_start(&cfg, throwing, nullptr, &serve, nullptr), CRUCIBLE_OK);
+  g_ctrl.mode = FaultMode::kServeEndsInCommand;
+  CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_UNKNOWN);
+  CHECK(LastError().find("ended the loop") != std::string::npos);
+  CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
+  CHECK_RC(crucible_serve_stop(serve, nullptr), CRUCIBLE_OK);
+  CHECK(g_ctrl.serve_finishes.load() == 1);
+  g_ctrl.serve_answers = false;
   g_ctrl.mode = FaultMode::kNone;
 }
 

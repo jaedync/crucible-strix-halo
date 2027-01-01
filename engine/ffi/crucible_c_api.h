@@ -222,6 +222,8 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  * - After a command returns CRUCIBLE_E_POISONED, CRUCIBLE_E_DEVICE, CRUCIBLE_E_CONFIG or CRUCIBLE_E_ENGINE, the loop
  *   has ended (the CLI would have exited): each later command returns CRUCIBLE_E_POISONED. Stop the handle; stop does
  *   not flush the states of an ended loop, as the CLI does not.
+ * - A shutdown command that succeeds returns CRUCIBLE_OK and also ends the loop: each later command returns
+ *   CRUCIBLE_E_POISONED, and the stop flushes the states, as the CLI does at the end of its input.
  * - The real engine: one engine per process. crucible_serve_start returns CRUCIBLE_E_BUSY while a crucible_engine_t
  *   or another serve handle exists. The CLI's SIGTERM rule of the state disk (KeepRunningOnTerm) does not apply: the
  *   host owns its signals and calls crucible_serve_stop to flush.

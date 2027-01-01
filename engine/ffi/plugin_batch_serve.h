@@ -447,6 +447,7 @@ class PluginBatchServe : public ServeBackend {
       if (RunControl(cmd)) {
         end();
         return std::nullopt;
+        if (ended_) return ExitStatus();
       }
       const Events events = Dispatch(cmd, cursor);
       try {

@@ -758,7 +758,9 @@ void TestLoopContract(const Checkpoints& checkpoints) {
 void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
   for (const Family family : kFamilies) {
     auto run = Start(family, checkpoints.For(family));
-    CHECK(!run->Send(R"({"op":"shutdown"})") && run->lines.size() == 1);
+    // The command reports the end itself: no later line has to find it.
+    const auto ended = run->Send(R"({"op":"shutdown"})");
+    CHECK((family == Family::kNemo ? !ended : ended == 0) && run->lines.size() == 1);
     CHECK(run->lines[0].starts_with(R"({"event":"batch_end","op":"shutdown",)"));
     const auto exit = run->Send(R"({"op":"ping"})");
     if (family == Family::kNemo) CHECK(!exit && run->lines.size() == 2 && Has(run->lines[0], "has ended"));
