@@ -12,6 +12,7 @@ pub mod fs_bounded;
 pub mod glm5next;
 pub mod inkling2;
 mod json_scan;
+pub mod kimi_k3;
 pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod parallel;

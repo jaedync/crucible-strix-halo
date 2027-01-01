@@ -90,6 +90,12 @@ The offline MXFP4 converter uses two Apache-2.0 format references:
 - [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
 - [SGLang: compressed tensor names](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/python/sglang/srt/models/kimi_k3.py#L4402-L4415) ([license](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/LICENSE)).
 
+The K3 chat module uses these Apache-2.0 compatibility references:
+
+- [vLLM: XTML segments](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/rust/src/chat/src/renderer/kimi_k3/encoding.rs#L32-L79), [channels](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/rust/src/parser/src/unified/kimi_k3.rs#L10-L48) and [tool choices](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/rust/src/parser/src/unified/kimi_k3/grammar.rs#L6-L22) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
+- [SGLang: channel markers and partial tags](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/python/sglang/srt/function_call/kimik3_format.py#L3-L23) ([license](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/LICENSE)).
+- [crusoecloud/fastokens: Kimi word boundaries](https://github.com/crusoecloud/fastokens/blob/95c1706424909e6ea95e886577611b44be46d2ef/src/tiktoken.rs#L106-L114) ([license](https://github.com/crusoecloud/fastokens/blob/95c1706424909e6ea95e886577611b44be46d2ef/LICENSE)).
+
 ## External build and Python dependencies
 
 These packages are installed separately, not copied into this repository.
