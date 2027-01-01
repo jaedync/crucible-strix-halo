@@ -161,6 +161,18 @@ pub trait Backend: Send + Sync {
     fn continue_job(&self, _first: &JobRef, _ids: &[i64], _request: &Request, _options: &Dict) -> Res<JobRef> {
         Err(ApiError::status("continue_job is not supported", 500).into())
     }
+    /// continue_job for a client that can leave. The default does not look at the client: a batch engine can cancel the
+    /// job later. A backend that cannot, or that wraps another one, must override it.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        _gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        self.continue_job(first, ids, request, options)
+    }
     /// getattr(backend, "context", None)
     fn context(&self) -> Value {
         Value::Null

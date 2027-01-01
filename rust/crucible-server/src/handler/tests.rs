@@ -55,6 +55,8 @@ struct Trace {
     submissions: Vec<(Vec<i64>, String)>,
     /// The next end_headers fails after the status line.
     cut_headers: bool,
+    /// The client closed its side.
+    left: bool,
 }
 
 impl Trace {
@@ -114,7 +116,7 @@ impl Conn for MemoryConn {
         Ok(())
     }
     fn client_gone(&mut self) -> bool {
-        false
+        self.record.0.lock().unwrap().left
     }
     fn read_body(&mut self, n: usize) -> Res<Vec<u8>> {
         assert_eq!(n, self.body.len());

@@ -454,7 +454,9 @@ impl<'s> Handler<'s> {
         self.local_host()?;
         let full = self.req.path.clone();
         let (path, query) = full.split_once('?').unwrap_or((full.as_str(), ""));
-        if path != "/health" {
+        if path == "/health" {
+            self.refuse_cut()?; // This route needs no key.
+        } else {
             self.authorize()?;
         }
         self.reject_transfer_encoding()?;
@@ -1399,7 +1401,8 @@ impl<'s> Handler<'s> {
         opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {
-            service.backend.continue_job(&first, &continuation, &follow, &opts)?
+            let gone = &mut self.gone_in_submit();
+            service.backend.continue_job_checked(&first, &continuation, &follow, &opts, gone)?
         } else {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?

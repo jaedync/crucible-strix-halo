@@ -18,6 +18,7 @@ use crate::error::{Fail, Res};
 use crate::request::Request;
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -176,20 +177,6 @@ impl EngineBackend {
         serial_submit(&self.shared, ids, request, options)
     }
 
-    /// server/backend.py: continue_job. The serial worker runs jobs in order.
-    pub fn continue_with(
-        &self,
-        job: &Arc<SchedJob>,
-        ids: &[i64],
-        request: &Request,
-        options: &SubmitOptions,
-    ) -> SchedResult<Arc<SchedJob>> {
-        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
-        let follow = self.submit_job(ids, request, &options)?;
-        job.cancel_job();
-        Ok(follow)
-    }
-
     /// session_counts(): the serial worker serves one request at a time.
     pub fn counts(&self) -> (i64, i64) {
         (if lock(&self.shared.owned).is_empty() { 0 } else { 1 }, 1)
@@ -260,6 +247,28 @@ pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Ar
     }
 }
 
+/// json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python. A prepared prompt has its line.
+pub(super) fn payload_line(job: &SchedJob) -> SchedResult<Cow<'_, str>> {
+    if let Some(prompt) = &job.payload.prompt {
+        return Ok(Cow::Borrowed(prompt.line()));
+    }
+    super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
+        .map(Cow::Owned)
+        .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })
+}
+
+/// The engine has no cancel line: it runs each request that it gets to the end. This is the last chance to stop.
+pub(super) fn send_unless_cancelled(link: &dyn EngineLink, job: &SchedJob, line: Cow<'_, str>) -> SchedResult<bool> {
+    if job.is_cancelled() {
+        return Ok(false);
+    }
+    match line {
+        Cow::Borrowed(line) => link.send(line)?,
+        Cow::Owned(line) => link.send_owned(line)?,
+    }
+    Ok(true)
+}
+
 fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> SchedResult<()> {
     if let Some(fatal) = shared.fatal() {
         return Err(SchedError::Protocol(fatal));
@@ -276,17 +285,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         };
         turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
     });
-    // The engine has no cancel line: it runs each request that it gets to the end. This is the last chance to stop.
-    if job.is_cancelled() {
+    if !send_unless_cancelled(link, job, payload_line(job)?)? {
         return Ok(());
-    }
-    // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
-    if let Some(prompt) = &job.payload.prompt {
-        link.send(prompt.line())?;
-    } else {
-        let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
-            .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
-        link.send_owned(line)?;
     }
     loop {
         let mut event = shared.next_event(link)?;
@@ -350,11 +350,24 @@ impl Backend for EngineBackend {
         true
     }
     fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.continue_job_checked(first, ids, request, options, &mut || false)
+    }
+    /// server/backend.py: continue_job. The serial worker runs jobs in order.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
         let first = self.shared.find_job(first).ok_or_else(|| {
             crate::error::Fail::unexpected("AttributeError", "backend.continue_job: not a job of this backend")
         })?;
-        let job = self.continue_with(&first, ids, request, &SubmitOptions::from_dict(options))?;
-        Ok(job)
+        let options = SubmitOptions { after: Some(first.clone()), ..SubmitOptions::from_dict(options) };
+        let follow = serial_submit_checked(&self.shared, ids, request, &options, gone)?;
+        first.cancel_job();
+        Ok(follow)
     }
     fn context(&self) -> Value {
         Value::Int(self.shared.config().context)

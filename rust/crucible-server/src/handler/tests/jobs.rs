@@ -81,6 +81,8 @@ pub(super) struct Jobs {
     pub streams: i64,
     pub pro: Option<Dict>,
     pub think_end: Option<i64>,
+    /// The backend has continue_job, and its client leaves while the handler prepares the continuation.
+    pub leaves: Option<Arc<Recorder>>,
     seen: Submissions,
 }
 
@@ -127,6 +129,7 @@ impl Jobs {
             pro: None,
             streams: 1,
             think_end: None,
+            leaves: None,
             seen,
         }
     }
@@ -181,6 +184,9 @@ impl Tokenizer for Jobs {
         Ok(Some(vec![self.id("<|im_"), self.id("end|>")]))
     }
     fn think_close_ids(&self) -> Res<Vec<i64>> {
+        if let Some(record) = &self.leaves {
+            record.0.lock().unwrap().left = true;
+        }
         Ok(self.close.iter().map(|p| self.id(p)).collect())
     }
     fn flag(&self, name: &str) -> bool {
@@ -221,6 +227,27 @@ impl Backend for Jobs {
     }
     fn constraint_ready(&self) -> bool {
         self.constrained
+    }
+    fn has_continue_job(&self) -> bool {
+        self.leaves.is_some()
+    }
+    fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        let next = self.submit(ids, request, options)?;
+        first.cancel();
+        Ok(next)
+    }
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        if gone() {
+            return Err(Fail::Gone("BrokenPipeError"));
+        }
+        self.continue_job(first, ids, request, options)
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let watch = Arc::new(Watch::default());

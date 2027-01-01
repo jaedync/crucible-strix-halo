@@ -157,8 +157,8 @@ replay.
 3. The queue refuses a job for this connection. A route without a job, such as a release of the KV pool, runs. Its client gets no
    reply, and the waiter gets the slot only after the route.
 
-Fix: the handler looks for `POLLHUP` after the key check and after the read of the body (`refuse_cut`). A client that closes only its
-own side gives no `POLLHUP`, so it keeps its reply.
+Fix: the handler looks for `POLLHUP` after the key check and after the read of the body (`refuse_cut`). `GET /health` needs no key, so it
+has a look of its own. A client that closes only its own side gives no `POLLHUP`, so it keeps its reply.
 
 ## Bounds and results
 
@@ -222,7 +222,7 @@ The replay has its own backend, with a copy of the rule of `check_submission`. I
 The two looks of the real queue have the tests `cancelled_submission_never_enters_the_local_queue` and
 `cancelled_submission_reports_a_disconnect_to_the_handler`.
 
-`code_mutants.py` makes 43 changes in a private copy of the server. Each change fails the replay or another test:
+`code_mutants.py` makes 44 changes in a private copy of the server. Each change fails the replay or another test:
 
 | Change | What fails |
 | --- | --- |
@@ -234,7 +234,7 @@ The two looks of the real queue have the tests `cancelled_submission_never_enter
 | `deadline-without-cut`, `victim-without-cut`, `address-limit-without-cut` | the replay: a socket that stays open |
 | `hidden-close`, `hidden-close-in-socket`, `deaf-wait`, `deaf-submit`, `deaf-finish` | the replay: a handler or a job that goes on after the client left |
 | `cut-after-key-check`, `deaf-cut` | the replay: a handler that goes on after the server shut down its connection |
-| `cut-after-read` | `a_connection_that_the_server_cut_runs_no_route` |
+| `cut-after-read`, `cut-before-health` | `a_connection_that_the_server_cut_runs_no_route` |
 | `job-runs-on`, `panic-keeps-job` | the replay: a job that runs after its handler ended |
 | `late-panic` | the replay: a thread that ends with a panic |
 | `submit-unchecked`, `queue-unchecked` | the two tests of the real queue |
@@ -248,7 +248,7 @@ The two looks of the real queue have the tests `cancelled_submission_never_enter
 - **One request for each connection.** The model ends a connection after its reply. The `uma_cli_02` tests cover the deadline of a second
   request.
 - **A server without a key file.** It has no line and no eviction: a full server gives a 503. The `uma_cli_01` tests cover this.
-- **Routes without a job.** The model and the replay have the chat route. `handler/tests/cut_connection.rs` sends nine requests for routes
+- **Routes without a job.** The model and the replay have the chat route. `handler/tests/cut_connection.rs` sends ten requests for routes
   without a job over a socket that the server cut.
 - **The serial backend.** The model has the batch scheduler. With `--serial`, the submit step looks at the client too, which
   `sched/serial_tests.rs` tests. A job that the engine started runs to its end. Its handler stops at the next poll.

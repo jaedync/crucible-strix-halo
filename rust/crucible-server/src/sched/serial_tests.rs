@@ -6,12 +6,15 @@ use super::error::{SchedError, SchedResult};
 use super::job::{PixelFiles, SchedJob};
 use super::lines::{int_of, CaptureSink, LineSink};
 use super::link::EngineLink;
-use super::serial::{serial_submit, serial_work, EngineBackend, SerialOptions};
+use super::serial::{
+    payload_line, send_unless_cancelled, serial_submit, serial_work, EngineBackend, SerialOptions,
+};
 use super::sync::{lock, BoundedQueue, Event};
 use super::testkit::*;
 use crate::error::Fail;
 use crate::traits::Backend;
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -401,12 +404,8 @@ impl PixelStore for CountedPixels {
     }
 }
 
-#[test]
-fn a_submit_of_a_client_that_left_never_enters_the_serial_queue() {
-    let scratch = Scratch::new();
-    let log = scratch.file("commands.jsonl");
-    let pixels = CountedPixels::default();
-    let b = serial_with(32, &[("FAKE_REQUEST_LOG", &log)], |o| o.pixels = Some(Arc::new(pixels.clone())));
+/// A request with one image, and its submit options.
+fn request_with_image() -> (crate::request::Request, Dict) {
     let mut with_image = request(3);
     with_image.images = vec![crate::vision::VisionImage {
         width: 32,
@@ -417,7 +416,21 @@ fn a_submit_of_a_client_that_left_never_enters_the_serial_queue() {
         row_end: false,
         downsample_ratio: 0,
     }];
-    let options = crate::dict! {"image_offsets" => Value::List(vec![Value::Int(0)])};
+    (with_image, crate::dict! {"image_offsets" => Value::List(vec![Value::Int(0)])})
+}
+
+/// The prompt IDs of each line that the fake engine read.
+fn sent_ids(scratch: &Scratch) -> Vec<Value> {
+    scratch.read("commands.jsonl").lines().map(v).filter_map(|r| r.get("ids").cloned()).collect()
+}
+
+#[test]
+fn a_submit_of_a_client_that_left_never_enters_the_serial_queue() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands.jsonl");
+    let pixels = CountedPixels::default();
+    let b = serial_with(32, &[("FAKE_REQUEST_LOG", &log)], |o| o.pixels = Some(Arc::new(pixels.clone())));
+    let (with_image, options) = request_with_image();
     // The backend looks at the client before it builds the job, and again before the queue takes the job.
     for leaves_at in [1, 2] {
         let mut looks = 0;
@@ -433,8 +446,36 @@ fn a_submit_of_a_client_that_left_never_enters_the_serial_queue() {
     }
     let stays = b.submit_checked(&[9], &request(3), &Dict::new(), &mut || false).expect("submit");
     assert_eq!(collect(&b.shared.find_job(&stays).expect("a job of this backend")), range(10, 13));
-    let ids: Vec<Value> = scratch.read("commands.jsonl").lines().map(v).filter_map(|r| r.get("ids").cloned()).collect();
+    let ids = sent_ids(&scratch);
     assert!(ids.len() == 1 && same(ids.first(), "[9]"), "{ids:?}");
+}
+
+#[test]
+fn a_continuation_of_a_client_that_left_never_reaches_the_serial_engine() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands.jsonl");
+    let pixels = CountedPixels::default();
+    let b = serial_with(32, &[("FAKE_REQUEST_LOG", &log)], |o| o.pixels = Some(Arc::new(pixels.clone())));
+    let (with_image, options) = request_with_image();
+    let first = b.submit(&[5], &request(3), &Dict::new()).expect("submit");
+    let first_job = b.shared.find_job(&first).expect("a job of this backend");
+    for leaves_at in [1, 2] {
+        let mut looks = 0;
+        let mut gone = || {
+            looks += 1;
+            looks >= leaves_at
+        };
+        let next = b.continue_job_checked(&first, &[50], &with_image, &options, &mut gone);
+        assert!(matches!(next, Err(Fail::Gone(_))), "look {leaves_at}");
+        assert_eq!(pixels.written.load(Ordering::SeqCst), leaves_at - 1);
+        assert_eq!(pixels.removed.load(Ordering::SeqCst), leaves_at - 1);
+    }
+    let next = b.continue_job_checked(&first, &[9], &request(3), &Dict::new(), &mut || false).expect("continue");
+    let next = b.shared.find_job(&next).expect("a job of this backend");
+    assert!(next.after.as_ref().is_some_and(|after| Arc::ptr_eq(after, &first_job)) && first_job.is_cancelled());
+    assert_eq!(collect(&next), range(10, 13));
+    let ids = sent_ids(&scratch);
+    assert!(same(ids.last(), "[9]") && !ids.iter().any(|ids| same(Some(ids), "[50]")), "{ids:?}");
 }
 
 /// An engine that answers each request with two tokens and a done event.
@@ -527,6 +568,27 @@ fn a_job_that_ends_before_the_send_never_reaches_the_serial_engine() {
     assert_eq!(kinds(&stays), ["token", "token", "done"]);
     let sent = lock(&link.sent);
     assert!(sent.len() == 1 && sent[0].contains("[9]"), "{sent:?}");
+}
+
+/// The worker makes the line of a job that has none. A cancel in this time must stop the send.
+#[test]
+fn a_job_cancelled_after_its_line_is_ready_never_reaches_the_serial_engine() {
+    let (clock, log) = (Arc::new(LeavingClock::default()), Arc::new(CaptureSink::default()));
+    let shared = Shared::new(EngineConfig::default(), clock, log);
+    let prepared = serial_submit(&shared, &[50], &request(2), &none()).expect("submit");
+    let encoded = SchedJob::new(super::job::payload(&[50], 2));
+    for (job, owned) in [(prepared, false), (encoded, true)] {
+        let link = TwoTokenLink::default();
+        let line = || payload_line(&job).expect("a line");
+        assert_eq!(matches!(line(), Cow::Owned(_)), owned);
+        assert!(send_unless_cancelled(&link, &job, line()).expect("send"));
+        assert!(lock(&link.sent).len() == 1 && lock(&link.sent)[0].contains("[50]"));
+
+        let late = line();
+        job.cancel_job();
+        assert!(!send_unless_cancelled(&link, &job, late).expect("no send"));
+        assert_eq!(lock(&link.sent).len(), 1);
+    }
 }
 
 /// The engine protocol has no cancel line, so the worker reads the events of the job to their end.

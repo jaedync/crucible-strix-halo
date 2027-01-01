@@ -117,7 +117,12 @@ CHANGES = {
     'cut-after-key-check': (
         HANDLER, 'to make room.\n        self.refuse_cut()', 'self.refuse_cut()',
         'if ON { Ok(()) } else { self.refuse_cut() }'),
-    'cut-after-read': (HANDLER, 'self.refuse_cut()?;', 'self.refuse_cut()?;', 'if !ON { self.refuse_cut()?; }'),
+    'cut-after-read': (
+        HANDLER, 'Now it has no deadline.\n        self.refuse_cut()?;', 'self.refuse_cut()?;',
+        'if !ON { self.refuse_cut()?; }'),
+    'cut-before-health': (
+        HANDLER, 'self.refuse_cut()?; // This route needs no key.', 'self.refuse_cut()?;',
+        'if !ON { self.refuse_cut()?; }'),
     'deaf-cut': (HANDLER, 'self.cut = self.wire.conn.cut();', 'self.wire', '!ON && self.wire'),
     'job-runs-on': (
         HANDLER, 'for job in &self.wire.jobs {\n            job.cancel();', 'job.cancel();',

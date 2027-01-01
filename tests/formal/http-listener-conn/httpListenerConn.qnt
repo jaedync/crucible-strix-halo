@@ -256,7 +256,7 @@ module httpListenerConn {
     }
   }
 
-  // handler.rs:572-612 (Handler::read_body), conn.rs:600-612 (read_body_budgeted), listener.rs:272-274
+  // handler.rs:574-614 (Handler::read_body), conn.rs:600-612 (read_body_budgeted), listener.rs:272-274
   // (Deadlines::done). A short body gives a 400. handler.rs:372-378 (refuse_cut) looks at the socket after the key check,
   // where the deadline stays, and again after the deadline went.
   action readBody(c: int): bool = {
@@ -286,7 +286,7 @@ module httpListenerConn {
   }
 
   // handler/waiting.rs:170-176 (Handler::idle), handler/waiting.rs:179-190 (check_client). The job stops in
-  // handler.rs:763-806 (do_post).
+  // handler.rs:765-808 (do_post).
   action poll(c: int): bool = {
     val x = conns.get(c)
     all {

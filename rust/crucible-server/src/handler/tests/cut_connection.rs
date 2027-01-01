@@ -15,19 +15,27 @@ impl KeyGate for AnyKey {
     }
 }
 
-/// Counts the calls that read or change the page pool of the engine.
-struct PoolEngine(AtomicUsize);
+/// Counts the calls that read or change the page pool of the engine, and the looks at its health.
+#[derive(Default)]
+struct PoolEngine {
+    pool: AtomicUsize,
+    health: AtomicUsize,
+}
 
 impl Backend for PoolEngine {
     fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
         unreachable!("these routes start no job")
     }
+    fn fatal(&self) -> Value {
+        self.health.fetch_add(1, Ordering::SeqCst);
+        Value::Null
+    }
     fn kv_pool_snapshot(&self) -> Option<Dict> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.pool.fetch_add(1, Ordering::SeqCst);
         Some(dict! {})
     }
     fn kv_pool_release(&self, _: u32) -> Res<Option<Dict>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.pool.fetch_add(1, Ordering::SeqCst);
         Ok(Some(dict! {}))
     }
 }
@@ -46,6 +54,7 @@ enum Cut {
 struct Outcome {
     reply: String,
     pool_calls: usize,
+    health_looks: usize,
     /// The cancel route found its target and cancelled it.
     cancelled: bool,
     closed: bool,
@@ -81,7 +90,7 @@ fn exchange_over_socket(method: &str, path: &str, body: &str, keyed: bool, cut: 
     drop(socket);
 
     let record = Arc::new(Recorder::default());
-    let engine = Arc::new(PoolEngine(AtomicUsize::new(0)));
+    let engine = Arc::new(PoolEngine::default());
     let words = Script { record: record.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 };
     let gate = keyed.then(|| Arc::new(AnyKey) as Arc<dyn KeyGate>);
     let opt = ServiceOptions::default();
@@ -122,7 +131,8 @@ fn exchange_over_socket(method: &str, path: &str, body: &str, keyed: bool, cut: 
     let logs = record.0.lock().unwrap().logs.clone();
     Outcome {
         reply: String::from_utf8(reply).unwrap(),
-        pool_calls: engine.0.load(Ordering::SeqCst),
+        pool_calls: engine.pool.load(Ordering::SeqCst),
+        health_looks: engine.health.load(Ordering::SeqCst),
         cancelled: target.entry().is_cancelled(),
         closed,
         failed,
@@ -139,7 +149,7 @@ fn until_half_closed(conn: &mut TcpConn) {
     }
 }
 
-const ROUTES: [(&str, &str, &str); 9] = [
+const ROUTES: [(&str, &str, &str); 10] = [
     ("POST", KV_POOL_RELEASE_PATH, "{}"),
     ("POST", "/tokenize", r#"{"content":"a"}"#),
     ("POST", "/apply-template", r#"{"messages":[{"role":"user","content":"a"}]}"#),
@@ -149,6 +159,7 @@ const ROUTES: [(&str, &str, &str); 9] = [
     ("GET", "/v1/crucible/kv-pool", ""),
     ("GET", "/v1/models", ""),
     ("GET", "/metrics", ""),
+    ("GET", "/health", ""),
 ];
 
 #[test]
@@ -158,6 +169,7 @@ fn a_connection_that_the_server_cut_runs_no_route() {
         assert!(open.reply.starts_with("HTTP/1.1 200 "), "{path}: {}", open.reply);
         assert_eq!(open.pool_calls, usize::from(path.contains("kv-pool") || path == "/metrics"), "{path}");
         assert_eq!(open.cancelled, path.contains("cancel"), "{path}");
+        assert!(path != "/health" || open.health_looks > 0);
 
         for (keyed, when) in
             [(true, Cut::ByServer), (false, Cut::ByServer), (true, Cut::AtDeadline), (false, Cut::AtDeadline)]
@@ -166,7 +178,7 @@ fn a_connection_that_the_server_cut_runs_no_route() {
                 continue; // It reads no body, so nothing waits between the key check and the cancel.
             }
             let cut = exchange_over_socket(method, path, body, keyed, when);
-            assert_eq!(cut.pool_calls, 0, "{path} ran after the cut");
+            assert_eq!((cut.pool_calls, cut.health_looks), (0, 0), "{path} ran after the cut");
             assert!(!cut.cancelled, "{path} ran after the cut");
             assert!(cut.reply.is_empty() && !cut.failed && cut.closed, "{path}: {}", cut.reply);
             assert!(cut.logs.is_empty(), "{path}: {:?}", cut.logs);
