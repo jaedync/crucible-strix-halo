@@ -502,6 +502,18 @@ void TestSharedStartAfterTenTurns() {
   CheckStore(rig.store);
 }
 
+// A settings header alone must not displace a full-page start from the reserve.
+void TestShortHeaderYieldsToSharedStart() {
+  CheckpointRig rig(256, kGridBytes, 4 * kGridBytes);
+  const auto start = rig.SaveGrid(Tokens(64, 1));
+  rig.store.MarkSharedGrid(start);
+  auto header = rig.SaveTail(Tokens(12, 2), kGridBytes);
+  rig.store.MarkSharedOffGrid(*header);
+  for (int i = 3; i <= 5; ++i) rig.SaveGrid(Tokens(2048, i));
+  assert(rig.store.FindGrid(start) && rig.store.OffGridCount() == 0);
+  CheckStore(rig.store);
+}
+
 void TestSharedStartsAcrossTenants() {
   CheckpointRig rig(2048, kGridBytes, 4 * kGridBytes);
   auto& store = rig.store;
@@ -908,7 +920,7 @@ void FuzzStoreAgainstModel(uint32_t seed, std::array<int, 7>& seen) {
       auto& [id, c] = *std::next(model.saved.begin(), long(pick(model.saved.size())));
       if (id > 0) s.MarkSharedGrid(uint64_t(id));
       else s.MarkSharedOffGrid(*std::ranges::find(s.OffGrid(), int(-id), &OffGrid::tag));
-      c.shared = uint64_t(step + 1);
+      if (c.text.size() >= kKvPageTokens) c.shared = uint64_t(step + 1);
     }
     check();
   }
@@ -2036,6 +2048,7 @@ int main() {
   TestBusyStreamKeepsIdleAndSharedCheckpoints();
   TestSharedStartSavedLateStays();
   TestSharedStartAfterTenTurns();
+  TestShortHeaderYieldsToSharedStart();
   TestSharedStartsAcrossTenants();
   TestInteriorSaveLinksLaterCheckpoints();
   TestTailFindsItsPageAgain();

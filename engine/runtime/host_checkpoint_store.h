@@ -98,7 +98,10 @@ class HostCheckpointStore {
   void MarkSharedGrid(uint64_t cid) noexcept {
     if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.shared_use = ++shared_uses_;
   }
-  void MarkSharedOffGrid(OffGridEntry& entry) noexcept { entry.record.shared_use = ++shared_uses_; }
+  void MarkSharedOffGrid(OffGridEntry& entry) noexcept {
+    // A settings header shorter than one page can otherwise displace a long reusable start.
+    if (entry.TokenCount() >= kKvPageTokens) entry.record.shared_use = ++shared_uses_;
+  }
   // A longer hit skips capture at the shared boundary. Only follow full pages of this sequence.
   void MarkSharedGridPrefix(uint64_t seq, size_t tokens, size_t matched) {
     if (!tokens || tokens > matched || tokens % kKvPageTokens) return;
