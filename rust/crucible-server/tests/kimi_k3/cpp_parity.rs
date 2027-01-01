@@ -458,7 +458,12 @@ fn cpp_answers(root: &Path, cases: &[(String, String)]) -> Vec<String> {
     std::fs::create_dir_all(&folder).unwrap();
     let (program, input) = (folder.join("probe"), folder.join("cases.txt"));
     let compiler = std::env::var_os("CXX").unwrap_or_else(|| "g++".into());
+    // rust/test_sanitized.sh sets LD_PRELOAD=libasan.so for Rust binaries; clear it before spawning
+    // the external C++ compiler (g++/cc1plus leaks intentionally under LSan) and the uninstrumented probe.
     let built = Command::new(compiler)
+        .env_remove("LD_PRELOAD")
+        .env_remove("ASAN_OPTIONS")
+        .env_remove("LSAN_OPTIONS")
         .args(["-std=c++20", "-O1", "-I"])
         .arg(root)
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/kimi_k3/cpp_probe.cc"))
@@ -469,7 +474,14 @@ fn cpp_answers(root: &Path, cases: &[(String, String)]) -> Vec<String> {
     assert!(built.success(), "the C++ probe does not build");
     std::fs::write(&input, cases.iter().map(|(line, _)| format!("{line}\n")).collect::<String>()).unwrap();
     let stdin = Stdio::from(std::fs::File::open(&input).unwrap());
-    let output = Command::new(&program).stdin(stdin).stderr(Stdio::inherit()).output().unwrap();
+    let output = Command::new(&program)
+        .env_remove("LD_PRELOAD")
+        .env_remove("ASAN_OPTIONS")
+        .env_remove("LSAN_OPTIONS")
+        .stdin(stdin)
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
     assert!(output.status.success(), "the C++ probe stopped: {}", output.status);
     std::fs::remove_dir_all(&folder).unwrap();
     String::from_utf8(output.stdout).unwrap().lines().map(str::to_string).collect()
