@@ -355,7 +355,7 @@ class PluginBuildTest(unittest.TestCase):
             self.assertEqual(r_all.returncode, 0, r_all.stderr)
             all_cmds = r_all.stdout.splitlines()
             xgr_cmds = [c for c in all_cmds if any(k in c for k in ("third_party/xgrammar/", "constraint_xgr", "constraint_helper"))]
-            # Single unified Ninja build builds xgrammar/constraint once (44 cmds with 8 patched vendored files) instead of 4x (168 cmds).
+            # All plugins share one constraint library, including the nine patched XGrammar sources.
             self.assertLessEqual(len(xgr_cmds), 45, f"unexpected duplicate xgrammar commands: {len(xgr_cmds)}")
             self.assertLessEqual(len(all_cmds), 160, f"unexpected total command count: {len(all_cmds)}")
 

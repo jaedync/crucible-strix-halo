@@ -300,6 +300,18 @@ void TestLooseArguments(const Grammar& g) {
     Accepts(g, std::string("[TOOL_CALLS]codemode[ARGS]") + arguments + "</s>");
 }
 
+// Tekken enables the XGrammar compiler cache in the helper. Check each UTF-8 byte on the first
+// compile and when Crucible opens the compiled grammar again.
+void TestCachedEnum(ConstraintVocab& vocab) {
+  const ConstraintSpec spec{"json_schema", R"({"enum":["éclair"]})"};
+  const auto ids = Tokens(R"("éclair"</s>)");
+  for (int hit : {0, 1}) {
+    auto c = MakeConstraint(vocab, spec, kThinkEnd, kThinkStart);
+    assert(c->counts.cache_hit == hit);
+    assert(Legal(*c, ids) == ids.size() && c->Terminated());
+  }
+}
+
 void TestAStrictToolKeepsItsSchema(const Grammar& g) {
   Accepts(g, "[TOOL_CALLS]read[ARGS]{\"path\": \"a.py\", \"limit\": 3}[TOOL_CALLS]ls[ARGS]{\"any\": [1]}</s>");
   Refuses(g, "[TOOL_CALLS]read[ARGS]{\"path\": ", "3");
@@ -322,6 +334,7 @@ void TestManyToolsAreCheap(const std::string& two, const std::string& many) {
 
 int main() {
   const auto vocab = Vocabulary();
+  TestCachedEnum(*vocab);
   const Grammar loose{vocab, Spec("loose")}, mixed{vocab, Spec("mixed")}, one_call{vocab, Spec("one_call")};
   for (const Grammar* g : {&loose, &mixed, &one_call}) {
     TestTheMalformedCall(*g);
