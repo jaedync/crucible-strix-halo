@@ -48,6 +48,7 @@ struct ForwardGraphKey {
   uintptr_t verify_swa = 0;
   int verify_rows = 0;
   uintptr_t pos_dev = 0;      // Device position word that the graph reads.
+  uintptr_t lookahead_progress = 0;  // Device cursor that the graph advances, or 0 when disabled.
   uintptr_t ablate = 0;       // FamilyDeviceAblation identity, or 0 when disabled/stock.
   uint64_t ablate_stock_mask = 0;
 
