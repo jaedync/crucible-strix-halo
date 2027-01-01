@@ -464,6 +464,7 @@ struct Mock {
   bool poisoned = false, poison_open = false, refuse_open = false, poison_step = false, fatal_step = false, refuse_load = false;
   bool late_open = false;   // The open fails after the session took the request.
   bool fail_close = false;  // The close fails, and the session keeps the request.
+  bool refuse_close = false;  // The session refuses each close, as one that runs no request does.
   int settles = 0, closes = 0, slots = 0, ticks = 0;
   std::set<uint64_t> live;  // The requests that the session opened and did not close.
 };
@@ -517,6 +518,7 @@ class MockSession : public Base {
   void Close(uint64_t id) override {
     ++g_mock.closes;
     if (g_mock.fail_close) throw std::bad_alloc();
+    if (g_mock.refuse_close) throw ffi::Failure(CRUCIBLE_E_REFUSED, "no inference");
     g_mock.live.erase(id);
   }
 };
@@ -778,8 +780,6 @@ void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
   }
 }
 
-// DeepSeek-V4.1 reads the request in place, so a bad request can come before the op. The reply is still that of an open.
-void TestRequestBeforeOp(const Checkpoints& checkpoints) {
 // A shutdown that runs out of memory either did not happen or ended the loop, and its own status says which.
 void TestShutdownOutOfMemory(const Checkpoints& checkpoints) {
   int ended = 0;
@@ -799,6 +799,8 @@ void TestShutdownOutOfMemory(const Checkpoints& checkpoints) {
   CHECK(ended > 0);
 }
 
+// DeepSeek-V4.1 reads the request in place, so a bad request can come before the op. The reply is still that of an open.
+void TestRequestBeforeOp(const Checkpoints& checkpoints) {
   auto run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
   CHECK(!run->Send(R"({"request_id":1,"request":{"ids":[3],"nope":1},"op":"open"})") && run->lines.size() == 2);
   CHECK(Has(run->lines[0], "nope") && run->lines[0].ends_with(R"("recoverable":true})"));
@@ -910,6 +912,12 @@ void TestOpenFailsLate(const Checkpoints& checkpoints) {
     CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
     CHECK(run->Send(open(2)) == 1 && run->lines.empty());
     CHECK(run->serve->Finish() == 1);
+
+    // A session that refuses the open and the close has no request, so the loop goes on.
+    run = Start(family, checkpoints.For(family));
+    g_mock.refuse_open = g_mock.refuse_close = true;
+    CHECK(!run->Send(open(1)) && run->lines.at(0).ends_with(R"("recoverable":true})"));
+    CHECK(!run->Send(R"({"op":"ping"})") && run->lines.size() == 1);
   }
 
   // The session of DeepSeek-V4.1 owns the slots, and the mock takes its slot first, as the GPU session does.
@@ -1072,6 +1080,7 @@ int main() {
   TestTenantBoundary(checkpoints);
   TestLoopContract(checkpoints);
   TestCommandAfterShutdown(checkpoints);
+  TestShutdownOutOfMemory(checkpoints);
   TestRequestBeforeOp(checkpoints);
   TestPoisonAndFatal(checkpoints);
   TestSlotPolicy(checkpoints);
@@ -1080,7 +1089,6 @@ int main() {
   TestDeepseekOpenOutOfMemory(checkpoints);
   TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);
-  TestShutdownOutOfMemory(checkpoints);
   TestNemoKeepsItsVerifier(checkpoints);
   std::puts("plugin_batch_serve_test: pass");
 }

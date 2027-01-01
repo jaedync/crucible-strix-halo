@@ -535,14 +535,15 @@ class PluginBatchServe : public ServeBackend {
       throw;
     } catch (const std::exception& e) {
       // No command can reach a request that stays in the session, so the error of the open must not promise a recovery.
-      lost_request_ = !IsInvalidArgument(e);
+      lost_request_ = !HadNoRequest(e);
     }
     slots_.Release(id);
   }
-  // The answer of a session to an ID that it does not know: it did not take the request.
-  static bool IsInvalidArgument(const std::exception& e) {
+  // A session refuses the close of an ID that it does not run, before any work: it did not take the request. Every
+  // other failure of a close can leave the request in the session.
+  static bool HadNoRequest(const std::exception& e) {
     const auto* failure = dynamic_cast<const Failure*>(&e);
-    if (failure) return failure->Status() == CRUCIBLE_E_INVALID_ARGUMENT;
+    if (failure) return failure->Status() == CRUCIBLE_E_INVALID_ARGUMENT || failure->Status() == CRUCIBLE_E_REFUSED;
     return dynamic_cast<const std::invalid_argument*>(&e) != nullptr;
   }
   struct PlainOpen {

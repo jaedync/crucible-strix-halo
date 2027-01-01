@@ -965,8 +965,8 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     int mtp_rows = 0;
     std::vector<int> restored_hist;
     std::vector<int> restored_cache_key;
-    // All that the open allocates comes before the first write to the slot. The client gets a recoverable error for an
-    // open without memory and never closes it, so the slot must stay free.
+    // What the slot keeps is allocated before the slot becomes active, and a restore below can only fail before that.
+    // The client gets a recoverable error for an open without memory and never closes it, so the slot must stay free.
     Events opened(1);
     OpenRequest kept_request = request;
     crucible::ConversationPolicy kept_policy = policy;
