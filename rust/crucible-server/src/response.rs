@@ -432,7 +432,7 @@ impl CompletionResponse {
             let mut view = self.view();
             view.call_sites = self.call_sites().to_vec();
             view.reasoning_sites = std::mem::take(&mut self.reasoning_sites);
-            view.reasoning = self.think.enabled.then(|| std::mem::take(&mut self.think.reasoning));
+            view.reasoning = self.think.enabled.then(|| self.think.reasoning.clone());
             let reply = sink.reply(&body, &view);
             self.sink = Some(sink);
             reply
@@ -1288,20 +1288,13 @@ mod tests {
         replay(request, family, text, offsets, last_id).0
     }
 
-    /// The frames of the response, and how many replies the tokenizer got to remember.
-    fn replay(
-        request: &Request,
-        family: &'static str,
-        text: &str,
-        offsets: [usize; 2],
-        last_id: i64,
-    ) -> (Vec<Value>, usize) {
+    fn setup(family: &'static str, text: &str, offsets: [usize; 2]) -> (Arc<Pieces>, Service, Wire) {
         let [a, b] = offsets.map(|offset| text.floor_char_boundary(offset % (text.len() + 1)));
         let pieces =
             Arc::new(Pieces { family, text: text.into(), cuts: [0, a.min(b), a.max(b)], remembered: 0.into() });
         let log = Arc::new(StderrLog);
         let service = Service::new(pieces.clone(), pieces.clone(), Default::default(), None, None, log.clone());
-        let mut wire = Wire {
+        let wire = Wire {
             conn: Box::new(Capture(vec![])),
             response_started: false,
             close_connection: false,
@@ -1311,6 +1304,30 @@ mod tests {
             log,
             canary: false,
         };
+        (pieces, service, wire)
+    }
+
+    #[test]
+    fn a_pro_worker_can_read_the_thoughts_after_its_reply() {
+        let text = "<|message_model|><|content_thinking|>Therefore n = 1.";
+        let (_, service, mut wire) = setup("inkling2", text, [text.len(); 2]);
+        let sink = Box::new(crate::pro::transport::Capture::default());
+        let request = Request::new("chat", "m", 1, 0);
+        let mut response = CompletionResponse::new(&service, &request, &[1], Some(sink)).unwrap();
+        response.token(&mut wire, &service, 0, Value::Null).unwrap();
+        response.finish(&mut wire, &service, &dict! {"finish_reason" => "length"}).unwrap();
+        assert_eq!(response.think.reasoning, "Therefore n = 1.");
+    }
+
+    /// The frames of the response, and how many replies the tokenizer got to remember.
+    fn replay(
+        request: &Request,
+        family: &'static str,
+        text: &str,
+        offsets: [usize; 2],
+        last_id: i64,
+    ) -> (Vec<Value>, usize) {
+        let (pieces, service, mut wire) = setup(family, text, offsets);
         let mut response = CompletionResponse::new(&service, request, &[1], None).unwrap();
         response.start(&mut wire).unwrap();
         if !text.is_empty() {
