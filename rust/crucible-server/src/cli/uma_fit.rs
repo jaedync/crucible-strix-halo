@@ -21,6 +21,7 @@ mod bf16;
 mod dsv41_sidecar;
 mod ladders;
 pub(super) mod lora;
+mod ple_table;
 mod qsa;
 pub(super) use qsa::cache_bytes as qsa_cache_bytes;
 mod startup_check;
@@ -36,6 +37,7 @@ pub use ladders::{
     recommend_defaults, recommend_muse_glimmer_defaults, recommend_muse_glimmer_defaults_with_prefill,
     DEEPSEEKV41_RESERVE_MIB_128G,
 };
+use ple_table::{is_ple_table_tensor, ple_table_bytes};
 pub(super) use startup_check::{
     check_serve_text_uma, check_serve_vision_uma, kv_floor_delta, ServeVisionCheck, VisionUmaOutcome,
 };
@@ -875,6 +877,10 @@ fn is_plain_shard_name(name: &str) -> bool {
 #[derive(Default)]
 struct WeightScan {
     weights_bytes: u64,
+    /// The family has a PLE n-gram table.
+    has_ple_table: bool,
+    /// PLE table bytes inside the indexed shards. `weights_bytes` does not hold them.
+    ple_bytes: u64,
     muse_vision: Option<super::muse_fit::VisionWeights>,
     routed_expert_bytes: u64,
     counted_mtp: bool,
@@ -982,7 +988,7 @@ impl WeightScan {
                 rank_shards.insert(name);
             }
             let keys = shards.entry(name).or_default();
-            if is_deepseekv41 {
+            if is_deepseekv41 || (self.has_ple_table && is_ple_table_tensor(k)) {
                 keys.push(k);
             }
         }
@@ -992,6 +998,12 @@ impl WeightScan {
             cfg.max_kda_rank = ranks.into_iter().flatten().fold(cfg.max_kda_rank, i64::max);
         }
         let shards: Vec<(&str, Vec<&str>)> = shards.into_iter().collect();
+        if self.has_ple_table {
+            // The rows of a shard stay in weights_bytes when its header is unreadable or a row ends past the file.
+            let tables: Vec<_> = shards.iter().filter(|(_, keys)| !keys.is_empty()).collect();
+            let bytes = for_each_shard(&tables, |(shard, keys)| ple_table_bytes(&checkpoint.join(shard), keys));
+            self.ple_bytes = bytes.into_iter().flatten().sum();
+        }
         let mut device_bytes = match &configs.deepseekv41 {
             Some(cfg) => {
                 let mtp = window != 0 && cfg.num_nextn_predict_layers > 0 && modes.draft_overlay.is_none();
@@ -1007,6 +1019,7 @@ impl WeightScan {
         for path in &shards {
             self.add_shard(path, device_bytes.next(), modes)?;
         }
+        self.weights_bytes = self.weights_bytes.saturating_sub(self.ple_bytes);
         if let Some(tower) = &mut self.muse_vision {
             tower.charge_all(&shards);
         }
@@ -1229,9 +1242,10 @@ fn measure_storage(
     }
     let mut configs = FamilyConfigs::read(sizing, checkpoint);
     // Only families with a PLE n-gram table charge PLE sidecar bytes.
-    let ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
+    let sidecar_ple_bytes = if caps.has_ple_table { ple_sidecar_bytes(checkpoint).unwrap_or(0) } else { 0 };
     let screen_on = !exact && head_screen != "0";
     let mut scan = WeightScan {
+        has_ple_table: caps.has_ple_table,
         muse_vision: (vision && sizing == UmaSizing::MuseGlimmer).then(Default::default),
         check_inkling_head: sizing == UmaSizing::Inkling && screen_on,
         qsa_embed_hidden: (sizing == UmaSizing::Qsa).then_some(policy.qsa_head_screen_hidden).flatten(),
@@ -1271,7 +1285,7 @@ fn measure_storage(
     }
     let footprint = CheckpointFootprint {
         weights_bytes: scan.weights_bytes,
-        ple_bytes,
+        ple_bytes: scan.ple_bytes.saturating_add(sidecar_ple_bytes),
         head_screen_bytes,
         family,
         inkling2_config: configs.inkling2,
@@ -2499,6 +2513,78 @@ mod tests {
         assert_eq!(fp.ple_bytes, 7500);
         assert_eq!(fp.weights_bytes, 8192);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Official Qwen4 FP8 keeps the PLE table in the model shards: some hold only table rows, one also holds weights.
+    #[test]
+    fn measure_checkpoint_counts_the_ple_table_in_model_shards_apart_from_the_weights() {
+        let tmp = TempDir::new("crucible-uma-indexed-ple");
+        let dir = &tmp.0;
+        let table = |tensor: &str| format!("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.{tensor}");
+        let trunk = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight".to_string();
+        // Each tensor is (name, bytes). Returns the file size.
+        let write = |file: &str, tensors: &[(String, usize)]| {
+            let mut at = 0;
+            let entries: Vec<String> = tensors
+                .iter()
+                .map(|(name, bytes)| {
+                    let start = at;
+                    at += bytes;
+                    format!(r#""{name}":{{"dtype":"F8_E4M3","shape":[1,{bytes}],"data_offsets":[{start},{at}]}}"#)
+                })
+                .collect();
+            let header = format!("{{{}}}", entries.join(","));
+            let mut data = (header.len() as u64).to_le_bytes().to_vec();
+            data.extend_from_slice(header.as_bytes());
+            data.resize(data.len() + at, 0);
+            fs::write(dir.join(file), &data).unwrap();
+            data.len() as u64
+        };
+        let index = |shards: &[(&str, &[(String, usize)])]| {
+            let map: Vec<String> = shards
+                .iter()
+                .flat_map(|(file, tensors)| tensors.iter().map(move |(name, _)| format!(r#""{name}":"{file}""#)))
+                .collect();
+            fs::write(dir.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, map.join(",")))
+                .unwrap();
+        };
+        fs::write(dir.join("config.json"), r#"{"model_type":"qwen4_moe","hidden_size":2048}"#).unwrap();
+
+        let rows = [(table("shard_0.weight"), 3000), (table("shard_1.weight"), 2000)];
+        let mixed = [(table("shard_2.weight"), 700), (table("weight_scale"), 4), (trunk.clone(), 5000)];
+        let (first, second) = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors");
+        let files = write(first, &rows) + write(second, &mixed);
+        index(&[(first, &rows), (second, &mixed)]);
+        let fp = measure_checkpoint_with(dir, true);
+        assert_eq!(fp.ple_bytes, 5700);
+        assert_eq!(fp.weights_bytes, files - 5700);
+
+        // CRUCIBLE_PLE_HOST=1 leaves the table on disk. Without it the table is GPU memory, and the need is unchanged.
+        let need = |ple_host_active| {
+            let run = StorageModes {
+                exact: false, pool: "auto", head_screen: "auto", vision: false, expert_stream: None, draft_overlay: None,
+            };
+            let (fp, storage, pack) = measure_storage(dir, true, 0, run, KvCacheLayout::Fp16, 8).unwrap();
+            let layout = QsaLayout {
+                streams: 1, ctx: 4096, short_streams: 0, short_ctx: 0, static_backend: false, kv_min_segments: 0,
+                cache_mib: 0, reserve_mib: 0, ple_host_active, vision: false,
+            };
+            layout.budget(dir, &fp, storage, MoeFit { pack, ..MoeFit::default() }).weights
+        };
+        assert_eq!((need(true), need(false)), (files - 5700, files));
+
+        // A table sidecar outside the index adds to the indexed rows.
+        let sidecar = dir.join("ngram_embedding-00001-of-00001.safetensors");
+        fs::write(&sidecar, [0u8; 900]).unwrap();
+        let fp = measure_checkpoint_with(dir, true);
+        assert_eq!((fp.ple_bytes, fp.weights_bytes), (6600, files - 5700));
+        fs::remove_file(&sidecar).unwrap();
+
+        // Table rows that end past the file stay in the weights.
+        let partial = fs::metadata(dir.join(first)).unwrap().len() - 1;
+        fs::File::options().write(true).open(dir.join(first)).unwrap().set_len(partial).unwrap();
+        let fp = measure_checkpoint_with(dir, true);
+        assert_eq!((fp.ple_bytes, fp.weights_bytes), (700, files - 1 - 700));
     }
 
     #[test]
