@@ -646,6 +646,8 @@ void TestInkling2Flags() {
   CHECK_TEXT(ErrorOf([&] { start({"--fit"}); }), "inkling2 serve: missing value for --fit");
 }
 
+  // A skipped flag must not take the next flag as its value: that flag would have no effect and no error.
+  CHECK_TEXT(ErrorOf([&] { start({"--fit", "--dflash-adaptive"}); }), "inkling2 serve: missing value for --fit");
 struct Checkpoints {
   fs::path root;
   Checkpoints() {
