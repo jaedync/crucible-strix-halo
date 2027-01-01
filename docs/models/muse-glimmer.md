@@ -61,7 +61,7 @@ The plugin uses recent accepted prefix lengths and measured pass times to choose
 Each request keeps its own `spec` limit. Exact mode disables adaptation.
 
 For experimental per-request widths, use `--dflash <drafter_dir> --dflash-ragged` in fast mode.
-Each active lane keeps its own `spec` cap. With 2–8 compatible requests, the assistant still drafts one full block per lane in a single batch.
+Each active lane keeps its own `spec` cap. With 2 to 8 compatible requests, the assistant still drafts one full block per lane in a single batch.
 The server uses selector confidence and each request’s observed matches to allocate verification rows across lanes.
 It scores expected output per cycle using a static 16-row tile cost estimate from short C4 EXL3 runs on Radeon 8060S.
 This estimate ignores context length and graph capture overhead.
