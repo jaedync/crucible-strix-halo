@@ -922,6 +922,12 @@ void TestPackedPlan() {
   mixed.Include(3, {}, std::span(high).first(7));
   assert((mixed.Choose(4) == MusePackedPlan::Widths{0, 1, 3, 7}));
 
+  MusePackedPlan invalid;
+  const float scores[] = {NAN, 1};
+  invalid.Include(0, {}, scores);
+  invalid.Include(1, {}, std::span(high).first(3));
+  assert((invalid.Choose(2) == MusePackedPlan::Widths{0, 3}));
+
   MusePackedPlan wide;
   for (int b = 0; b < 4; ++b) wide.Include(b, {}, high);
   assert((wide.Choose(4) == MusePackedPlan::Widths{11, 11, 11, 11}));

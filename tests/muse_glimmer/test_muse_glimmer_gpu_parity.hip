@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +39,7 @@
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -642,15 +644,23 @@ static void TestPagedReplay(st::Checkpoint& ck, bool exact, hipStream_t stream) 
   for (int i = 0; i < 62; ++i) prefix[i] = i + 1;
   check_logits(prefix);
 
-  // Repartition the same four target rows on replay. Check every live row
-  // against padded verification with different positions and a page crossing.
-  {
-    MuseDeviceState other(g, 128, fmt);
-    ForwardTokensGpu(dw, std::span(prefix).first(9), other, ws, false, stream, ForwardLogitsMode::kSkipLogits);
+  // Repartition live rows on replay, then change the total and require a new graph.
+  // Slot zero crosses a page boundary, the other lanes start at different positions.
+  for (int batch : {2, 4, 8}) {
+    std::deque<MuseDeviceState> others;
+    std::deque<MuseVerifyStaging> stages;
+    std::vector<MuseDeviceState*> slots{&paged};
+    std::vector<MuseVerifyStaging*> staging{&a};
+    for (int i = 1; i < batch; ++i) {
+      auto& state = others.emplace_back(g, 128, fmt);
+      ForwardTokensGpu(dw, std::span(prefix).first(8 + i), state, ws, false, stream,
+                       ForwardLogitsMode::kSkipLogits, nullptr, {}, nullptr, exact);
+      slots.push_back(&state);
+      staging.push_back(&stages.emplace_back(g, 3, fmt));
+    }
     MuseForwardGraphs packed;
-    const std::vector<int> tokens{2, 4, 6, 11, 13, 15};
-    auto run = [&](const std::vector<int>& input, std::span<const int> offsets) {
-      EnqueueMuseForwardSlots(dw, input, {&other, &paged}, {&a, &b}, offsets.empty() ? 3 : 0, ws, false, stream,
+    auto run = [&](std::span<const int> input, std::span<const int> offsets) {
+      EnqueueMuseForwardSlots(dw, input, slots, staging, offsets.empty() ? 3 : 0, ws, false, stream,
                               {}, nullptr, exact, offsets.empty() ? nullptr : &packed, offsets);
       std::vector<float> out(input.size() * g.vocab);
       const size_t width = g.vocab * sizeof(float);
@@ -659,22 +669,32 @@ static void TestPagedReplay(st::Checkpoint& ck, bool exact, hipStream_t stream) 
       HIP_OK(hipStreamSynchronize(stream));
       return out;
     };
+    const auto tokens = std::span(prefix).first(3 * batch);
     const auto reference = run(tokens, {});
-    for (int split : {1, 3}) {
-      auto input = tokens;
-      input.erase(input.begin() + split, input.begin() + 3);
-      input.resize(4);
-      const int offsets[] = {0, split, 4};
+    float worst = 0;
+    for (auto [even, odd] : {std::pair{1, 3}, {3, 1}, {2, 3}}) {
+      std::vector<int> input, offsets{0};
+      for (int i = 0; i < batch; ++i) {
+        const int rows = i % 2 ? odd : even;
+        const auto lane = tokens.subspan(3 * i, rows);
+        input.insert(input.end(), lane.begin(), lane.end());
+        offsets.push_back(int(input.size()));
+      }
       const auto result = run(input, offsets);
-      CHECK(a.rows == split && b.rows == 4 - split);
-      for (int r = 0; r < 4; ++r) {
-        const int src = r < split ? r : 3 + r - split;
-        for (int v = 0; v < g.vocab; ++v) {
-          CHECK(std::abs(result[r * g.vocab + v] - reference[src * g.vocab + v]) < (exact ? 1e-5f : 2.5e-2f));
+      for (int i = 0; i < batch; ++i) {
+        const int rows = offsets[i + 1] - offsets[i];
+        CHECK(staging[i]->rows == rows);
+        for (int v = 0; v < rows * g.vocab; ++v) {
+          const float error = std::abs(result[offsets[i] * g.vocab + v] - reference[3 * i * g.vocab + v]);
+          CHECK(error < (exact ? 1e-5f : 2.5e-2f));
+          worst = std::max(worst, error);
         }
       }
     }
-    if (!exact && !crucible::NumericsExact()) CHECK(packed.cache.stats().replays == 1);
+    const bool capture = !exact && !crucible::NumericsExact();
+    CHECK(packed.cache.stats().captures == (capture ? 2 : 0));
+    CHECK(packed.cache.stats().replays == (capture ? 1 : 0));
+    std::printf("Packed C%d exact=%d max logit delta=%g\n", batch, int(exact), worst);
   }
 
   // First pass: copy the winning sibling from position 64 to 63. Second pass:
@@ -929,6 +949,11 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
                                                  pos, t1_opt, stream, force_exact);
     // Download the GPU lattice scores & verify host keyed Gumbel walk at pos0 = pos + 1 matches t1_drafts EXACTLY!
     const int P = dg.Proposals(), K = dg.selector_top_k;
+    std::vector<float> confidence;
+    const DFlashBatchSlotReq req{&gpu_dfs, g_anchor, pos, P, temp, seed};
+    const auto scored = ProposeDFlashBatchGpu(*gpu_dfw, dw, &ws, {req}, df_ws, stream,
+                                              nullptr, nullptr, force_exact, nullptr, &confidence);
+    CHECK(scored.front() == t1_drafts);
     std::vector<float> h_lat(size_t(P) * size_t(K) * size_t(K));
     HIP_OK(hipMemcpy(h_lat.data(), df_ws.lattice, h_lat.size() * sizeof(float), hipMemcpyDeviceToHost));
     int prev = 0;
@@ -949,6 +974,9 @@ static void RunSuite(const fs::path& base, bool exl3_target, bool exl3_draft, bo
         }
       }
       CHECK(t1_drafts[size_t(e)] == best_tok);
+      double sum = 0;
+      for (int c = 0; c < K; ++c) sum += std::exp((row[c] - mx) / temp);
+      CHECK(std::abs(confidence[e] - std::exp((row[best_rank] - mx) / temp) / sum) < 1e-5);
       prev = best_rank;
     }
 

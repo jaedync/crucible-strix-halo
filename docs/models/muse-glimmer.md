@@ -63,7 +63,8 @@ Each request keeps its own `spec` limit. Exact mode disables adaptation.
 For experimental per-request widths, use `--dflash <drafter_dir> --dflash-ragged` in fast mode.
 Each active lane keeps its own `spec` cap. With 2–8 compatible requests, the assistant still drafts one full block per lane in a single batch.
 The server uses selector confidence and each request’s observed matches to allocate verification rows across lanes.
-It scores expected output per cycle using a 16-row tile cost estimate for EXL3 on Radeon 8060S.
+It scores expected output per cycle using a static 16-row tile cost estimate from short C4 EXL3 runs on Radeon 8060S.
+This estimate ignores context length and graph capture overhead.
 The target processes the selected prefixes and one anchor per lane in one packed pass.
 Single requests and exact mode keep their usual linear path. The flag cannot be combined with `--dflash-tree` or `--dflash-adaptive`.
 

@@ -6,8 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <span>
 #include <cstddef>
+#include <span>
 
 namespace crucible::muse_glimmer {
 
@@ -127,6 +127,8 @@ struct MusePackedPlan {
   void Include(int b, const MuseDraftCalibration& history, std::span<const float> confidence) {
     double p = 1;
     for (size_t i = 0; i < confidence.size(); ++i) {
+      // An invalid selector score ends only this lane's eligible prefix.
+      if (!(confidence[i] >= 0 && confidence[i] <= 1)) break;
       p *= history.Predict(confidence[i]);
       prefix[b][i] = p;
     }
