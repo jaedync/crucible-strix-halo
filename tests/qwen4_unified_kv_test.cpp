@@ -411,6 +411,9 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(slab.ReadPage(reloaded[1]) == saved_p1);
     ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0) == saved_gdn);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("pages_reloaded_total":2,"checkpoints_reloaded_total":1,)"
+                                       R"("write_failures_total":0,"last_write_error":null,"pages_dropped_total":0,)") !=
+          std::string::npos);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
     // Thermal gate at >= 75.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!

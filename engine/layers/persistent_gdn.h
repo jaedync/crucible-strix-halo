@@ -1,5 +1,22 @@
 // Persistent R=1 attention-side prototype. MoE remains a separate opaque stage.
 #pragma once
+#include <algorithm>
+#include <cstddef>
+
+namespace crucible {
+constexpr int PersistentGdnResidentBlocks(int registers, std::size_t lds_bytes) {
+  // gfx1151 allocates wave32 registers in groups of 24, and a wave has at most
+  // 256. Ten waves per block can require three waves on any one of the four SIMDs.
+  constexpr int kGranule = 24, kMaxRegisters = 256;
+  if (registers > kMaxRegisters) return 0;
+  const int vgpr = (registers + kGranule - 1) / kGranule * kGranule;
+  const int waves = std::min(16, 1536 / std::max(kGranule, vgpr));
+  const int by_lds = int((128 << 10) / std::max<std::size_t>(1, lds_bytes));
+  return 20 * std::min({4, waves / 3, by_lds});
+}
+}  // namespace crucible
+
+#if defined(__HIPCC__) || defined(__HIP__)
 // Serial decode only: R=1, no replay, commit 1. The launch checks the contract.
 #include "../model/flashnext/geometry.h"
 #include "weight_views.h"
@@ -127,7 +144,7 @@ __device__ __forceinline__ uint32_t PrefetchPhase(PersistentLinear p, uint32_t s
 #define CRUCIBLE_PERSISTENT_GDN_PREFETCH 1
 #endif
 // Nine waves per SIMD (168 VGPRs) give three blocks per WGP: 60 blocks.
-// Four blocks per WGP need twelve (128 VGPRs).
+// Four blocks per WGP need twelve (at most 120 VGPRs).
 // HC read: 2 streams its weights through the loader ring, 1 pipelines the
 // loads in the compute waves, 0 runs the per-op contraction per task.
 #ifndef CRUCIBLE_PERSISTENT_HC_PIPE
@@ -242,7 +259,7 @@ PersistentGdnKernel(PersistentGdnArgs a) {
 
 // The HIP occupancy query assumes 64 KB of LDS per WGP on gfx1151 and
 // reports 40 blocks. The WGP has 128 KB of LDS and 1,536 VGPRs per lane in
-// each of its four SIMDs (granule 8, at most 16 waves). Wave placement is not
+// each of its four SIMDs (at most 16 waves). Wave placement is not
 // even: 80 blocks of 10 waves at 144 VGPRs (10 waves per SIMD) never all
 // started, so count three waves per SIMD per block.
 inline int PersistentGdnBlocks(size_t dynamic_lds) {
@@ -251,15 +268,12 @@ inline int PersistentGdnBlocks(size_t dynamic_lds) {
   HIP_OK(hipFuncGetAttributes(&g, reinterpret_cast<const void*>(PersistentGdnKernel<true>)));
   f.numRegs = std::max(f.numRegs, g.numRegs);
   f.sharedSizeBytes = std::max(f.sharedSizeBytes, g.sharedSizeBytes);
-  const int vgpr = (f.numRegs + 7) / 8 * 8, waves = std::min(16, 1536 / std::max(8, vgpr));
-  const int by_vgpr = waves / 3;
-  const int by_lds = (128 << 10) / (int)(f.sharedSizeBytes + PersistentGdnLds(dynamic_lds));
-  const int resident = 20 * std::min(by_vgpr, by_lds);
+  const int resident = PersistentGdnResidentBlocks(f.numRegs, f.sharedSizeBytes + PersistentGdnLds(dynamic_lds));
   if (resident < 1) {
     std::fprintf(stderr, "persistent GDN needs a resident workgroup\n");
     std::exit(2);
   }
-  return std::min(80, resident) / 4 * 4;  // the HC read needs a multiple of four
+  return resident;  // 20 blocks per grid increment is a multiple of four for the HC read.
 }
 
 // blocks must come from PersistentGdnBlocks for the same dynamic LDS: a grid
@@ -276,3 +290,4 @@ inline void LaunchPersistentGdn(PersistentGdnArgs a, size_t dynamic_lds, int blo
 }
 
 }  // namespace crucible
+#endif  // __HIPCC__ || __HIP__

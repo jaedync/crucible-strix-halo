@@ -20,6 +20,9 @@ inline const char* StageName(StageState state) {
   }
 }
 
+// The key of a file that Rebuild kept is kStateKept + name: a path of the same file that no state, read or write looks up.
+inline constexpr char kStateKept[] = "./";
+
 template<class Snapshot>
 class StateDisk {
  public:
@@ -72,7 +75,7 @@ class StateDisk {
       MakeRoom(0, nullptr);  // for the files of the others that could not leave
     }
     Unlink();
-    Log("state_disk start entries=" + std::to_string(index_.size()) + " blocks=" + std::to_string(blocks_.size()) +
+    Log("state_disk start entries=" + std::to_string(index_.size()) + " blocks=" + std::to_string(Blocks()) +
         " bytes=" + std::to_string(bytes_) + " orphans=" + std::to_string(rebuilt.orphans) + " broken=" +
         std::to_string(rebuilt.broken) + " rebuild_ms=" + ms + " removed_dirs=" + std::to_string(aged + pruned.removed) +
         " kept_dirs=" + std::to_string(pruned.kept) + " kept_bytes=" + std::to_string(pruned.kept_bytes) +
@@ -417,7 +420,11 @@ class StateDisk {
   uint64_t QueuedBytes() const { std::lock_guard lock(mutex_); return queued_bytes_; }
   uint64_t QueueLimit() const { return options_.queue_bytes; }
   size_t Entries() const { std::lock_guard lock(mutex_); return index_.size(); }
-  size_t Blocks() const { std::lock_guard lock(mutex_); return blocks_.size(); }
+  size_t Blocks() const {  // without the state files that Rebuild kept
+    const auto block = [](const auto& it) { return !it.first.ends_with(".state"); };
+    std::lock_guard lock(mutex_);
+    return size_t(std::count_if(blocks_.begin(), blocks_.end(), block));
+  }
   // Bytes on disk: every state file and every block file once.
   uint64_t Bytes() const { std::lock_guard lock(mutex_); return bytes_; }
   StateDiskStats Stats() const {
@@ -850,8 +857,13 @@ class StateDisk {
   size_t PruneOtherIdentities();
   // The other folders, slot states and paged KV, leave for the cap before MakeRoom evicts own states. Runs on the writer
   // thread, or in the constructor before it.
-  StateSiblings::TrimCounts TrimOthers(uint64_t need, bool force) {
-    return siblings_->Trim(Bytes(), need, options_.budget, force);
+  StateSiblings::TrimCounts TrimOthers(uint64_t need, bool force, const StateMeta* incoming = nullptr) {
+    uint64_t own;
+    {
+      std::lock_guard lock(mutex_);
+      own = bytes_ - (incoming ? ReplacedBytes(*incoming) : 0);
+    }
+    return siblings_->Trim(own, need, options_.budget, force);
   }
 
   using Aligned = std::unique_ptr<uint8_t, void (*)(void*)>;
@@ -901,7 +913,22 @@ class StateDisk {
     for (const auto& block : header.blocks) names.push_back(BlockName(header.meta.policy.tenant, block.digest, block.bytes));
     return names;
   }
+  // The files of dir_ as one Rebuild finds them (state_disk_index.h).
+  struct FolderScan {
+    struct File { std::string name; uint64_t bytes; std::pair<time_t, long> modified; };
+    std::vector<File> states, others;      // others: block files, and temporary files that leave
+    std::map<std::string, uint64_t> kept;  // the files that stay for the next start, and their bytes
+    bool kept_state = false;      // a state stays
+    std::atomic<int> unread = 0;  // the errno of a file that is unreadable now
+    RebuildCounts counts;
+  };
+  enum class HeaderRead { Kept, Broken, Valid };  // Kept: the file is unreadable now, or it is a state with such a block
   RebuildCounts Rebuild();
+  void ListFolder(FolderScan& scan);
+  template<class ReadOne> void ReadHeaders(size_t count, const ReadOne& read_one) const;
+  template<class Parse> HeaderRead ReadHeader(FolderScan& scan, const std::string& name, const Parse& parse) const;
+  void IndexBlocks(FolderScan& scan);
+  void IndexStates(FolderScan& scan);
   uint64_t FreeSpace() const {
     struct statvfs info{};
     if (::fstatvfs(dir_fd_.Get(), &info) != 0) return 0;
@@ -955,20 +982,47 @@ class StateDisk {
     });
     meta.superseded = Links::Extended(EachLocked(), meta);
   }
+  // Holds mutex_. The entries of the kept files that a write of `incoming` replaces, each one once. Each file stays until the
+  // new one takes its name, so a write that fails loses nothing: another kept state can list the same blocks.
+  using KeptList = std::vector<typename std::map<std::string, BlockMeta>::const_iterator>;
+  KeptList Replaced(const StateMeta& incoming) const {
+    KeptList list;
+    if (blocks_.empty() || !blocks_.begin()->first.starts_with(kStateKept)) return list;
+    const auto add = [&](const std::string& name) {
+      const auto found = blocks_.find(kStateKept + name);
+      if (found != blocks_.end() && std::find(list.begin(), list.end(), found) == list.end()) list.push_back(found);
+    };
+    add(incoming.name);
+    for (const auto& name : incoming.blocks) add(name);
+    return list;
+  }
+  // Whether Rebuild kept a file with this name, and its entry (null without metadata).
+  std::pair<bool, BlockMeta*> KeptFile(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    const auto found = blocks_.find(kStateKept + name);
+    if (found != blocks_.end()) return {true, &found->second};
+    return {unsized_.contains(name), nullptr};
+  }
+  // Holds mutex_.
+  uint64_t ReplacedBytes(const StateMeta& incoming) const {
+    uint64_t bytes = 0;
+    for (const auto& it : Replaced(incoming)) bytes += it->second.file_bytes;
+    return bytes;
+  }
   // Holds mutex_. The bytes that eviction can free for `incoming`: the other state files, and the
   // blocks that no read or write pins and that have no bad mark (the incoming state's own blocks are pinned).
   uint64_t Evictable(const StateMeta& incoming) const {
     uint64_t bytes = 0;
     for (const auto& [name, meta] : index_) if (name != incoming.name) bytes += meta.file_bytes;
     for (const auto& [name, block] : blocks_) if (!block.pins && !block.bad) bytes += block.file_bytes;
-    return bytes;
+    return bytes - ReplacedBytes(incoming);
   }
   // The bytes that MakeRoom would free for a write of `file_bytes` (0 when the budget has room).
   uint64_t EvictableBytes(uint64_t file_bytes, const StateMeta& incoming) {
     std::lock_guard lock(mutex_);
-    const uint64_t others = siblings_->Bytes();
-    if (!StateBytesOver(options_.budget, bytes_, others, file_bytes)) return 0;
-    return std::min(Evictable(incoming), StateBytesAdd(StateBytesAdd(bytes_, others), file_bytes) - options_.budget);
+    const uint64_t others = siblings_->Bytes(), own = bytes_ - ReplacedBytes(incoming);
+    if (!StateBytesOver(options_.budget, own, others, file_bytes)) return 0;
+    return std::min(Evictable(incoming), StateBytesAdd(StateBytesAdd(own, others), file_bytes) - options_.budget);
   }
   // One eviction of MakeRoom, for its log line.
   struct StateEviction { size_t tokens = 0; uint64_t bytes = 0; bool superseded = false, rung = false; };
@@ -1073,9 +1127,10 @@ class StateDisk {
   // The names of a write's newly published block and state files. Each slot is reserved before ::renameat so marking
   // a published file cannot throw after rename. They leave with this object unless Keep gave them to the index, so a
   // write that ends early, also with std::bad_alloc, leaves no orphaned file on disk.
+  // A file that replaced a kept file stays in each case: the next start needs it as it needed the old one.
   class NewFiles {
    public:
-    explicit NewFiles(const StateDisk& disk) : disk_(disk) {}
+    explicit NewFiles(StateDisk& disk) : disk_(disk) {}
     NewFiles(const NewFiles&) = delete;
     NewFiles& operator=(const NewFiles&) = delete;
     ~NewFiles() {
@@ -1086,14 +1141,23 @@ class StateDisk {
       std::lock_guard lock(mutex_);
       entries_.reserve(count);
     }
-    size_t Prepare(const std::string& name) {
+    size_t Prepare(const std::string& name, uint64_t bytes) {
+      const auto [stays, kept] = disk_.KeptFile(name);
       std::lock_guard lock(mutex_);
-      entries_.push_back({name, false});
+      entries_.push_back({name, bytes, kept, stays});
       return entries_.size() - 1;
     }
     void MarkPublished(size_t slot) noexcept {
-      std::lock_guard lock(mutex_);
-      entries_[slot].published = true;
+      BlockMeta* kept;
+      uint64_t bytes;
+      {
+        std::lock_guard lock(mutex_);
+        kept = entries_[slot].kept, bytes = entries_[slot].bytes;
+        entries_[slot].published = !entries_[slot].stays;
+      }
+      if (!kept) return;
+      std::lock_guard lock(disk_.mutex_);  // not under mutex_: CommitWriteIndex takes them in the other order
+      disk_.bytes_ += bytes - std::exchange(kept->file_bytes, bytes);  // the entry counts the file that has the name now
     }
     void Keep() noexcept {
       std::lock_guard lock(mutex_);
@@ -1103,9 +1167,12 @@ class StateDisk {
    private:
     struct Entry {
       std::string name;
-      bool published = false;
+      uint64_t bytes = 0;
+      BlockMeta* kept = nullptr;  // the entry of the kept file that this one replaces: only the writer thread erases it
+      bool stays = false;         // it replaces a kept file
+      bool published = false;     // it has its name, and it leaves with this object
     };
-    const StateDisk& disk_;
+    StateDisk& disk_;
     std::mutex mutex_;
     std::vector<Entry> entries_;
   };
@@ -1155,6 +1222,9 @@ class StateDisk {
   ChargeGroup<LedgerResult> charges_;
   std::map<std::string, StateMeta> index_;
   std::map<std::string, BlockMeta> blocks_;
+  // Names that Rebuild found without their metadata. Each one can be a file of the user, so it has no entry, and the tier
+  // never removes it. A write of the same name still replaces it.
+  std::set<std::string> unsized_;
   uint64_t bytes_ = 0, tick_ = 0, dead_serial_ = 0, revision_ = 0;
   std::vector<std::string> doomed_;
   std::deque<Job> jobs_;
