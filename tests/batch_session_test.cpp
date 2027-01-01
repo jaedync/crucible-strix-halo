@@ -357,8 +357,32 @@ void PdTransferFailureTest() {
   assert(!session.Active());
 }
 
+// A sent prompt has no row left and no first token here. A second prefill command for it refuses, and its peer goes on.
+void PdSentPromptTest() {
+  MockEngine engine;
+  crucible::BatchSession<MockEngine> session(engine, 2);
+  crucible::BatchCacheHooks hooks;
+  int sends = 0;
+  hooks.pd_export = [&](uint64_t, const auto&, int, std::vector<float>) { return [&] { ++sends; }; };
+  session.SetCacheHooks(hooks);
+  session.Open(1, Request(3), true);
+  session.Open(2, Request(4), true);
+  assert(session.Prefill(1).empty() && sends == 1);
+  const int calls = engine.calls;
+  bool refused = false;
+  try { session.Prefill(1); }
+  catch (const std::invalid_argument&) { refused = true; }
+  catch (const std::runtime_error& error) { std::fprintf(stderr, "second prefill: %s\n", error.what()); }
+  assert(refused && engine.calls == calls && !session.Poisoned());
+  assert(session.Prefill(2).empty() && sends == 2);
+  session.Close(1);
+  session.Close(2);
+  assert(!session.Active());
+}
+
 int main() {
   PdTransferFailureTest();
+  PdSentPromptTest();
   TextKeyTest();
   PdFallbackKeyTest();
   JoinTests();
