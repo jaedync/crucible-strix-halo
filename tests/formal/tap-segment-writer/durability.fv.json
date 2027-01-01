@@ -1,0 +1,292 @@
+{
+  "spec": "durability.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "indexedIsReadable",
+    "fullSegmentsAreSealed",
+    "reportedStays",
+    "storeOpens",
+    "recoverLeavesOnlyCommits"
+  ],
+  "syncCommit": "9527781",
+  "covers": [
+    {
+      "path": "engine/runtime/tap_segment_writer.h",
+      "what": "OpenDirNoFollow, SyncParentFolder, AtomicPublishAt, and the system calls of the constructor, WritePreparedLocked, FlushLocked and Recover"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code as it is: 4 writes, 2 kills, 1 failed system call and 1 power loss at each place. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "wide",
+      "why": "5 writes in 4 rows, 2 failed system calls and 2 power losses.",
+      "replace": [
+        {
+          "from": "MAX_ROWS = 3",
+          "to": "MAX_ROWS = 4"
+        },
+        {
+          "from": "MAX_WRITES = 4",
+          "to": "MAX_WRITES = 5"
+        },
+        {
+          "from": "MAX_LOSSES = 1",
+          "to": "MAX_LOSSES = 2"
+        },
+        {
+          "from": "MAX_ERRORS = 1",
+          "to": "MAX_ERRORS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "before-stuck",
+      "why": "F6. A second Flush after a failed fdatasync gives no error, and commits a record that the disk does not have.",
+      "replace": [
+        {
+          "from": "pure val FIX_STUCK = true",
+          "to": "pure val FIX_STUCK = false"
+        }
+      ],
+      "expect": {
+        "violates": "indexedIsReadable"
+      }
+    },
+    {
+      "name": "before-parent-sync",
+      "why": "F8. The name of a new store folder is not durable. A power loss removes the store with its committed records.",
+      "replace": [
+        {
+          "from": "pure val FIX_PARENT_SYNC = true",
+          "to": "pure val FIX_PARENT_SYNC = false"
+        }
+      ],
+      "expect": {
+        "violates": "reportedStays"
+      }
+    },
+    {
+      "name": "before-names-sync",
+      "why": "F8. A kill came between the rename and the fsync of the folder. The next writer reports records that a power loss removes.",
+      "replace": [
+        {
+          "from": "pure val FIX_NAMES_SYNC = true",
+          "to": "pure val FIX_NAMES_SYNC = false"
+        }
+      ],
+      "expect": {
+        "violates": "reportedStays"
+      }
+    },
+    {
+      "name": "before-names-sync-refused",
+      "why": "F8. The same kill in the first constructor. After a power loss, the store has a segment without an index, and no writer opens it.",
+      "replace": [
+        {
+          "from": "pure val FIX_NAMES_SYNC = true",
+          "to": "pure val FIX_NAMES_SYNC = false"
+        }
+      ],
+      "expect": {
+        "violates": "storeOpens"
+      }
+    },
+    {
+      "name": "before-staging",
+      "why": "F7. A killed publish leaves its staging file for ever.",
+      "replace": [
+        {
+          "from": "pure val FIX_STAGING = true",
+          "to": "pure val FIX_STAGING = false"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "before-seal-sync",
+      "why": "F10. A cut of an old tail waits for its sync, because the write after it or the sync itself failed. The seal finds nothing to cut and does not sync. After a power loss, the full segment has its old tail again.",
+      "replace": [
+        {
+          "from": "pure val FIX_SEAL_SYNC = true",
+          "to": "pure val FIX_SEAL_SYNC = false"
+        }
+      ],
+      "expect": {
+        "violates": "fullSegmentsAreSealed"
+      }
+    },
+    {
+      "name": "mutant-flush-without-seal",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1290 a flush without SealCommittedSegmentLocked",
+      "replace": [
+        {
+          "from": "val sealsBefore = m.pending != [] and",
+          "to": "val sealsBefore = false and"
+        }
+      ],
+      "expect": {
+        "violates": "fullSegmentsAreSealed"
+      }
+    },
+    {
+      "name": "mutant-no-data-sync",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1303 without FdatasyncRetry",
+      "replace": [
+        {
+          "from": "if (s.in(here) and s.in(dirty)) live.slot.get(s) else disk.slot.get(s)) },\n        pc'",
+          "to": "disk.slot.get(s)) },\n        pc'"
+        }
+      ],
+      "expect": {
+        "violates": "indexedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-rollover-without-flush",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1213 NextSlotLocked without FlushLocked: one group has records in two segments, and a flush syncs one segment",
+      "replace": [
+        {
+          "from": "      s % PER_SEGMENT == 0 implies m.pending == [],\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "indexedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-no-segment-sync",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1306 without FsyncRetry for a new segment",
+      "replace": [
+        {
+          "from": "pc' = if (first % PER_SEGMENT == 0) \"segmentSync\" else \"stage\"",
+          "to": "pc' = \"stage\""
+        }
+      ],
+      "expect": {
+        "violates": "indexedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-staging-not-synced",
+      "mirrors": "engine/runtime/tap_segment_writer.h:400 AtomicPublishAt without the fsync of the staging file",
+      "replace": [
+        {
+          "from": "STAGING_IS_SYNCED = true",
+          "to": "STAGING_IS_SYNCED = false"
+        }
+      ],
+      "expect": {
+        "violates": "indexedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-return-before-name-sync",
+      "mirrors": "engine/runtime/tap_segment_writer.h:400 AtomicPublishAt without the fsync of the folder",
+      "replace": [
+        {
+          "from": "    if (ok) all { syncNames, pc' = \"idle\", m' = { ...m, committed: rowsNow, pending: [] }",
+          "to": "    if (ok) all { keepStore, pc' = \"idle\", m' = { ...m, committed: rowsNow, pending: [] }"
+        }
+      ],
+      "expect": {
+        "violates": "reportedStays"
+      }
+    },
+    {
+      "name": "mutant-recover-keeps-orphan",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1028 without RemoveOrphanSegmentLocked",
+      "replace": [
+        {
+          "from": "segments: live.segments.exclude(Set(orphan)), staging",
+          "to": "segments: live.segments, staging"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "mutant-recover-keeps-tail",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1369 without FtruncateRetry",
+      "replace": [
+        {
+          "from": "if (s.in(rest)) 0 else live.slot.get(s)) }\n    all",
+          "to": "live.slot.get(s)) }\n    all"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "mutant-recover-without-name-sync",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1041 Recover without FsyncRetry",
+      "replace": [
+        {
+          "from": "(FIX_NAMES_SYNC or live.segments != disk.segments)",
+          "to": "false"
+        }
+      ],
+      "expect": {
+        "violates": "reportedStays"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces: the code with 3 segments and more faults. A power loss comes only when something is not durable. The check shows that a run loses a write in a failed fdatasync.",
+      "replace": [
+        {
+          "from": "MAX_ROWS = 3",
+          "to": "MAX_ROWS = 6"
+        },
+        {
+          "from": "MAX_WRITES = 4",
+          "to": "MAX_WRITES = 9"
+        },
+        {
+          "from": "MAX_KILLS = 2",
+          "to": "MAX_KILLS = 3"
+        },
+        {
+          "from": "MAX_LOSSES = 1",
+          "to": "MAX_LOSSES = 3"
+        },
+        {
+          "from": "MAX_ERRORS = 1",
+          "to": "MAX_ERRORS = 3"
+        },
+        {
+          "from": "      used.losses < MAX_LOSSES,\n",
+          "to": "      used.losses < MAX_LOSSES, dirty != Set() or renamed != Set() or live.segments != disk.segments or live.folder != disk.folder,\n"
+        }
+      ],
+      "expect": {
+        "violates": "witnessLostWrite"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "durability.itf.jsonl.gz",
+    "n": 150,
+    "steps": 80,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLossOfTwoRows",
+      "witnessTornSlot",
+      "witnessFolderLoss",
+      "witnessLostWrite",
+      "witnessRetryAfterError",
+      "witnessOldIndex",
+      "witnessOldCut"
+    ]
+  }
+}

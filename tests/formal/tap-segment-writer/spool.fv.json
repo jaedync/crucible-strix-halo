@@ -1,0 +1,113 @@
+{
+  "spec": "spool.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "spoolIsComplete",
+    "returnedSpoolStays",
+    "readerSeesOneSpool",
+    "noWriteIsLost"
+  ],
+  "syncCommit": "9527781",
+  "covers": [
+    {
+      "path": "engine/runtime/tap_segment_writer.h",
+      "what": "WriteDct3Spool, ReadDct3Spool, AtomicPublishAt and RemoveIndexStagingLocked"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code as it is: two writers, 3 spools, 2 kills or failed calls, 1 power loss, 1 reader. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-staging-not-synced",
+      "mirrors": "engine/runtime/tap_segment_writer.h:400 AtomicPublishAt without the fsync of the staging file",
+      "replace": [
+        {
+          "from": "pc: \"rename\", synced: true",
+          "to": "pc: \"rename\", synced: false"
+        }
+      ],
+      "expect": {
+        "violates": "spoolIsComplete"
+      }
+    },
+    {
+      "name": "mutant-return-before-name-sync",
+      "mirrors": "engine/runtime/tap_segment_writer.h:400 AtomicPublishAt without the fsync of the folder",
+      "replace": [
+        {
+          "from": "if (ok) all { become(x, IDLE), target' = target, disk' = target, renamed' = Set(), acked'",
+          "to": "if (ok) all { become(x, IDLE), keepNames, acked'"
+        }
+      ],
+      "expect": {
+        "violates": "returnedSpoolStays"
+      }
+    },
+    {
+      "name": "mutant-write-in-place",
+      "mirrors": "engine/runtime/tap_segment_writer.h:400 a write to the target in place of a rename: the reader sees the new bytes in its open file",
+      "replace": [
+        {
+          "from": "seen: reader.seen.union(Set(reader.version))",
+          "to": "seen: reader.seen.union(Set(target))"
+        }
+      ],
+      "expect": {
+        "violates": "readerSeesOneSpool"
+      }
+    },
+    {
+      "name": "mutant-recover-removes-all-staging",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1327 RemoveIndexStagingLocked removes each .pending- file",
+      "replace": [
+        {
+          "from": "RECOVER_REMOVES_ALL = false",
+          "to": "RECOVER_REMOVES_ALL = true"
+        }
+      ],
+      "expect": {
+        "violates": "noWriteIsLost"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces: the code with more spools and faults. The check shows that a run reads an old file after a rename.",
+      "replace": [
+        {
+          "from": "MAX_WRITES = 3",
+          "to": "MAX_WRITES = 6"
+        },
+        {
+          "from": "MAX_STOPS = 2",
+          "to": "MAX_STOPS = 4"
+        },
+        {
+          "from": "MAX_LOSSES = 1",
+          "to": "MAX_LOSSES = 2"
+        },
+        {
+          "from": "MAX_READS = 1",
+          "to": "MAX_READS = 3"
+        }
+      ],
+      "expect": {
+        "violates": "witnessLateRead"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "spool.itf.jsonl.gz",
+    "n": 120,
+    "steps": 40,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLateRead",
+      "witnessTwoStagings",
+      "witnessOldSpoolAfterLoss"
+    ]
+  }
+}

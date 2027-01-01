@@ -432,6 +432,9 @@ void TestOpenSyncsFolders() {
   // A parent on a file system without a directory fsync.
   fault = [&](const char* op, const std::string& file) { return std::string(op) == "fsync" && file == base ? EINVAL : 0; };
   { TapSegmentWriter writer(base / "other"); }
+  // An error of a disk is not such a file system.
+  fault = [&](const char* op, const std::string& file) { return std::string(op) == "fsync" && file == base ? EIO : 0; };
+  CHECK(Throws([&] { TapSegmentWriter writer(base / "last"); }, "fsync(parent)"));
   fault = nullptr;
 }
 
