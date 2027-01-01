@@ -1,6 +1,7 @@
 // Independent FP64 oracle for the Kimi K3 reference. It evaluates a whole sequence at once and keeps no state, and it
 // uses another formula than the engine headers for each part:
-//   - KDA: the output as a sum over source tokens, from a row vector that runs backwards. It never builds the matrix S.
+//   - KDA: the output as a sum over source tokens, from a row vector that runs backwards. The matrix S is
+//     read with unit vectors and is never updated in place.
 //   - AttnRes: each source is a sum over the list of all sublayer outputs, from the block boundaries.
 //   - Global attention: one joined key with a -infinity mask, no gather and no absorbed query.
 //   - Top-k: membership by counting the better entries, no sort.
@@ -54,9 +55,14 @@ inline Row Situ(const k3::GluMlp& m, const Row& x, const k3::KimiK3Geometry& g) 
   return Mul(m.down, gate);
 }
 
-inline Rows Kda(const k3::KdaWeights& w, const Rows& x, const k3::KimiK3Geometry& g) {
+struct KdaResult {
+  Rows out, matrix, history;  // [token]; matrix and history use the layout of the engine state after that token
+};
+
+inline KdaResult Kda(const k3::KdaWeights& w, const Rows& x, const k3::KimiK3Geometry& g) {
   const int T = int(x.size()), H = g.kda_heads, D = g.kda_head_dim, taps = g.kda_conv_taps, width = H * D;
-  Rows raw[3], qkv[3], decay(x.size()), beta(x.size()), out;
+  Rows raw[3], qkv[3], decay(x.size()), beta(x.size());
+  KdaResult result;
   const std::vector<float>* proj[3] = {&w.q, &w.k, &w.v};
   for (int p = 0; p < 3; ++p) {
     for (const Row& row : x) raw[p].push_back(Mul(*proj[p], row));
@@ -64,12 +70,13 @@ inline Rows Kda(const k3::KdaWeights& w, const Rows& x, const k3::KimiK3Geometry
       Row y(size_t(width), 0.0);
       for (int c = 0; c < width; ++c) {
         for (int lag = 0; lag < taps && lag <= t; ++lag) {
-          y[size_t(c)] += double(w.conv[size_t(((p * width + c) + 1) * taps - 1 - lag)]) * raw[p][size_t(t - lag)][size_t(c)];
+          y[size_t(c)] +=
+              double(w.conv[size_t(((p * width + c) + 1) * taps - 1 - lag)]) * raw[p][size_t(t - lag)][size_t(c)];
         }
         y[size_t(c)] *= Logistic(y[size_t(c)]);
       }
       for (int h = 0; h < H && p < 2; ++h) {
-        double ss = k3::kKdaL2Eps;
+        double ss = 1e-6;
         for (int d = 0; d < D; ++d) ss += y[size_t(h * D + d)] * y[size_t(h * D + d)];
         for (int d = 0; d < D; ++d) y[size_t(h * D + d)] /= std::sqrt(ss);
       }
@@ -86,28 +93,49 @@ inline Rows Kda(const k3::KdaWeights& w, const Rows& x, const k3::KimiK3Geometry
     beta[size_t(t)] = Mul(w.b, x[size_t(t)]);
     for (double& b : beta[size_t(t)]) b = Logistic(b);
   }
-  for (int t = 0; t < T; ++t) {
-    Row mixed;
-    for (int h = 0; h < H; ++h) {
-      const size_t at = size_t(h * D);
-      Row p(qkv[0][size_t(t)].begin() + long(at), qkv[0][size_t(t)].begin() + long(at) + D), head(size_t(D), 0.0);
-      for (int s = t; s >= 0; --s) {
-        double hit = 0.0;
-        for (int d = 0; d < D; ++d) hit += p[size_t(d)] * qkv[1][size_t(s)][at + size_t(d)];
-        hit *= beta[size_t(s)][size_t(h)];
-        for (int d = 0; d < D; ++d) {
-          head[size_t(d)] += hit * qkv[2][size_t(s)][at + size_t(d)] / std::sqrt(double(D));
-          p[size_t(d)] = (p[size_t(d)] - hit * qkv[1][size_t(s)][at + size_t(d)]) * decay[size_t(s)][at + size_t(d)];
-        }
+  // p' S after token t, for one head: p goes backwards through the writes.
+  const auto read = [&](int t, int h, Row p) {
+    const size_t at = size_t(h * D);
+    Row head(size_t(D), 0.0);
+    for (int s = t; s >= 0; --s) {
+      double hit = 0.0;
+      for (int d = 0; d < D; ++d) hit += p[size_t(d)] * qkv[1][size_t(s)][at + size_t(d)];
+      hit *= beta[size_t(s)][size_t(h)];
+      for (int d = 0; d < D; ++d) {
+        head[size_t(d)] += hit * qkv[2][size_t(s)][at + size_t(d)];
+        p[size_t(d)] = (p[size_t(d)] - hit * qkv[1][size_t(s)][at + size_t(d)]) * decay[size_t(s)][at + size_t(d)];
       }
-      head = Rms(head, w.o_norm, g.rms_eps);
+    }
+    return head;
+  };
+  for (int t = 0; t < T; ++t) {
+    Row mixed, matrix, history;
+    for (int h = 0; h < H; ++h) {
+      const auto query = qkv[0][size_t(t)].begin() + long(h) * D;
+      Row head = read(t, h, Row(query, query + D));
+      for (double& a : head) a /= std::sqrt(double(D));
+      head = Rms(head, w.o_norm, 1e-5);  // a fixed epsilon in both upstream loaders, not rms_norm_eps
       mixed.insert(mixed.end(), head.begin(), head.end());
+      for (int i = 0; i < D; ++i) {  // a unit query reads one row of S
+        Row unit(size_t(D), 0.0);
+        unit[size_t(i)] = 1.0;
+        const Row row = read(t, h, unit);
+        matrix.insert(matrix.end(), row.begin(), row.end());
+      }
+    }
+    for (int p = 0; p < 3; ++p) {
+      for (int c = 0; c < width; ++c) {
+        for (int lag = taps - 2; lag >= 0; --lag)
+          history.push_back(lag <= t ? raw[p][size_t(t - lag)][size_t(c)] : 0.0);
+      }
     }
     const Row gate = Mul(w.g, x[size_t(t)]);
     for (size_t i = 0; i < mixed.size(); ++i) mixed[i] *= Logistic(gate[i]);
-    out.push_back(Mul(w.o, mixed));
+    result.out.push_back(Mul(w.o, mixed));
+    result.matrix.push_back(matrix);
+    result.history.push_back(history);
   }
-  return out;
+  return result;
 }
 
 inline Rows Global(const k3::LayerWeights& lw, const Rows& x, const k3::KimiK3Geometry& g) {
@@ -146,7 +174,8 @@ inline Rows Global(const k3::LayerWeights& lw, const Rows& x, const k3::KimiK3Ge
       for (int s = 0; s <= t; ++s) {
         for (int j = 0; j < g.index_heads; ++j) {
           double dot = 0.0;
-          for (int d = 0; d < g.index_head_dim; ++d) dot += iq[size_t(j * g.index_head_dim + d)] * index_key[size_t(s)][size_t(d)];
+          for (int d = 0; d < g.index_head_dim; ++d)
+            dot += iq[size_t(j * g.index_head_dim + d)] * index_key[size_t(s)][size_t(d)];
           score[size_t(s)] += head_weight[size_t(j)] * std::max(dot, 0.0);
         }
       }
@@ -160,7 +189,8 @@ inline Rows Global(const k3::LayerWeights& lw, const Rows& x, const k3::KimiK3Ge
       for (int s = 0; s < T; ++s) {
         if (!visible[size_t(s)]) continue;
         double dot = 0.0;
-        for (int d = 0; d < N + E; ++d) dot += q[size_t(t)][size_t(h * (N + E) + d)] * k[size_t(s)][size_t(h * (N + E) + d)];
+        for (int d = 0; d < N + E; ++d)
+          dot += q[size_t(t)][size_t(h * (N + E) + d)] * k[size_t(s)][size_t(h * (N + E) + d)];
         logit[size_t(s)] = dot / std::sqrt(double(N + E));
         top = std::max(top, logit[size_t(s)]);
       }
@@ -222,8 +252,10 @@ inline Row ReadResiduals(const Rows& outputs, int layer, bool attention, const k
 }
 
 struct Result {
-  std::vector<Rows> attention, mlp;  // [layer][token][hidden]
-  Rows logits;
+  std::vector<Rows> attention, mlp;              // [layer][token][hidden]
+  std::vector<Rows> attention_input, mlp_input;  // what each sublayer read, after its norm
+  std::vector<KdaResult> kda;                    // [layer]; empty for a global layer
+  Rows residual, logits;                         // residual: the raw mix before the final norm
 };
 
 inline Result Run(const k3::KimiK3RefWeights& w, const std::vector<int>& tokens) {
@@ -237,20 +269,27 @@ inline Result Run(const k3::KimiK3RefWeights& w, const std::vector<int>& tokens)
   for (int l = 0; l < g.layers; ++l) {
     const k3::LayerWeights& lw = w.layers[size_t(l)];
     Rows x;
-    for (const Rows& o : outputs) x.push_back(Rms(ReadResiduals(o, l, true, lw.attention_read, g), lw.input_norm, g.rms_eps));
-    Rows y = w.schedule.attention[size_t(l)] == k3::AttentionKind::kKda ? Kda(lw.kda, x, g) : Global(lw, x, g);
+    for (const Rows& o : outputs)
+      x.push_back(Rms(ReadResiduals(o, l, true, lw.attention_read, g), lw.input_norm, g.rms_eps));
+    const bool recurrent = w.schedule.attention[size_t(l)] == k3::AttentionKind::kKda;
+    result.kda.push_back(recurrent ? Kda(lw.kda, x, g) : KdaResult{});
+    const Rows y = recurrent ? result.kda.back().out : Global(lw, x, g);
     result.attention.push_back(y);
-    Rows z;
+    result.attention_input.push_back(x);
+    Rows z, mlp_input;
     for (size_t t = 0; t < tokens.size(); ++t) {
       outputs[t].push_back(y[t]);
       const Row in = Rms(ReadResiduals(outputs[t], l, false, lw.mlp_read, g), lw.post_attention_norm, g.rms_eps);
       z.push_back(w.schedule.mlp[size_t(l)] == k3::MlpKind::kDense ? Situ(lw.dense, in, g) : Moe(lw.moe, in, g));
       outputs[t].push_back(z.back());
+      mlp_input.push_back(in);
     }
     result.mlp.push_back(z);
+    result.mlp_input.push_back(mlp_input);
   }
   for (const Rows& o : outputs) {
-    result.logits.push_back(Mul(w.lm_head, Rms(ReadResiduals(o, g.layers - 1, false, w.output_read, g), w.final_norm, g.rms_eps)));
+    result.residual.push_back(ReadResiduals(o, g.layers - 1, false, w.output_read, g));
+    result.logits.push_back(Mul(w.lm_head, Rms(result.residual.back(), w.final_norm, g.rms_eps)));
   }
   return result;
 }
@@ -261,7 +300,8 @@ inline double MaxRelDiff(std::span<const float> a, const Row& b) {
   for (double x : b) scale = std::max(scale, std::fabs(x));
   for (size_t i = 0; i < b.size(); ++i) {
     const double d = std::fabs(double(a[i]) - b[i]) / scale;
-    if (!(d <= worst)) worst = d;
+    if (!std::isfinite(d)) return INFINITY;
+    worst = std::max(worst, d);
   }
   return worst;
 }

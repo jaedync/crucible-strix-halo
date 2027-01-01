@@ -49,16 +49,29 @@ inline void RequireValid(const KimiK3Geometry& g) {
   const auto refuse = [](const std::string& why) { throw std::invalid_argument("kimi_k3 geometry: " + why); };
   const auto in_range = [&](const char* name, int64_t value, int64_t low, int64_t high) {
     if (value >= low && value <= high) return;
-    refuse(std::string(name) + " = " + std::to_string(value) + " is not in " + std::to_string(low) + ".." + std::to_string(high));
+    refuse(std::string(name) + " = " + std::to_string(value) + " is not in " + std::to_string(low) + ".." +
+           std::to_string(high));
   };
   in_range("layers", g.layers, 1, kMaxLayers);
-  const std::pair<const char*, int> positive[] = {
-      {"hidden", g.hidden}, {"vocab", g.vocab}, {"max_positions", g.max_positions},
-      {"dense_intermediate", g.dense_intermediate}, {"moe_layer_freq", g.moe_layer_freq},
-      {"attn_res_block", g.attn_res_block}, {"kda_heads", g.kda_heads}, {"kda_head_dim", g.kda_head_dim},
-      {"kda_conv_taps", g.kda_conv_taps}, {"mla_heads", g.mla_heads}, {"q_rank", g.q_rank}, {"kv_rank", g.kv_rank},
-      {"qk_nope_dim", g.qk_nope_dim}, {"qk_extra_dim", g.qk_extra_dim}, {"v_dim", g.v_dim}, {"experts", g.experts},
-      {"shared_experts", g.shared_experts}, {"latent_dim", g.latent_dim}, {"moe_intermediate", g.moe_intermediate}};
+  const std::pair<const char*, int> positive[] = {{"hidden", g.hidden},
+                                                  {"vocab", g.vocab},
+                                                  {"max_positions", g.max_positions},
+                                                  {"dense_intermediate", g.dense_intermediate},
+                                                  {"moe_layer_freq", g.moe_layer_freq},
+                                                  {"attn_res_block", g.attn_res_block},
+                                                  {"kda_heads", g.kda_heads},
+                                                  {"kda_head_dim", g.kda_head_dim},
+                                                  {"kda_conv_taps", g.kda_conv_taps},
+                                                  {"mla_heads", g.mla_heads},
+                                                  {"q_rank", g.q_rank},
+                                                  {"kv_rank", g.kv_rank},
+                                                  {"qk_nope_dim", g.qk_nope_dim},
+                                                  {"qk_extra_dim", g.qk_extra_dim},
+                                                  {"v_dim", g.v_dim},
+                                                  {"experts", g.experts},
+                                                  {"shared_experts", g.shared_experts},
+                                                  {"latent_dim", g.latent_dim},
+                                                  {"moe_intermediate", g.moe_intermediate}};
   for (const auto& [name, value] : positive) in_range(name, value, 1, kMaxDimension);
   in_range("first_k_dense", g.first_k_dense, 0, kMaxLayers);
   in_range("experts_per_token", g.experts_per_token, 1, g.experts);
@@ -71,8 +84,10 @@ inline void RequireValid(const KimiK3Geometry& g) {
   in_range("mla_heads x (qk_nope_dim + qk_extra_dim)", int64_t(g.mla_heads) * g.QkDim(), 1, kMaxWidth);
   in_range("index_heads x index_head_dim", int64_t(g.index_heads) * g.index_head_dim, 0, kMaxWidth);
   in_range("shared_experts x moe_intermediate", int64_t(g.shared_experts) * g.moe_intermediate, 1, kMaxWidth);
-  const std::pair<const char*, float> reals[] = {{"rms_eps", g.rms_eps}, {"route_scale", g.route_scale},
-                                                 {"situ_gate_cap", g.situ_gate_cap}, {"situ_up_cap", g.situ_up_cap}};
+  const std::pair<const char*, float> reals[] = {{"rms_eps", g.rms_eps},
+                                                 {"route_scale", g.route_scale},
+                                                 {"situ_gate_cap", g.situ_gate_cap},
+                                                 {"situ_up_cap", g.situ_up_cap}};
   for (const auto& [name, value] : reals) {
     if (!(value > 0.0f) || !std::isfinite(value)) refuse(std::string(name) + " must be finite and positive");
   }
@@ -83,6 +98,10 @@ inline void RequireValid(const KimiK3Geometry& g) {
 
 enum class AttentionKind { kKda, kGatedMla, kGatedDsa };
 enum class MlpKind { kDense, kLatentMoe };
+
+inline MlpKind MlpKindAt(const KimiK3Geometry& g, int layer) {
+  return layer >= g.first_k_dense && layer % g.moe_layer_freq == 0 ? MlpKind::kLatentMoe : MlpKind::kDense;
+}
 
 struct KimiK3Schedule {
   std::vector<AttentionKind> attention;  // zero-based layer index
@@ -98,7 +117,8 @@ inline KimiK3Schedule BuildKimiK3Schedule(const KimiK3Geometry& g, std::span<con
   RequireValid(g);
   const auto refuse = [](const std::string& why) { throw std::invalid_argument("kimi_k3 schedule: " + why); };
   if (!g.HasDsa() && !dsa_layers.empty()) refuse("DSA layers without an index geometry");
-  if (g.HasDsa() && !std::is_permutation(dsa_layers.begin(), dsa_layers.end(), global_layers.begin(), global_layers.end())) {
+  if (g.HasDsa() &&
+      !std::is_permutation(dsa_layers.begin(), dsa_layers.end(), global_layers.begin(), global_layers.end())) {
     refuse("the DSA layers must equal the global layers");
   }
   KimiK3Schedule s;
@@ -116,9 +136,8 @@ inline KimiK3Schedule BuildKimiK3Schedule(const KimiK3Geometry& g, std::span<con
   assign(global_layers, g.HasDsa() ? AttentionKind::kGatedDsa : AttentionKind::kGatedMla);
   for (int l = 0; l < g.layers; ++l) {
     if (!listed[size_t(l)]) refuse("layer " + std::to_string(l + 1) + " has no attention kind");
-    const bool moe = l >= g.first_k_dense && l % g.moe_layer_freq == 0;
-    s.mlp.push_back(moe ? MlpKind::kLatentMoe : MlpKind::kDense);
-    s.moe_layers += moe;
+    s.mlp.push_back(MlpKindAt(g, l));
+    s.moe_layers += s.mlp.back() == MlpKind::kLatentMoe;
   }
   s.kda_layers = int(kda_layers.size());
   s.global_layers = int(global_layers.size());
@@ -128,11 +147,15 @@ inline KimiK3Schedule BuildKimiK3Schedule(const KimiK3Geometry& g, std::span<con
 // A schedule that a caller built or edited by hand must still agree with the geometry and with its own counts.
 inline void RequireMatches(const KimiK3Geometry& g, const KimiK3Schedule& s) {
   const AttentionKind global = g.HasDsa() ? AttentionKind::kGatedDsa : AttentionKind::kGatedMla;
-  const bool ok = s.attention.size() == size_t(g.layers) && s.mlp.size() == size_t(g.layers) &&
-                  s.kda_layers + s.global_layers == g.layers &&
-                  std::count(s.attention.begin(), s.attention.end(), AttentionKind::kKda) == s.kda_layers &&
-                  std::count(s.attention.begin(), s.attention.end(), global) == s.global_layers &&
-                  std::count(s.mlp.begin(), s.mlp.end(), MlpKind::kLatentMoe) == s.moe_layers;
+  bool ok = s.attention.size() == size_t(g.layers) && s.mlp.size() == size_t(g.layers);
+  int kda = 0, moe = 0;
+  for (int l = 0; ok && l < g.layers; ++l) {
+    const AttentionKind attention = s.attention[size_t(l)];
+    ok = (attention == AttentionKind::kKda || attention == global) && s.mlp[size_t(l)] == MlpKindAt(g, l);
+    kda += attention == AttentionKind::kKda;
+    moe += s.mlp[size_t(l)] == MlpKind::kLatentMoe;
+  }
+  ok = ok && s.kda_layers == kda && s.global_layers == g.layers - kda && s.moe_layers == moe;
   if (!ok) throw std::invalid_argument("kimi_k3: the schedule does not match the geometry");
 }
 

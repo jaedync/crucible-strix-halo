@@ -18,8 +18,8 @@ namespace detail {
 
 inline void RequireSize(size_t got, size_t want, const char* what) {
   if (got == want) return;
-  throw std::invalid_argument(std::string("kimi_k3 reference: ") + what + " has the size " + std::to_string(got) + ", expected " +
-                              std::to_string(want));
+  throw std::invalid_argument(std::string("kimi_k3 reference: ") + what + " has the size " + std::to_string(got) +
+                              ", expected " + std::to_string(want));
 }
 
 inline double Dot(const float* a, const float* b, size_t n) {
@@ -35,7 +35,8 @@ inline double Sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 // w is row-major [rows, x.size()].
 inline std::vector<float> Multiply(std::span<const float> w, std::span<const float> x) {
   const size_t cols = x.size();
-  if (cols == 0 || w.size() % cols != 0) throw std::invalid_argument("kimi_k3 reference: the matrix size is not a multiple of the row size");
+  if (cols == 0 || w.size() % cols != 0)
+    throw std::invalid_argument("kimi_k3 reference: the matrix size is not a multiple of the row size");
   std::vector<float> y(w.size() / cols);
   for (size_t r = 0; r < y.size(); ++r) y[r] = float(detail::Dot(w.data() + r * cols, x.data(), cols));
   return y;
@@ -49,7 +50,8 @@ inline std::vector<float> RmsNorm(std::span<const float> x, std::span<const floa
   return y;
 }
 
-inline std::vector<float> LayerNorm(std::span<const float> x, std::span<const float> gain, std::span<const float> bias, float eps) {
+inline std::vector<float> LayerNorm(std::span<const float> x, std::span<const float> gain, std::span<const float> bias,
+                                    float eps) {
   detail::RequireSize(gain.size(), x.size(), "the LayerNorm gain");
   detail::RequireSize(bias.size(), x.size(), "the LayerNorm bias");
   const double mean = std::accumulate(x.begin(), x.end(), 0.0) / double(x.size());
@@ -68,7 +70,8 @@ inline float SituGlu(float gate, float up, float gate_cap, float up_cap) {
 }
 
 // The two projections are in two planes (stride 1) or in adjacent pairs (stride 2, up = gate + 1).
-inline void SituGluRow(const float* gate, const float* up, size_t stride, float gate_cap, float up_cap, std::span<float> out) {
+inline void SituGluRow(const float* gate, const float* up, size_t stride, float gate_cap, float up_cap,
+                       std::span<float> out) {
   for (size_t i = 0; i < out.size(); ++i) out[i] = SituGlu(gate[i * stride], up[i * stride], gate_cap, up_cap);
 }
 
@@ -102,7 +105,8 @@ std::vector<int> BestIds(int count, int keep, Key key) {
   std::vector<float> rank(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
     rank[size_t(i)] = key(i);
-    if (!std::isfinite(rank[size_t(i)])) throw std::runtime_error("kimi_k3 reference: top-k key " + std::to_string(i) + " is not finite");
+    if (!std::isfinite(rank[size_t(i)]))
+      throw std::runtime_error("kimi_k3 reference: top-k key " + std::to_string(i) + " is not finite");
   }
   std::vector<int> ids(static_cast<size_t>(count));
   std::iota(ids.begin(), ids.end(), 0);

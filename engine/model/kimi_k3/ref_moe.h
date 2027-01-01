@@ -30,10 +30,12 @@ inline Routes RouteExperts(const LatentMoeWeights& w, const KimiK3Geometry& g, s
   detail::RequireSize(score.size(), size_t(g.experts), "the router output");
   for (float& s : score) s = float(Sigmoid(s));
   Routes out;
-  out.ids = BestIds(g.experts, g.experts_per_token, [&](int e) { return score[size_t(e)] + w.correction_bias[size_t(e)]; });
+  out.ids =
+      BestIds(g.experts, g.experts_per_token, [&](int e) { return score[size_t(e)] + w.correction_bias[size_t(e)]; });
   double total = 0.0;
   for (const int e : out.ids) total += double(score[size_t(e)]);
-  if (g.renormalize_routes && !(total > 0.0)) throw std::runtime_error("kimi_k3 reference: the selected route weights have the sum zero");
+  if (g.renormalize_routes && !(total > 0.0))
+    throw std::runtime_error("kimi_k3 reference: the selected route weights have the sum zero");
   const double scale = double(g.route_scale) / (g.renormalize_routes ? total : 1.0);
   for (const int e : out.ids) out.weights.push_back(float(double(score[size_t(e)]) * scale));
   return out;

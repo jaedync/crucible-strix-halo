@@ -38,17 +38,78 @@ void TestOracleParity() {
         double worst = 0.0;
         for (int t = 0; t < count; ++t) {
           for (int l = 0; l < w.geometry.layers; ++l) {
-            worst = std::max(worst, oracle::MaxRelDiff(RowOf(trace.attention[size_t(l)], t, w.geometry.hidden), want.attention[size_t(l)][size_t(t)]));
-            worst = std::max(worst, oracle::MaxRelDiff(RowOf(trace.mlp[size_t(l)], t, w.geometry.hidden), want.mlp[size_t(l)][size_t(t)]));
+            worst = std::max(worst, oracle::MaxRelDiff(RowOf(trace.attention[size_t(l)], t, w.geometry.hidden),
+                                                       want.attention[size_t(l)][size_t(t)]));
+            worst = std::max(worst, oracle::MaxRelDiff(RowOf(trace.mlp[size_t(l)], t, w.geometry.hidden),
+                                                       want.mlp[size_t(l)][size_t(t)]));
           }
+          worst = std::max(
+              worst, oracle::MaxRelDiff(RowOf(trace.output_residual, t, w.geometry.hidden), want.residual[size_t(t)]));
           worst = std::max(worst, oracle::MaxRelDiff(RowOf(logits, t, w.geometry.vocab), want.logits[size_t(t)]));
         }
-        std::printf("oracle parity dsa=%d seed=%d path=%d: worst relative difference %.2e\n", int(dsa), int(seed), int(path), worst);
-        // One FP32 step in the embedding moves the oracle itself by up to 1e-4 here: nine layers of norms amplify rounding.
-        CHECK(worst < 1e-3);
+        std::printf("oracle parity dsa=%d seed=%d path=%d: worst relative difference %.2e\n", int(dsa), int(seed),
+                    int(path), worst);
+        // Nine layers of norms amplify FP32 rounding: one step in the embedding alone moves the oracle by up to 1e-4.
+        // TestLayerParity has the tight bound.
+        CHECK(worst < 2e-3);
       }
     }
   }
+}
+
+// Each sublayer by itself on the input of the oracle, so no rounding error comes from the layer before.
+void TestLayerParity() {
+  double worst = 0.0;
+  for (const bool dsa : {false, true}) {
+    for (uint64_t seed = 1; seed <= 4; ++seed) {
+      const auto w = RandomWeights(TinyGeometry(dsa), seed);
+      const auto& g = w.geometry;
+      Random rng(seed + 100);
+      const auto want = oracle::Run(w, RandomTokens(rng, 24, g.vocab));
+      for (size_t l = 0; l < w.layers.size(); ++l) {
+        const auto& lw = w.layers[l];
+        k3::KdaState recurrent(g);
+        k3::GlobalCache cache;
+        for (size_t t = 0; t < 24; ++t) {
+          const auto& a = want.attention_input[l][t];
+          const auto& m = want.mlp_input[l][t];
+          const Values x(a.begin(), a.end()), z(m.begin(), m.end());
+          Values y;
+          if (w.schedule.attention[l] == k3::AttentionKind::kKda) {
+            y = k3::KdaStep(lw.kda, g, recurrent, x);
+          } else {
+            k3::AppendGlobalRow(lw.mla, lw.indexer, g, x, cache);
+            y = k3::GlobalAttention(lw.mla, lw.indexer, g, x, cache, int(t), AttentionPath::kAbsorbed);
+          }
+          worst = std::max(worst, oracle::MaxRelDiff(y, want.attention[l][t]));
+          y = w.schedule.mlp[l] == k3::MlpKind::kDense ? k3::RunGlu(lw.dense, z, g.situ_gate_cap, g.situ_up_cap)
+                                                       : k3::LatentMoe(lw.moe, g, z);
+          worst = std::max(worst, oracle::MaxRelDiff(y, want.mlp[l][t]));
+        }
+      }
+    }
+  }
+  std::printf("layer parity: worst relative difference %.2e\n", worst);
+  CHECK(worst < 1e-5);
+}
+
+// The recurrent state after each token: the matrix of each head and the three filter histories.
+void TestRecurrentStateParity() {
+  const auto w = RandomWeights(TinyGeometry(true), 5);
+  Random rng(6);
+  const Tokens tokens = RandomTokens(rng, 12, w.geometry.vocab);
+  const auto want = oracle::Run(w, tokens);
+  k3::KimiK3State state(w.geometry, w.schedule);
+  for (size_t t = 0; t < tokens.size(); ++t) {
+    k3::Forward(w, std::span(tokens).subspan(t, 1), state, AttentionPath::kAbsorbed);
+    for (size_t l = 0; l < state.kda.size(); ++l) {
+      if (w.schedule.attention[l] != k3::AttentionKind::kKda) continue;
+      CHECK(oracle::MaxRelDiff(state.kda[l].matrix, want.kda[l].matrix[t]) < 1e-3);
+      CHECK(oracle::MaxRelDiff(state.kda[l].history, want.kda[l].history[t]) < 1e-3);
+    }
+  }
+  CHECK(MaxDiff(Values{200, NAN, 1}, Values{1, 1, 1}) == INFINITY && MaxDiff(Values{NAN}, Values{1}) == INFINITY);
+  CHECK(oracle::MaxRelDiff(Values{200, NAN, 1}, {1, 1, 1}) == INFINITY);
 }
 
 // With a top-k of at least the sequence length, the sparse mode is the dense mode.
@@ -79,7 +140,8 @@ void TestPrefillSplits() {
       Values rows;
       for (size_t at = 0; at < tokens.size(); at += size_t(chunk)) {
         const size_t end = std::min(tokens.size(), at + size_t(chunk));
-        const Values part = k3::Forward(w, std::span(tokens).subspan(at, end - at), state, AttentionPath::kDecompressed);
+        const Values part =
+            k3::Forward(w, std::span(tokens).subspan(at, end - at), state, AttentionPath::kDecompressed);
         rows.insert(rows.end(), part.begin(), part.end());
       }
       CHECK(rows == whole);  // the same arithmetic in another order of calls: the bits are equal
@@ -113,12 +175,31 @@ void TestRestore() {
   CHECK(MaxDiff(got, std::span(want).subspan(7 * 11)) == 0.0f);
 
   // The state no longer holds the rows of the longer prefix, and a slot with other tokens never held them.
-  const Values before = k3::Forward(w, Tokens{5}, *std::make_unique<k3::KimiK3State>(state), AttentionPath::kDecompressed);
+  const Values before =
+      k3::Forward(w, Tokens{5}, *std::make_unique<k3::KimiK3State>(state), AttentionPath::kDecompressed);
   CHECK_REFUSES(k3::RestoreCheckpoint(longer, state), "prefix");
   k3::KimiK3State other(w.geometry, w.schedule);
   k3::Forward(w, Tokens{1, 2, 3, 4, 5, 6, 8, 8}, other, AttentionPath::kDecompressed);
   CHECK_REFUSES(k3::RestoreCheckpoint(saved, other), "prefix");
   CHECK(state.tokens == joined && k3::Forward(w, Tokens{5}, state, AttentionPath::kDecompressed) == before);
+
+  // A damaged state or checkpoint is refused before a pass reads it.
+  auto damaged = saved;
+  damaged.kda.clear();
+  CHECK_REFUSES(k3::RestoreCheckpoint(damaged, state), "damaged");
+  damaged = saved;
+  damaged.kda[1].history.pop_back();
+  CHECK_REFUSES(k3::RestoreCheckpoint(damaged, state), "damaged");
+  const auto broken_state = [&](auto edit) {
+    auto copy = state;
+    edit(copy);
+    return [&w, copy]() mutable { return k3::Forward(w, Tokens{1}, copy, AttentionPath::kAbsorbed); };
+  };
+  CHECK_REFUSES(broken_state([](auto& s) { s.kda[0].matrix.clear(); })(), "damaged");
+  CHECK_REFUSES(broken_state([](auto& s) { s.global.pop_back(); })(), "damaged");
+  CHECK_REFUSES(broken_state([](auto& s) { s.global[3].rows.pop_back(); })(), "damaged");
+  CHECK_REFUSES(broken_state([](auto& s) { s.global[3].index.clear(); })(), "damaged");
+  CHECK_REFUSES(broken_state([](auto& s) { s.tokens.pop_back(); })(), "damaged");
 }
 
 void TestRefusedInput() {
@@ -141,9 +222,11 @@ void TestRefusedInput() {
   k3::RequireShapes(w);
   CHECK_REFUSES(broken([](auto& b) { b.embed.pop_back(); })(), "embed");
   CHECK_REFUSES(broken([](auto& b) { b.layers.pop_back(); })(), "layers");
-  CHECK_REFUSES(broken([](auto& b) { b.layers[0].kda.g.resize(4 * 16); })(), "layer 0 kda.g");  // one shared narrow gate
+  CHECK_REFUSES(broken([](auto& b) { b.layers[0].kda.g.resize(4 * 16); })(),
+                "layer 0 kda.g");  // one shared narrow gate
   CHECK_REFUSES(broken([](auto& b) { b.layers[1].kda.a_log.resize(2); })(), "layer 1 kda.a_log");
-  CHECK_REFUSES(broken([](auto& b) { b.layers[3].mla.q_b.resize(2 * 4 * 6); })(), "layer 3 mla.q_b");  // no extra channels
+  CHECK_REFUSES(broken([](auto& b) { b.layers[3].mla.q_b.resize(2 * 4 * 6); })(),
+                "layer 3 mla.q_b");  // no extra channels
   CHECK_REFUSES(broken([](auto& b) { b.layers[8].indexer.k_norm_bias.clear(); })(), "layer 8 indexer.k_norm_bias");
   CHECK_REFUSES(broken([](auto& b) { b.layers[2].moe.norm.resize(16); })(), "layer 2 moe.norm");  // the norm is latent
   CHECK_REFUSES(broken([](auto& b) { b.layers[2].moe.experts.pop_back(); })(), "layer 2 moe.experts");
@@ -151,6 +234,8 @@ void TestRefusedInput() {
   CHECK_REFUSES(broken([](auto& b) { b.layers[0].dense.in = 8; })(), "layer 0 dense");
   CHECK_REFUSES(broken([](auto& b) { b.layers[5].mlp_read.projection.pop_back(); })(), "layer 5 mlp_read");
   CHECK_REFUSES(broken([](auto& b) { b.schedule.attention[3] = k3::AttentionKind::kGatedMla; })(), "schedule");
+  CHECK_REFUSES(broken([](auto& b) { std::swap(b.schedule.mlp[0], b.schedule.mlp[1]); })(), "schedule");
+  CHECK_REFUSES(broken([](auto& b) { b.schedule.kda_layers = INT32_MAX; })(), "schedule");
 }
 
 // An error in the middle of a step leaves the slot as it was before the step.
@@ -164,7 +249,8 @@ void TestRollbackAfterError() {
   k3::Forward(w, prompt, clean, AttentionPath::kAbsorbed);
   CHECK_REFUSES(k3::Forward(poisoned, Tokens{9, 2}, state, AttentionPath::kAbsorbed), "finite");
   CHECK(state.tokens == prompt && state == clean);
-  CHECK(k3::Forward(w, Tokens{9, 2}, state, AttentionPath::kAbsorbed) == k3::Forward(w, Tokens{9, 2}, clean, AttentionPath::kAbsorbed));
+  CHECK(k3::Forward(w, Tokens{9, 2}, state, AttentionPath::kAbsorbed) ==
+        k3::Forward(w, Tokens{9, 2}, clean, AttentionPath::kAbsorbed));
 }
 
 // Random orders of steps, errors, saves and restores on one slot. After each step the last logits equal a fresh run.
@@ -193,7 +279,8 @@ void TestEventOrders() {
         saved.push_back(k3::SaveCheckpoint(state));
       } else if (!saved.empty()) {
         const auto& point = saved[size_t(rng.Below(int(saved.size())))];
-        const bool prefix = point.tokens.size() <= model.size() && std::equal(point.tokens.begin(), point.tokens.end(), model.begin());
+        const bool prefix =
+            point.tokens.size() <= model.size() && std::equal(point.tokens.begin(), point.tokens.end(), model.begin());
         if (prefix) {
           ++restored;
           k3::RestoreCheckpoint(point, state);
@@ -228,6 +315,8 @@ void TestSharedWeightsAcrossThreads() {
 
 int main() {
   TestOracleParity();
+  TestLayerParity();
+  TestRecurrentStateParity();
   TestSparseCoversDense();
   TestPrefillSplits();
   TestRestore();

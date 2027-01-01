@@ -11,6 +11,8 @@
 namespace crucible::kimi_k3 {
 
 inline constexpr float kKdaL2Eps = 1e-6f;  // inside the root of the query and key norms
+// Of the head output norm. Both pinned loaders keep this layer default and do not pass rms_norm_eps to it.
+inline constexpr float kKdaOutputEps = 1e-5f;
 
 // width = heads x head_dim. No projection has a bias.
 struct KdaWeights {
@@ -34,7 +36,8 @@ struct KdaState {
   bool operator==(const KdaState&) const = default;
 };
 
-inline std::vector<float> PackConvFilters(const std::vector<float>& q, const std::vector<float>& k, const std::vector<float>& v) {
+inline std::vector<float> PackConvFilters(const std::vector<float>& q, const std::vector<float>& k,
+                                          const std::vector<float>& v) {
   detail::RequireSize(k.size(), q.size(), "the key filter");
   detail::RequireSize(v.size(), q.size(), "the value filter");
   std::vector<float> out = q;
@@ -44,7 +47,8 @@ inline std::vector<float> PackConvFilters(const std::vector<float>& q, const std
 }
 
 // One step of a causal depthwise convolution. history keeps the last taps - 1 inputs of each channel.
-inline std::vector<float> CausalConvStep(std::span<const float> filters, int taps, std::span<float> history, std::span<const float> x) {
+inline std::vector<float> CausalConvStep(std::span<const float> filters, int taps, std::span<float> history,
+                                         std::span<const float> x) {
   const size_t past = size_t(taps - 1);
   detail::RequireSize(filters.size(), x.size() * size_t(taps), "the filter");
   detail::RequireSize(history.size(), x.size() * past, "the filter history");
@@ -65,13 +69,15 @@ inline std::vector<float> KdaDecay(const KdaWeights& w, const KimiK3Geometry& g,
   std::vector<float> decay = Multiply(w.f_b, Multiply(w.f_a, x));
   for (size_t i = 0; i < decay.size(); ++i) {
     const double slope = std::exp(double(w.a_log[i / size_t(g.kda_head_dim)]));
-    decay[i] = float(std::exp(double(g.kda_gate_lower_bound) * Sigmoid(slope * (double(decay[i]) + double(w.dt_bias[i])))));
+    decay[i] =
+        float(std::exp(double(g.kda_gate_lower_bound) * Sigmoid(slope * (double(decay[i]) + double(w.dt_bias[i])))));
   }
   return decay;
 }
 
 // state = D + beta k (v - D'k)' with D = diag(decay) state: the write replaces what the decayed state holds under key k.
-inline void KdaUpdate(std::span<float> state, std::span<const float> decay, std::span<const float> key, std::span<const float> value, float beta) {
+inline void KdaUpdate(std::span<float> state, std::span<const float> decay, std::span<const float> key,
+                      std::span<const float> value, float beta) {
   const size_t d = key.size();
   detail::RequireSize(state.size(), d * d, "the KDA matrix");
   std::vector<double> change(value.begin(), value.end());
@@ -82,11 +88,13 @@ inline void KdaUpdate(std::span<float> state, std::span<const float> decay, std:
     }
   }
   for (size_t i = 0; i < d; ++i) {
-    for (size_t j = 0; j < d; ++j) state[i * d + j] = float(double(state[i * d + j]) + double(beta) * double(key[i]) * change[j]);
+    for (size_t j = 0; j < d; ++j)
+      state[i * d + j] = float(double(state[i * d + j]) + double(beta) * double(key[i]) * change[j]);
   }
 }
 
-inline std::vector<float> KdaStep(const KdaWeights& w, const KimiK3Geometry& g, KdaState& state, std::span<const float> x) {
+inline std::vector<float> KdaStep(const KdaWeights& w, const KimiK3Geometry& g, KdaState& state,
+                                  std::span<const float> x) {
   detail::RequireSize(x.size(), size_t(g.hidden), "the KDA input");
   const size_t width = size_t(g.KdaWidth()), d = size_t(g.kda_head_dim);
   std::vector<float> projected = Multiply(w.q, x);
@@ -101,18 +109,20 @@ inline std::vector<float> KdaStep(const KdaWeights& w, const KimiK3Geometry& g, 
     for (size_t i = at; i < at + d; ++i) qkv[i] = float(double(qkv[i]) * scale);
   }
   const std::vector<float> decay = KdaDecay(w, g, x), write = Multiply(w.b, x), gate = Multiply(w.g, x);
-  const std::span<const float> q = std::span(qkv).first(width), k = std::span(qkv).subspan(width, width), v = std::span(qkv).last(width);
+  const std::span<const float> q = std::span(qkv).first(width), k = std::span(qkv).subspan(width, width),
+                               v = std::span(qkv).last(width);
   std::vector<float> mixed;
   for (size_t h = 0; h < size_t(g.kda_heads); ++h) {
     const std::span<float> matrix = std::span(state.matrix).subspan(h * d * d, d * d);
-    KdaUpdate(matrix, std::span(decay).subspan(h * d, d), k.subspan(h * d, d), v.subspan(h * d, d), float(Sigmoid(write[h])));
+    KdaUpdate(matrix, std::span(decay).subspan(h * d, d), k.subspan(h * d, d), v.subspan(h * d, d),
+              float(Sigmoid(write[h])));
     std::vector<float> head(d);
     for (size_t j = 0; j < d; ++j) {
       double sum = 0.0;
       for (size_t i = 0; i < d; ++i) sum += double(matrix[i * d + j]) * double(q[h * d + i]);
       head[j] = float(sum / std::sqrt(double(d)));
     }
-    head = RmsNorm(head, w.o_norm, g.rms_eps);
+    head = RmsNorm(head, w.o_norm, kKdaOutputEps);
     mixed.insert(mixed.end(), head.begin(), head.end());
   }
   for (size_t i = 0; i < width; ++i) mixed[i] = float(double(mixed[i]) * Sigmoid(gate[i]));

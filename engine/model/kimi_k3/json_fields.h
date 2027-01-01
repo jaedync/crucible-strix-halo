@@ -31,7 +31,8 @@ inline constexpr int kMaxJsonDepth = 32;
 
 inline JsonValue ReadJsonValue(st::Scanner& scan, std::string_view text, int depth) {
   using Kind = JsonValue::Kind;
-  if (depth > kMaxJsonDepth) throw std::runtime_error("JSON nesting exceeds " + std::to_string(kMaxJsonDepth) + " levels");
+  if (depth > kMaxJsonDepth)
+    throw std::runtime_error("JSON nesting exceeds " + std::to_string(kMaxJsonDepth) + " levels");
   JsonValue value;
   if (scan.Peek('{') || scan.Peek('[')) {
     const bool object = scan.Peek('{');
@@ -113,8 +114,10 @@ class JsonFields {
     const JsonValue& value = Require(names);
     float out = 0.0f;
     const char* end = value.text.data() + value.text.size();
-    const auto parsed = value.kind == Kind::kNumber ? std::from_chars(value.text.data(), end, out) : std::from_chars_result{nullptr, std::errc::invalid_argument};
-    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(out)) Refuse(*names.begin(), "is not a finite FP32 number");
+    const auto parsed = value.kind == Kind::kNumber ? std::from_chars(value.text.data(), end, out)
+                                                    : std::from_chars_result{nullptr, std::errc::invalid_argument};
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(out))
+      Refuse(*names.begin(), "is not a finite FP32 number");
     return out;
   }
   bool Bool(FieldNames names) {
@@ -150,17 +153,20 @@ class JsonFields {
     return out;
   }
   void RefuseUnread() const {
-    for (const std::string& name : UnreadNames()) throw std::invalid_argument("kimi_k3 config: " + name + " is not a known field");
+    for (const std::string& name : UnreadNames())
+      throw std::invalid_argument("kimi_k3 config: " + name + " is not a known field");
   }
   [[noreturn]] void Refuse(const std::string& name, const std::string& why) const {
-    throw std::invalid_argument("kimi_k3 config: " + path_ + (path_.empty() || name.empty() ? "" : ".") + name + " " + why);
+    throw std::invalid_argument("kimi_k3 config: " + path_ + (path_.empty() || name.empty() ? "" : ".") + name + " " +
+                                why);
   }
 
  private:
   int ToInt(const JsonValue& value, const char* name) const {
     int out = 0;
     const char* end = value.text.data() + value.text.size();
-    const auto parsed = value.kind == Kind::kNumber ? std::from_chars(value.text.data(), end, out) : std::from_chars_result{nullptr, std::errc::invalid_argument};
+    const auto parsed = value.kind == Kind::kNumber ? std::from_chars(value.text.data(), end, out)
+                                                    : std::from_chars_result{nullptr, std::errc::invalid_argument};
     if (parsed.ec != std::errc{} || parsed.ptr != end) Refuse(name, "is not a 32-bit integer");
     return out;
   }

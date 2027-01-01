@@ -61,7 +61,8 @@ inline void ReadTextDimensions(JsonFields& text, KimiK3Geometry& g) {
   g.situ_gate_cap = text.Real({"activation_situ_beta"});
   g.situ_up_cap = text.Real({"activation_situ_linear_beta"});
   text.AllowOnlyInt("num_nextn_predict_layers", 0);
-  if (text.Find({"tie_word_embeddings"}) && text.Bool({"tie_word_embeddings"})) text.Refuse("tie_word_embeddings", "must be false");
+  if (text.Find({"tie_word_embeddings"}) && text.Bool({"tie_word_embeddings"}))
+    text.Refuse("tie_word_embeddings", "must be false");
 }
 
 inline void ReadMoe(JsonFields& text, KimiK3Geometry& g) {
@@ -85,6 +86,10 @@ inline std::vector<int> ReadIndexer(JsonFields& text, KimiK3Geometry& g) {
   g.index_heads = dsa.Int({"index_num_heads", "index_n_heads"});
   g.index_head_dim = dsa.Int({"index_head_dim"});
   g.index_topk = dsa.Int({"index_topk"});
+  // Zero means "no index" in the geometry, and a K3.1 pack without an index would run as dense attention.
+  if (g.index_heads < 1) dsa.Refuse("index_num_heads", "must be positive");
+  if (g.index_head_dim < 1) dsa.Refuse("index_head_dim", "must be positive");
+  if (g.index_topk < 1) dsa.Refuse("index_topk", "must be positive");
   dsa.Require({"index_topk_freq"});
   dsa.AllowOnlyInt("index_topk_freq", 1);
   dsa.Require({"index_rope_dim"});
@@ -94,6 +99,13 @@ inline std::vector<int> ReadIndexer(JsonFields& text, KimiK3Geometry& g) {
   dsa.Ignore({"indexer_use_fp8", "index_skip_topk_offset"});
   const std::vector<int> layers = dsa.Ints({"dsa_layers", "layers"});
   dsa.RefuseUnread();
+  // One loader keeps copies of these fields beside dsa_config. A copy must agree.
+  text.AllowOnlyInt("index_num_heads", g.index_heads);
+  text.AllowOnlyInt("index_n_heads", g.index_heads);
+  text.AllowOnlyInt("index_head_dim", g.index_head_dim);
+  text.AllowOnlyInt("index_topk", g.index_topk);
+  text.AllowOnlyInt("index_topk_freq", 1);
+  text.AllowOnlyInt("index_rope_dim", 0);
   return layers;
 }
 

@@ -74,7 +74,8 @@ inline float MaxDiff(std::span<const float> a, std::span<const float> b) {
   float worst = 0.0f;
   for (size_t i = 0; i < a.size(); ++i) {
     const float d = std::fabs(a[i] - b[i]);
-    if (!(d <= worst)) worst = d;  // a NaN also lands here
+    if (!std::isfinite(d)) return INFINITY;
+    worst = std::max(worst, d);
   }
   return worst;
 }
@@ -90,7 +91,7 @@ inline k3::KimiK3Geometry TinyGeometry(bool dsa) {
   g.layers = 9;
   g.vocab = 11;
   g.max_positions = 4096;
-  g.rms_eps = 1e-5f;
+  g.rms_eps = 1e-3f;  // far from the fixed epsilons of KDA, so a mix-up shows
   g.dense_intermediate = 10;
   g.first_k_dense = 1;
   g.moe_layer_freq = 1;

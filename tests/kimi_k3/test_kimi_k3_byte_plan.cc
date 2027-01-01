@@ -37,14 +37,17 @@ void TestExactPayload() {
 // The published scenario table: weights, free space before and after a 16 GiB reserve, and free space with the state at
 // 128 Ki and 1 Mi tokens, in GiB with three decimals.
 void TestScenarioTable() {
-  struct Line { int milli_bpw; double weights, raw, reserved, at_128k, at_1m; };
+  struct Line {
+    int milli_bpw;
+    double weights, raw, reserved, at_128k, at_1m;
+  };
   const Line table[] = {
-      {2400, 93.598, 34.402, 18.402, 13.844, -15.031}, {2500, 97.498, 30.502, 14.502, 9.944, -18.931},
-      {2600, 101.398, 26.602, 10.602, 6.045, -22.830}, {2700, 105.298, 22.702, 6.702, 2.145, -26.730},
-      {2800, 109.198, 18.802, 2.802, -1.755, -30.630}, {2900, 113.097, 14.903, -1.097, -5.655, -34.530},
-      {3000, 116.997, 11.003, -4.997, -9.555, -38.430}, {3100, 120.897, 7.103, -8.897, -13.455, -42.330},
-      {3200, 124.797, 3.203, -12.797, -17.355, -46.230}, {3300, 128.697, -0.697, -16.697, -21.255, -50.130},
-      {3400, 132.597, -4.597, -20.597, -25.155, -54.030}, {3500, 136.497, -8.497, -24.497, -29.055, -57.930},
+      {2400, 93.598, 34.402, 18.402, 13.844, -15.031},     {2500, 97.498, 30.502, 14.502, 9.944, -18.931},
+      {2600, 101.398, 26.602, 10.602, 6.045, -22.830},     {2700, 105.298, 22.702, 6.702, 2.145, -26.730},
+      {2800, 109.198, 18.802, 2.802, -1.755, -30.630},     {2900, 113.097, 14.903, -1.097, -5.655, -34.530},
+      {3000, 116.997, 11.003, -4.997, -9.555, -38.430},    {3100, 120.897, 7.103, -8.897, -13.455, -42.330},
+      {3200, 124.797, 3.203, -12.797, -17.355, -46.230},   {3300, 128.697, -0.697, -16.697, -21.255, -50.130},
+      {3400, 132.597, -4.597, -20.597, -25.155, -54.030},  {3500, 136.497, -8.497, -24.497, -29.055, -57.930},
       {3600, 140.397, -12.397, -28.397, -32.955, -61.830}, {3700, 144.297, -16.297, -32.297, -36.855, -65.730},
       {3800, 148.197, -20.197, -36.197, -40.754, -69.629}, {3900, 152.097, -24.097, -40.097, -44.654, -73.529},
       {4000, 155.997, -27.997, -43.997, -48.554, -77.429}, {4250, 165.746, -37.746, -53.746, -58.304, -87.179}};
@@ -88,7 +91,8 @@ void TestPagedPool() {
   CHECK(t.page_bytes == 4ull * 3 * (5 + 3 + 4) * 2);
   CHECK(t.pages_per_slot == 3 && t.segments == 2 && t.segment_bytes == 3ull * 3 * 256);
   CHECK(t.recurrent_slot_bytes == 6ull * (256 + 512));  // 3 x 4 x 4 x 4 = 192 and 3 x 12 x 3 x 4 = 432
-  CHECK(t.pool_bytes >= k3::ExactSequenceBytes(k3::ExactStatePayload(tiny, TinySchedule(tiny)), 9) - 6ull * (192 + 432));
+  CHECK(t.pool_bytes >=
+        k3::ExactSequenceBytes(k3::ExactStatePayload(tiny, TinySchedule(tiny)), 9) - 6ull * (192 + 432));
 
   CHECK_REFUSES(plan(0, 64), "slots");
   CHECK_REFUSES(plan(1, 0), "context");
@@ -100,6 +104,7 @@ void TestPagedPool() {
 k3::FixedBytes Scenario(int milli_bpw) {
   k3::FixedBytes f;
   f.weights = k3::WeightBytesAtRate(335000000000ull, milli_bpw);
+  f.largest_weight_allocation = 163840ull * 7168 * 2;  // the BF16 embedding
   f.host_reserve = 11 * kGiB;
   f.conversation_cache = 2 * kGiB;
   f.other_reserve = 3 * kGiB;
@@ -135,12 +140,18 @@ void TestPeaks() {
   f.weights = UINT64_MAX - kGiB;
   CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, f, one), "overflow");
   CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, Scenario(2600), {.slots = 1, .context = 64, .live_rows = 0}), "live_rows");
+  auto unknown = Scenario(2600);
+  unknown.largest_weight_allocation = 0;
+  CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, unknown, one), "largest_weight_allocation");
+  unknown.largest_weight_allocation = unknown.weights + 1;
+  CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, unknown, one), "largest_weight_allocation");
 }
 
 void TestAdmission() {
   const auto g = PublishedGeometry(true);
   const auto s = PublishedSchedule(g);
-  const k3::MemoryLimits uma{.device_bytes = 128 * kGiB, .host_available_bytes = 128 * kGiB, .largest_allocation_bytes = 128 * kGiB};
+  const k3::MemoryLimits uma{
+      .device_bytes = 128 * kGiB, .host_available_bytes = 128 * kGiB, .largest_allocation_bytes = 128 * kGiB};
   const auto admit = [&](int milli_bpw, k3::SlotRequest r, k3::MemoryLimits m) {
     return k3::AdmitSlots(g, s, {}, {}, Scenario(milli_bpw), r, m);
   };
@@ -176,6 +187,11 @@ void TestAdmission() {
   pieces.largest_allocation_bytes = kGiB / 4;
   const auto piece = admit(2600, want, pieces);
   CHECK(!piece.admitted && piece.reason.find("allocation") != std::string::npos);
+  // A weight tensor can be the largest allocation: each state segment fits in 2 GiB and the embedding does not.
+  pieces.largest_allocation_bytes = 2 * kGiB;
+  CHECK(!admit(2600, want, pieces).admitted);
+  pieces.largest_allocation_bytes = 163840ull * 7168 * 2;
+  CHECK(admit(2600, want, pieces).admitted);
   auto inverted = want;
   inverted.min_context = want.context + 1;
   CHECK_REFUSES(admit(2600, inverted, uma), "min_context");
@@ -188,12 +204,13 @@ void TestAdmissionProperty() {
   Random rng(41);
   int admitted = 0, refused = 0, reduced = 0;
   for (int n = 0; n < 4000; ++n) {
-    const k3::PageLayout pages{.page_tokens = 1 << rng.Below(4), .pages_per_segment = 1 + rng.Below(5), .min_segments = 1 + rng.Below(3)};
+    const k3::PageLayout pages{
+        .page_tokens = 1 << rng.Below(4), .pages_per_segment = 1 + rng.Below(5), .min_segments = 1 + rng.Below(3)};
     k3::SlotRequest r{.slots = 1 + rng.Below(4), .context = 1 + rng.Below(400), .live_rows = 1 + rng.Below(3)};
     r.min_context = 1 + rng.Below(int(r.context));
     r.snapshots = rng.Below(3);
     k3::FixedBytes f;
-    f.weights = uint64_t(rng.Below(20000));
+    f.weights = f.largest_weight_allocation = uint64_t(rng.Below(20000));
     f.load_staging = uint64_t(rng.Below(60000));
     const uint64_t budget = uint64_t(20000 + rng.Below(160000));
     const k3::MemoryLimits m{budget, budget, budget};

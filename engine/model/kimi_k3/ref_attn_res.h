@@ -16,10 +16,12 @@ struct ResidualRead {
 };
 
 // Softmax mix of the bank rows and the open sum. The score reads the normalized row. The mix reads the raw row.
-inline std::vector<float> ReadResiduals(const ResidualRead& read, std::span<const float> bank, std::span<const float> open, float eps) {
+inline std::vector<float> ReadResiduals(const ResidualRead& read, std::span<const float> bank,
+                                        std::span<const float> open, float eps) {
   const size_t hidden = open.size();
   detail::RequireSize(read.projection.size(), hidden, "the residual projection");
-  if (hidden == 0 || bank.size() % hidden != 0) throw std::invalid_argument("kimi_k3 reference: the residual bank size is not a multiple of the row size");
+  if (hidden == 0 || bank.size() % hidden != 0)
+    throw std::invalid_argument("kimi_k3 reference: the residual bank size is not a multiple of the row size");
   const size_t rows = bank.size() / hidden;
   const auto source = [&](size_t s) { return s < rows ? bank.subspan(s * hidden, hidden) : open; };
   std::vector<float> score(rows + 1);

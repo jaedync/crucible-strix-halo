@@ -40,7 +40,8 @@ inline void EmitGlu(const Emit& emit, const std::string& at, int64_t in, int64_t
 
 inline void EmitKda(const Emit& emit, const std::string& at, const KimiK3Geometry& g) {
   const int64_t width = g.KdaWidth(), heads = g.kda_heads, d = g.kda_head_dim, taps = g.kda_conv_taps;
-  for (const char* name : {"q", "k", "v", "g"}) emit({at + name + "_proj.weight", TensorRole::kDense, {width, g.hidden}, {}});
+  for (const char* name : {"q", "k", "v", "g"})
+    emit({at + name + "_proj.weight", TensorRole::kDense, {width, g.hidden}, {}});
   emit({at + "b_proj.weight", TensorRole::kDense, {heads, g.hidden}, {}});
   emit({at + "f_a_proj.weight", TensorRole::kDense, {d, g.hidden}, {}});
   emit({at + "f_b_proj.weight", TensorRole::kDense, {width, d}, {}});
@@ -126,7 +127,8 @@ void ForEachTensorSpec(const KimiK3Descriptor& d, EmitSpec&& emit_spec) {
   emit({model + "embed_tokens.weight", TensorRole::kDense, {g.vocab, hidden}, {}});
   for (int l = 0; l < g.layers; ++l) {
     const std::string layer = model + "layers." + std::to_string(l) + ".";
-    for (const char* name : {"input_layernorm", "post_attention_layernorm", "self_attention_res_norm", "mlp_res_norm"}) {
+    for (const char* name :
+         {"input_layernorm", "post_attention_layernorm", "self_attention_res_norm", "mlp_res_norm"}) {
       emit({layer + name + ".weight", TensorRole::kDense, {hidden}, {}});
     }
     for (const char* name : {"self_attention_res_proj", "mlp_res_proj"}) {
@@ -158,8 +160,8 @@ struct TensorHeader {
 
 struct InventorySummary {
   uint64_t tensors = 0, payload_bytes = 0;
-  uint64_t mxfp4_weights = 0;   // logical weights, two in each code byte
-  uint64_t dense_elements = 0;  // text tensors that are not MXFP4
+  uint64_t mxfp4_weights = 0;                   // logical weights, two in each code byte
+  uint64_t dense_elements = 0;                  // text tensors that are not MXFP4
   uint64_t media_tensors = 0, media_bytes = 0;  // present, and not checked against a shape
   uint64_t largest_tensor_bytes = 0, largest_shard_bytes = 0;
 };
@@ -183,7 +185,8 @@ inline uint64_t CheckedPayload(const TensorHeader& h) {
   const uint64_t width = DtypeBytes(h.dtype);
   if (width == 0) RefuseTensor(h.name, "has the unknown dtype " + h.dtype);
   const uint64_t bytes = CheckedProduct({CheckedElements(h), width});
-  if (h.end < h.begin || h.end - h.begin != bytes) RefuseTensor(h.name, "has a byte range that does not match its shape");
+  if (h.end < h.begin || h.end - h.begin != bytes)
+    RefuseTensor(h.name, "has a byte range that does not match its shape");
   return bytes;
 }
 
@@ -195,17 +198,26 @@ inline void CheckSpec(const TensorSpec& spec, const TensorHeader& h) {
   }
 }
 
-inline void RefuseOverlaps(std::span<const TensorHeader> headers) {
+// The ranges of a shard start at zero and leave no hole, as the safetensors format requires. So the sum of the payloads
+// is also the size that the data part of the file must have.
+inline void RequirePackedShards(std::span<const TensorHeader> headers) {
   std::vector<const TensorHeader*> order;
   for (const TensorHeader& h : headers) order.push_back(&h);
   std::sort(order.begin(), order.end(), [](const TensorHeader* a, const TensorHeader* b) {
     return a->shard != b->shard ? a->shard < b->shard : a->begin < b->begin;
   });
-  for (size_t i = 1; i < order.size(); ++i) {
-    if (order[i]->shard == order[i - 1]->shard && order[i]->begin < order[i - 1]->end) {
-      RefuseTensor(order[i]->name, "overlaps " + order[i - 1]->name);
-    }
+  for (size_t i = 0; i < order.size(); ++i) {
+    const bool first = i == 0 || order[i]->shard != order[i - 1]->shard;
+    const uint64_t want = first ? 0 : order[i - 1]->end;
+    if (order[i]->begin < want) RefuseTensor(order[i]->name, "overlaps " + order[i - 1]->name);
+    if (order[i]->begin > want) RefuseTensor(order[i]->name, "comes after a gap in shard " + order[i]->shard);
   }
+}
+
+// Some packs leave out the inner "model." of a layer name. The pinned loaders read both forms.
+inline std::string CanonicalName(const std::string& name) {
+  const std::string shorter = "language_model.layers.";
+  return name.starts_with(shorter) ? "language_model.model.layers." + name.substr(shorter.size()) : name;
 }
 
 }  // namespace detail
@@ -213,12 +225,12 @@ inline void RefuseOverlaps(std::span<const TensorHeader> headers) {
 // Checks that the headers hold each text tensor once with the right shape, storage and byte range, and nothing unknown.
 // Vision and projector tensors are only counted: a caller must refuse media until that path has its own parity test.
 inline InventorySummary ValidateInventory(const KimiK3Descriptor& d, std::span<const TensorHeader> headers) {
-  std::unordered_map<std::string_view, size_t> by_name;
+  std::unordered_map<std::string, size_t> by_name;
   InventorySummary sum;
   std::unordered_map<std::string_view, uint64_t> shard_bytes;
   for (size_t i = 0; i < headers.size(); ++i) {
     const TensorHeader& h = headers[i];
-    if (!by_name.emplace(h.name, i).second) detail::RefuseTensor(h.name, "is listed twice");
+    if (!by_name.emplace(detail::CanonicalName(h.name), i).second) detail::RefuseTensor(h.name, "is listed twice");
     const uint64_t bytes = detail::CheckedPayload(h);
     sum.payload_bytes = CheckedSum({sum.payload_bytes, bytes});
     sum.largest_tensor_bytes = std::max(sum.largest_tensor_bytes, bytes);
@@ -226,7 +238,7 @@ inline InventorySummary ValidateInventory(const KimiK3Descriptor& d, std::span<c
     sum.largest_shard_bytes = std::max(sum.largest_shard_bytes, shard += bytes);
   }
   sum.tensors = headers.size();
-  detail::RefuseOverlaps(headers);
+  detail::RequirePackedShards(headers);
 
   std::vector<char> known(headers.size(), 0);
   std::string missing;

@@ -10,7 +10,9 @@ using Values = std::vector<float>;
 
 namespace {
 
-bool Near(double a, double b, double tolerance = 1e-6) { return std::fabs(a - b) <= tolerance * std::max(1.0, std::fabs(b)); }
+bool Near(double a, double b, double tolerance = 1e-6) {
+  return std::fabs(a - b) <= tolerance * std::max(1.0, std::fabs(b));
+}
 
 double Logistic(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
@@ -55,7 +57,8 @@ void TestSitu() {
 void TestNorms() {
   const Values x = {3.0f, 4.0f}, gain = {1.0f, 2.0f}, bias = {0.5f, -1.0f};
   const Values rms = k3::RmsNorm(x, gain, 0.5f);
-  CHECK(Near(rms[0], 3 / std::sqrt(13.0)) && Near(rms[1], 8 / std::sqrt(13.0)));  // mean square 12.5, epsilon in the root
+  CHECK(Near(rms[0], 3 / std::sqrt(13.0)) &&
+        Near(rms[1], 8 / std::sqrt(13.0)));  // mean square 12.5, epsilon in the root
   const Values layer = k3::LayerNorm(x, gain, bias, 0.75f);
   CHECK(Near(layer[0], -0.5 + 0.5) && Near(layer[1], 2 * 0.5 - 1.0));  // variance 0.25, epsilon in the root
   CHECK_REFUSES(k3::RmsNorm(x, Values{1.0f}, 0.5f), "size");
@@ -88,7 +91,11 @@ void TestAttnRes() {
 // which outputs are in which source.
 void TestAttnResSchedule() {
   const int layers = 9, block = 4, hidden = 2 * layers + 1;
-  const auto unit = [&](int n) { Values v(size_t(hidden), 0.0f); v[size_t(n)] = 1.0f; return v; };
+  const auto unit = [&](int n) {
+    Values v(size_t(hidden), 0.0f);
+    v[size_t(n)] = 1.0f;
+    return v;
+  };
   const k3::ResidualRead mean{Values(size_t(hidden), 1.0f), Values(size_t(hidden), 0.0f)};
   const auto expect = [&](const Values& got, int sources, int seen) {
     for (int n = 0; n < hidden; ++n) CHECK(Near(got[size_t(n)], n < seen ? 1.0 / sources : 0.0));
@@ -192,6 +199,13 @@ void TestKdaLayer() {
   for (size_t stream = 0; stream < 3; ++stream) {
     CHECK(changes([&](auto& o) { o.conv[stream * o.conv.size() / 3 + 3] += 1.0f; }));
   }
+  // The output norm has a fixed epsilon. The text epsilon of the configuration has no effect on this layer.
+  auto other_eps = g;
+  other_eps.rms_eps = 0.5f;
+  k3::KdaState first(g), second(other_eps);
+  const Values probe = rng.Values(size_t(g.hidden), 0.01f);
+  CHECK(k3::KdaStep(w, g, first, probe) == k3::KdaStep(w, other_eps, second, probe));
+  CHECK(k3::kKdaOutputEps == 1e-5f);
   // The output gate is sigmoid(g): with a zero gate projection, all outputs are half of the outputs of an open gate.
   auto half = w, open = w;
   half.g.assign(w.g.size(), 0.0f);
@@ -218,6 +232,7 @@ struct ProbeMla {
     g.qk_nope_dim = 1;
     g.qk_extra_dim = extra;
     g.v_dim = 1;
+    g.rms_eps = 1e-5f;
     w.q_a = {0, 0, 0, 1};
     w.q_a_norm = {1};
     w.q_b.assign(size_t(1 + extra), 0.0f);
@@ -271,12 +286,15 @@ void TestAbsorbedEqualsDecompressed() {
   }
   for (int t = 0; t < 20; ++t) {
     std::vector<int> a, b;
-    const Values wide = k3::GlobalAttention(w, index, g, rows[size_t(t)], cache, t, k3::AttentionPath::kDecompressed, &a);
+    const Values wide =
+        k3::GlobalAttention(w, index, g, rows[size_t(t)], cache, t, k3::AttentionPath::kDecompressed, &a);
     const Values latent = k3::GlobalAttention(w, index, g, rows[size_t(t)], cache, t, k3::AttentionPath::kAbsorbed, &b);
     CHECK(MaxDiff(wide, latent) < 1e-5f);
     CHECK(a == b && int(a.size()) == std::min(t + 1, 5) && std::is_sorted(a.begin(), a.end()) && a.back() <= t);
   }
   CHECK_REFUSES(k3::GlobalAttention(w, index, g, rows[0], cache, 20, k3::AttentionPath::kAbsorbed), "position");
+  cache.index.clear();  // the cache of a dense layer
+  CHECK_REFUSES(k3::GlobalAttention(w, index, g, rows[0], cache, 3, k3::AttentionPath::kAbsorbed), "index row");
 }
 
 void TestSelectTokens() {
@@ -290,13 +308,18 @@ void TestSelectTokens() {
     CHECK(int(tied.size()) == kept && std::equal(tied.begin(), tied.end(), ids.begin()));
     // Rising scores: the newest tokens stay, and the IDs come back in ascending order.
     const auto newest = k3::BestIds(n, k, [](int i) { return float(i); });
-    CHECK(int(newest.size()) == kept && newest.front() == n - kept && newest.back() == n - 1 && std::is_sorted(newest.begin(), newest.end()));
+    CHECK(int(newest.size()) == kept && newest.front() == n - kept && newest.back() == n - 1 &&
+          std::is_sorted(newest.begin(), newest.end()));
     // Two tied groups across the cut: the high group stays whole, and the low group gives its lower IDs.
     const auto groups = k3::BestIds(n, k, [](int i) { return i % 2 ? 1.0f : -1.0f; });
     const int high = n / 2;
     CHECK(std::count_if(groups.begin(), groups.end(), [](int i) { return i % 2 == 1; }) == high);
     int last_even = -2;
-    for (int i : groups) if (i % 2 == 0) { CHECK(i == last_even + 2); last_even = i; }
+    for (int i : groups)
+      if (i % 2 == 0) {
+        CHECK(i == last_even + 2);
+        last_even = i;
+      }
     // Signed zeros tie, and the order of the physical pages does not change the answer.
     const auto zeros = k3::BestIds(n, k, [](int i) { return i % 2 ? 0.0f : -0.0f; });
     CHECK(zeros == tied);
@@ -346,7 +369,8 @@ void TestDsaAtLimits() {
         // Rows past the query have the best index score and another value. The mask must keep them out.
         for (int t = 0; t < 3; ++t) k3::AppendGlobalRow(probe.w, index, g, Values{0, 1, 1, 1}, cache);
         std::vector<int> selected;
-        const double got = k3::GlobalAttention(probe.w, index, g, row(n - 1), cache, n - 1, k3::AttentionPath::kAbsorbed, &selected)[0];
+        const double got = k3::GlobalAttention(probe.w, index, g, row(n - 1), cache, n - 1,
+                                               k3::AttentionPath::kAbsorbed, &selected)[0];
         const bool in = marked_wins || marked < 2048;
         const int kept = std::min(n, 2048);
         CHECK(int(selected.size()) == kept && selected.back() < n);
@@ -375,7 +399,9 @@ void TestRouting() {
   Random rng(13);
   k3::LatentMoeWeights w = RandomMoe(rng, g);
   const Values x = {1, 0, 0};
-  const auto set_logits = [&](auto logit) { for (int e = 0; e < g.experts; ++e) w.router[size_t(e) * 3] = logit(e); };
+  const auto set_logits = [&](auto logit) {
+    for (int e = 0; e < g.experts; ++e) w.router[size_t(e) * 3] = logit(e);
+  };
   std::fill(w.correction_bias.begin(), w.correction_bias.end(), 0.0f);
   // IDs on both sides of 512 and the last ID.
   set_logits([](int e) { return e == 511 || e == 512 || e == 895 ? 2.0f : -1.0f; });
@@ -407,9 +433,11 @@ void TestLatentMoeOrder() {
   for (int e = 0; e < g.experts; ++e) w.router[size_t(e) * 3] = e == 511 || e == 512 || e == 895 ? 40.0f : -40.0f;
   // Each marked expert gives one known latent row. All other weights are near zero.
   w.reduce = {1, 0, 0, 0, 1, 0};
-  for (int e : {511, 512, 895}) w.experts[size_t(e)] = {2, 1, {2, 0}, {0, -1}, e == 511 ? Values{1, 0} : e == 512 ? Values{0, 2} : Values{3, 1}};
+  for (int e : {511, 512, 895})
+    w.experts[size_t(e)] = {2, 1, {2, 0}, {0, -1}, e == 511 ? Values{1, 0} : e == 512 ? Values{0, 2} : Values{3, 1}};
   const double product = k3::SituGlu(1.0f, 1.0f, 4.0f, 25.0f);
-  for (size_t e = 0; e < 3; ++e) for (int i = 0; i < g.experts; ++i) w.router[size_t(i) * 3 + 1 + e % 2] = 0.0f;
+  for (size_t e = 0; e < 3; ++e)
+    for (int i = 0; i < g.experts; ++i) w.router[size_t(i) * 3 + 1 + e % 2] = 0.0f;
   const double latent[2] = {product * 4 / 3, product * 3 / 3};
   const double rms = std::sqrt((latent[0] * latent[0] + latent[1] * latent[1]) / 2);
   w.norm = {2, 0.5f};
@@ -419,7 +447,8 @@ void TestLatentMoeOrder() {
   const double shared = k3::SituGlu(0.5f, 2.0f, 4.0f, 25.0f);
   const double a = 2 * latent[0] / rms, b = 0.5 * latent[1] / rms;
   const auto expect = [&](const Values& y) {
-    CHECK(Near(y[0], a + 2 * b + shared, 1e-5) && Near(y[1], 5 * b + shared, 1e-5) && Near(y[2], -3 * a + b + shared, 1e-5));
+    CHECK(Near(y[0], a + 2 * b + shared, 1e-5) && Near(y[1], 5 * b + shared, 1e-5) &&
+          Near(y[2], -3 * a + b + shared, 1e-5));
   };
   expect(k3::LatentMoe(w, g, x));
   // The norm removes the scale of the routed sum and does not touch the shared expert.
