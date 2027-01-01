@@ -15,7 +15,8 @@ class InspectionSession final : public Hy4Session {
   Events VerifyStep(const std::vector<uint64_t>&) override { Refuse(); }
   Events SpecStep(uint64_t) override { Refuse(); }
   void Settle() override {}
-  void Close(uint64_t) override { Refuse(); }
+  // Open refuses every request, so this session runs none.
+  void Close(uint64_t) override { throw UnknownRequest("hy4flash: unknown request ID"); }
   [[noreturn]] static void Refuse() {
     throw Failure(CRUCIBLE_E_REFUSED, "hy4flash: inference requires the GPU plugin");
   }

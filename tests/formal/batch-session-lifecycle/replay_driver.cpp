@@ -393,11 +393,15 @@ void CompareRequest(World& world, int slot, Line& model) {
   Same(name + "tokens in events", world.running.at(slot).sent, numbers[2]);
   if (world.cache.mode == "export")
     Same(name + "sends", world.cache.exported[state.id], int(size_t(numbers[0]) == state.options.ids.size()));
-  const auto queued = std::ranges::count_if(world.session.prompt_ends_, [&](const auto& end) {
-    return end.id == state.id && end.token == Next(state.options.ids.back()) &&
-           end.start + size_t(end.rows) == state.options.ids.size();
-  });
-  Same(name + "queued prompt ends", queued, std::ptrdiff_t(flags[1]));
+  // Each entry of the request counts, also a wrong one: the session would run it too.
+  int queued = 0;
+  for (const auto& end : world.session.prompt_ends_) {
+    if (end.id != state.id) continue;
+    ++queued;
+    Same(name + "token of a queued prompt end", end.token, Next(state.options.ids.back()));
+    Same(name + "last row of a queued prompt end", end.start + size_t(end.rows), state.options.ids.size());
+  }
+  Same(name + "queued prompt ends", queued, int(flags[1]));
   const std::array<std::pair<const char*, bool>, 13> real{{
       {"held", state.held}, {"prompt end queued", queued == 1}, {"from_tail", state.from_tail},
       {"from_checkpoint", state.from_checkpoint}, {"frontier_copy", state.frontier_copy}, {"grid_point", state.grid_point},

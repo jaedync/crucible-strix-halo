@@ -462,9 +462,11 @@ struct Mock {
   ffi::OpenRequest opened;
   ffi::Events reply;           // The events of the next step.
   bool poisoned = false, poison_open = false, refuse_open = false, poison_step = false, fatal_step = false, refuse_load = false;
+  bool early_open = false;  // The open fails before the session took the request.
   bool late_open = false;   // The open fails after the session took the request.
-  bool fail_close = false;  // The close fails, and the session keeps the request.
-  bool refuse_close = false;  // The session refuses each close, as one that runs no request does.
+  bool lose_opened = false;  // The line of the OPENED event does not reach the client.
+  bool strict_close = false;  // The session refuses an ID that it does not run, as Hy4.1 does.
+  void (*fail_close)() = nullptr;  // The close throws this, and the session keeps the request.
   int settles = 0, closes = 0, slots = 0, ticks = 0;
   std::set<uint64_t> live;  // The requests that the session opened and did not close.
 };
@@ -495,6 +497,7 @@ class MockSession : public Base {
     e.request_id = id;
     e.slot_generation = id;
     e.slot_context = request.slot_context ? request.slot_context : g_mock.info.context;
+    if (g_mock.early_open) throw std::bad_alloc();
     ffi::Events out{e};
     g_mock.live.insert(id);
     if (g_mock.late_open) throw std::bad_alloc();
@@ -517,9 +520,8 @@ class MockSession : public Base {
   void TickMaintenance() override { ++g_mock.ticks; }
   void Close(uint64_t id) override {
     ++g_mock.closes;
-    if (g_mock.fail_close) throw std::bad_alloc();
-    if (g_mock.refuse_close) throw ffi::Failure(CRUCIBLE_E_REFUSED, "no inference");
-    g_mock.live.erase(id);
+    if (g_mock.fail_close) g_mock.fail_close();
+    if (!g_mock.live.erase(id) && g_mock.strict_close) throw ffi::UnknownRequest("unknown request ID");
   }
 };
 
@@ -592,7 +594,10 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   g_mock = {};
   g_mock.info = {.vocab = 128, .context = 64, .prefill_rows = 16, .eos = 2, .layers = 2, .hidden = 64, .ablate_request = true};
   auto run = std::make_unique<Run>();
-  const ffi::LineSink sink = [lines = &run->lines](std::string_view line) { lines->emplace_back(line); };
+  const ffi::LineSink sink = [lines = &run->lines](std::string_view line) {
+    if (g_mock.lose_opened && line.starts_with(R"({"event":"opened")")) throw std::bad_alloc();
+    lines->emplace_back(line);
+  };
   ffi::ServeConfig config{checkpoint, {"--ctx", "64", "--streams", "2"}};
   if (family == Family::kInkling2) {
     const auto& g = crucible::inkling2::kInkling2Tiny;
@@ -888,36 +893,47 @@ void TestSlotRelease(const Checkpoints& checkpoints) {
   }
 }
 
-// A session can fail to make its events after it took the request. Each slot must stay free for the next open.
-void TestOpenFailsLate(const Checkpoints& checkpoints) {
+// An open can fail before the session takes the request, after it, or when its OPENED event goes to the client. The
+// error promises a recovery only when the session holds no request afterwards, and then each slot is free again.
+void TestOpenRollback(const Checkpoints& checkpoints) {
   const auto open = [](int id) {
     return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
   };
-  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm}) {
-    auto run = Start(family, checkpoints.For(family));
-    g_mock.late_open = true;
-    CHECK(!run->Send(open(1)) && run->lines.at(0).starts_with(R"({"event":"error")"));
+  bool Mock::*const fails[] = {&Mock::refuse_open, &Mock::early_open, &Mock::late_open, &Mock::lose_opened};
+  void (*const closes[])() = {[] { throw std::bad_alloc(); },
+                              [] { throw ffi::Failure(CRUCIBLE_E_REFUSED, "no inference"); },
+                              [] { throw ffi::Failure(CRUCIBLE_E_INVALID_ARGUMENT, "invalid slot state"); },
+                              [] { throw std::invalid_argument("invalid slot state"); }};
+  const auto goes_on = [&](Run& run) {
+    CHECK(!run.Send(open(1)) && run.lines.size() == 2);
+    CHECK(run.lines[0].starts_with(R"({"event":"error")") && run.lines[0].ends_with(R"("recoverable":true})"));
     CHECK(g_mock.live.empty());
-    g_mock.late_open = false;
+    g_mock.refuse_open = g_mock.early_open = g_mock.late_open = g_mock.lose_opened = false;
     for (const int id : {1, 2}) {
-      run->Send(open(id));
-      CHECK(Has(run->lines.at(0), "\"opened\""));
+      run.Send(open(id));
+      CHECK(Has(run.lines.at(0), "\"opened\""));
     }
     CHECK(g_mock.live.size() == 2);
-
-    // The session also fails to close the request. Its slot is lost, so the error must not promise a recovery.
-    run = Start(family, checkpoints.For(family));
-    g_mock.late_open = g_mock.fail_close = true;
-    CHECK(run->Send(open(1)) == 1 && run->lines.size() == 2);
-    CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
-    CHECK(run->Send(open(2)) == 1 && run->lines.empty());
-    CHECK(run->serve->Finish() == 1);
-
-    // A session that refuses the open and the close has no request, so the loop goes on.
-    run = Start(family, checkpoints.For(family));
-    g_mock.refuse_open = g_mock.refuse_close = true;
-    CHECK(!run->Send(open(1)) && run->lines.at(0).ends_with(R"("recoverable":true})"));
-    CHECK(!run->Send(R"({"op":"ping"})") && run->lines.size() == 1);
+  };
+  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm}) {
+    for (const auto fail : fails) {
+      for (const bool strict : {false, true}) {
+        auto run = Start(family, checkpoints.For(family));
+        g_mock.*fail = true;
+        g_mock.strict_close = strict;
+        goes_on(*run);
+      }
+      // No other answer to the close says that the session has no request, so the slot can be lost.
+      for (const auto close : closes) {
+        auto run = Start(family, checkpoints.For(family));
+        g_mock.*fail = true;
+        g_mock.fail_close = close;
+        CHECK(run->Send(open(1)) == 1 && run->lines.size() == 2);
+        CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
+        CHECK(run->Send(open(2)) == 1 && run->lines.empty());
+        CHECK(run->serve->Finish() == 1);
+      }
+    }
   }
 
   // The session of DeepSeek-V4.1 owns the slots, and the mock takes its slot first, as the GPU session does.
@@ -925,6 +941,16 @@ void TestOpenFailsLate(const Checkpoints& checkpoints) {
   g_mock.late_open = true;
   CHECK(run->Send(open(1)) == 1 && run->lines.size() == 2);
   CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
+
+  run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
+  g_mock.lose_opened = true;
+  goes_on(*run);
+  for (const auto close : closes) {
+    run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
+    g_mock.lose_opened = true;
+    g_mock.fail_close = close;
+    CHECK(run->Send(open(1)) == 1 && run->lines.at(0).ends_with(R"("recoverable":false})"));
+  }
 }
 
 // The real CPU session of DeepSeek-V4.1, which owns its slots: an error that a client may recover from leaves the one
@@ -1085,7 +1111,7 @@ int main() {
   TestPoisonAndFatal(checkpoints);
   TestSlotPolicy(checkpoints);
   TestSlotRelease(checkpoints);
-  TestOpenFailsLate(checkpoints);
+  TestOpenRollback(checkpoints);
   TestDeepseekOpenOutOfMemory(checkpoints);
   TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);

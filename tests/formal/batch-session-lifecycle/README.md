@@ -99,7 +99,7 @@ The check for a waiting request read only the last token, so a sent prompt still
 
 All traces pass at commit `3900fe5` on Linux x86_64.
 [code_mutants.py](code_mutants.py) changes private copies of the headers.
-All 62 changes (50 in `BatchSession` and 12 in `BatchDiskTier`) fail the replay with a `MISMATCH` line and exit code 42.
+All 64 changes (52 in `BatchSession` and 12 in `BatchDiskTier`) fail the replay with a `MISMATCH` line and exit code 42.
 Each model mutant names the code change that it mirrors. Eight more changes put a wrong event into a reply: an unknown request, a hold before its token, a missing hold, two wrong generations, a wrong order of two requests, a wrong number of cached rows, and a missing slot context.
 
 ## Reproduce

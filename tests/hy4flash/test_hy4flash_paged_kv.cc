@@ -775,6 +775,13 @@ void TestSession() {
   } catch (const crucible::ffi::Failure& e) {
     CHECK(e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && !session.Poisoned());
   }
+  // The serve loop closes a request whose open failed. This answer tells it that the session did not take the request.
+  try {
+    session.Close(12);
+    CHECK(false);
+  } catch (const crucible::ffi::UnknownRequest& e) {
+    CHECK(e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && !session.Poisoned());
+  }
   req.images[0].digest = sha.HexDigest();
   CHECK(session.Open(12, req).at(0).cached_tokens == 0);
   for (int n : {1, 4, 7}) CHECK(session.Chunk(12, cursor).empty() && int(cursor) == n);

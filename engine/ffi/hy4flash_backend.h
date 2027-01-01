@@ -533,7 +533,7 @@ class RuntimeSession final : public Hy4Session {
   Turn& Find(uint64_t id) {
     Healthy();
     auto it = turns_.find(id);
-    if (it == turns_.end()) RefuseOpen(kCaps.request.label, "unknown request ID");
+    if (it == turns_.end()) throw UnknownRequest(std::string(kCaps.request.label) + "unknown request ID");
     return it->second;
   }
   bool PrepareImage(Turn& t, size_t first, size_t& end) {
