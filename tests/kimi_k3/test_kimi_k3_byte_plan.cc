@@ -66,6 +66,14 @@ void TestScenarioTable() {
   CHECK(k3::WeightBytesAtRate(1, 2500) == 1 && k3::WeightBytesAtRate(3, 4250) == 2);  // rounds up to a whole byte
   CHECK_REFUSES(k3::WeightBytesAtRate(UINT64_MAX / 2, 2600), "overflow");
   CHECK_REFUSES(k3::WeightBytesAtRate(1, 0), "milli_bpw");
+  // The helpers are public, so each one refuses the input that has no answer.
+  CHECK(k3::AlignUp(1, 256) == 256 && k3::AlignUp(256, 256) == 256 && k3::AlignUp(0, 256) == 0);
+  CHECK_REFUSES(k3::AlignUp(1, 0), "divide");
+  CHECK_REFUSES(k3::CeilDivide(1, 0), "divide");
+  for (const auto format : {k3::ElementFormat::kFp32, k3::ElementFormat::kBf16, k3::ElementFormat::kFp8Scaled}) {
+    CHECK_REFUSES(k3::RowBytes(format, -4), "elements");
+    CHECK_REFUSES(k3::RowBytes(format, 0), "elements");
+  }
 }
 
 void TestPagedPool() {
@@ -133,8 +141,8 @@ void TestPeaks() {
   CHECK(staged.load_peak_bytes == base.load_peak_bytes + 20 * kGiB);
   CHECK(staged.serve_peak_bytes == base.serve_peak_bytes + kGiB);
   CHECK(staged.peak_bytes == staged.load_peak_bytes && base.peak_bytes == base.serve_peak_bytes);
-  f.media = 5 * kGiB;
-  f.draft = 7 * kGiB;
+  f.media = f.largest_media_allocation = 5 * kGiB;
+  f.draft = f.largest_draft_allocation = 7 * kGiB;
   const auto media = k3::PlanMemory(g, s, {}, {}, f, one);
   CHECK(media.peak_bytes == staged.peak_bytes + 12 * kGiB);
   f.weights = UINT64_MAX - kGiB;
@@ -145,6 +153,37 @@ void TestPeaks() {
   CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, unknown, one), "largest_weight_allocation");
   unknown.largest_weight_allocation = unknown.weights + 1;
   CHECK_REFUSES(k3::PlanMemory(g, s, {}, {}, unknown, one), "largest_weight_allocation");
+}
+
+// Media and draft weights are resident like the text weights, so their largest allocations count too.
+void TestSideModels() {
+  const auto g = TinyGeometry(true);
+  const auto s = TinySchedule(g);
+  const k3::PageLayout pages{.page_tokens = 1, .pages_per_segment = 1, .min_segments = 1};
+  const k3::SlotRequest one{.slots = 1, .context = 1};
+  const k3::MemoryLimits limits{65536, 65536, 8192};
+  k3::FixedBytes text;
+  text.weights = text.largest_weight_allocation = 1024;
+  CHECK(k3::AdmitSlots(g, s, {}, pages, text, one, limits).admitted);
+  const auto check = [&](uint64_t k3::FixedBytes::* total, uint64_t k3::FixedBytes::* largest, const char* name) {
+    auto f = text;
+    f.*total = 16384;
+    f.*largest = 0;
+    CHECK_REFUSES(k3::PlanMemory(g, s, {}, pages, f, one), name);  // a total without its largest part
+    f.*largest = 16385;
+    CHECK_REFUSES(k3::PlanMemory(g, s, {}, pages, f, one), name);
+    f.*largest = 16384;
+    CHECK(k3::PlanMemory(g, s, {}, pages, f, one).largest_allocation_bytes == 16384);
+    const auto refused = k3::AdmitSlots(g, s, {}, pages, f, one, limits);
+    CHECK(!refused.admitted && refused.reason.find("allocation of 16384") != std::string::npos);
+    f.*largest = 8192;  // the same total in two parts
+    CHECK(k3::AdmitSlots(g, s, {}, pages, f, one, limits).admitted);
+    f.*total = 0;
+    CHECK_REFUSES(k3::PlanMemory(g, s, {}, pages, f, one), name);  // a part of nothing
+  };
+  check(&k3::FixedBytes::media, &k3::FixedBytes::largest_media_allocation, "largest_media_allocation");
+  check(&k3::FixedBytes::draft, &k3::FixedBytes::largest_draft_allocation, "largest_draft_allocation");
+  check(&k3::FixedBytes::weights, &k3::FixedBytes::largest_weight_allocation, "largest_weight_allocation");
 }
 
 void TestAdmission() {
@@ -212,6 +251,8 @@ void TestAdmissionProperty() {
     k3::FixedBytes f;
     f.weights = f.largest_weight_allocation = uint64_t(rng.Below(20000));
     f.load_staging = uint64_t(rng.Below(60000));
+    f.media = f.largest_media_allocation = uint64_t(rng.Below(3) * 1000);
+    f.draft = f.largest_draft_allocation = uint64_t(rng.Below(3) * 1000);
     const uint64_t budget = uint64_t(20000 + rng.Below(160000));
     const k3::MemoryLimits m{budget, budget, budget};
     const auto peak = [&](int slots, int64_t context) {
@@ -244,6 +285,7 @@ int main() {
   TestScenarioTable();
   TestPagedPool();
   TestPeaks();
+  TestSideModels();
   TestAdmission();
   TestAdmissionProperty();
   return Report("kimi_k3_byte_plan");

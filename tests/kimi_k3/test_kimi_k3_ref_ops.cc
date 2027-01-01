@@ -1,6 +1,7 @@
 // Kimi K3 reference parts one by one, each against a closed form: SiTU-GLU, the norms, Block AttnRes, KDA, gated MLA
 // with extra NoPE key channels, DSA selection and the latent MoE.
 #include "fixture.h"
+#include "oracle.h"
 
 #include <array>
 #include <numeric>
@@ -38,8 +39,12 @@ void TestSitu() {
     pairs[size_t(2 * i)] = planes[size_t(i)];
     pairs[size_t(2 * i + 1)] = planes[size_t(n + i)];
   }
-  k3::SituGluRow(planes.data(), planes.data() + n, 1, 4.0f, 25.0f, a);
-  k3::SituGluRow(pairs.data(), pairs.data() + 1, 2, 4.0f, 25.0f, b);
+  const std::span<const float> plane(planes), pair(pairs);
+  k3::SituGluRow(plane.first(n), plane.last(n), 1, 4.0f, 25.0f, a);
+  k3::SituGluRow(pair, pair.subspan(1), 2, 4.0f, 25.0f, b);
+  CHECK_REFUSES(k3::SituGluRow(plane.first(n - 1), plane.last(n), 1, 4.0f, 25.0f, a), "stride");
+  CHECK_REFUSES(k3::SituGluRow(pair, pair.subspan(2), 2, 4.0f, 25.0f, b), "stride");
+  CHECK_REFUSES(k3::SituGluRow(pair, pair, 0, 4.0f, 25.0f, b), "stride");
   CHECK(a == b && a[5] == k3::SituGlu(planes[5], planes[size_t(n + 5)], 4.0f, 25.0f));
 
   // BF16 storage rounds to the nearest value and to even on a tie.
@@ -63,6 +68,8 @@ void TestNorms() {
   CHECK(Near(layer[0], -0.5 + 0.5) && Near(layer[1], 2 * 0.5 - 1.0));  // variance 0.25, epsilon in the root
   CHECK_REFUSES(k3::RmsNorm(x, Values{1.0f}, 0.5f), "size");
   CHECK_REFUSES(k3::Multiply(Values(5), x), "size");
+  CHECK_REFUSES(k3::RmsNorm({}, {}, 0.5f), "empty");
+  CHECK_REFUSES(k3::LayerNorm({}, {}, {}, 0.5f), "empty");
 }
 
 void TestAttnRes() {
@@ -113,6 +120,31 @@ void TestAttnResSchedule() {
   k3::BlockResiduals early(block, layers, 1e-6f, unit(0));
   CHECK_REFUSES(early.MlpInput(0, mean), "order");
   CHECK_REFUSES(early.Output(mean), "order");
+  // No sublayer comes after the last layer, and a refused output changes nothing.
+  CHECK_REFUSES(residuals.AddAttention(layers, unit(0)), "order");
+  CHECK_REFUSES(residuals.AttentionInput(INT32_MAX, mean), "order");
+  CHECK_REFUSES(residuals.AttentionInput(-1, mean), "order");
+  expect(residuals.Output(mean), 4, hidden);
+  CHECK_REFUSES(k3::BlockResiduals(0, layers, 1e-6f, unit(0)), "block");
+  CHECK_REFUSES(k3::BlockResiduals(block, layers, 1e-6f, {}), "embedding");
+  CHECK_REFUSES(k3::AttnResRows(9, 0), "block");
+}
+
+// A sublayer output of the wrong width changes neither the step nor the bank, so the right output still fits after it.
+void TestRefusedResidualOutput() {
+  const k3::ResidualRead read{{1, 1}, {0, 0}};
+  k3::BlockResiduals tried(1, 2, 1e-6f, {1, 2}), clean(1, 2, 1e-6f, {1, 2});
+  for (int l = 0; l < 2; ++l) {
+    CHECK_REFUSES(tried.AddAttention(l, Values{1}), "size");
+    CHECK(tried.AttentionInput(l, read) == clean.AttentionInput(l, read));
+    tried.AddAttention(l, Values{3, 4});
+    clean.AddAttention(l, Values{3, 4});
+    CHECK_REFUSES(tried.AddMlp(l, Values{1, 2, 3}), "size");
+    CHECK(tried.MlpInput(l, read) == clean.MlpInput(l, read));
+    tried.AddMlp(l, Values{5, 7});
+    clean.AddMlp(l, Values{5, 7});
+  }
+  CHECK(tried.Output(read) == clean.Output(read));
 }
 
 k3::KimiK3Geometry OneHeadKda(int width) {
@@ -166,6 +198,58 @@ void TestKdaParts() {
   Values t = {1, 2, 3, 4};
   k3::KdaUpdate(t, Values{0.5f, 0.25f}, Values{1, 0}, Values{10, 20}, 0.5f);
   CHECK(MaxDiff(t, Values{5.25f, 10.5f, 0.75f, 1.0f}) < 1e-6f);
+}
+
+// A caller can use each operation without a whole model. So each one checks its own shapes before it reads or changes a
+// value.
+void TestKdaShapes() {
+  Values s = {1, 2, 3, 4};
+  const Values kept = s, two = {0.5f, 0.5f}, one = {1};
+  CHECK_REFUSES(k3::KdaUpdate(s, two, two, one, 1.0f), "value");
+  CHECK_REFUSES(k3::KdaUpdate(s, one, two, two, 1.0f), "decay");
+  CHECK_REFUSES(k3::KdaUpdate(s, two, one, two, 1.0f), "matrix");
+  CHECK(s == kept);
+  Values history(2, 0.0f);
+  CHECK_REFUSES(k3::CausalConvStep(Values{}, 0, history, two), "one tap");
+  CHECK_REFUSES(k3::CausalConvStep(Values(3), 2, history, two), "filter");
+  CHECK_REFUSES(k3::CausalConvStep(Values(6), 3, history, two), "history");
+
+  const auto g = TinyGeometry(false);
+  Random rng(9);
+  const k3::KdaWeights w = RandomKda(rng, g);
+  const Values x = rng.Values(size_t(g.hidden), 1.0f);
+  k3::KdaState state(g);
+  k3::KdaStep(w, g, state, x);
+  const k3::KdaState before = state;
+  const auto refuses = [&](auto edit, const char* name) {
+    auto broken = w;
+    edit(broken);
+    CHECK_REFUSES(k3::KdaStep(broken, g, state, x), name);
+    CHECK(state == before);
+  };
+  refuses([](auto& b) { b.q.pop_back(); }, "q has");
+  refuses([](auto& b) { b.conv.pop_back(); }, "conv has");
+  refuses([](auto& b) { b.b.resize(2 * 16); }, "b has");  // one write gate is missing
+  refuses([](auto& b) { b.a_log.resize(2); }, "a_log has");
+  refuses([](auto& b) { b.o_norm.pop_back(); }, "o_norm has");
+  refuses([](auto& b) { b.o.clear(); }, "o has");
+  auto broken = w;
+  broken.a_log.resize(2);
+  CHECK_REFUSES(k3::KdaDecay(broken, g, x), "a_log has");
+  broken = w;
+  broken.dt_bias.pop_back();
+  CHECK_REFUSES(k3::KdaDecay(broken, g, x), "dt_bias has");
+  CHECK_REFUSES(k3::KdaDecay(w, g, two), "size");
+  auto flat = g;
+  flat.kda_head_dim = 0;
+  CHECK_REFUSES(k3::KdaDecay(w, flat, x), "kda_head_dim");
+  CHECK_REFUSES(k3::KdaState{flat}, "kda_head_dim");
+  auto cut = state;
+  cut.matrix.pop_back();
+  CHECK_REFUSES(k3::KdaStep(w, g, cut, x), "matrix");
+  cut = state;
+  cut.history.pop_back();
+  CHECK_REFUSES(k3::KdaStep(w, g, cut, x), "the KDA history");
 }
 
 void TestKdaLayer() {
@@ -296,19 +380,80 @@ void TestAbsorbedEqualsDecompressed() {
   cache.index.clear();  // the cache of a dense layer
   CHECK_REFUSES(k3::GlobalAttention(w, index, g, rows[0], cache, 3, k3::AttentionPath::kAbsorbed), "index row");
   const Values one = {1};
-  CHECK_REFUSES(k3::SelectTokens({}, TinyGeometry(false), one, one, {}, 0), "index");  // K3 has no index
+  CHECK_REFUSES(k3::SelectTokens({}, TinyGeometry(false), one, one, {}, 0), "no token index");  // K3 has no index
+}
+
+void TestAttentionShapes() {
+  const auto g = TinyGeometry(true);
+  Random rng(12);
+  const auto w = RandomMla(rng, g);
+  const auto index = RandomIndexer(rng, g);
+  const Values x = rng.Values(size_t(g.hidden), 1.0f), latent = rng.Values(size_t(g.q_rank), 1.0f);
+  k3::GlobalCache cache;
+  k3::AppendGlobalRow(w, index, g, x, cache);
+  const k3::GlobalCache before = cache;
+  CHECK((k3::SelectTokens(index, g, x, latent, cache, 0) == std::vector<int>{0}));
+
+  auto flat = g;
+  flat.index_head_dim = 0;
+  CHECK_REFUSES(k3::SelectTokens(index, flat, x, latent, cache, 0), "index_head_dim");
+  const auto refuses_index = [&](auto edit, const char* name) {
+    auto broken = index;
+    edit(broken);
+    CHECK_REFUSES(k3::SelectTokens(broken, g, x, latent, cache, 0), name);
+    CHECK_REFUSES(k3::AppendGlobalRow(w, broken, g, x, cache), name);
+    CHECK_REFUSES(k3::GlobalAttention(w, broken, g, x, cache, 0, k3::AttentionPath::kAbsorbed), name);
+    CHECK(cache == before);
+  };
+  refuses_index([](auto& b) { b.wq_b.resize(4 * 6); }, "wq_b has");  // one of the two heads
+  refuses_index([](auto& b) { b.weights_proj.resize(16); }, "weights_proj has");
+  refuses_index([](auto& b) { b.wk.pop_back(); }, "wk has");
+  refuses_index([](auto& b) { b.k_norm_bias.pop_back(); }, "k_norm_bias has");
+  CHECK_REFUSES(k3::SelectTokens(index, g, x, std::span(latent).first(5), cache, 0), "size");
+  CHECK_REFUSES(k3::SelectTokens(index, g, std::span(x).first(8), latent, cache, 0), "size");
+  CHECK_REFUSES(k3::SelectTokens(index, g, x, latent, cache, 1), "index row");
+  CHECK_REFUSES(k3::SelectTokens(index, g, x, latent, cache, -1), "index row");
+
+  const auto refuses = [&](auto edit, const char* name) {
+    auto broken = w;
+    edit(broken);
+    for (const auto path : {k3::AttentionPath::kDecompressed, k3::AttentionPath::kAbsorbed})
+      CHECK_REFUSES(k3::GlobalAttention(broken, index, g, x, cache, 0, path), name);
+    CHECK_REFUSES(k3::AppendGlobalRow(broken, index, g, x, cache), name);
+    CHECK(cache == before);
+  };
+  refuses([](auto& b) { b.kv_b.resize(b.kv_b.size() / 2); }, "kv_b has");
+  refuses([](auto& b) { b.q_b.resize(b.q_b.size() / 2); }, "q_b has");
+  refuses([](auto& b) { b.gate.resize(b.gate.size() / 2); }, "gate has");
+  refuses([](auto& b) { b.o.clear(); }, "o has");
+  refuses([](auto& b) { b.kv_a_norm.clear(); }, "kv_a_norm has");
+  const auto refuses_cache = [&](auto edit) {
+    auto broken = cache;
+    edit(broken);
+    const auto damaged = broken;
+    CHECK_REFUSES(k3::GlobalAttention(w, index, g, x, broken, 0, k3::AttentionPath::kAbsorbed), "index row");
+    CHECK_REFUSES(k3::AppendGlobalRow(w, index, g, x, broken), "index row");
+    CHECK(broken == damaged);
+  };
+  refuses_cache([](auto& c) { c.rows.push_back(0); });
+  refuses_cache([](auto& c) { c.index.pop_back(); });
+  refuses_cache([](auto& c) { c.index.clear(); });
+  CHECK_REFUSES(k3::AppendGlobalRow(w, index, g, std::span(x).first(8), cache), "size");
+  CHECK_REFUSES(k3::GlobalAttention(w, index, g, x, cache, -1, k3::AttentionPath::kAbsorbed), "position");
+  auto narrow = g;
+  narrow.kv_rank = 0;
+  CHECK_REFUSES(k3::GlobalAttention(w, index, narrow, x, cache, 0, k3::AttentionPath::kAbsorbed), "kv_rank");
 }
 
 // The rank key at the cut is the scaled score as one FP32 value. 2,047 keys are clear winners, and two keys compete for
 // the last place. The scale is 1/sqrt(2), so the raw scores 1.5 + a and 1.5 + b are compared after that product.
 void TestRankPrecisionAtTheCut() {
   auto g = TinyGeometry(false);
+  g.hidden = g.q_rank = 1;
   g.index_heads = 1;
   g.index_head_dim = 2;
   g.index_topk = 2048;
-  k3::IndexerWeights index;
-  index.wq_b = {1, 1};
-  index.weights_proj = {1};
+  k3::IndexerWeights index{{1, 1}, {0, 0}, {1}, {1, 1}, {0, 0}};
   const Values one = {1};
   int ties = 0, later_wins = 0;
   for (int a = 0; a < 16; ++a) {
@@ -452,6 +597,80 @@ void TestRouting() {
   CHECK_REFUSES(k3::RouteExperts(w, g, x), "finite");
 }
 
+void TestMoeShapes() {
+  const auto g = TinyGeometry(false);
+  Random rng(14);
+  const auto w = RandomMoe(rng, g);
+  const Values x = rng.Values(size_t(g.hidden), 1.0f);
+  const auto broken = [&](auto edit) {
+    auto copy = w;
+    edit(copy);
+    return copy;
+  };
+  const auto short_bias = broken([](auto& b) { b.correction_bias.pop_back(); });
+  const auto short_router = broken([](auto& b) { b.router.resize(11 * 16); });
+  CHECK_REFUSES(k3::RouteExperts(short_bias, g, x), "correction_bias has");
+  CHECK_REFUSES(k3::RouteExperts(short_router, g, x), "router has");
+  CHECK_REFUSES(k3::RouteExperts(w, g, std::span(x).first(8)), "size");
+  auto none = g;
+  none.experts = 0;
+  CHECK_REFUSES(k3::RouteExperts(w, none, x), "experts");
+  CHECK_REFUSES(k3::LatentMoe(short_bias, g, x), "correction_bias has");
+  CHECK_REFUSES(k3::LatentMoe(broken([](auto& b) { b.experts.pop_back(); }), g, x), "experts has");
+  CHECK_REFUSES(k3::LatentMoe(broken([](auto& b) { b.experts[7].down.pop_back(); }), g, x), "experts.7 has");
+  CHECK_REFUSES(k3::LatentMoe(broken([](auto& b) { b.expand.clear(); }), g, x), "expand has");
+  CHECK_REFUSES(k3::LatentMoe(broken([](auto& b) { b.shared.up.pop_back(); }), g, x), "shared has");
+  // One gated MLP by itself.
+  const auto& m = w.experts[0];
+  const Values latent = rng.Values(size_t(g.latent_dim), 1.0f);
+  CHECK(k3::RunGlu(m, latent, 4.0f, 25.0f).size() == latent.size());
+  auto empty = m;
+  empty.down.clear();
+  CHECK_REFUSES(k3::RunGlu(empty, latent, 4.0f, 25.0f), "MLP has");
+  CHECK_REFUSES(k3::RunGlu({}, {}, 4.0f, 25.0f), "MLP has");
+  CHECK_REFUSES(k3::RunGlu(m, std::span(latent).first(4), 4.0f, 25.0f), "size");
+}
+
+// The router ranks the sum of the sigmoid and the bias as one FP32 value, and it keeps FP64 only for sums. So two
+// logits whose ranks round to one value are a tie, and the lower expert ID stays.
+void TestRouteRankPrecision() {
+  auto g = ManyExperts();
+  g.hidden = g.latent_dim = 1;
+  g.experts = 2;
+  g.experts_per_token = 1;
+  // The experts give opposite rows, so the sign of the output shows the choice.
+  const k3::GluMlp plus{1, 1, {2}, {2}, {1}}, minus{1, 1, {2}, {2}, {-1}}, off{1, 1, {0}, {0}, {0}};
+  k3::LatentMoeWeights w{{0, 0}, {0, 0}, {1}, {1}, {1}, off, {plus, minus}};
+  const Values one = {1};
+  const auto compare = [&](float first, float second, int want) {
+    w.router = {first, second};
+    CHECK(k3::RouteExperts(w, g, one).ids == std::vector<int>{want});
+    const Values got = k3::LatentMoe(w, g, one);
+    CHECK(got[0] * (want == 0 ? 1.0f : -1.0f) > 0.9f);
+    CHECK(oracle::MaxRelDiff(got, oracle::Moe(w, {1.0}, g)) < 1e-6);
+  };
+  int ties = 0, later_wins = 0;
+  for (const float bias : {0.0f, 1.0f}) {
+    w.correction_bias = {bias, bias};
+    const auto key = [&](int step) { return float(Logistic(step * 0x1p-24)) + bias; };
+    for (int a = 0; a <= 16; ++a) {
+      for (int b = a; b <= 16; ++b) {
+        const bool tie = key(a) == key(b);
+        (tie ? ties : later_wins) += 1;
+        compare(float(a) * 0x1p-24f, float(b) * 0x1p-24f, tie ? 0 : 1);
+      }
+    }
+  }
+  CHECK(ties > 40 && later_wins > 40);
+  // Far from zero, 1 + tanh(x / 2) cancels to nothing. The weights are small there and not zero.
+  w.correction_bias = {0, 0};
+  compare(-40.0f, -40.0f, 0);
+  compare(-40.0f, -39.0f, 1);
+  compare(40.0f, 40.0f, 0);
+  CHECK(Near(oracle::Logistic(-40.0) / std::exp(-40.0), 1.0) &&
+        Near(oracle::Logistic(3.0) + oracle::Logistic(-3.0), 1.0));
+}
+
 void TestLatentMoeOrder() {
   auto g = ManyExperts();
   Random rng(17);
@@ -491,14 +710,19 @@ int main() {
   TestNorms();
   TestAttnRes();
   TestAttnResSchedule();
+  TestRefusedResidualOutput();
   TestKdaParts();
+  TestKdaShapes();
   TestKdaLayer();
   TestExtraKeyChannels();
   TestAbsorbedEqualsDecompressed();
+  TestAttentionShapes();
   TestRankPrecisionAtTheCut();
   TestSelectTokens();
   TestDsaAtLimits();
   TestRouting();
+  TestMoeShapes();
+  TestRouteRankPrecision();
   TestLatentMoeOrder();
   return Report("kimi_k3_ref_ops");
 }

@@ -115,8 +115,7 @@ inline bool DtypeFits(TensorRole role, const std::string& dtype) {
 template <class EmitSpec>
 void ForEachTensorSpec(const KimiK3Descriptor& d, EmitSpec&& emit_spec) {
   const KimiK3Geometry& g = d.geometry;
-  RequireValid(g);
-  RequireMatches(g, d.schedule);
+  RequireDescriptor(d);
   if (!d.mxfp4_experts) throw std::invalid_argument("kimi_k3 inventory: the routed experts must be MXFP4");
   if (g.latent_dim % kMxfp4Group != 0 || g.moe_intermediate % kMxfp4Group != 0) {
     throw std::invalid_argument("kimi_k3 inventory: MXFP4 needs expert widths that are multiples of 32");
@@ -252,8 +251,10 @@ inline InventorySummary ValidateInventory(const KimiK3Descriptor& d, std::span<c
     detail::CheckSpec(spec, h);
     known[at->second] = 1;
     const uint64_t elements = detail::CheckedElements(h);
-    if (spec.role == TensorRole::kMxfp4Codes) sum.mxfp4_weights += 2 * elements;
-    if (spec.role == TensorRole::kDense) sum.dense_elements += elements;
+    // The logical count is twice the bytes, so the checked payload sum does not bound it.
+    if (spec.role == TensorRole::kMxfp4Codes)
+      sum.mxfp4_weights = CheckedSum({sum.mxfp4_weights, CheckedProduct({2, elements})});
+    if (spec.role == TensorRole::kDense) sum.dense_elements = CheckedSum({sum.dense_elements, elements});
   });
   for (size_t i = 0; i < headers.size(); ++i) {
     if (known[i]) continue;

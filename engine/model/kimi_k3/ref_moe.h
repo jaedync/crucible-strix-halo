@@ -6,6 +6,9 @@
 #include "ref_ops.h"
 
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace crucible::kimi_k3 {
@@ -25,9 +28,34 @@ struct Routes {
   std::vector<float> weights;
 };
 
+namespace detail {
+
+inline void RequireRouter(const LatentMoeWeights& w, std::string_view at, const KimiK3Geometry& g) {
+  RequireShape(w.router, at, "router", size_t(g.experts), size_t(g.hidden));
+  RequireShape(w.correction_bias, at, "correction_bias", size_t(g.experts));
+}
+
+inline void RequireMoe(const LatentMoeWeights& w, std::string_view at, const KimiK3Geometry& g) {
+  const size_t hidden = size_t(g.hidden), latent = size_t(g.latent_dim);
+  RequireRouter(w, at, g);
+  RequireShape(w.reduce, at, "reduce", latent, hidden);
+  RequireShape(w.norm, at, "norm", latent);
+  RequireShape(w.expand, at, "expand", hidden, latent);
+  RequireGlu(w.shared, at, "shared", g.hidden, g.moe_intermediate * g.shared_experts);
+  if (w.experts.size() != size_t(g.experts))
+    throw std::invalid_argument("kimi_k3 reference: " + std::string(at) +
+                                "experts has another count than the geometry");
+  for (int e = 0; e < g.experts; ++e)
+    RequireGlu(w.experts[size_t(e)], at, "experts", g.latent_dim, g.moe_intermediate, e);
+}
+
+}  // namespace detail
+
 inline Routes RouteExperts(const LatentMoeWeights& w, const KimiK3Geometry& g, std::span<const float> x) {
+  RequireValid(g);
+  detail::RequireRouter(w, "", g);
+  detail::RequireSize(x.size(), size_t(g.hidden), "the router input");
   std::vector<float> score = Multiply(w.router, x);
-  detail::RequireSize(score.size(), size_t(g.experts), "the router output");
   for (float& s : score) s = float(Sigmoid(s));
   Routes out;
   out.ids =
@@ -42,6 +70,8 @@ inline Routes RouteExperts(const LatentMoeWeights& w, const KimiK3Geometry& g, s
 }
 
 inline std::vector<float> LatentMoe(const LatentMoeWeights& w, const KimiK3Geometry& g, std::span<const float> x) {
+  RequireValid(g);
+  detail::RequireMoe(w, "", g);
   const Routes routes = RouteExperts(w, g, x);
   const std::vector<float> latent = Multiply(w.reduce, x);
   std::vector<double> sum(latent.size(), 0.0);

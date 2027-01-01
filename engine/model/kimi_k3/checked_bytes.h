@@ -23,7 +23,10 @@ inline uint64_t CheckedProduct(std::initializer_list<uint64_t> factors) {
   return total;
 }
 
-inline uint64_t CeilDivide(uint64_t value, uint64_t divisor) { return value / divisor + (value % divisor != 0); }
+inline uint64_t CeilDivide(uint64_t value, uint64_t divisor) {
+  if (divisor == 0) throw std::invalid_argument("kimi_k3: cannot divide a byte count by zero");
+  return value / divisor + (value % divisor != 0);
+}
 
 inline uint64_t AlignUp(uint64_t bytes, uint64_t alignment) {
   return CheckedProduct({CeilDivide(bytes, alignment), alignment});

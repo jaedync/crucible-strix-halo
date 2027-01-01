@@ -43,7 +43,11 @@ inline constexpr int kMaxDimension = 1 << 24;
 inline constexpr int64_t kMaxWidth = int64_t(1) << 26;  // a product of two dimensions
 
 // Rows of the Attention Residual sources at the output: each block sum, the embedding row and the open sum.
-inline int AttnResRows(int layers, int block) { return (layers + block - 1) / block + 1; }
+inline int AttnResRows(int layers, int block) {
+  if (layers < 1 || block < 1)
+    throw std::invalid_argument("kimi_k3 geometry: the layer count and the residual block must be positive");
+  return (layers - 1) / block + 2;
+}
 
 inline void RequireValid(const KimiK3Geometry& g) {
   const auto refuse = [](const std::string& why) { throw std::invalid_argument("kimi_k3 geometry: " + why); };
@@ -99,9 +103,14 @@ inline void RequireValid(const KimiK3Geometry& g) {
 enum class AttentionKind { kKda, kGatedMla, kGatedDsa };
 enum class MlpKind { kDense, kLatentMoe };
 
+namespace detail {
+
+// For a geometry that RequireValid accepts.
 inline MlpKind MlpKindAt(const KimiK3Geometry& g, int layer) {
   return layer >= g.first_k_dense && layer % g.moe_layer_freq == 0 ? MlpKind::kLatentMoe : MlpKind::kDense;
 }
+
+}  // namespace detail
 
 struct KimiK3Schedule {
   std::vector<AttentionKind> attention;  // zero-based layer index
@@ -136,7 +145,7 @@ inline KimiK3Schedule BuildKimiK3Schedule(const KimiK3Geometry& g, std::span<con
   assign(global_layers, g.HasDsa() ? AttentionKind::kGatedDsa : AttentionKind::kGatedMla);
   for (int l = 0; l < g.layers; ++l) {
     if (!listed[size_t(l)]) refuse("layer " + std::to_string(l + 1) + " has no attention kind");
-    s.mlp.push_back(MlpKindAt(g, l));
+    s.mlp.push_back(detail::MlpKindAt(g, l));
     s.moe_layers += s.mlp.back() == MlpKind::kLatentMoe;
   }
   s.kda_layers = int(kda_layers.size());
@@ -152,7 +161,7 @@ inline void RequireMatches(const KimiK3Geometry& g, const KimiK3Schedule& s) {
   int kda = 0, moe = 0;
   for (int l = 0; ok && l < g.layers; ++l) {
     const AttentionKind attention = s.attention[size_t(l)];
-    ok = (attention == AttentionKind::kKda || attention == global) && s.mlp[size_t(l)] == MlpKindAt(g, l);
+    ok = (attention == AttentionKind::kKda || attention == global) && s.mlp[size_t(l)] == detail::MlpKindAt(g, l);
     kda += attention == AttentionKind::kKda;
     moe += s.mlp[size_t(l)] == MlpKind::kLatentMoe;
   }

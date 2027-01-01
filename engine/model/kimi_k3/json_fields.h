@@ -22,7 +22,17 @@ struct JsonValue {
   std::string text;               // a string, or a number as the file writes it
   std::vector<std::string> keys;  // of an object; items[i] belongs to keys[i]
   std::vector<JsonValue> items;
-  bool operator==(const JsonValue&) const = default;
+  // The keys of an object have no order, and ReadJsonValue refuses a key that is listed twice. An array has an order.
+  friend bool operator==(const JsonValue& a, const JsonValue& b) {
+    if (a.kind != b.kind || a.boolean != b.boolean || a.text != b.text || a.items.size() != b.items.size())
+      return false;
+    if (a.kind != Kind::kObject) return a.items == b.items;
+    for (size_t i = 0; i < a.keys.size(); ++i) {
+      const auto at = std::find(b.keys.begin(), b.keys.end(), a.keys[i]);
+      if (at == b.keys.end() || !(a.items[i] == b.items[size_t(at - b.keys.begin())])) return false;
+    }
+    return true;
+  }
 };
 
 namespace detail {

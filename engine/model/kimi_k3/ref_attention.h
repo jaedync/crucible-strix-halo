@@ -7,6 +7,7 @@
 
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace crucible::kimi_k3 {
@@ -41,10 +42,49 @@ enum class AttentionPath { kDecompressed, kAbsorbed };
 
 inline size_t CacheRowWidth(const KimiK3Geometry& g) { return size_t(g.kv_rank) + size_t(g.qk_extra_dim); }
 
+namespace detail {
+
+inline void RequireMla(const MlaWeights& w, std::string_view at, const KimiK3Geometry& g) {
+  const size_t hidden = size_t(g.hidden), heads = size_t(g.mla_heads), out = heads * size_t(g.v_dim);
+  const size_t q_rank = size_t(g.q_rank), kv_rank = size_t(g.kv_rank);
+  RequireShape(w.q_a, at, "q_a", q_rank, hidden);
+  RequireShape(w.q_a_norm, at, "q_a_norm", q_rank);
+  RequireShape(w.q_b, at, "q_b", heads * size_t(g.QkDim()), q_rank);
+  RequireShape(w.kv_a, at, "kv_a", CacheRowWidth(g), hidden);
+  RequireShape(w.kv_a_norm, at, "kv_a_norm", kv_rank);
+  RequireShape(w.kv_b, at, "kv_b", heads * (size_t(g.qk_nope_dim) + size_t(g.v_dim)), kv_rank);
+  RequireShape(w.gate, at, "gate", out, hidden);
+  RequireShape(w.o, at, "o", hidden, out);
+}
+
+inline void RequireIndexer(const IndexerWeights& w, std::string_view at, const KimiK3Geometry& g) {
+  const size_t hidden = size_t(g.hidden), heads = size_t(g.index_heads), d = size_t(g.index_head_dim);
+  RequireShape(w.wq_b, at, "wq_b", heads * d, size_t(g.q_rank));
+  RequireShape(w.wk, at, "wk", d, hidden);
+  RequireShape(w.weights_proj, at, "weights_proj", heads, hidden);
+  RequireShape(w.k_norm_gain, at, "k_norm_gain", d);
+  RequireShape(w.k_norm_bias, at, "k_norm_bias", d);
+}
+
+// What each operation of a global layer checks first. Returns the number of tokens in the cache.
+inline size_t RequireGlobalLayer(const MlaWeights& w, const IndexerWeights& indexer, const KimiK3Geometry& g,
+                                 std::span<const float> x, const GlobalCache& cache) {
+  RequireValid(g);
+  RequireMla(w, "", g);
+  if (g.HasDsa()) RequireIndexer(indexer, "", g);
+  RequireSize(x.size(), size_t(g.hidden), "the input of the global layer");
+  const size_t width = CacheRowWidth(g), tokens = cache.rows.size() / width;
+  if (cache.rows.size() != tokens * width || cache.index.size() != tokens * size_t(g.index_head_dim))
+    throw std::invalid_argument("kimi_k3 reference: the cache needs one row and one index row for each token");
+  return tokens;
+}
+
+}  // namespace detail
+
 inline void AppendGlobalRow(const MlaWeights& w, const IndexerWeights& indexer, const KimiK3Geometry& g,
                             std::span<const float> x, GlobalCache& cache) {
+  detail::RequireGlobalLayer(w, indexer, g, x, cache);
   const std::vector<float> kv = Multiply(w.kv_a, x);
-  detail::RequireSize(kv.size(), CacheRowWidth(g), "the cached row");
   const std::vector<float> latent = RmsNorm(std::span(kv).first(size_t(g.kv_rank)), w.kv_a_norm, g.rms_eps);
   cache.rows.insert(cache.rows.end(), latent.begin(), latent.end());
   cache.rows.insert(cache.rows.end(), kv.begin() + g.kv_rank, kv.end());
@@ -58,9 +98,13 @@ inline void AppendGlobalRow(const MlaWeights& w, const IndexerWeights& indexer, 
 // precision of a kernel: scores that differ only below that precision are a tie, and the lower token ID stays.
 inline std::vector<int> SelectTokens(const IndexerWeights& indexer, const KimiK3Geometry& g, std::span<const float> x,
                                      std::span<const float> query_latent, const GlobalCache& cache, int position) {
-  const size_t heads = size_t(g.index_heads), d = size_t(g.index_head_dim);
+  RequireValid(g);
   if (!g.HasDsa()) throw std::invalid_argument("kimi_k3 reference: the geometry has no token index");
-  if (cache.index.size() / d <= size_t(position))
+  detail::RequireIndexer(indexer, "", g);
+  detail::RequireSize(x.size(), size_t(g.hidden), "the input of the token index");
+  detail::RequireSize(query_latent.size(), size_t(g.q_rank), "the query row of the token index");
+  const size_t heads = size_t(g.index_heads), d = size_t(g.index_head_dim);
+  if (position < 0 || cache.index.size() % d != 0 || cache.index.size() / d <= size_t(position))
     throw std::invalid_argument("kimi_k3 reference: the query position has no index row");
   const std::vector<float> query = Multiply(indexer.wq_b, query_latent),
                            head_weight = Multiply(indexer.weights_proj, x);
@@ -135,9 +179,9 @@ inline std::vector<double> AbsorbedHead(const KimiK3Geometry& g, std::span<const
 inline std::vector<float> GlobalAttention(const MlaWeights& w, const IndexerWeights& indexer, const KimiK3Geometry& g,
                                           std::span<const float> x, const GlobalCache& cache, int position,
                                           AttentionPath path, std::vector<int>* selected = nullptr) {
-  if (position < 0 || size_t(position) >= cache.rows.size() / CacheRowWidth(g)) {
+  const size_t cached = detail::RequireGlobalLayer(w, indexer, g, x, cache);
+  if (position < 0 || size_t(position) >= cached)
     throw std::invalid_argument("kimi_k3 reference: the query position has no cached row");
-  }
   const std::vector<float> query_latent = RmsNorm(Multiply(w.q_a, x), w.q_a_norm, g.rms_eps);
   const std::vector<float> query = Multiply(w.q_b, query_latent), gate = Multiply(w.gate, x);
   std::vector<int> tokens;

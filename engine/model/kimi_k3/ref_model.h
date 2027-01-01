@@ -8,9 +8,14 @@
 #include "ref_kda.h"
 #include "ref_moe.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace crucible::kimi_k3 {
@@ -38,76 +43,10 @@ struct KimiK3RefWeights {
 
 namespace detail {
 
-inline void RequireShape(const std::vector<float>& values, const std::string& name, size_t rows, size_t cols = 1) {
-  if (values.size() == rows * cols) return;
-  throw std::invalid_argument("kimi_k3 reference: " + name + " has " + std::to_string(values.size()) +
-                              " values, expected " + std::to_string(rows) + " x " + std::to_string(cols));
-}
-
-inline void RequireGlu(const GluMlp& m, const std::string& name, int in, int mid) {
-  if (m.in != in || m.mid != mid)
-    throw std::invalid_argument("kimi_k3 reference: " + name + " has another width than the geometry");
-  RequireShape(m.gate, name + ".gate", size_t(mid), size_t(in));
-  RequireShape(m.up, name + ".up", size_t(mid), size_t(in));
-  RequireShape(m.down, name + ".down", size_t(in), size_t(mid));
-}
-
-inline void RequireRead(const ResidualRead& read, const std::string& name, size_t hidden) {
-  RequireShape(read.norm, name + ".norm", hidden);
-  RequireShape(read.projection, name + ".projection", hidden);
-}
-
-inline void RequireKda(const KdaWeights& w, const std::string& at, const KimiK3Geometry& g) {
-  const size_t hidden = size_t(g.hidden), width = size_t(g.KdaWidth()), heads = size_t(g.kda_heads),
-               d = size_t(g.kda_head_dim);
-  RequireShape(w.q, at + "q", width, hidden);
-  RequireShape(w.k, at + "k", width, hidden);
-  RequireShape(w.v, at + "v", width, hidden);
-  RequireShape(w.g, at + "g", width, hidden);
-  RequireShape(w.b, at + "b", heads, hidden);
-  RequireShape(w.f_a, at + "f_a", d, hidden);
-  RequireShape(w.f_b, at + "f_b", width, d);
-  RequireShape(w.o, at + "o", hidden, width);
-  RequireShape(w.conv, at + "conv", 3 * width, size_t(g.kda_conv_taps));
-  if (!(w.a_log.size() == d && d > heads)) RequireShape(w.a_log, at + "a_log", heads);
-  RequireShape(w.dt_bias, at + "dt_bias", width);
-  RequireShape(w.o_norm, at + "o_norm", d);
-}
-
-inline void RequireMla(const MlaWeights& w, const std::string& at, const KimiK3Geometry& g) {
-  const size_t hidden = size_t(g.hidden), heads = size_t(g.mla_heads), out = heads * size_t(g.v_dim);
-  const size_t q_rank = size_t(g.q_rank), kv_rank = size_t(g.kv_rank);
-  RequireShape(w.q_a, at + "q_a", q_rank, hidden);
-  RequireShape(w.q_a_norm, at + "q_a_norm", q_rank);
-  RequireShape(w.q_b, at + "q_b", heads * size_t(g.QkDim()), q_rank);
-  RequireShape(w.kv_a, at + "kv_a", CacheRowWidth(g), hidden);
-  RequireShape(w.kv_a_norm, at + "kv_a_norm", kv_rank);
-  RequireShape(w.kv_b, at + "kv_b", heads * (size_t(g.qk_nope_dim) + size_t(g.v_dim)), kv_rank);
-  RequireShape(w.gate, at + "gate", out, hidden);
-  RequireShape(w.o, at + "o", hidden, out);
-}
-
-inline void RequireIndexer(const IndexerWeights& w, const std::string& at, const KimiK3Geometry& g) {
-  const size_t hidden = size_t(g.hidden), heads = size_t(g.index_heads), d = size_t(g.index_head_dim);
-  RequireShape(w.wq_b, at + "wq_b", heads * d, size_t(g.q_rank));
-  RequireShape(w.wk, at + "wk", d, hidden);
-  RequireShape(w.weights_proj, at + "weights_proj", heads, hidden);
-  RequireShape(w.k_norm_gain, at + "k_norm_gain", d);
-  RequireShape(w.k_norm_bias, at + "k_norm_bias", d);
-}
-
-inline void RequireMoe(const LatentMoeWeights& w, const std::string& at, const KimiK3Geometry& g) {
-  const size_t hidden = size_t(g.hidden), experts = size_t(g.experts), latent = size_t(g.latent_dim);
-  RequireShape(w.router, at + "router", experts, hidden);
-  RequireShape(w.correction_bias, at + "correction_bias", experts);
-  RequireShape(w.reduce, at + "reduce", latent, hidden);
-  RequireShape(w.norm, at + "norm", latent);
-  RequireShape(w.expand, at + "expand", hidden, latent);
-  RequireGlu(w.shared, at + "shared", g.hidden, g.moe_intermediate * g.shared_experts);
-  if (w.experts.size() != experts)
-    throw std::invalid_argument("kimi_k3 reference: " + at + "experts has another count than the geometry");
-  for (size_t e = 0; e < experts; ++e)
-    RequireGlu(w.experts[e], at + "experts." + std::to_string(e), g.latent_dim, g.moe_intermediate);
+inline void RequireRead(const ResidualRead& read, std::string_view at, std::string_view name, size_t hidden) {
+  const std::string part = std::string(at) + std::string(name);
+  RequireShape(read.norm, part, ".norm", hidden);
+  RequireShape(read.projection, part, ".projection", hidden);
 }
 
 }  // namespace detail
@@ -117,16 +56,16 @@ inline void RequireShapes(const KimiK3RefWeights& w) {
   RequireValid(g);
   RequireMatches(g, w.schedule);
   const size_t hidden = size_t(g.hidden);
-  detail::RequireShape(w.embed, "embed", size_t(g.vocab), hidden);
+  detail::RequireShape(w.embed, "", "embed", size_t(g.vocab), hidden);
   if (w.layers.size() != size_t(g.layers))
     throw std::invalid_argument("kimi_k3 reference: layers has another count than the geometry");
   for (size_t l = 0; l < w.layers.size(); ++l) {
     const LayerWeights& lw = w.layers[l];
     const std::string at = "layer " + std::to_string(l) + " ";
-    detail::RequireShape(lw.input_norm, at + "input_norm", hidden);
-    detail::RequireShape(lw.post_attention_norm, at + "post_attention_norm", hidden);
-    detail::RequireRead(lw.attention_read, at + "attention_read", hidden);
-    detail::RequireRead(lw.mlp_read, at + "mlp_read", hidden);
+    detail::RequireShape(lw.input_norm, at, "input_norm", hidden);
+    detail::RequireShape(lw.post_attention_norm, at, "post_attention_norm", hidden);
+    detail::RequireRead(lw.attention_read, at, "attention_read", hidden);
+    detail::RequireRead(lw.mlp_read, at, "mlp_read", hidden);
     if (w.schedule.attention[l] == AttentionKind::kKda) {
       detail::RequireKda(lw.kda, at + "kda.", g);
     } else {
@@ -134,14 +73,14 @@ inline void RequireShapes(const KimiK3RefWeights& w) {
       if (g.HasDsa()) detail::RequireIndexer(lw.indexer, at + "indexer.", g);
     }
     if (w.schedule.mlp[l] == MlpKind::kDense) {
-      detail::RequireGlu(lw.dense, at + "dense", g.hidden, g.dense_intermediate);
+      detail::RequireGlu(lw.dense, at, "dense", g.hidden, g.dense_intermediate);
     } else {
       detail::RequireMoe(lw.moe, at + "moe.", g);
     }
   }
-  detail::RequireRead(w.output_read, "output_read", hidden);
-  detail::RequireShape(w.final_norm, "final_norm", hidden);
-  detail::RequireShape(w.lm_head, "lm_head", size_t(g.vocab), hidden);
+  detail::RequireRead(w.output_read, "", "output_read", hidden);
+  detail::RequireShape(w.final_norm, "", "final_norm", hidden);
+  detail::RequireShape(w.lm_head, "", "lm_head", size_t(g.vocab), hidden);
 }
 
 // One sequence. Each layer uses its KDA state or its global cache; the other one stays empty. A state has no record of the
@@ -152,10 +91,10 @@ struct KimiK3State {
   std::vector<int> tokens;
   std::vector<KdaState> kda;
   std::vector<GlobalCache> global;
-  KimiK3State(const KimiK3Geometry& g, const KimiK3Schedule& s)
-      : geometry(g), schedule(s), kda(size_t(g.layers)), global(size_t(g.layers)) {
-    RequireValid(g);
+  KimiK3State(const KimiK3Geometry& g, const KimiK3Schedule& s) : geometry(g), schedule(s) {
     RequireMatches(g, s);
+    kda.resize(size_t(g.layers));
+    global.resize(size_t(g.layers));
     for (size_t l = 0; l < kda.size(); ++l) {
       if (s.attention[l] == AttentionKind::kKda) kda[l] = KdaState(g);
     }
@@ -164,13 +103,15 @@ struct KimiK3State {
 };
 
 // The recurrent part of a state at a token prefix. A recurrent state cannot go back, and a cache of token rows can: a
-// restore cuts the rows that the slot still has. Those rows can come from a later pass over the same tokens. When the two
-// passes used different attention paths, they agree only within rounding, and so does the restored state.
+// restore cuts the rows that the slot still has. Equal token IDs do not prove that those rows are of the same pass: a
+// later pass can use another attention path, and one rounding difference can change a route. So the checkpoint also has
+// a digest of the rows, which has a fixed size like the rest of it.
 struct KimiK3Checkpoint {
   KimiK3Geometry geometry;
   KimiK3Schedule schedule;
   std::vector<int> tokens;
   std::vector<KdaState> kda;
+  uint64_t rows_digest = 0;
 };
 
 namespace detail {
@@ -190,6 +131,21 @@ inline bool KdaStatesFit(const std::vector<KdaState>& kda, const KimiK3Geometry&
   return true;
 }
 
+inline bool IsFinite(std::span<const float> values) {
+  return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); });
+}
+
+inline bool IsFinite(const std::vector<KdaState>& kda) {
+  return std::all_of(kda.begin(), kda.end(),
+                     [](const KdaState& layer) { return IsFinite(layer.matrix) && IsFinite(layer.history); });
+}
+
+inline bool IsFinite(const KimiK3State& state) {
+  return IsFinite(state.kda) && std::all_of(state.global.begin(), state.global.end(), [](const GlobalCache& cache) {
+           return IsFinite(cache.rows) && IsFinite(cache.index);
+         });
+}
+
 inline void RequireSoundState(const KimiK3State& state) {
   const KimiK3Geometry& g = state.geometry;
   bool ok = KdaStatesFit(state.kda, g, state.schedule) && state.global.size() == size_t(g.layers);
@@ -199,6 +155,26 @@ inline void RequireSoundState(const KimiK3State& state) {
          state.global[l].index.size() == tokens * size_t(g.index_head_dim);
   }
   if (!ok) RefuseDamaged("the state");
+  if (!IsFinite(state)) throw std::invalid_argument("kimi_k3 reference: the state has a value that is not finite");
+}
+
+// Of the global rows of the first tokens, over the bits of each value. Each step maps different digests to different
+// digests, so one changed value always changes the result. Two sets of rows with more changes share a digest with a
+// chance of about 2^-64.
+inline uint64_t DigestGlobalRows(const KimiK3State& state, size_t tokens) {
+  uint64_t digest = 0;
+  const auto add = [&](const std::vector<float>& values, size_t row) {
+    for (size_t i = 0; i < tokens * row; ++i) {
+      digest = (digest ^ std::bit_cast<uint32_t>(values[i])) * 0x9E3779B97F4A7C15ull;
+      digest ^= digest >> 32;
+    }
+  };
+  for (size_t l = 0; l < state.global.size(); ++l) {
+    if (state.schedule.attention[l] == AttentionKind::kKda) continue;
+    add(state.global[l].rows, CacheRowWidth(state.geometry));
+    add(state.global[l].index, size_t(state.geometry.index_head_dim));
+  }
+  return digest;
 }
 
 inline void CutGlobalRows(KimiK3State& state, size_t tokens) {
@@ -211,9 +187,12 @@ inline void CutGlobalRows(KimiK3State& state, size_t tokens) {
 }  // namespace detail
 
 inline KimiK3Checkpoint SaveCheckpoint(const KimiK3State& state) {
-  return {state.geometry, state.schedule, state.tokens, state.kda};
+  detail::RequireSoundState(state);
+  return {state.geometry, state.schedule, state.tokens, state.kda,
+          detail::DigestGlobalRows(state, state.tokens.size())};
 }
 
+// Gives back exactly the state of the save, or throws and changes nothing. After a refusal, run the tokens again.
 inline void RestoreCheckpoint(const KimiK3Checkpoint& saved, KimiK3State& state) {
   if (!(saved.geometry == state.geometry) || !(saved.schedule == state.schedule)) {
     throw std::invalid_argument("kimi_k3 reference: the checkpoint and the state are of different models");
@@ -223,7 +202,11 @@ inline void RestoreCheckpoint(const KimiK3Checkpoint& saved, KimiK3State& state)
     throw std::invalid_argument("kimi_k3 reference: the checkpoint is not a prefix of the state");
   }
   if (!detail::KdaStatesFit(saved.kda, saved.geometry, saved.schedule)) detail::RefuseDamaged("the checkpoint");
+  if (!detail::IsFinite(saved.kda))
+    throw std::invalid_argument("kimi_k3 reference: the checkpoint has a value that is not finite");
   detail::RequireSoundState(state);
+  if (detail::DigestGlobalRows(state, saved.tokens.size()) != saved.rows_digest)
+    throw std::invalid_argument("kimi_k3 reference: the slot has other rows for the tokens of the checkpoint");
   std::vector<KdaState> kda = saved.kda;  // the copy can throw; the rest cannot
   state.kda = std::move(kda);
   state.tokens.resize(saved.tokens.size());
@@ -288,8 +271,9 @@ inline std::vector<float> RunLayers(const KimiK3RefWeights& w, std::span<const i
 
 }  // namespace detail
 
-// Appends the tokens to the state and returns the logits [tokens, vocab]. When an error stops the pass, the state is the
-// same as before the call. The weights are read-only, so several threads can share them with one state each.
+// Appends the tokens to the state and returns the logits [tokens, vocab]. When an error stops the pass, or when a logit
+// or a new state value is not finite, the function throws and the state is the same as before the call. The weights are
+// read-only, so several threads can share them with one state each.
 inline std::vector<float> Forward(const KimiK3RefWeights& w, std::span<const int> tokens, KimiK3State& state,
                                   AttentionPath path, ForwardTrace* trace = nullptr) {
   RequireShapes(w);
@@ -308,6 +292,8 @@ inline std::vector<float> Forward(const KimiK3RefWeights& w, std::span<const int
   std::vector<KdaState> before = state.kda;
   try {
     std::vector<float> logits = detail::RunLayers(w, tokens, state, path, trace);
+    if (!detail::IsFinite(logits) || !detail::IsFinite(state))
+      throw std::runtime_error("kimi_k3 reference: the pass gave a value that is not finite");
     state.tokens.insert(state.tokens.end(), tokens.begin(), tokens.end());
     return logits;
   } catch (...) {

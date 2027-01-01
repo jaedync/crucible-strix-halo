@@ -3,6 +3,7 @@
 #include "fixture.h"
 #include "oracle.h"
 
+#include <limits>
 #include <memory>
 #include <thread>
 
@@ -186,8 +187,13 @@ void TestRestore() {
   // The same damage in the state and in its checkpoint does not hide it.
   auto unscheduled = state;
   unscheduled.schedule.attention.clear();
-  const auto same_damage = k3::SaveCheckpoint(unscheduled);
+  CHECK_REFUSES(k3::SaveCheckpoint(unscheduled), "schedule");
+  auto same_damage = k3::SaveCheckpoint(state);
+  same_damage.schedule = unscheduled.schedule;
   CHECK_REFUSES(k3::RestoreCheckpoint(same_damage, unscheduled), "schedule");
+  auto no_layers = w.geometry;
+  no_layers.layers = -1;
+  CHECK_REFUSES(k3::KimiK3State(no_layers, w.schedule), "layers");
 
   // A damaged state or checkpoint is refused before a pass reads it.
   auto damaged = saved;
@@ -206,6 +212,69 @@ void TestRestore() {
   CHECK_REFUSES(broken_state([](auto& s) { s.global[3].rows.pop_back(); })(), "damaged");
   CHECK_REFUSES(broken_state([](auto& s) { s.global[3].index.clear(); })(), "damaged");
   CHECK_REFUSES(broken_state([](auto& s) { s.tokens.pop_back(); })(), "damaged");
+}
+
+// Weights where a rounding difference between the two attention paths changes the route of token 1 in layer 3, and with
+// it the rows of the later global layers.
+k3::KimiK3RefWeights CloseRoutes() {
+  auto g = TinyGeometry(true);
+  g.experts_per_token = 1;
+  auto w = RandomWeights(g, 15);
+  auto& moe = w.layers[3].moe;
+  std::fill(moe.router.begin(), moe.router.end(), 0.0f);
+  std::fill(moe.correction_bias.begin(), moe.correction_bias.end(), 0.0f);
+  moe.router[28] = -0x1.037d96p+1f;
+  moe.router[29] = 0x1.052f36p+0f;
+  return w;
+}
+
+// The slot can run the prefix of a checkpoint again and get other rows for the same tokens. The recurrent state of the
+// first pass does not belong to the rows of the second pass.
+void TestRestoreAfterAnotherPass() {
+  const auto w = CloseRoutes();
+  k3::KimiK3State state(w.geometry, w.schedule);
+  const auto empty = k3::SaveCheckpoint(state);
+  k3::Forward(w, Tokens{1}, state, AttentionPath::kDecompressed);
+  const auto saved = k3::SaveCheckpoint(state);
+  const auto first = state;
+
+  // An ordinary rollback keeps the rows of the prefix, so the slot is exactly what it was, and so is the next pass.
+  k3::Forward(w, Tokens{8, 2, 5}, state, AttentionPath::kAbsorbed);
+  k3::RestoreCheckpoint(saved, state);
+  CHECK(state == first);
+  auto straight = first;
+  CHECK(k3::Forward(w, Tokens{8}, state, AttentionPath::kDecompressed) ==
+        k3::Forward(w, Tokens{8}, straight, AttentionPath::kDecompressed));
+
+  // The other path gives other rows for token 1. A restore would join the two passes.
+  k3::RestoreCheckpoint(empty, state);
+  k3::Forward(w, Tokens{1}, state, AttentionPath::kAbsorbed);
+  CHECK(state.tokens == first.tokens && !(state.global == first.global));
+  const auto second = state;
+  CHECK_REFUSES(k3::RestoreCheckpoint(saved, state), "other rows");
+  CHECK(state == second);
+  k3::Forward(w, Tokens{8}, state, AttentionPath::kDecompressed);
+  CHECK_REFUSES(k3::RestoreCheckpoint(saved, state), "other rows");  // also when the slot is longer
+
+  // One changed bit in any global row or index row of the prefix is enough.
+  for (size_t l = 0; l < first.global.size(); ++l) {
+    for (const auto part : {&k3::GlobalCache::rows, &k3::GlobalCache::index}) {
+      for (const bool last : {false, true}) {
+        auto other = first;
+        Values& values = other.global[l].*part;
+        if (values.empty()) continue;  // a KDA layer
+        float& value = last ? values.back() : values.front();
+        value = std::nextafter(value, 9.0f);
+        CHECK_REFUSES(k3::RestoreCheckpoint(saved, other), "other rows");
+      }
+    }
+  }
+
+  // The same path gives the same rows again, and then the checkpoint is valid again.
+  k3::RestoreCheckpoint(empty, state);
+  k3::Forward(w, Tokens{1, 4}, state, AttentionPath::kDecompressed);
+  k3::RestoreCheckpoint(saved, state);
+  CHECK(state == first);
 }
 
 void TestRefusedInput() {
@@ -262,6 +331,88 @@ void TestRollbackAfterError() {
         k3::Forward(w, Tokens{9, 2}, clean, AttentionPath::kAbsorbed));
 }
 
+// A value that is not finite can appear after the last ranking, where no top-k finds it. The pass must still fail as a
+// whole.
+void TestRefusedResults() {
+  const auto w = RandomWeights(TinyGeometry(true), 61);
+  const Tokens prompt = {3, 1, 4, 1, 5}, next = {9, 2};
+  k3::KimiK3State state(w.geometry, w.schedule);
+  k3::Forward(w, prompt, state, AttentionPath::kAbsorbed);
+  const auto before = state;
+  const Values want = k3::Forward(w, next, *std::make_unique<k3::KimiK3State>(state), AttentionPath::kAbsorbed);
+  const auto refuses = [&](auto edit) {
+    auto broken = w;
+    edit(broken);
+    CHECK_REFUSES(k3::Forward(broken, next, state, AttentionPath::kAbsorbed), "finite");
+    CHECK(state == before);
+  };
+  refuses([](auto& b) { b.layers.back().moe.shared.down[0] = NAN; });
+  refuses([](auto& b) { b.lm_head[0] = NAN; });
+  refuses([](auto& b) { std::fill_n(b.lm_head.begin(), 16, std::numeric_limits<float>::max()); });  // finite weights
+  CHECK(k3::Forward(w, next, state, AttentionPath::kAbsorbed) == want);
+
+  // The padded tail of A_log has no meaning, so it is not a damaged weight.
+  auto padded = w;
+  for (auto& layer : padded.layers)
+    if (!layer.kda.a_log.empty()) layer.kda.a_log.push_back(NAN);
+  state = before;
+  CHECK(k3::Forward(padded, next, state, AttentionPath::kAbsorbed) == want);
+
+  // A damaged slot or checkpoint is refused before a pass or a restore uses it.
+  const auto saved = k3::SaveCheckpoint(before);
+  state = before;
+  for (const float bad : {NAN, INFINITY}) {
+    auto copy = saved;
+    copy.kda[0].matrix[0] = bad;
+    CHECK_REFUSES(k3::RestoreCheckpoint(copy, state), "finite");
+    copy = saved;
+    copy.kda[6].history.back() = bad;
+    CHECK_REFUSES(k3::RestoreCheckpoint(copy, state), "finite");
+    CHECK(state == before);
+    const auto damaged = [&](auto edit) {
+      auto slot = before;
+      edit(slot);
+      CHECK_REFUSES(k3::Forward(w, next, slot, AttentionPath::kAbsorbed), "the state has a value that is not finite");
+      CHECK_REFUSES(k3::SaveCheckpoint(slot), "the state has a value that is not finite");
+      CHECK_REFUSES(k3::RestoreCheckpoint(saved, slot), "the state has a value that is not finite");
+      CHECK(slot.tokens == prompt);
+    };
+    damaged([&](auto& s) { s.kda[0].matrix[0] = bad; });
+    damaged([&](auto& s) { s.kda[6].history.back() = bad; });
+    damaged([&](auto& s) { s.global[3].rows[0] = bad; });
+    damaged([&](auto& s) { s.global[8].index.back() = bad; });
+  }
+}
+
+// A new row can overflow while all logits are finite, because no query of this pass selected it. A later pass could.
+void TestRefusedRow() {
+  auto g = TinyGeometry(true);
+  g.index_topk = 1;
+  auto w = RandomWeights(g, 62);
+  auto& last = w.layers.back();
+  std::fill(last.indexer.weights_proj.begin(), last.indexer.weights_proj.end(), 0.0f);  // all tie: token 0 wins
+  for (float& gain : last.input_norm) gain = 8.0f;
+  const Tokens tokens = {3, 9};
+  const auto inputs = oracle::Run(w, tokens).attention_input.back();
+  size_t channel = 0;
+  const auto size = [&](size_t t, size_t i) { return std::fabs(inputs[t][i]); };
+  for (size_t i = 0; i < inputs[1].size(); ++i) {
+    if (size(1, i) - size(0, i) > size(1, channel) - size(0, channel)) channel = i;
+  }
+  const double between = (size(0, channel) + size(1, channel)) / 2;
+  CHECK(between > 1.0 && size(1, channel) > 1.01 * size(0, channel));
+  // The first extra key channel is finite for token 0 and past the FP32 range for token 1.
+  float* row = &last.mla.kv_a[size_t(g.kv_rank) * size_t(g.hidden)];
+  std::fill_n(row, g.hidden, 0.0f);
+  row[channel] = float(std::numeric_limits<float>::max() / between);
+
+  k3::KimiK3State state(g, w.schedule);
+  const auto before = state;
+  CHECK_REFUSES(k3::Forward(w, tokens, state, AttentionPath::kAbsorbed), "the pass gave a value that is not finite");
+  CHECK(state == before);
+  for (const float logit : k3::Forward(w, Tokens{3}, state, AttentionPath::kAbsorbed)) CHECK(std::isfinite(logit));
+}
+
 // Random orders of steps, errors, saves and restores on one slot. After each step the last logits equal a fresh run.
 void TestEventOrders() {
   const auto w = RandomWeights(TinyGeometry(true), 71);
@@ -305,6 +456,52 @@ void TestEventOrders() {
   CHECK(restored > 20 && refused > 5 && failed > 10);
 }
 
+// The same events with both attention paths, so one prefix can have two sets of rows. A restore gives back exactly the
+// slot at the save, or it refuses and changes nothing.
+void TestEventOrdersWithBothPaths() {
+  const auto w = RandomWeights(TinyGeometry(true), 72);
+  int exact = 0, other_tokens = 0, other_rows = 0;
+  for (uint64_t seed = 1; seed <= 48; ++seed) {
+    Random rng(seed + 500);
+    k3::KimiK3State state(w.geometry, w.schedule);
+    std::vector<std::pair<k3::KimiK3Checkpoint, k3::KimiK3State>> saved = {{k3::SaveCheckpoint(state), state}};
+    for (int event = 0; event < 40; ++event) {
+      const int kind = rng.Below(10);
+      if (kind < 4) {
+        const auto path = rng.Below(2) ? AttentionPath::kAbsorbed : AttentionPath::kDecompressed;
+        // With one token value, all prefixes of one length have equal IDs, and only the rows can differ.
+        k3::Forward(w, RandomTokens(rng, 1 + rng.Below(3), seed % 2 ? 1 : 2), state, path);
+      } else if (kind < 6) {
+        saved.emplace_back(k3::SaveCheckpoint(state), state);
+      } else {
+        const auto& [point, copy] = saved[size_t(rng.Below(int(saved.size())))];
+        const auto starts = [](const auto& whole, const auto& part) {
+          return part.size() <= whole.size() && std::equal(part.begin(), part.end(), whole.begin());
+        };
+        const bool tokens = starts(state.tokens, copy.tokens);
+        bool rows = tokens;
+        for (size_t l = 0; rows && l < copy.global.size(); ++l) {
+          rows =
+              starts(state.global[l].rows, copy.global[l].rows) && starts(state.global[l].index, copy.global[l].index);
+        }
+        if (rows) {
+          ++exact;
+          k3::RestoreCheckpoint(point, state);
+          CHECK(state == copy);
+        } else {
+          ++(tokens ? other_rows : other_tokens);
+          const auto before = state;
+          CHECK_REFUSES(k3::RestoreCheckpoint(point, state), tokens ? "other rows" : "prefix");
+          CHECK(state == before);
+        }
+      }
+    }
+  }
+  std::printf("restores with both paths: %d exact, %d with other tokens, %d with other rows\n", exact, other_tokens,
+              other_rows);
+  CHECK(exact > 200 && other_tokens > 50 && other_rows > 20);
+}
+
 void TestSharedWeightsAcrossThreads() {
   const auto w = RandomWeights(TinyGeometry(true), 81);
   Random rng(82);
@@ -329,9 +526,13 @@ int main() {
   TestSparseCoversDense();
   TestPrefillSplits();
   TestRestore();
+  TestRestoreAfterAnotherPass();
   TestRefusedInput();
   TestRollbackAfterError();
+  TestRefusedResults();
+  TestRefusedRow();
   TestEventOrders();
+  TestEventOrdersWithBothPaths();
   TestSharedWeightsAcrossThreads();
   return Report("kimi_k3_forward");
 }

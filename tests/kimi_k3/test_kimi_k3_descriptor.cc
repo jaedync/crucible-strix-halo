@@ -265,6 +265,34 @@ void TestConfig() {
     c.top["vision_config"] = "{}";
   })();
   CHECK(extra.unrecognized_fields == std::vector<std::string>{"text_config.new_gate"} && extra.has_vision);
+  // The last layer is global in both models. Without it, a K3.1 file could list no indexed layer at all.
+  for (const bool pro : {false, true}) {
+    const auto schedule = [&](const char* kda, const char* global) {
+      return edited(pro, [&](auto& c) {
+        c.linear["kda_layers"] = kda;
+        c.linear["full_attn_layers"] = global;
+        if (pro) c.dsa["dsa_layers"] = global;
+      });
+    };
+    CHECK_REFUSES(schedule("[1,2,3,4,5,6,7,8,9]", "[]")(), "the last layer must be global");
+    CHECK_REFUSES(schedule("[1,2,3,5,6,7,9]", "[4,8]")(), "the last layer must be global");
+    CHECK(schedule("[1,2,3,4,5,6,7,8]", "[9]")().schedule.global_layers == 1);
+  }
+  // The two copies of the quantization fields are equal when their keys are in another order. An array has an order.
+  const auto copies = [&](const char* outer, const char* inner) {
+    return edited(false, [&](auto& c) {
+      const std::string common = "\"quant_method\":\"compressed-tensors\",\"format\":\"mxfp4-pack-quantized\"";
+      c.top["quantization_config"] = "{" + common + ",\"groups\":" + outer + "}";
+      c.text["quantization_config"] = std::string("{\"groups\":") + inner + "," + common + "}";
+    });
+  };
+  CHECK(copies("{\"a\":1,\"b\":[2,{\"c\":3,\"d\":4}]}", "{\"b\":[2,{\"d\":4,\"c\":3}],\"a\":1}")().mxfp4_experts);
+  CHECK_REFUSES(copies("[1,2]", "[2,1]")(), "quantization_config");
+  CHECK_REFUSES(copies("{\"a\":1,\"b\":2}", "{\"a\":2,\"b\":1}")(), "quantization_config");
+  CHECK_REFUSES(copies("{\"a\":1}", "{\"b\":1}")(), "quantization_config");
+  CHECK_REFUSES(copies("{\"a\":1,\"b\":2}", "{\"a\":1}")(), "quantization_config");
+  CHECK_REFUSES(copies("{\"a\":1}", "{\"a\":1,\"b\":2}")(), "quantization_config");
+  CHECK_REFUSES(copies("\"1\"", "1")(), "quantization_config");
   // Damaged text.
   const std::string good = TinyConfig(false).Json();
   CHECK_REFUSES(k3::ParseKimiK3Config(good + "x"), "trailing");
@@ -442,11 +470,47 @@ void TestInventory() {
   CHECK_REFUSES(k3::ValidateInventory(dense_experts, good), "MXFP4");
 }
 
+// The variant, the index geometry and the schedule of a descriptor must agree, also when a caller builds it by hand.
+void TestDescriptorAgreement() {
+  const auto refuses = [](bool dsa, auto edit, const char* why) {
+    auto d = PackDescriptor(dsa);
+    const auto headers = Headers(d);
+    edit(d);
+    CHECK_REFUSES(k3::ValidateInventory(d, headers), why);
+  };
+  refuses(false, [](auto& d) { d.variant = k3::Variant::kK31; }, "token index");
+  refuses(true, [](auto& d) { d.variant = k3::Variant::kK3; }, "token index");
+  for (const bool dsa : {false, true}) {
+    const auto recurrent_end = [](auto& d) {
+      const std::vector<int> kda = {1, 2, 3, 5, 6, 7, 9}, global = {4, 8};
+      d.schedule = k3::BuildKimiK3Schedule(d.geometry, kda, global, d.geometry.HasDsa() ? global : std::vector<int>{});
+    };
+    refuses(dsa, recurrent_end, "the last layer must be global");
+    refuses(dsa, [](auto& d) { d.schedule.kda_layers = 7; }, "schedule");
+  }
+}
+
+// Each size is in its range, and only the logical weight count is past 64 bits: the payload is half as many bytes.
+void TestCountOverflow() {
+  auto d = PackDescriptor(false);
+  d.geometry.layers = 1;
+  d.geometry.first_k_dense = 0;
+  d.geometry.latent_dim = d.geometry.moe_intermediate = 1 << 24;
+  const auto count = [&](int experts) {
+    d.geometry.experts = experts;
+    d.schedule = k3::BuildKimiK3Schedule(d.geometry, {}, std::vector<int>{1}, {});
+    return k3::ValidateInventory(d, Headers(d)).mxfp4_weights;
+  };
+  CHECK(count(21845) == 3ull * 21845 << 48);
+  CHECK_REFUSES(count(21846), "overflow");
+}
+
 // Two published counts that the inventory must reproduce from shapes alone.
 void TestPublishedCounts() {
   uint64_t count[2] = {0, 0}, routed = 0;
   for (const bool dsa : {false, true}) {
     k3::KimiK3Descriptor d;
+    d.variant = dsa ? k3::Variant::kK31 : k3::Variant::kK3;
     d.geometry = PublishedGeometry(dsa);
     d.schedule = PublishedSchedule(d.geometry);
     d.mxfp4_experts = true;
@@ -469,6 +533,8 @@ int main() {
   TestGeometryBounds();
   TestConfig();
   TestInventory();
+  TestDescriptorAgreement();
+  TestCountOverflow();
   TestPublishedCounts();
   return Report("kimi_k3_descriptor");
 }

@@ -37,13 +37,15 @@ The module has no plugin, server entry or GPU kernel. A checkpoint of this famil
 | Latent, extra key and index key rows | grows with the context, in pages | yes, by a cut |
 | Attention Residual rows | fixed for each live row | not kept between passes |
 
-`RestoreCheckpoint` needs a slot that still holds the checkpoint prefix. An error in `Forward` leaves the state as it was before the call.
+`RestoreCheckpoint` needs a slot that still holds the checkpoint prefix with the same rows. The checkpoint has a digest of those rows, because a later pass over equal tokens can give other rows. A restore gives back exactly the saved slot, or it throws and changes nothing.
+
+`Forward` refuses a pass with a logit or a state value that is not finite. Each error in `Forward` leaves the state as it was before the call.
 
 ## Limits
 
 - The reference supports one expert group and prediction without MTP layers.
 - Vision and projector tensors are counted in the inventory. Refuse image and video input until that path has its own parity test.
-- `byte_plan.h` takes weight bytes as an input. Use the bytes of the pack manifest when a pack exists.
+- `byte_plan.h` takes weight bytes as an input. Use the bytes of the pack manifest when a pack exists. Text, media and draft weights each need the size of their largest allocation.
 - The reference stores FP32 rows and sums in FP64. It is for parity checks, not for speed.
 
 ## Tests
@@ -53,4 +55,6 @@ The module has no plugin, server entry or GPU kernel. A checkpoint of this famil
 ## Invariants
 
 - All headers compile on a host without HIP, also with ASan, UBSan and TSan.
+- Each public operation checks the geometry and the sizes of its inputs before it reads or changes a value. Functions in `detail` rely on those checks.
+- `RequireDescriptor` holds for each parsed file and each inventory: K3.1 has a token index, K3 has none, and the last layer is global.
 - Includes stay inside this folder and `exl3/safetensors.h`.

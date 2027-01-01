@@ -4,6 +4,7 @@
 #include "geometry.h"
 #include "json_fields.h"
 
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,16 @@ struct KimiK3Descriptor {
   // Text fields that the reader does not use. A release check must be empty or explain each name.
   std::vector<std::string> unrecognized_fields;
 };
+
+// What must agree in each descriptor, from a file or from a caller. The schedule builder alone also takes other layer
+// orders, for tests of one part.
+inline void RequireDescriptor(const KimiK3Descriptor& d) {
+  RequireMatches(d.geometry, d.schedule);
+  if (d.geometry.HasDsa() != (d.variant == Variant::kK31))
+    throw std::invalid_argument("kimi_k3 descriptor: K3.1 needs a token index and K3 has none");
+  if (d.schedule.attention.back() == AttentionKind::kKda)
+    throw std::invalid_argument("kimi_k3 descriptor: the last layer must be global");
+}
 
 namespace detail {
 
@@ -156,6 +167,7 @@ inline KimiK3Descriptor ParseKimiK3Config(std::string_view json) {
   }
   d.mxfp4_experts = detail::ReadQuantization(top, text);
   d.schedule = BuildKimiK3Schedule(g, kda_layers, global_layers, dsa_layers);
+  RequireDescriptor(d);
   d.unrecognized_fields = text.UnreadNames();
   return d;
 }

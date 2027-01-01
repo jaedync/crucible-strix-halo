@@ -10,6 +10,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace crucible::kimi_k3 {
@@ -20,6 +21,15 @@ inline void RequireSize(size_t got, size_t want, const char* what) {
   if (got == want) return;
   throw std::invalid_argument(std::string("kimi_k3 reference: ") + what + " has the size " + std::to_string(got) +
                               ", expected " + std::to_string(want));
+}
+
+// `at` is the place in the model, for the message only. An operation that runs by itself passes an empty place.
+inline void RequireShape(const std::vector<float>& values, std::string_view at, std::string_view name, size_t rows,
+                         size_t cols = 1) {
+  if (values.size() == rows * cols) return;
+  throw std::invalid_argument("kimi_k3 reference: " + std::string(at) + std::string(name) + " has " +
+                              std::to_string(values.size()) + " values, expected " + std::to_string(rows) + " x " +
+                              std::to_string(cols));
 }
 
 inline double Dot(const float* a, const float* b, size_t n) {
@@ -44,6 +54,7 @@ inline std::vector<float> Multiply(std::span<const float> w, std::span<const flo
 
 inline std::vector<float> RmsNorm(std::span<const float> x, std::span<const float> gain, float eps) {
   detail::RequireSize(gain.size(), x.size(), "the RMSNorm gain");
+  if (x.empty()) throw std::invalid_argument("kimi_k3 reference: RMSNorm of an empty row");
   const double scale = 1.0 / std::sqrt(detail::Dot(x.data(), x.data(), x.size()) / double(x.size()) + double(eps));
   std::vector<float> y(x.size());
   for (size_t i = 0; i < x.size(); ++i) y[i] = float(double(x[i]) * scale * double(gain[i]));
@@ -54,6 +65,7 @@ inline std::vector<float> LayerNorm(std::span<const float> x, std::span<const fl
                                     float eps) {
   detail::RequireSize(gain.size(), x.size(), "the LayerNorm gain");
   detail::RequireSize(bias.size(), x.size(), "the LayerNorm bias");
+  if (x.empty()) throw std::invalid_argument("kimi_k3 reference: LayerNorm of an empty row");
   const double mean = std::accumulate(x.begin(), x.end(), 0.0) / double(x.size());
   double variance = 0.0;
   for (const float v : x) variance += (double(v) - mean) * (double(v) - mean) / double(x.size());
@@ -70,8 +82,13 @@ inline float SituGlu(float gate, float up, float gate_cap, float up_cap) {
 }
 
 // The two projections are in two planes (stride 1) or in adjacent pairs (stride 2, up = gate + 1).
-inline void SituGluRow(const float* gate, const float* up, size_t stride, float gate_cap, float up_cap,
-                       std::span<float> out) {
+inline void SituGluRow(std::span<const float> gate, std::span<const float> up, size_t stride, float gate_cap,
+                       float up_cap, std::span<float> out) {
+  const auto holds = [&](std::span<const float> row) {
+    return out.empty() || (!row.empty() && (row.size() - 1) / stride >= out.size() - 1);
+  };
+  if (stride < 1 || !holds(gate) || !holds(up))
+    throw std::invalid_argument("kimi_k3 reference: a projection does not hold the row at this stride");
   for (size_t i = 0; i < out.size(); ++i) out[i] = SituGlu(gate[i * stride], up[i * stride], gate_cap, up_cap);
 }
 
@@ -89,11 +106,26 @@ struct GluMlp {
   std::vector<float> down;      // [in, mid]
 };
 
+namespace detail {
+
+inline void RequireGlu(const GluMlp& m, std::string_view at, std::string_view name, int in, int mid, int index = -1) {
+  const size_t size = size_t(in) * size_t(mid);
+  if (in > 0 && mid > 0 && m.in == in && m.mid == mid && m.gate.size() == size && m.up.size() == size &&
+      m.down.size() == size)
+    return;
+  throw std::invalid_argument("kimi_k3 reference: " + std::string(at) + std::string(name) +
+                              (index < 0 ? "" : "." + std::to_string(index)) + " has other sizes than an MLP of " +
+                              std::to_string(in) + " x " + std::to_string(mid));
+}
+
+}  // namespace detail
+
 inline std::vector<float> RunGlu(const GluMlp& m, std::span<const float> x, float gate_cap, float up_cap) {
+  detail::RequireGlu(m, "", "the MLP", m.in, m.mid);
+  detail::RequireSize(x.size(), size_t(m.in), "the MLP input");
   const std::vector<float> gate = Multiply(m.gate, x), up = Multiply(m.up, x);
-  detail::RequireSize(up.size(), gate.size(), "the linear branch");
   std::vector<float> product(gate.size());
-  SituGluRow(gate.data(), up.data(), 1, gate_cap, up_cap, product);
+  SituGluRow(gate, up, 1, gate_cap, up_cap, product);
   return Multiply(m.down, product);
 }
 

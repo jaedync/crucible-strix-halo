@@ -6,6 +6,8 @@
 #include "ref_ops.h"
 
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace crucible::kimi_k3 {
@@ -30,11 +32,34 @@ struct KdaState {
   std::vector<float> matrix;   // [heads, head_dim (key), head_dim (value)]
   std::vector<float> history;  // [3 x width, taps - 1] projected rows before the filter, oldest first
   KdaState() = default;
-  explicit KdaState(const KimiK3Geometry& g)
-      : matrix(size_t(g.KdaWidth()) * size_t(g.kda_head_dim), 0.0f),
-        history(3 * size_t(g.KdaWidth()) * size_t(g.kda_conv_taps - 1), 0.0f) {}
+  explicit KdaState(const KimiK3Geometry& g) {
+    RequireValid(g);
+    matrix.assign(size_t(g.KdaWidth()) * size_t(g.kda_head_dim), 0.0f);
+    history.assign(3 * size_t(g.KdaWidth()) * size_t(g.kda_conv_taps - 1), 0.0f);
+  }
   bool operator==(const KdaState&) const = default;
 };
+
+namespace detail {
+
+inline void RequireKda(const KdaWeights& w, std::string_view at, const KimiK3Geometry& g) {
+  const size_t hidden = size_t(g.hidden), width = size_t(g.KdaWidth()), heads = size_t(g.kda_heads),
+               d = size_t(g.kda_head_dim);
+  RequireShape(w.q, at, "q", width, hidden);
+  RequireShape(w.k, at, "k", width, hidden);
+  RequireShape(w.v, at, "v", width, hidden);
+  RequireShape(w.g, at, "g", width, hidden);
+  RequireShape(w.b, at, "b", heads, hidden);
+  RequireShape(w.f_a, at, "f_a", d, hidden);
+  RequireShape(w.f_b, at, "f_b", width, d);
+  RequireShape(w.o, at, "o", hidden, width);
+  RequireShape(w.conv, at, "conv", 3 * width, size_t(g.kda_conv_taps));
+  if (!(w.a_log.size() == d && d > heads)) RequireShape(w.a_log, at, "a_log", heads);
+  RequireShape(w.dt_bias, at, "dt_bias", width);
+  RequireShape(w.o_norm, at, "o_norm", d);
+}
+
+}  // namespace detail
 
 inline std::vector<float> PackConvFilters(const std::vector<float>& q, const std::vector<float>& k,
                                           const std::vector<float>& v) {
@@ -49,6 +74,7 @@ inline std::vector<float> PackConvFilters(const std::vector<float>& q, const std
 // One step of a causal depthwise convolution. history keeps the last taps - 1 inputs of each channel.
 inline std::vector<float> CausalConvStep(std::span<const float> filters, int taps, std::span<float> history,
                                          std::span<const float> x) {
+  if (taps < 1) throw std::invalid_argument("kimi_k3 reference: the filter needs one tap or more");
   const size_t past = size_t(taps - 1);
   detail::RequireSize(filters.size(), x.size() * size_t(taps), "the filter");
   detail::RequireSize(history.size(), x.size() * past, "the filter history");
@@ -66,6 +92,9 @@ inline std::vector<float> CausalConvStep(std::span<const float> filters, int tap
 
 // The factor that each key channel of the state keeps, between exp(kda_gate_lower_bound) and 1.
 inline std::vector<float> KdaDecay(const KdaWeights& w, const KimiK3Geometry& g, std::span<const float> x) {
+  RequireValid(g);
+  detail::RequireKda(w, "", g);
+  detail::RequireSize(x.size(), size_t(g.hidden), "the KDA input");
   std::vector<float> decay = Multiply(w.f_b, Multiply(w.f_a, x));
   for (size_t i = 0; i < decay.size(); ++i) {
     const double slope = std::exp(double(w.a_log[i / size_t(g.kda_head_dim)]));
@@ -80,6 +109,8 @@ inline void KdaUpdate(std::span<float> state, std::span<const float> decay, std:
                       std::span<const float> value, float beta) {
   const size_t d = key.size();
   detail::RequireSize(state.size(), d * d, "the KDA matrix");
+  detail::RequireSize(decay.size(), d, "the KDA decay");
+  detail::RequireSize(value.size(), d, "the KDA value");
   std::vector<double> change(value.begin(), value.end());
   for (size_t i = 0; i < d; ++i) {
     for (size_t j = 0; j < d; ++j) {
@@ -95,8 +126,12 @@ inline void KdaUpdate(std::span<float> state, std::span<const float> decay, std:
 
 inline std::vector<float> KdaStep(const KdaWeights& w, const KimiK3Geometry& g, KdaState& state,
                                   std::span<const float> x) {
+  RequireValid(g);
+  detail::RequireKda(w, "", g);
   detail::RequireSize(x.size(), size_t(g.hidden), "the KDA input");
   const size_t width = size_t(g.KdaWidth()), d = size_t(g.kda_head_dim);
+  detail::RequireShape(state.matrix, "", "the KDA matrix", width, d);
+  detail::RequireShape(state.history, "", "the KDA history", 3 * width, size_t(g.kda_conv_taps - 1));
   std::vector<float> projected = Multiply(w.q, x);
   for (const std::vector<float>* p : {&w.k, &w.v}) {
     const std::vector<float> row = Multiply(*p, x);

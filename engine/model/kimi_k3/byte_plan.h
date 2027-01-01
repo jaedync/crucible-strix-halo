@@ -21,6 +21,7 @@ struct StorageFormats {
 };
 
 inline uint64_t RowBytes(ElementFormat format, int elements) {
+  if (elements < 1) throw std::invalid_argument("kimi_k3 byte plan: a row needs a positive number of elements");
   const uint64_t n = uint64_t(elements);
   switch (format) {
     case ElementFormat::kFp32:
@@ -141,14 +142,17 @@ inline PagedState PlanPagedState(const KimiK3Geometry& g, const KimiK3Schedule& 
   return out;
 }
 
-// Bytes that do not depend on the request. media and draft are zero unless the process loads them.
+// Bytes that do not depend on the request. media and draft are the weights of a vision tower and of a draft model, and
+// they are zero unless the process loads them. Each of the three weight totals needs its largest single allocation from
+// the load plan. The staging and the scratch count as one allocation each. The last three fields are budgets for memory
+// that other code takes in parts.
 struct FixedBytes {
-  uint64_t weights = 0;
-  uint64_t largest_weight_allocation = 0;  // from the load plan; needed when weights is not zero
-  uint64_t load_staging = 0;               // in use only while the weights load
-  uint64_t prefill_scratch = 0;            // in use only after the load
+  uint64_t weights = 0, largest_weight_allocation = 0;
+  uint64_t media = 0, largest_media_allocation = 0;
+  uint64_t draft = 0, largest_draft_allocation = 0;
+  uint64_t load_staging = 0;     // in use only while the weights load
+  uint64_t prefill_scratch = 0;  // in use only after the load
   uint64_t host_reserve = 0, conversation_cache = 0, other_reserve = 0;
-  uint64_t media = 0, draft = 0;
 };
 
 struct SlotRequest {
@@ -166,13 +170,23 @@ struct MemoryPlan {
   uint64_t largest_allocation_bytes = 0;
 };
 
+namespace detail {
+
+inline void RequireLargest(uint64_t total, uint64_t largest, const char* name) {
+  if (total == 0 ? largest == 0 : largest >= 1 && largest <= total) return;
+  throw std::invalid_argument(std::string("kimi_k3 byte plan: ") + name +
+                              " must be in 1..total, and zero only when the total is zero");
+}
+
+}  // namespace detail
+
 inline MemoryPlan PlanMemory(const KimiK3Geometry& g, const KimiK3Schedule& s, const StorageFormats& formats,
                              const PageLayout& pages, const FixedBytes& fixed, const SlotRequest& request) {
   if (request.live_rows < 1) throw std::invalid_argument("kimi_k3 byte plan: live_rows must be positive");
   if (request.snapshots < 0) throw std::invalid_argument("kimi_k3 byte plan: snapshots must not be negative");
-  if (fixed.weights > 0 && (fixed.largest_weight_allocation < 1 || fixed.largest_weight_allocation > fixed.weights)) {
-    throw std::invalid_argument("kimi_k3 byte plan: largest_weight_allocation must be in 1..weights");
-  }
+  detail::RequireLargest(fixed.weights, fixed.largest_weight_allocation, "largest_weight_allocation");
+  detail::RequireLargest(fixed.media, fixed.largest_media_allocation, "largest_media_allocation");
+  detail::RequireLargest(fixed.draft, fixed.largest_draft_allocation, "largest_draft_allocation");
   MemoryPlan out;
   out.state = PlanPagedState(g, s, formats, pages, request.slots, request.context);
   const StatePayload payload = ExactStatePayload(g, s, formats);
@@ -186,8 +200,9 @@ inline MemoryPlan PlanMemory(const KimiK3Geometry& g, const KimiK3Schedule& s, c
                                      out.attn_res_bytes, out.snapshot_bytes});
   out.peak_bytes = std::max(out.load_peak_bytes, out.serve_peak_bytes);
   out.largest_allocation_bytes =
-      std::max({fixed.largest_weight_allocation, out.state.segment_bytes, out.state.recurrent_slot_bytes,
-                out.attn_res_bytes, fixed.load_staging, fixed.prefill_scratch});
+      std::max({fixed.largest_weight_allocation, fixed.largest_media_allocation, fixed.largest_draft_allocation,
+                out.state.segment_bytes, out.state.recurrent_slot_bytes, out.attn_res_bytes, fixed.load_staging,
+                fixed.prefill_scratch});
   return out;
 }
 

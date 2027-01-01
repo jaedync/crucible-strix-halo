@@ -25,7 +25,10 @@ inline Row Mul(const std::vector<float>& w, const Row& x) {
   return y;
 }
 
-inline double Logistic(double x) { return 0.5 * (1.0 + std::tanh(0.5 * x)); }
+inline double Logistic(double x) {
+  const double e = std::exp(-std::fabs(x));  // at most 1, so neither sign of x cancels or overflows
+  return (x < 0.0 ? e : 1.0) / (1.0 + e);
+}
 
 inline Row Rms(const Row& x, const std::vector<float>& gain, double eps) {
   double power = 0.0;
@@ -212,7 +215,9 @@ inline Rows Global(const k3::LayerWeights& lw, const Rows& x, const k3::KimiK3Ge
 inline Row Moe(const k3::LatentMoeWeights& w, const Row& x, const k3::KimiK3Geometry& g) {
   const Row logits = Mul(w.router, x), latent = Mul(w.reduce, x);
   Row ranked(logits.size()), sum(size_t(g.latent_dim), 0.0);
-  for (size_t e = 0; e < logits.size(); ++e) ranked[e] = Logistic(logits[e]) + double(w.correction_bias[e]);
+  // The contract ranks the sum of an FP32 sigmoid and the FP32 bias as one FP32 value. The weights below stay in FP64.
+  for (size_t e = 0; e < logits.size(); ++e)
+    ranked[e] = double(float(Logistic(double(float(logits[e])))) + w.correction_bias[e]);
   const std::vector<char> in = BestK(ranked, g.experts_per_token);
   double total = 0.0;
   for (size_t e = 0; e < logits.size(); ++e) total += in[e] ? Logistic(logits[e]) : 0.0;
