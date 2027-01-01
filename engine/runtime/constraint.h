@@ -145,7 +145,8 @@ class Constraint {
     }
     if (phase_ == Phase::kInThink) {
       if (token == think_end_) { phase_ = Phase::kArmed; history_.push_back(kArm); return true; }
-      if (start_ && token == call_start_ && AllowsReasoning(token)) return OpenThoughtCall(token);
+      // A grammar without calls refuses the call start. The thought then holds it as text, as the mask permits.
+      if (start_ && token == call_start_ && AllowsReasoning(token) && OpenThoughtCall(token)) return true;
       if (!AllowsReasoning(token)) return false;
       history_.push_back(kFree);
       return true;

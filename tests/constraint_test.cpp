@@ -1093,6 +1093,24 @@ void ImplicitCallsWithRequiredAnswer() {
   std::puts("PASS: a required answer refuses the call start of an implicit constraint in each phase");
 }
 
+// The grammar of an implicit constraint can have no calls. The mask and Allows hold each token of the thought, so Accept
+// must take the call start as text. A refusal leaves no token at a row that wants the call start, and the request ends.
+void ImplicitGrammarWithoutCalls() {
+  static constexpr int kVocab = 100, kStopId = 2, kText = 5, kCall = 9, kThinkOpen = 34, kThinkClose = 35;
+  const auto grammar = [] { return std::make_unique<CountingMaskGrammar>(std::vector<uint32_t>{1u << kText, 0u, 0u, 0u}); };
+  Constraint c(grammar(), kVocab, kStopId, true, kThinkClose, kThinkOpen);
+  c.OnlyCalls(kCall, grammar);
+  assert(c.Accept(kThinkOpen) && c.Free());
+  std::vector<float> row(kVocab, 0.f);
+  row[kCall] = 9.f;
+  assert(ChooseGreedy(c, kCall, [&] { return std::span<const float>(row); }) == kCall && !c.DeadEnd());
+  assert(c.Free() && c.counts.tokens == 0);
+  for (const int id : {kText, kCall, kThinkClose}) assert(c.Allows(id) && c.WalkDrafts(std::vector<int>{id}) == 1);
+  c.Rollback(1);
+  assert(c.Free() && c.Accept(kThinkClose) && c.Armed() && !c.Allows(kCall) && c.Allows(kText));
+  std::puts("PASS: a thought holds the call start as text when the grammar has no calls");
+}
+
 // CRU-H8: LoadConstraintVocab and LoadTekkenConstraintVocab must open with O_NONBLOCK, verify S_ISREG,
 // follow valid Hugging Face snapshot symlinks, and enforce the 64 MiB byte cap without hanging or OOM.
 void BoundedTokenizerFileReads() {
@@ -1202,6 +1220,7 @@ int main() {
   HelperAndParentHeapReclaimed();
   ImplicitThoughtBounds();
   ImplicitCallsWithRequiredAnswer();
+  ImplicitGrammarWithoutCalls();
   // High #1: Constraint with think_min_token > 0 masks control tokens < think_min_token (except think_end) during kInThink.
   {
     struct AcceptAny final : GrammarState {
