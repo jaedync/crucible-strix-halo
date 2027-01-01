@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_kernels.h"
 #include "hc_fused_math.h"
 
@@ -213,10 +214,7 @@ inline bool Disjoint(const void* a, size_t a_bytes, const void* b, size_t b_byte
 }
 
 inline void CheckLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 gpu launch failed (") + op + "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 gpu launch failed", op);
 }
 
 }  // namespace hc_fused_detail

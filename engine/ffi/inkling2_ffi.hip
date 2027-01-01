@@ -8,6 +8,7 @@
 #endif
 #define MODULAR_ABLATION_INPLACE_DECL_ONLY 1
 
+#include "../gfx1151/hip_checks.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../runtime/batch_admission.h"
 #include "../model/inkling2/dflash_device_state.h"
@@ -826,13 +827,9 @@ class Inkling2GpuSession final : public FullKvSession<inkling2::Inkling2Session,
                                           positions.data() + base, temps.data() + base);
       }
 
-      struct SyncGuard {
-        hipStream_t s;
-        bool armed = true;
-        ~SyncGuard() {
-          if (armed) (void)hipStreamSynchronize(s);
-        }
-      } sync_guard{stream_.handle};
+      // The outer catch runs after verify_tokens and the sampling buffers go out of scope.
+      // Drain their asynchronous uploads first if verification or sampling throws.
+      HipStreamSyncGuard sync_guard{stream_.handle};
 
       mutated = true;
       std::vector<bool> row_ablate;
@@ -848,7 +845,7 @@ class Inkling2GpuSession final : public FullKvSession<inkling2::Inkling2Session,
       const auto drawn = crucible::inkling2::SampleInkling2LogitsGpuTu(
           ws_, n_total, vocab, unembed_stride, seeds.data(), positions.data(), temps.data(),
           any_sampled, stream_.handle);
-      sync_guard.armed = false;
+      sync_guard.Dismiss();
 
       std::vector<crucible::inkling2::SpecVerifyResult> results(static_cast<size_t>(B));
       std::vector<crucible::inkling2::DFlashBatchCommitReq> commit_reqs;
@@ -899,7 +896,8 @@ class Inkling2GpuSession final : public FullKvSession<inkling2::Inkling2Session,
       }
       return out;
     } catch (...) {
-      if (stream_.handle) (void)hipStreamSynchronize(stream_.handle);
+      // A commit can enqueue work after the sampling fence.
+      if (stream_.handle) HIP_OK_CLEANUP(hipStreamSynchronize(stream_.handle));
       for (auto& stg : verify_stagings_) {
         if (stg) stg->source = nullptr;
       }

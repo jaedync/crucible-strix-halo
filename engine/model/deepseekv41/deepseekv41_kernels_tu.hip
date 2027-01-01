@@ -7,6 +7,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_model.h"
 
 #include <memory>
@@ -18,10 +19,7 @@ namespace crucible::deepseekv41 {
 
 namespace {
 inline void CheckHipLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 hip launch failed (") + op + "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 hip launch failed", op);
 }
 }  // namespace
 

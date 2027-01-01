@@ -768,7 +768,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           [&]() {
             old_released = true;
             r.State().Reset(nullptr);
-          }, ClassifyPrefix(r.req.penalty_prompt, r.req.ids.size()));
+          }, ClassifyPrefix(r.req.penalty_prompt, r.req.ids.size()), r.req.shared_prefix_tokens);
       if (!reopen_res.admitted) {
         if (reopen_res.old_released) {
           requests_.erase(id);
@@ -903,7 +903,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
       auto open_res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, eff_tenant, cache_key, images,
                                             static_cast<uint32_t>(std::max(0, request.max_tokens)),
                                             request.cache_control, /*allow_hit=*/true,
-                                            ClassifyPrefix(request.penalty_prompt, request.ids.size()));
+                                            ClassifyPrefix(request.penalty_prompt, request.ids.size()), request.shared_prefix_tokens);
       if (!open_res.admitted) {
         throw Failure(CRUCIBLE_E_REFUSED, open_res.error);
       }
@@ -1046,7 +1046,7 @@ class Glm5NextGpuSession final : public glm5next::Glm5NextSessionBase {
           if (at_frontier && (is_last || !exact_mode)) {
             const double c0 = glm5next::SteadyNowSeconds();
             kv_mgr_->CaptureCheckpoint(r.slot_idx, r.pool_seq_id, r.eff_tenant, r.CacheKey().first(off + n), r.images,
-                                       refresh);
+                                       refresh, r.req.shared_prefix_tokens);
             r.capture_seconds += glm5next::SteadyNowSeconds() - c0;
           }
         }

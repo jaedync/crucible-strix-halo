@@ -39,6 +39,9 @@ impl HeadTokenizer for NativeTokenizer {
     }
 
     fn encode_prompt(&self, text: &str, restore: &Value) -> Result<Vec<i64>, String> {
-        self.encode_prompt_text(text, &value_to_restore(restore)).map_err(|e| e.to_string())
+        let restore = value_to_restore(restore);
+        let bytes = crucible_chat::content::restored_len(text, &restore);
+        let _permit = self.admit_encoding(bytes).map_err(|e| format!("{e:?}"))?;
+        self.encode_prompt_text(text, &restore).map_err(|e| e.to_string())
     }
 }

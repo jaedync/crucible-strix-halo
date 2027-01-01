@@ -10,6 +10,7 @@
 //   One stream synchronization at the end. Returns up to max_tokens draft ids.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "dflash_device_state.h"
 #include "gpu_dflash_kernels.h"
 #include "gpu_forward.h"
@@ -155,7 +156,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
     // The seven proposals fit one live 16-row fragment. Only the draft uses this reduction.
     Exl3ProjectionBatch batch;
     batch.Add(head.unembed, ws.hid, ws.logits, D, stride);
-    LaunchExl3Wmma32Projections(batch, P, stream);
+    LaunchExl3WmmaUnembed(batch, P, target_ws->expert_gu, ExpertGuBytes(*target_ws), stream);
   } else {
     LaunchInklingDense(head.unembed, ws.hid, P, stride, ws.logits, stream);
   }
@@ -176,13 +177,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
   if (opt.q_rows) opt.q_rows->resize(size_t(P) * K);
   if (opt.cand_ids) opt.cand_ids->resize(size_t(P) * K);
   if (opt.hidden) opt.hidden->resize(size_t(P) * D);
-  struct StreamSyncGuard {
-    hipStream_t s;
-    bool armed = true;
-    ~StreamSyncGuard() {
-      if (armed) (void)hipStreamSynchronize(s);
-    }
-  } sync_guard{stream};
+  HipStreamSyncGuard sync_guard{stream};
   HIP_OK(hipMemcpyAsync(tokens.data(), ws.out_tokens, sizeof(int) * size_t(P), hipMemcpyDeviceToHost, stream));
   if (opt.q_rows) {
     HIP_OK(hipMemcpyAsync(opt.q_rows->data(), ws.qrows, sizeof(float) * opt.q_rows->size(), hipMemcpyDeviceToHost,
@@ -197,7 +192,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
                           stream));
   }
   HIP_OK(hipStreamSynchronize(stream));
-  sync_guard.armed = false;
+  sync_guard.Dismiss();
   tokens.resize(size_t(max_tokens));
   return tokens;
 }
@@ -303,16 +298,7 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   if (head.unembed.IsExl3()) {
     Exl3ProjectionBatch batch;
     batch.Add(head.unembed, ws.hid, ws.logits, D, stride);
-    const size_t gu_bytes = CheckedMul4(size_t(target_ws->max_tokens), size_t(target_ws->geom.top_k),
-                                        size_t(2 * target_ws->geom.moe_inter), sizeof(float));
-    const size_t xh_need = CheckedMul3(size_t(N_prop), size_t(D), sizeof(__half));
-    if (N_prop > 32 && N_prop <= 64 && xh_need <= gu_bytes) {
-      LaunchExl3Wmma64Projections(batch, N_prop, reinterpret_cast<__half*>(target_ws->expert_gu), stream);
-    } else if (N_prop > 64 && xh_need <= gu_bytes) {
-      LaunchExl3Wmma128Projections(batch, N_prop, reinterpret_cast<__half*>(target_ws->expert_gu), stream);
-    } else {
-      LaunchExl3Wmma32Projections(batch, N_prop, stream);
-    }
+    LaunchExl3WmmaUnembed(batch, N_prop, target_ws->expert_gu, ExpertGuBytes(*target_ws), stream);
   } else {
     LaunchInklingDense(head.unembed, ws.hid, N_prop, stride, ws.logits, stream);
   }
@@ -326,16 +312,10 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   HIP_OK(hipGetLastError());
 
   std::vector<int> flat(static_cast<size_t>(N_prop));
-  struct SyncGuard {
-    hipStream_t s;
-    bool armed = true;
-    ~SyncGuard() {
-      if (armed) (void)hipStreamSynchronize(s);
-    }
-  } guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(flat.data(), ws.out_tokens, sizeof(int) * size_t(N_prop), hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
-  guard.armed = false;
+  guard.Dismiss();
 
   std::vector<std::vector<int>> out(static_cast<size_t>(B));
   for (int b = 0; b < B; ++b) {

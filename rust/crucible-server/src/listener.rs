@@ -6,18 +6,37 @@ use crate::pyval::monotonic;
 use crate::service::Service;
 use crate::tunables;
 use crate::wire::Wire;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/formal/http-listener-conn/replay.rs"]
+mod model_replay;
+#[cfg(all(test, target_os = "linux"))]
+use model_replay::{step, wait_limit};
+
+/// The model replay stops a thread here, between two locked steps.
+#[cfg(not(all(test, target_os = "linux")))]
+fn step(_at: &'static str) {}
+/// The model replay sets the time limit of a waiter.
+#[cfg(not(all(test, target_os = "linux")))]
+fn wait_limit(seconds: f64) -> f64 {
+    seconds
+}
 
 const BUSY_BODY: &str =
     r#"{"error":{"message":"Too many connections. Try again later.","type":"server_error","param":null,"code":null}}"#;
 const MAX_UNKEYED_WAITERS: usize = 64;
 const LARGE_BODY_TRIM_BYTES: u64 = 64 * 1024;
 const TRIM_COOLDOWN_MS: u64 = 2000;
+/// The time for the handler of a victim to end and to release its slot.
+const EVICTION_WAIT_SECONDS: f64 = 2.0;
+/// The accept loop writes one line about failed calls in this time.
+const ACCEPT_LOG_SECONDS: f64 = 10.0;
 static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
 
 /// glibc ignores an empty `MALLOC_ARENA_MAX`.
@@ -106,37 +125,107 @@ fn busy() -> Vec<u8> {
     .into_bytes()
 }
 
-/// A counting semaphore (threading.BoundedSemaphore).
+/// A counting semaphore (threading.BoundedSemaphore) with a line. A free slot belongs to the oldest waiter first, so a
+/// later connection cannot take the slot that a waiter made free.
 pub struct Slots {
-    free: Mutex<usize>,
+    state: Mutex<SlotState>,
     cv: Condvar,
+}
+
+struct SlotState {
+    free: usize,
+    /// The tickets of the waiters, oldest first.
+    line: VecDeque<u64>,
+    next_ticket: u64,
+    /// How many times a waiter went to sleep.
+    #[cfg(test)]
+    sleeps: usize,
 }
 
 impl Slots {
     pub fn new(n: usize) -> Slots {
-        Slots { free: Mutex::new(n), cv: Condvar::new() }
+        let state = SlotState {
+            free: n,
+            line: VecDeque::new(),
+            next_ticket: 0,
+            #[cfg(test)]
+            sleeps: 0,
+        };
+        Slots { state: Mutex::new(state), cv: Condvar::new() }
     }
 
-    pub fn acquire(&self, timeout: Option<f64>) -> bool {
-        let mut free = self.free.lock().unwrap();
-        let deadline = timeout.map(|t| monotonic() + t);
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take a free slot that no waiter has a claim to.
+    pub fn acquire(&self) -> bool {
+        let mut state = self.lock();
+        let open = state.free > state.line.len();
+        if open {
+            state.free -= 1;
+        }
+        open
+    }
+
+    /// Join the end of the line.
+    fn join(&self) -> u64 {
+        let mut state = self.lock();
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        state.line.push_back(ticket);
+        ticket
+    }
+
+    /// Choose a victim for this waiter, unless a free slot belongs to it. The lock covers the check and the choice, so no
+    /// slot becomes free between them. Lock order: the slots, then the entries of `Unkeyed`.
+    fn unless_owned<T>(&self, ticket: u64, choose: impl FnOnce() -> Option<T>) -> Option<T> {
+        let state = self.lock();
+        let owned = state.line.iter().position(|&t| t == ticket).is_some_and(|place| state.free > place);
+        let victim = if owned { None } else { choose() };
+        drop(state);
+        victim
+    }
+
+    /// Wait for a slot with a ticket of `join`. The ticket leaves the line with the slot, or at the time limit.
+    fn wait(&self, ticket: u64, seconds: f64) -> bool {
+        let deadline = monotonic() + wait_limit(seconds);
+        let mut state = self.lock();
         loop {
-            if *free > 0 {
-                *free -= 1;
+            let Some(place) = state.line.iter().position(|&t| t == ticket) else { return false };
+            if state.free > place {
+                state.free -= 1;
+                state.line.remove(place);
                 return true;
             }
-            let Some(d) = deadline else { return false };
-            let left = d - monotonic();
+            let left = deadline - monotonic();
             if left <= 0.0 {
+                state.line.remove(place);
                 return false;
             }
-            free = self.cv.wait_timeout(free, Duration::from_secs_f64(left)).unwrap().0;
+            #[cfg(test)]
+            {
+                state.sleeps += 1;
+            }
+            let wait = self.cv.wait_timeout(state, Duration::from_secs_f64(left));
+            state = wait.unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Leave the line, also when the waiter unwinds before its wait. The places of later waiters change, so wake them.
+    fn leave(&self, ticket: u64) {
+        let mut state = self.lock();
+        let before = state.line.len();
+        state.line.retain(|&t| t != ticket);
+        if state.line.len() < before {
+            self.cv.notify_all();
         }
     }
 
     pub fn release(&self) {
-        *self.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        self.cv.notify_one();
+        self.lock().free += 1;
+        // The first of the line must wake, and the condition variable does not know who is first.
+        self.cv.notify_all();
     }
 }
 
@@ -160,20 +249,24 @@ impl Deadlines {
                 #[cfg(not(test))]
                 let sleep_s = tunables::get().watch_seconds;
                 std::thread::sleep(Duration::from_secs_f64(sleep_s));
-                let now = monotonic();
-                let late: Vec<Arc<TcpStream>> = {
-                    let mut map = me.map.lock().unwrap_or_else(|e| e.into_inner());
-                    let ids: Vec<u64> = map.iter().filter(|(_, (d, _))| *d <= now).map(|(k, _)| *k).collect();
-                    ids.into_iter().filter_map(|k| map.remove(&k).map(|(_, s)| s)).collect()
-                };
-                for s in late {
-                    let _ = s.shutdown(Shutdown::Both);
-                }
+                me.expire(monotonic());
             });
             if spawned.is_err() {
                 self.started.store(false, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Shut down each connection whose time is over. The entry and the socket go under one lock: after `done`, no deadline
+    /// can cut the connection, or it is already cut.
+    fn expire(&self, now: f64) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (deadline, stream)| {
+            let late = *deadline <= now;
+            if late {
+                cut(stream);
+            }
+            !late
+        });
     }
 
     pub fn done(&self, id: u64) {
@@ -198,16 +291,35 @@ pub fn address_key(address: Option<&str>) -> String {
     }
 }
 
+/// Shut down a connection whose entry goes. The caller holds the lock of the entry.
+fn cut(stream: &TcpStream) {
+    step("cut");
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 /// Unkeyed: the connections that have not passed the key check, oldest first.
 /// (connection id, address key, start time, stream)
 type UnkeyedItem = (u64, String, f64, Arc<TcpStream>);
 
+/// An eviction takes the entry and shuts down the socket under one lock: after `keyed`, no eviction can cut the connection,
+/// or it is already cut and gets no job.
 #[derive(Default)]
 pub struct Unkeyed {
     items: Mutex<Vec<UnkeyedItem>>,
+    #[cfg(test)]
+    per_address_override: Option<usize>,
 }
 
 impl Unkeyed {
+    fn per_address(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.per_address_override {
+            return limit;
+        }
+        tunables::get().unkeyed_per_address
+    }
+
+    /// Add a connection, and shut down the oldest ones of its address above the limit. Returns them.
     pub fn add(&self, id: u64, stream: &Arc<TcpStream>, address: Option<&str>) -> Vec<Arc<TcpStream>> {
         let now = monotonic();
         let address = address_key(address);
@@ -217,11 +329,12 @@ impl Unkeyed {
             .filter(|(_, a, t, _)| *a == address && now - t >= tunables::get().unkeyed_grace_seconds)
             .map(|i| i.0)
             .collect();
-        let n = old.len().saturating_sub(tunables::get().unkeyed_per_address.saturating_sub(1));
+        let n = old.len().saturating_sub(self.per_address().saturating_sub(1));
         let drop: Vec<u64> = old.into_iter().take(n).collect();
         let mut out = vec![];
         items.retain(|(i, _, _, s)| {
             if drop.contains(i) {
+                cut(s);
                 out.push(s.clone());
                 false
             } else {
@@ -232,6 +345,7 @@ impl Unkeyed {
         out
     }
 
+    /// Shut down one connection to make room, and return it.
     pub fn for_room(&self) -> Option<Arc<TcpStream>> {
         let now = monotonic();
         let mut items = self.items.lock().unwrap();
@@ -258,7 +372,9 @@ impl Unkeyed {
         } else {
             items.iter().position(|(_, _, t, _)| now - t >= tunables::get().unkeyed_grace_seconds)?
         };
-        Some(items.remove(index).3)
+        let victim = items.remove(index).3;
+        cut(&victim);
+        Some(victim)
     }
 
     pub fn keyed(&self, id: u64) {
@@ -293,22 +409,37 @@ impl SlotPermit {
 
 impl Drop for SlotPermit {
     fn drop(&mut self) {
+        step("end");
         if let Some(id) = self.id {
             self.server.deadlines.done(id);
             if let Some(u) = &self.server.unkeyed {
                 u.keyed(id);
             }
         }
+        step("release");
         self.server.slots.release();
     }
 }
 
-/// RAII guard for a bounded pre-admission waiter thread under `--api-key-file`.
-struct WaiterPermit(Arc<Server>);
+/// RAII guard for a bounded pre-admission waiter thread under `--api-key-file`, and its place in the line for a slot.
+struct WaiterPermit {
+    server: Arc<Server>,
+    ticket: u64,
+}
+
+impl WaiterPermit {
+    /// The accept loop makes the permit, so the line has the order in which the connections came.
+    fn new(server: Arc<Server>) -> Self {
+        let ticket = server.slots.join();
+        Self { server, ticket }
+    }
+}
 
 impl Drop for WaiterPermit {
     fn drop(&mut self) {
-        self.0.waiters.release();
+        step("leave");
+        self.server.slots.leave(self.ticket);
+        self.server.waiters.release();
     }
 }
 
@@ -342,6 +473,29 @@ fn dispatch_handler(ctx: DispatchCtx<'_>) -> (Wire, bool, bool) {
         handler.body_read,
     );
     (handler.wire, close, trim_this)
+}
+
+/// The process or the system has no free file or no memory. The connection stays in the backlog.
+fn leaves_in_backlog(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM))
+}
+
+/// The failed calls of the accept loop.
+struct AcceptFailures {
+    next_log: f64,
+}
+
+impl AcceptFailures {
+    /// True when the loop must wait for a file or for memory. Writes a log line at most once in ACCEPT_LOG_SECONDS.
+    fn must_wait(&mut self, error: &std::io::Error, log: &dyn crate::service::Log) -> bool {
+        let waits = leaves_in_backlog(error);
+        let now = monotonic();
+        if waits && now >= self.next_log {
+            self.next_log = now + ACCEPT_LOG_SECONDS;
+            log.stderr(&format!("server error: cannot accept connections: {error}\n"));
+        }
+        waits
+    }
 }
 
 /// The server side of handler_for(service).
@@ -397,6 +551,7 @@ impl Server {
         use std::os::fd::AsRawFd;
         const POLL_MS: i32 = 50;
         let fd = listener.as_raw_fd();
+        let mut failures = AcceptFailures { next_log: f64::NEG_INFINITY };
         while !self.stop.load(Ordering::SeqCst) {
             self.alive_at.store(monotonic().to_bits(), Ordering::SeqCst);
             let mut item = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -405,8 +560,15 @@ impl Server {
             if ready <= 0 || self.stop.load(Ordering::SeqCst) {
                 continue;
             }
-            let Ok((stream, _)) = listener.accept() else { continue };
-            self.dispatch_accepted(stream);
+            match listener.accept() {
+                Ok((stream, _)) => self.dispatch_accepted(stream),
+                Err(err) => {
+                    if failures.must_wait(&err, self.service.log.as_ref()) {
+                        // The next poll returns at once for the same connection, so wait here.
+                        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
+                    }
+                }
+            }
         }
     }
 
@@ -422,7 +584,7 @@ impl Server {
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
-        if self.slots.acquire(None) {
+        if self.slots.acquire() {
             let permit = SlotPermit::new(self.clone());
             let me = self.clone();
             let fallback = stream.try_clone().ok();
@@ -441,8 +603,8 @@ impl Server {
             }
             return;
         }
-        if self.unkeyed.is_some() && self.waiters.acquire(None) {
-            let waiter = WaiterPermit(self.clone());
+        if self.unkeyed.is_some() && self.waiters.acquire() {
+            let waiter = WaiterPermit::new(self.clone());
             let me = self.clone();
             let fallback = stream.try_clone().ok();
             let task: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -465,18 +627,12 @@ impl Server {
 
     #[cfg(test)]
     fn connection(self: &Arc<Self>, stream: TcpStream) -> bool {
-        if self.slots.acquire(None) {
-            return self.connection_with_permit(stream, SlotPermit::new(self.clone()));
-        }
-        if let Some(permit) = self.acquire_slot_after_unkeyed_eviction() {
-            return self.connection_with_permit(stream, permit);
-        }
-        send_busy(stream, false);
-        false
+        assert!(self.slots.acquire(), "a free slot");
+        self.connection_with_permit(stream, SlotPermit::new(self.clone()))
     }
 
     fn connection_waiting(self: &Arc<Self>, stream: TcpStream, waiter: WaiterPermit) -> bool {
-        let permit = self.acquire_slot_after_unkeyed_eviction();
+        let permit = self.acquire_slot_after_unkeyed_eviction(waiter.ticket);
         drop(waiter);
         match permit {
             Some(permit) => self.connection_with_permit(stream, permit),
@@ -487,25 +643,27 @@ impl Server {
         }
     }
 
-    fn acquire_slot_after_unkeyed_eviction(self: &Arc<Self>) -> Option<SlotPermit> {
+    fn acquire_slot_after_unkeyed_eviction(self: &Arc<Self>, ticket: u64) -> Option<SlotPermit> {
         let unkeyed = self.unkeyed.as_ref()?;
-        let victim = unkeyed.for_room();
-        let wait = if victim.is_some() { 2.0 } else { self.tunables().unkeyed_room_wait_seconds };
-        if let Some(v) = victim {
-            let _ = v.shutdown(Shutdown::Both);
-        }
-        self.slots.acquire(Some(wait)).then(|| SlotPermit::new(self.clone()))
+        // A slot can become free after the accept loop looked. Then the waiter needs no victim.
+        let victim = self.slots.unless_owned(ticket, || {
+            step("room");
+            unkeyed.for_room()
+        });
+        let evicted = victim.is_some();
+        let wait = if evicted { EVICTION_WAIT_SECONDS } else { self.tunables().unkeyed_room_wait_seconds };
+        step("line");
+        self.slots.wait(ticket, wait).then(|| SlotPermit::new(self.clone()))
     }
 
     fn connection_with_permit(self: &Arc<Self>, stream: TcpStream, mut permit: SlotPermit) -> bool {
+        step("begin");
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let Ok(shared) = stream.try_clone().map(Arc::new) else { return false };
         let peer = stream.peer_addr().ok().map(|a| a.ip().to_string());
         permit.arm(id);
         if let Some(unkeyed) = &self.unkeyed {
-            for v in unkeyed.add(id, &shared, peer.as_deref()) {
-                let _ = v.shutdown(Shutdown::Both);
-            }
+            unkeyed.add(id, &shared, peer.as_deref());
         }
         let t = self.tunables();
         self.deadlines.watch(id, &shared, t.head_deadline_seconds.min(t.read_deadline_seconds));
@@ -529,6 +687,7 @@ impl Server {
             self.deadlines.watch(id, shared, t.head_deadline_seconds.min(t.read_deadline_seconds));
             let Some(mut c) = conn.take() else { return should_trim };
             c.pending_continue = false;
+            step("head");
             let head = match read_head(&mut c.reader) {
                 Ok(h) => h,
                 Err(_) => {
@@ -577,8 +736,12 @@ impl Server {
             // Scope `dispatch` so `api_body`, `req`, `output`, and `adapter` drop before any keep-alive heap trim.
             let deadlines = self.deadlines.clone();
             let on_read: Box<dyn FnMut()> = Box::new(move || deadlines.done(id));
-            let on_keyed: Option<Box<dyn FnMut() + '_>> =
-                self.unkeyed.as_ref().map(|unkeyed| Box::new(move || unkeyed.keyed(id)) as Box<dyn FnMut() + '_>);
+            let on_keyed: Option<Box<dyn FnMut() + '_>> = self.unkeyed.as_ref().map(|unkeyed| {
+                Box::new(move || {
+                    unkeyed.keyed(id);
+                    step("body");
+                }) as Box<dyn FnMut() + '_>
+            });
             let (wire, close, trim_this) = dispatch(DispatchCtx {
                 service: &self.service,
                 wire,
@@ -623,14 +786,14 @@ mod tests {
             let mut active = 0;
             for acquire in actions {
                 if acquire {
-                    let admitted = slots.acquire(None);
+                    let admitted = slots.acquire();
                     prop_assert_eq!(admitted, active < capacity);
                     active += usize::from(admitted);
                 } else if active > 0 {
                     slots.release();
                     active -= 1;
                 }
-                prop_assert_eq!(*slots.free.lock().unwrap() + active, capacity);
+                prop_assert_eq!(slots.lock().free + active, capacity);
             }
         }
     }
@@ -692,7 +855,7 @@ mod tests {
         }
     }
 
-    struct TestTokenizer;
+    pub(super) struct TestTokenizer;
 
     impl crate::traits::Tokenizer for TestTokenizer {
         fn has(&self, _name: &str) -> bool {
@@ -721,7 +884,7 @@ mod tests {
         }
     }
 
-    struct QuietLog;
+    pub(super) struct QuietLog;
 
     impl crate::service::Log for QuietLog {
         fn emit(&self, _line: &str) {}
@@ -766,6 +929,188 @@ mod tests {
         (client, server_side)
     }
 
+    /// Both directions of the socket are shut down.
+    pub(super) fn is_cut(stream: &TcpStream) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut item = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: one valid pollfd for a live socket.
+        unsafe { libc::poll(&mut item, 1, 0) };
+        item.revents & libc::POLLHUP != 0
+    }
+
+    /// A handler thread that finds no entry of its connection must find the socket cut too. Otherwise it goes on as a
+    /// request in time, and the late shutdown ends it.
+    #[test]
+    fn an_expired_deadline_removes_the_entry_and_cuts_the_socket_in_one_step() {
+        let deadlines = Arc::new(Deadlines { watch_seconds_override: Some(0.005), ..Default::default() });
+        // On a busy machine, this thread can miss the short time between the two steps of a round.
+        for _ in 0..24 {
+            let pairs: Vec<_> = (0..64).map(|_| tcp_pair()).collect();
+            let streams: Vec<_> = pairs.iter().map(|(_, side)| Arc::new(side.try_clone().unwrap())).collect();
+            for (id, stream) in (0..).zip(&streams) {
+                deadlines.watch(id, stream, 0.0);
+            }
+            // Look at the sockets as soon as the entries are gone. A blocking lock would give the watch thread a head
+            // start.
+            let limit = monotonic() + 20.0;
+            while !deadlines.map.try_lock().is_ok_and(|map| map.is_empty()) {
+                assert!(monotonic() < limit, "the deadline thread does not run");
+            }
+            let open = streams.iter().filter(|stream| !is_cut(stream)).count();
+            assert_eq!(open, 0, "connections without an entry and with an open socket");
+        }
+    }
+
+    /// Return when waiters went to sleep `count` times.
+    fn slept(slots: &Slots, count: usize) {
+        let limit = monotonic() + 20.0;
+        while slots.lock().sleeps < count {
+            assert!(monotonic() < limit, "no waiter sleeps");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A release can wake a waiter that is not first. The first one must wake too, and the line must move on.
+    #[test]
+    fn each_release_serves_the_first_waiter() {
+        let slots = Arc::new(Slots::new(0));
+        let tickets: Vec<u64> = (0..3).map(|_| slots.join()).collect();
+        let (done, served) = std::sync::mpsc::channel();
+        // The last of the line sleeps first.
+        for (sleeping, &ticket) in tickets.iter().rev().enumerate() {
+            let (waiting, done) = (slots.clone(), done.clone());
+            std::thread::spawn(move || done.send((ticket, waiting.wait(ticket, 3600.0))));
+            slept(&slots, sleeping + 1);
+        }
+        for ticket in tickets {
+            assert!(!slots.acquire(), "a later connection waits");
+            slots.release();
+            assert_eq!(served.recv_timeout(Duration::from_secs(20)), Ok((ticket, true)));
+        }
+        slots.release();
+        assert!(slots.acquire(), "the line is empty");
+    }
+
+    /// A waiter can leave while a free slot is its own, for example when it unwinds. The next one must wake.
+    #[test]
+    fn a_waiter_that_leaves_hands_its_slot_to_the_next() {
+        let slots = Arc::new(Slots::new(0));
+        let (first, second) = (slots.join(), slots.join());
+        let (done, served) = std::sync::mpsc::channel();
+        let waiting = slots.clone();
+        std::thread::spawn(move || done.send(waiting.wait(second, 3600.0)));
+        slept(&slots, 1);
+        // The slot belongs to the first waiter, so the second one goes back to sleep.
+        slots.release();
+        slept(&slots, 2);
+        slots.leave(first);
+        assert_eq!(served.recv_timeout(Duration::from_secs(20)), Ok(true));
+        assert!(!slots.wait(second, 0.0), "a ticket is good for one slot");
+    }
+
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+
+    impl crate::service::Log for Lines {
+        fn emit(&self, _line: &str) {}
+        fn stderr(&self, text: &str) {
+            self.0.lock().unwrap().push(text.into());
+        }
+    }
+
+    /// The accept loop waits after each error that leaves the connection in the backlog, and writes a line in each
+    /// interval of 10 seconds. Another error is the end of one connection, so the loop goes on at once.
+    #[test]
+    fn a_failed_accept_waits_and_writes_one_line_in_each_interval() {
+        use crate::pyval::TEST_MONOTONIC;
+        let previous = TEST_MONOTONIC.get();
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let (log, mut failures) = (Lines::default(), AcceptFailures { next_log: f64::NEG_INFINITY });
+            let error = std::io::Error::from_raw_os_error(code);
+            let other = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+            for (time, lines) in [(100.0, 1), (100.0, 1), (109.5, 1), (110.0, 2), (119.5, 2), (120.0, 3), (500.0, 4)] {
+                TEST_MONOTONIC.set(Some(time));
+                assert!(!failures.must_wait(&other, &log));
+                assert!(failures.must_wait(&error, &log), "{error}");
+                let written = log.0.lock().unwrap();
+                assert_eq!(written.len(), lines, "{error} at {time}");
+                assert!(written.iter().all(|line| line.contains(&error.to_string())), "{written:?}");
+            }
+        }
+        TEST_MONOTONIC.set(previous);
+    }
+
+    /// The server is full, and a waiter stands in line. The slot that becomes free is for the waiter, not for the next
+    /// connection of the accept loop.
+    #[test]
+    fn a_free_slot_goes_to_the_waiter_before_a_later_connection() {
+        use std::io::Read;
+        let server = Arc::new(Server {
+            service: test_service(false, Some("secret"), None),
+            slots: Slots::new(0),
+            waiters: Slots::new(2),
+            deadlines: Arc::new(Deadlines::default()),
+            unkeyed: Some(Unkeyed::default()),
+            next_id: AtomicU64::new(1),
+            stop: AtomicBool::new(false),
+            alive_at: AtomicU64::new(monotonic().to_bits()),
+            tunables_override: None,
+        });
+        let mut tasks: Vec<Box<dyn FnOnce() + Send>> = vec![];
+        let mut accept = || {
+            let (mut client, server_side) = tcp_pair();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            server.dispatch_accepted_with(server_side, |task| {
+                tasks.push(task);
+                Ok(())
+            });
+            client
+        };
+        let first = accept();
+        // The connection that had the slot ends.
+        server.slots.release();
+        let second = accept();
+        for (mut client, task) in [first, second].into_iter().zip(tasks) {
+            task();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
+        }
+    }
+
+    /// A slot can become free after the accept loop looked and before the waiter looks for a victim.
+    #[test]
+    fn a_waiter_with_a_slot_shuts_down_no_connection() {
+        let server = Arc::new(Server {
+            service: test_service(false, Some("secret"), None),
+            slots: Slots::new(0),
+            waiters: Slots::new(1),
+            deadlines: Arc::new(Deadlines::default()),
+            unkeyed: Some(Unkeyed::default()),
+            next_id: AtomicU64::new(3),
+            stop: AtomicBool::new(false),
+            alive_at: AtomicU64::new(monotonic().to_bits()),
+            tunables_override: None,
+        });
+        // Two new connections of one address: a waiter without a slot takes the first one.
+        let pairs = [tcp_pair(), tcp_pair()];
+        let sides: Vec<_> = pairs.iter().map(|(_, side)| Arc::new(side.try_clone().unwrap())).collect();
+        for (id, side) in (1..).zip(&sides) {
+            server.unkeyed.as_ref().unwrap().add(id, side, Some("127.0.0.1"));
+        }
+        let (client, server_side) = tcp_pair();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut waiter = None;
+        server.dispatch_accepted_with(server_side, |task| {
+            waiter = Some(task);
+            Ok(())
+        });
+        server.slots.release();
+        waiter.expect("a thread for the waiter")();
+        assert!(sides.iter().all(|side| !is_cut(side)));
+    }
+
     #[test]
     fn uma_cli_01_connection_panic_releases_slot_deadline_and_unkeyed() {
         let service = test_service(true, Some("secret"), None);
@@ -786,7 +1131,7 @@ mod tests {
             .unwrap();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.connection(server_side)));
         assert!(panicked.is_err(), "simulated handler panic must unwind");
-        assert!(server.slots.acquire(None), "connection slot must not leak on handler panic");
+        assert!(server.slots.acquire(), "connection slot must not leak on handler panic");
         server.slots.release();
         assert!(server.deadlines.map.lock().unwrap().is_empty(), "deadline entry must clear on panic");
         assert!(
@@ -817,7 +1162,7 @@ mod tests {
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 503 Service Unavailable"), "{resp}");
-        assert!(server.slots.acquire(None), "failed thread spawn must release pre-acquired slot");
+        assert!(server.slots.acquire(), "failed thread spawn must release pre-acquired slot");
 
         // 2. When slots are exhausted without --api-key-file, excess connections return 503 without spawning.
         let (mut client2, server_side2) = tcp_pair();
@@ -845,8 +1190,8 @@ mod tests {
             alive_at: AtomicU64::new(monotonic().to_bits()),
             tunables_override: None,
         });
-        assert!(keyed.slots.acquire(None));
-        assert!(keyed.waiters.acquire(None));
+        assert!(keyed.slots.acquire());
+        assert!(keyed.waiters.acquire());
         let (mut client3, server_side3) = tcp_pair();
         client3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut spawned_keyed = false;

@@ -15,6 +15,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`batch-session-lifecycle/`](batch-session-lifecycle/README.md) | `batchSessionLifecycle.qnt`, `stageDecision.qnt` | `BatchSession` requests, resume origins, copies between slots, holds, prompt ends, device failures, and disk-stage decisions | C++ headers via `replay.py` (ASan/UBSan) |
 | [`chat-tool-stream/`](chat-tool-stream/README.md) | `chatToolStream.qnt` | Qwen4, Hy4, GLM-5.3 and Muse-Glimmer streaming calls, reasoning, EOS and EOF | Rust `crucible-chat` (`replay_chat_tool_stream`) |
 | [`conv-cache-disk-stage/`](conv-cache-disk-stage/README.md) | `convCacheDiskStage.qnt` | Host conversation cache accounting, retention classes, shared chunks, tenant isolation, and disk-stage read admission | C++ headers via `replay.py` (ASan/UBSan) |
+| [`http-listener-conn/`](http-listener-conn/README.md) | `httpListenerConn.qnt`, `acceptLoop.qnt` | Connection slots, the line of waiters, eviction without a key, read deadlines, disconnects behind unread bytes, and the accept loop without a free file | Rust listener and `Handler` (`the_listener_follows_the_connection_model`) |
 | [`http-reply-ownership/`](http-reply-ownership/README.md) | `httpReplyOwnership.qnt` | HTTP reply ownership: status line, stream end, grammar refusal, cancel, disconnect, shutdown, and what each exit releases | Rust `Handler` (`the_handler_follows_the_reply_ownership_model`) |
 | [`hy41-paged-kv/`](hy41-paged-kv/README.md) | `hy41PagedKv.qnt` | Hy4.1-flash 12-source paged KV pool, prefix sharing, `HostCheckpointStore` budget and eviction, SSD spill, and LIFO preemption | C++ headers via `replay.py` (ASan/UBSan) |
 | [`pd-usb4-lease/`](pd-usb4-lease/README.md) | `pdLease.qnt` | Remote prefill-decode (PD) ticket lifecycle and USB4 lane lease protocol | C++ headers via `replay.py` (ASan/UBSan) |
@@ -34,19 +35,20 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`stage-swap/`](stage-swap/README.md) | `stageSwap.qnt` | Bundle update, crash recovery, rollback, snapshot activation and pending ref promotion | Quint and TLC model with ITF traces |
 | [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`storage-reload/`](storage-reload/README.md) | `charges.qnt`, `sibling_counts.qnt`, `kv_reload.qnt`, `cold_pages.qnt` | Grouped write-ledger charges, kept sibling folder counts, parallel SSD KV page reload, and cold page counts of each segment | C++ headers via `replay.py` (ASan/UBSan/TSan) |
+| [`tap-segment-writer/`](tap-segment-writer/README.md) | `writers.qnt`, `durability.qnt`, `spool.qnt` | `TSV2`/`TSI2` tap segments with several writers, rollover, budgets, failed syncs, kills and power loss, and the `DCT3` spool | C++ header via `replay.py` (ASan/UBSan/TSan), read back by `tools/spec_train` |
 | [`tool-loop-retry/`](tool-loop-retry/README.md) | `toolLoopRetry.qnt` | Held tool calls, loop-guard cancellation, single-retry transitions, and implicit grammar recovery | Rust `crucible-server` (`replay_tool_loop_traces`) |
 | [`torchspec-promote-watchdog/`](torchspec-promote-watchdog/README.md) | `torchspecPromoteWatchdog.qnt` | Draft promotion, reload, 50 live turns, pending joins and rollback | Python `tools/spec_train` via [`pytest`](../test_torchspec_promote_watchdog_conformance.py) |
 
 ## How to run checks
 
 - **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Thirteen suites test C++ code (`batch-session-lifecycle`, `conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `sampling-phase-constraint`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, and `storage-reload`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring`, `state-spill` and `storage-reload` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **C++ conformance replay and mutants:** Fourteen suites test C++ code (`batch-session-lifecycle`, `conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `sampling-phase-constraint`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, `storage-reload`, and `tap-segment-writer`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring`, `state-spill`, `storage-reload` and `tap-segment-writer` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --lib -- \
   replay_admission_traces the_scheduler_follows_the_fairness_model \
-  the_worker_follows_the_fork_pd_model replay_tool_loop_traces
+  the_worker_follows_the_fork_pd_model replay_tool_loop_traces the_listener_follows_the_connection_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test anthropic_messages_stream_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-chat --test chat_tool_stream_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model

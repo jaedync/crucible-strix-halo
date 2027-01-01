@@ -265,6 +265,15 @@ inline void ThrowErrno(const char* op) {
   throw std::system_error(errno, std::generic_category(), op);
 }
 
+// A read-only file system can hold the mount point of the store and have no fsync for folders (EINVAL).
+inline void SyncParentFolder(int fd) {
+  while (::fsync(fd) != 0) {
+    if (errno == EINTR) continue;
+    if (errno == EINVAL) return;
+    ThrowErrno("fsync(parent)");
+  }
+}
+
 inline ScopedFd OpenDirNoFollow(const std::filesystem::path& path, bool create) {
   const std::filesystem::path abs = std::filesystem::absolute(path).lexically_normal();
   constexpr int kDirFlags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC;
@@ -280,6 +289,9 @@ inline ScopedFd OpenDirNoFollow(const std::filesystem::path& path, bool create) 
       if (::fstatat(fd.fd, s.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) ThrowErrno("fstatat");
       if (!S_ISDIR(st.st_mode)) throw std::invalid_argument("Expected a directory");
     }
+    // The name of a new folder survives a power loss only after an fsync of its parent. Another process can have made the
+    // folder, with a kill before its fsync.
+    if (create) SyncParentFolder(fd.fd);
     ScopedFd next(::openat(fd.fd, s.c_str(), kDirFlags));
     if (!next) ThrowErrno("openat(dir)");
     fd = std::move(next);
@@ -385,14 +397,14 @@ inline std::string RandomPendingName() {
   return name;
 }
 
-inline void AtomicPublishAt(int dir_fd, const std::string& target_name, const uint8_t* data, size_t size) {
+inline void AtomicPublishAt(int dir_fd, const std::string& target_name, const uint8_t* data, size_t size,
+                            const std::string& tmp = RandomPendingName()) {
   struct stat st {};
   if (::fstatat(dir_fd, target_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
     if (!S_ISREG(st.st_mode)) throw std::invalid_argument("Expected a regular destination");
   } else if (errno != ENOENT) {
     ThrowErrno("fstatat");
   }
-  const std::string tmp = RandomPendingName();
   ScopedFd fd(::openat(dir_fd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
   if (!fd) ThrowErrno("openat(pending)");
   bool renamed = false;
@@ -993,6 +1005,9 @@ class TapSegmentWriter {
         throw std::runtime_error("Missing TSV2 commit index");
       }
       PublishIndexLocked({});
+    } else {
+      // The process that renamed this index can be killed before its fsync of the folder.
+      io_detail::FsyncRetry(dir_fd_.fd);
     }
     RefreshLocked();
   }
@@ -1007,7 +1022,9 @@ class TapSegmentWriter {
   const std::string& IndexIdentity() const noexcept { return committed_identity_; }
   TapSegmentWriterStats Stats() const noexcept { return stats_; }
 
-  // Truncates uncommitted tail bytes on the final committed segment and removes orphan uncommitted segments.
+  // Drops the buffered records, truncates uncommitted tail bytes on the final committed segment, and removes an orphan
+  // uncommitted segment and the staging file of a killed index publish. Then each record in CommittedEntries() is durable.
+  // A flush can throw after its index got its name. Its records are then committed: read CommittedEntries() before a retry.
   void Recover() {
     io_detail::ScopedFlock lock(dir_fd_.fd);
     active_seg_fd_.Close();
@@ -1020,11 +1037,16 @@ class TapSegmentWriter {
       next_orphan = committed_.back().file_num + 1u;
     }
     RemoveOrphanSegmentLocked(next_orphan);
+    RemoveIndexStagingLocked();
+    io_detail::FsyncRetry(dir_fd_.fd);
+    needs_recover_ = false;
   }
 
   // Flushes buffered pending records in one grouped fdatasync + posix_fadvise + atomic index.tsi2 publish.
+  // After a flush that throws, Append, Flush and Close throw until Recover() has read the store again.
   void Flush() {
     io_detail::ScopedFlock lock(dir_fd_.fd);
+    RequireRecoveredLocked();
     if (pending_.empty()) return;
     FlushLocked();
   }
@@ -1040,10 +1062,12 @@ class TapSegmentWriter {
                         const Tsv2Geometry& geom, uint32_t window = 2048) {
     PreparedRecord rec = PrepareRecord(trace, taps_bf16, geom, window);
     io_detail::ScopedFlock lock(dir_fd_.fd);
+    RequireRecoveredLocked();
     if (pending_.empty()) {
       RefreshLocked();
     } else {
       VerifyUnchangedIndexLocked();
+      VerifyBufferedEndLocked();
     }
     if (WouldExceedBudget(rec.total_bytes)) {
       if (!pending_.empty()) FlushLocked();
@@ -1057,7 +1081,7 @@ class TapSegmentWriter {
     const auto [seg_num, offset] = NextSlotLocked(rec.total_bytes);
     WritePreparedLocked(rec, seg_num, offset);
     const Tsv2IndexEntry entry{seg_num, offset, rec.total_bytes, rec.crc32c};
-    pending_.push_back(entry);
+    pending_.push_back({entry, rec.head});
     ++stats_.records_appended;
     stats_.pending_segment_bytes += entry.size;
     if (pending_.size() >= options_.sync_group_records ||
@@ -1077,6 +1101,11 @@ class TapSegmentWriter {
     uint64_t taps_bytes = 0;
     uint64_t total_bytes = 0;
     uint32_t crc32c = 0;
+  };
+
+  struct BufferedRecord {
+    Tsv2IndexEntry entry;
+    std::array<uint8_t, kTsv2HeaderBytes> head{};
   };
 
   PreparedRecord PrepareRecord(const Dct3Trace& trace, std::span<const uint16_t> taps_bf16,
@@ -1185,22 +1214,31 @@ class TapSegmentWriter {
     uint32_t number = 0;
     uint64_t end = 0;
     if (!pending_.empty()) {
-      number = pending_.back().file_num;
-      end = pending_.back().offset + pending_.back().size;
+      const Tsv2IndexEntry& last = pending_.back().entry;
+      number = last.file_num;
+      end = last.offset + last.size;
     } else if (!committed_.empty()) {
       number = committed_.back().file_num;
       end = committed_.back().offset + committed_.back().size;
     }
     if (end + record_size > options_.max_segment_bytes) {
       if (!pending_.empty()) FlushLocked();
-      if (!committed_.empty()) SealCommittedSegmentLocked(committed_.back());
       return {number + 1u, 0u};
     }
     return {number, end};
   }
 
+  // Recover() of another writer removes a segment without committed records, and a new file can take its name. The link count does
+  // not show this when a backup has a hard link to the old file.
+  bool ActiveSegmentIsInStoreLocked() const {
+    struct stat open_file {}, named_file {};
+    if (::fstat(active_seg_fd_.fd, &open_file) != 0) io_detail::ThrowErrno("fstat");
+    return tsv2_detail::ExistsAtNoFollow(dir_fd_.fd, io_detail::SegmentFileName(active_seg_num_), &named_file) &&
+           open_file.st_dev == named_file.st_dev && open_file.st_ino == named_file.st_ino;
+  }
+
   void EnsureActiveSegmentLocked(uint32_t seg_num) {
-    if (active_seg_fd_ && active_seg_num_ == seg_num) return;
+    if (active_seg_fd_ && active_seg_num_ == seg_num && ActiveSegmentIsInStoreLocked()) return;
     active_seg_fd_.Close();
     active_seg_fd_ = io_detail::OpenRegularAt(dir_fd_.fd, io_detail::SegmentFileName(seg_num), /*writable=*/true);
     active_seg_num_ = seg_num;
@@ -1210,6 +1248,21 @@ class TapSegmentWriter {
     EnsureActiveSegmentLocked(seg_num);
     const uint64_t cur_size = io_detail::FileSize(active_seg_fd_.fd);
     if (cur_size < offset) throw std::runtime_error("Truncated committed data");
+    // Cut the old tail first. A kill in the write then leaves a short file, and never a new header in front of old bytes that
+    // the other checks take for a complete record.
+    if (cur_size > offset) io_detail::FtruncateRetry(active_seg_fd_.fd, offset);
+    try {
+      WriteRecordBytes(rec, offset);
+    } catch (...) {
+      // The buffered records in front stay good for a flush, so no part of this record can stay behind them. When this
+      // truncate also fails, VerifyBufferedEndLocked refuses the group.
+      while (::ftruncate(active_seg_fd_.fd, static_cast<off_t>(offset)) != 0 && errno == EINTR) {
+      }
+      throw;
+    }
+  }
+
+  void WriteRecordBytes(const PreparedRecord& rec, uint64_t offset) const {
     uint64_t pos = offset;
     io_detail::WriteAllAt(active_seg_fd_.fd, rec.head.data(), rec.head.size(), pos);
     pos += rec.head.size();
@@ -1231,17 +1284,22 @@ class TapSegmentWriter {
     pos += rec.dct_tail.size();
     if (!rec.pad_zeros.empty()) {
       io_detail::WriteAllAt(active_seg_fd_.fd, rec.pad_zeros.data(), rec.pad_zeros.size(), pos);
-      pos += rec.pad_zeros.size();
     }
-    if (cur_size > pos) io_detail::FtruncateRetry(active_seg_fd_.fd, pos);
   }
 
   void FlushLocked() {
     if (pending_.empty()) return;
-    const uint32_t seg_num = pending_.front().file_num;
-    EnsureActiveSegmentLocked(seg_num);
-    const uint64_t first_off = pending_.front().offset;
-    const uint64_t total_len = (pending_.back().offset + pending_.back().size) - first_off;
+    // A failed fdatasync drops the data, and the next one gives no error. A failed publish can have renamed the index. So a
+    // second try can commit lost data, or a record two times: only Recover() goes on from here.
+    needs_recover_ = true;
+    VerifyUnchangedIndexLocked();
+    VerifyBufferedEndLocked();
+    VerifyBufferedHeadersLocked();
+    const uint64_t first_off = pending_.front().entry.offset;
+    const uint64_t total_len = (pending_.back().entry.offset + pending_.back().entry.size) - first_off;
+    // The first flush of a segment seals the one before it. An earlier seal is not sufficient: a smaller record of another
+    // writer can still go to the end of that segment while this group waits.
+    if (first_off == 0 && !committed_.empty()) SealCommittedSegmentLocked(committed_.back());
     io_detail::FdatasyncRetry(active_seg_fd_.fd);
     ++stats_.fdatasync_calls;
     if (options_.advise_dontneed) io_detail::AdviseDontNeed(active_seg_fd_.fd, first_off, total_len);
@@ -1249,18 +1307,29 @@ class TapSegmentWriter {
     std::vector<Tsv2IndexEntry> next_entries;
     next_entries.reserve(committed_.size() + pending_.size());
     next_entries.insert(next_entries.end(), committed_.begin(), committed_.end());
-    next_entries.insert(next_entries.end(), pending_.begin(), pending_.end());
+    for (const BufferedRecord& rec : pending_) next_entries.push_back(rec.entry);
     PublishIndexLocked(next_entries);
     stats_.records_committed += pending_.size();
     pending_.clear();
     stats_.pending_segment_bytes = 0;
     RefreshLocked();
+    needs_recover_ = false;
   }
 
+  // The lock covers each index publish, so one staging name is sufficient. A killed publish then leaves at most one file.
   void PublishIndexLocked(std::span<const Tsv2IndexEntry> entries) {
     const std::vector<uint8_t> raw = PackTsi2Index(entries);
-    io_detail::AtomicPublishAt(dir_fd_.fd, "index.tsi2", raw.data(), raw.size());
+    RemoveIndexStagingLocked();
+    io_detail::AtomicPublishAt(dir_fd_.fd, "index.tsi2", raw.data(), raw.size(), kIndexStagingName);
     ++stats_.index_publishes;
+  }
+
+  void RemoveIndexStagingLocked() {
+    if (::unlinkat(dir_fd_.fd, kIndexStagingName, 0) != 0 && errno != ENOENT) io_detail::ThrowErrno("unlinkat(staging)");
+  }
+
+  void RequireRecoveredLocked() const {
+    if (needs_recover_) throw std::runtime_error("The last TSV2 flush failed: call Recover()");
   }
 
   void RefreshLocked() {
@@ -1279,16 +1348,34 @@ class TapSegmentWriter {
     }
   }
 
+  // Another writer can take the lock between two calls. It writes from the start of the buffered group, or it removes their
+  // segment. Each case changes the file behind the name, its end or a header of the group.
+  void VerifyBufferedEndLocked() const {
+    const Tsv2IndexEntry& last = pending_.back().entry;
+    if (!ActiveSegmentIsInStoreLocked() ||
+        io_detail::FileSize(active_seg_fd_.fd) != last.offset + last.size) {
+      throw std::runtime_error("Buffered TSV2 records changed: another writer uses this store");
+    }
+  }
+
+  void VerifyBufferedHeadersLocked() const {
+    std::array<uint8_t, kTsv2HeaderBytes> head{};
+    for (const BufferedRecord& rec : pending_) {
+      io_detail::ReadExactAt(active_seg_fd_.fd, head.data(), head.size(), rec.entry.offset);
+      if (head != rec.head) throw std::runtime_error("Buffered TSV2 records changed: another writer uses this store");
+    }
+  }
+
   void SealCommittedSegmentLocked(const Tsv2IndexEntry& last) {
     const uint64_t end = last.offset + last.size;
     auto fd = io_detail::OpenRegularAt(dir_fd_.fd, io_detail::SegmentFileName(last.file_num), /*writable=*/true);
     const uint64_t size = io_detail::FileSize(fd.fd);
     if (size < end) throw std::runtime_error("Truncated committed record");
-    if (size > end) {
-      io_detail::FtruncateRetry(fd.fd, end);
-      io_detail::FdatasyncRetry(fd.fd);
-      ++stats_.fdatasync_calls;
-    }
+    if (size > end) io_detail::FtruncateRetry(fd.fd, end);
+    // An earlier cut of this tail can wait for its sync: a write cuts first and can fail, and a sync can fail. After a power loss
+    // the tail would be there again, and nobody cuts a segment that is not the last one.
+    io_detail::FdatasyncRetry(fd.fd);
+    ++stats_.fdatasync_calls;
   }
 
   void RemoveOrphanSegmentLocked(uint32_t seg_num) {
@@ -1297,8 +1384,9 @@ class TapSegmentWriter {
     if (!tsv2_detail::ExistsAtNoFollow(dir_fd_.fd, name, &st)) return;
     if (!S_ISREG(st.st_mode)) throw std::invalid_argument("Expected a regular file");
     if (::unlinkat(dir_fd_.fd, name.c_str(), 0) != 0) io_detail::ThrowErrno("unlinkat(orphan)");
-    io_detail::FsyncRetry(dir_fd_.fd);
   }
+
+  static constexpr const char* kIndexStagingName = ".pending-index.tsi2";
 
   std::filesystem::path folder_;
   TapSegmentWriterOptions options_{};
@@ -1306,7 +1394,8 @@ class TapSegmentWriter {
   io_detail::ScopedFd active_seg_fd_;
   uint32_t active_seg_num_ = 0;
   std::vector<Tsv2IndexEntry> committed_;
-  std::vector<Tsv2IndexEntry> pending_;
+  std::vector<BufferedRecord> pending_;
+  bool needs_recover_ = false;
   std::string committed_identity_;
   TapSegmentWriterStats stats_{};
 };

@@ -16,9 +16,9 @@ This repository vendors one third-party C++ library under `third_party/` (see [t
 | DLPack (bundled in XGrammar) | `third_party/xgrammar/3rdparty/dlpack/` | Tensor header definitions for XGrammar | Apache-2.0 (`third_party/xgrammar/3rdparty/dlpack/LICENSE`) |
 
 All files under `third_party/xgrammar/` match upstream commit `8f9a1279fdbed47739bd75b4099d1d059a1ce3e0` byte for byte.
-The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, `cpp/grammar_compiler.cc`, `cpp/tokenizer_info.cc`, and `cpp/structural_tag.cc`.
+The build applies [local patches](../third_party/README.md#local-patches-logging-and-updates) to copies of `cpp/json_schema_converter.cc`, `cpp/grammar_matcher.cc`, `cpp/grammar_functor.cc`, `cpp/compiled_grammar.cc`, `cpp/grammar_parser.cc`, `cpp/grammar_compiler.cc`, `cpp/tokenizer_info.cc`, `cpp/structural_tag.cc`, and `cpp/grammar_printer.cc`.
 Patches `0003` through `0006` backport and adapt upstream `mlc-ai/xgrammar` PRs `#1084`, `#1196`, `#1199`, and `#1231` (Apache-2.0).
-Patches `0007` through `0011` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
+Patches `0007` through `0012` backport and adapt these upstream `mlc-ai/xgrammar` changes (Apache-2.0):
 
 | Patch | Upstream PR | Commits |
 |---|---|---|
@@ -27,6 +27,7 @@ Patches `0007` through `0011` backport and adapt these upstream `mlc-ai/xgrammar
 | `0009` | [`#1006`](https://github.com/mlc-ai/xgrammar/pull/1006) | `44bd13795e6209f5ef364034be4b487d5355451d`, merged as `1adf8ea699469f624be2a23887de11e5b919178e` |
 | `0010` | [`#1052`](https://github.com/mlc-ai/xgrammar/pull/1052) | `4cc82fa5de9df47c664bc2d58f260aadff85db20`, `3c80206a78edc9c88b42ca5b80e140f8d099f4fc` |
 | `0011` | [`#1069`](https://github.com/mlc-ai/xgrammar/pull/1069) | `1b1a44a63922c685881a8e2caf8775b9114d1b0a`, `466c8a214916c1def47d91ec5da09d9783f9d836`, merged as `d474cbc45c2f6c6212df50ee1b9bf259f9c29539` |
+| `0012` | [`#1108`](https://github.com/mlc-ai/xgrammar/pull/1108) | `fa88f9b02ec66998d5600ebe8dce1dd0f4f30109` |
 
 ## Reference implementation
 
@@ -84,6 +85,11 @@ The following permissive open-source projects informed clean-room ports, kernel 
 | [`openai/tiktoken`](https://github.com/openai/tiktoken), [`huggingface/tokenizers`](https://github.com/huggingface/tokenizers), and [`huggingface/transformers`](https://github.com/huggingface/transformers) | MIT / Apache-2.0 | BPE vocabulary and parallel-segment encoding (`tiktoken` `#551`, `tokenizers` `#2022`), and `qwen2_vl` `smart_resize` rules |
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
 | [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
+
+The offline MXFP4 converter uses two Apache-2.0 format references:
+
+- [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
+- [SGLang: compressed tensor names](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/python/sglang/srt/models/kimi_k3.py#L4402-L4415) ([license](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/LICENSE)).
 
 ## External build and Python dependencies
 

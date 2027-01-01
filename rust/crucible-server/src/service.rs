@@ -153,10 +153,7 @@ pub struct Service {
     pub(crate) sampling_limits: crate::traits::SamplingLimits,
     pub(crate) canon: Option<crate::canon::Recipe>,
     client_requests: Mutex<HashMap<Option<String>, i64>>,
-    /// Simultaneous raw POST body bytes currently being read and parsed across all connections.
-    in_flight_body_bytes: AtomicU64,
-    /// Server-wide ceiling for `in_flight_body_bytes`.
-    max_in_flight_body_bytes: u64,
+    body_budget: ByteBudget,
     /// The generation requests in work, for GET /v1/requests and the cancel route.
     pub active_requests: crate::active_requests::ActiveRequests,
     /// Python reads service.default_thinking at each request, and a caller can set it on a running service.
@@ -186,29 +183,90 @@ impl Drop for ClientPermit<'_> {
     }
 }
 
-/// RAII permit holding a slice of the server-wide in-flight request body byte budget.
-/// Always returns its reserved bytes on drop (normal return, error, or panic unwind).
-pub struct BodyBytesPermit<'s> {
-    service: &'s Service,
+/// Concurrent allocations must fit the same limit even when requests use different connections.
+#[derive(Debug)]
+pub(crate) struct ByteBudget {
+    used: AtomicU64,
+    limit: u64,
+    purpose: &'static str,
+}
+
+impl ByteBudget {
+    pub(crate) const fn new(limit: u64, purpose: &'static str) -> Self {
+        Self { used: AtomicU64::new(0), limit, purpose }
+    }
+
+    pub(crate) fn empty_permit(&self) -> BytePermit<'_> {
+        BytePermit { budget: self, bytes: 0 }
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<BytePermit<'_>, ApiError> {
+        let mut permit = self.empty_permit();
+        permit.grow(bytes)?;
+        Ok(permit)
+    }
+}
+
+#[derive(Debug)]
+pub struct BytePermit<'a> {
+    budget: &'a ByteBudget,
     bytes: u64,
 }
 
-impl std::fmt::Debug for BodyBytesPermit<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BodyBytesPermit").field("bytes", &self.bytes).finish()
+pub type BodyBytesPermit<'a> = BytePermit<'a>;
+
+impl BytePermit<'_> {
+    pub(crate) fn ensure(&mut self, bytes: u64) -> Result<(), ApiError> {
+        if bytes > self.bytes {
+            self.grow(bytes - self.bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ApiError> {
+        let used = &self.budget.used;
+        let mut current = used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes).filter(|&n| n <= self.budget.limit) else {
+                let message = format!("The server is at its {} memory limit. Try again later.", self.budget.purpose);
+                let mut err = ApiError::status(message, 503);
+                err.headers.push(("Retry-After".into(), "1".into()));
+                return Err(err);
+            };
+            match used.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
     }
 }
 
-impl Drop for BodyBytesPermit<'_> {
+impl Drop for BytePermit<'_> {
     fn drop(&mut self) {
-        self.service.in_flight_body_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
-fn body_budget_busy() -> ApiError {
-    let mut err = ApiError::status("The server is at its in-flight request body memory limit. Try again later.", 503);
-    err.headers.push(("Retry-After".into(), "1".into()));
-    err
+// A byte-level tokenizer can allocate hundreds of bytes per input byte. Splitting text
+// at arbitrary offsets would change the token IDs at the boundaries.
+pub(crate) const MAX_PROMPT_BYTES: usize = 4 << 20;
+
+pub(crate) fn check_prompt_bytes(bytes: usize) -> Result<(), ApiError> {
+    if bytes > MAX_PROMPT_BYTES {
+        return Err(ApiError::status("Reduce the prompt to at most 4 MiB of text.", 413));
+    }
+    Ok(())
+}
+
+fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::Str(s) | Value::Big(s) => s.len(),
+        Value::List(items) => items.iter().map(text_bytes).sum(),
+        Value::Dict(map) => map.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+        _ => 0,
+    }
 }
 
 fn client_key(address: &Option<String>) -> Option<String> {
@@ -272,8 +330,7 @@ impl Service {
             sampling_limits,
             canon,
             client_requests: Mutex::new(HashMap::new()),
-            in_flight_body_bytes: AtomicU64::new(0),
-            max_in_flight_body_bytes,
+            body_budget: ByteBudget::new(max_in_flight_body_bytes, "in-flight request body"),
             active_requests: Default::default(),
             default_thinking,
             tail_extensions: Arc::new(crate::tool_tail::Pending::default()),
@@ -456,40 +513,21 @@ impl Service {
 
     /// Override the server-wide in-flight request body byte budget (primarily for tests).
     pub fn with_max_in_flight_body_bytes(mut self, bytes: u64) -> Self {
-        self.max_in_flight_body_bytes = bytes;
+        self.body_budget.limit = bytes;
         self
     }
 
     pub fn max_in_flight_body_bytes(&self) -> u64 {
-        self.max_in_flight_body_bytes
+        self.body_budget.limit
     }
 
     pub fn in_flight_body_bytes(&self) -> u64 {
-        self.in_flight_body_bytes.load(Ordering::Acquire)
+        self.body_budget.used.load(Ordering::Acquire)
     }
 
-    /// Reserve `bytes` of the server-wide in-flight request body budget before reading from the socket.
-    /// Returns HTTP 503 with `Retry-After: 1` when concurrent uploads would exceed the budget.
+    /// The permit covers storage from the first body bytes through JSON parsing.
     pub fn reserve_body_bytes(&self, bytes: u64) -> Result<BodyBytesPermit<'_>, ApiError> {
-        let budget = self.max_in_flight_body_bytes;
-        let mut current = self.in_flight_body_bytes.load(Ordering::Acquire);
-        loop {
-            let Some(next) = current.checked_add(bytes) else {
-                return Err(body_budget_busy());
-            };
-            if next > budget {
-                return Err(body_budget_busy());
-            }
-            match self.in_flight_body_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(BodyBytesPermit { service: self, bytes }),
-                Err(observed) => current = observed,
-            }
-        }
+        self.body_budget.reserve(bytes)
     }
 
     /// Service.admit_client: count one open request of this normalized address, or 429.
@@ -523,6 +561,14 @@ impl Service {
 
     /// (prompt IDs, image offsets) as the engine prefills them.
     pub fn prompt_ids(&self, request: &Request) -> Res<(Vec<i64>, Vec<i64>)> {
+        // Image parts have become placeholders by this point. Do not count base64 or token IDs as text.
+        let tools: &[Value] = if request.tool_choice.as_str() == Some("none") {
+            &[]
+        } else {
+            request.render_tools.as_deref().unwrap_or(&request.tools)
+        };
+        let chat_bytes: usize = request.messages.iter().chain(tools).map(text_bytes).sum();
+        check_prompt_bytes(chat_bytes + request.prompt.as_str().map_or(0, str::len))?;
         if !request.images.is_empty() {
             return self.tokenizer.encode_images(request);
         }
@@ -812,6 +858,29 @@ mod tests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn incremental_reservations_release_only_acquired_bytes(
+            changes in prop::collection::vec((0usize..4, 0u64..80, any::<bool>()), 1..80)
+        ) {
+            let budget = ByteBudget::new(100, "test");
+            let mut permits: [_; 4] = std::array::from_fn(|_| budget.reserve(0).unwrap());
+            let mut sizes = [0u64; 4];
+            for (i, bytes, reset) in changes {
+                if reset {
+                    permits[i] = budget.reserve(0).unwrap();
+                    sizes[i] = 0;
+                }
+                let fits = sizes.iter().sum::<u64>() + bytes <= 100;
+                prop_assert_eq!(permits[i].grow(bytes).is_ok(), fits);
+                if fits {
+                    sizes[i] += bytes;
+                }
+                prop_assert_eq!(budget.used.load(Ordering::Acquire), sizes.iter().sum::<u64>());
+            }
+            drop(permits);
+            prop_assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
         #[test]
         fn restored_spans_match_a_character_loop(
             text in "[a-c\u{100000}-\u{100003}\u{2063}雪]{0,24}",

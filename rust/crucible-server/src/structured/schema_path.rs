@@ -14,6 +14,10 @@ impl Path {
         path
     }
 
+    pub(super) fn bytes(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn is_root(&self) -> bool {
         self.0.is_empty()
     }

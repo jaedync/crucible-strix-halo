@@ -11,6 +11,7 @@ use std::time::Duration;
 
 pub const MAX_LINE: usize = 65536;
 pub const MAX_HEADERS: usize = 100;
+const MAX_HEAD_BYTES: usize = 128 << 10;
 pub const SERVER_VERSION: &str = "Crucible/0.1";
 pub const PROTOCOL_VERSION: &str = "HTTP/1.1";
 
@@ -249,11 +250,13 @@ pub fn read_head<R: BufRead>(reader: &mut R) -> io::Result<HeadRead> {
         path = format!("/{}", path.trim_start_matches('/'));
     }
     let mut lines = vec![];
+    let mut remaining = MAX_HEAD_BYTES - raw.len();
     loop {
-        let l = read_line(reader, MAX_LINE + 1)?;
-        if l.len() > MAX_LINE {
+        let l = read_line(reader, remaining.min(MAX_LINE) + 1)?;
+        if l.len() > remaining || l.len() > MAX_LINE {
             return Ok(HeadRead::Error(ProtocolError { status: 431, version, command: Some(command) }));
         }
+        remaining -= l.len();
         let end = l.is_empty() || l == b"\r\n" || l == b"\n";
         if !end && strip_line_ending(&l).contains(&b'\r') {
             return Ok(HeadRead::Error(ProtocolError { status: 400, version, command: Some(command) }));
@@ -352,8 +355,23 @@ pub trait Conn: Send {
     fn write(&mut self, data: &[u8]) -> Result<(), Fail>;
     /// Handler.client_gone(): the client closed its side.
     fn client_gone(&mut self) -> bool;
+    /// No reply can reach the client: the server cut the connection, or the client reset it. It is false for a client
+    /// that closed only its write side. Only a socket can be cut.
+    fn cut(&self) -> bool {
+        false
+    }
     /// rfile.read(n): up to n bytes (fewer at the end of the stream).
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail>;
+    /// In-memory transports return the whole body at once. Sockets charge each allocation as data arrives.
+    fn read_body_budgeted(
+        &mut self,
+        n: usize,
+        permit: &mut crate::service::BodyBytesPermit<'_>,
+        _consumed: &mut usize,
+    ) -> Result<Vec<u8>, Fail> {
+        permit.grow(n as u64)?;
+        self.read_body(n)
+    }
     /// Read and discard up to `limit` bytes of a refused request body within `timeout`.
     fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
         let deadline = crate::pyval::monotonic() + timeout.as_secs_f64();
@@ -393,7 +411,6 @@ pub struct TcpConn {
     head_buffer: Vec<u8>,
     /// The request's version ("" or "HTTP/0.9" change the head output).
     pub request_version: String,
-    pub close_connection: bool,
     /// True when an authorized POST request asked for `Expect: 100-continue` and no final response was sent yet.
     pub pending_continue: bool,
     pub log_line: Box<dyn Fn(&str) + Send>,
@@ -417,11 +434,41 @@ impl TcpConn {
             port,
             head_buffer: vec![],
             request_version: "HTTP/0.9".into(),
-            close_connection: true,
             pending_continue: false,
             log_line,
             log_parts: (None, None, None),
         })
+    }
+
+    fn receive_body(
+        &mut self,
+        n: usize,
+        mut charge: impl FnMut(u64, usize) -> Result<(), Fail>,
+    ) -> Result<Vec<u8>, Fail> {
+        if self.pending_continue {
+            self.pending_continue = false;
+            self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|e| gone(&e))?;
+        }
+        let mut out = Vec::new();
+        while out.len() < n {
+            let available = match self.reader.fill_buf() {
+                Ok([]) => break,
+                Ok(data) => data,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(gone(&e)),
+            };
+            let take = available.len().min(n - out.len());
+            let needed = out.len() + take;
+            if needed > out.capacity() {
+                // Include spare capacity in the budget, but never round past Content-Length.
+                let capacity = needed.next_power_of_two().min(n);
+                charge((capacity - out.capacity()) as u64, out.len())?;
+                out.reserve_exact(capacity - out.len());
+            }
+            out.extend_from_slice(&available[..take]);
+            self.reader.consume(take);
+        }
+        Ok(out)
     }
 
     pub fn shutdown(&self) {
@@ -490,13 +537,6 @@ impl Conn for TcpConn {
             // latin-1 strict: the server only sends ASCII names and values.
             self.head_buffer.extend(format!("{name}: {value}\r\n").chars().map(|c| c as u32 as u8));
         }
-        if name.eq_ignore_ascii_case("connection") {
-            if value.eq_ignore_ascii_case("close") {
-                self.close_connection = true;
-            } else if value.eq_ignore_ascii_case("keep-alive") {
-                self.close_connection = false;
-            }
-        }
     }
 
     fn end_headers(&mut self) -> Result<(), Fail> {
@@ -512,19 +552,24 @@ impl Conn for TcpConn {
     }
 
     fn client_gone(&mut self) -> bool {
-        // select() with 0 timeout, then a 1-byte MSG_PEEK: readable with no bytes is a close.
+        // On Linux a FIN is visible even behind unread pipelined data. A write half-close
+        // has the same cancellation policy as EOF with an empty reader.
+        #[cfg(target_os = "linux")]
+        const HALF_CLOSE: i16 = libc::POLLRDHUP;
+        #[cfg(not(target_os = "linux"))]
+        const HALF_CLOSE: i16 = 0;
         let fd = std::os::fd::AsRawFd::as_raw_fd(&self.stream);
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut poll = libc::pollfd { fd, events: libc::POLLIN | HALF_CLOSE, revents: 0 };
         // SAFETY: one valid pollfd.
         let ready = unsafe { libc::poll(&mut poll, 1, 0) };
         if ready < 0 {
+            return io::Error::last_os_error().kind() != io::ErrorKind::Interrupted;
+        }
+        if poll.revents & (HALF_CLOSE | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
             return true;
         }
         if ready == 0 {
             return false;
-        }
-        if !self.reader.buffer().is_empty() {
-            return false; // bytes already read by the buffer: the socket said readable with data
         }
         let mut byte = [0u8; 1];
         // SAFETY: a valid 1-byte buffer.
@@ -539,15 +584,31 @@ impl Conn for TcpConn {
         false
     }
 
+    fn cut(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // POLLHUP means that both directions are closed. The end of the client input alone does not set it.
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {
-        if self.pending_continue {
-            self.pending_continue = false;
-            self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|e| gone(&e))?;
-        }
-        let mut out = Vec::with_capacity(n.min(1 << 20));
-        let mut limited = (&mut self.reader).take(n as u64);
-        limited.read_to_end(&mut out).map_err(|e| gone(&e))?;
-        Ok(out)
+        self.receive_body(n, |_, _| Ok(()))
+    }
+
+    fn read_body_budgeted(
+        &mut self,
+        n: usize,
+        permit: &mut crate::service::BodyBytesPermit<'_>,
+        consumed: &mut usize,
+    ) -> Result<Vec<u8>, Fail> {
+        self.receive_body(n, |bytes, received| {
+            permit.grow(bytes).map_err(|error| {
+                *consumed = received;
+                Fail::Api(error)
+            })
+        })
     }
 
     fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
@@ -639,6 +700,40 @@ mod tests {
             let mut rest = vec![];
             reader.read_to_end(&mut rest).unwrap();
             prop_assert_eq!(rest, &data[end..]);
+        }
+    }
+
+    #[test]
+    fn the_whole_head_has_a_byte_limit() {
+        let line = format!("X-Field: {}\r\n", "a".repeat(32_000));
+        let read = |count| {
+            let head = format!("GET / HTTP/1.1\r\n{}\r\n", line.repeat(count));
+            read_head(&mut head.as_bytes()).unwrap()
+        };
+        assert!(matches!(read(4), HeadRead::Ok(_)));
+        assert!(matches!(read(5), HeadRead::Error(ProtocolError { status: 431, .. })));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_fin_is_visible_behind_pipelined_bytes() {
+        use std::os::fd::AsRawFd;
+        for buffered in [true, false] {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut conn = TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+            client.write_all(b"{}\r\n").unwrap();
+            if buffered {
+                assert_eq!(conn.read_body(2).unwrap(), b"{}");
+                assert!(!conn.reader.fill_buf().unwrap().is_empty());
+            }
+            assert!(!conn.client_gone());
+            client.shutdown(Shutdown::Write).unwrap();
+            let mut poll = libc::pollfd { fd: conn.stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+            // SAFETY: poll has one initialized entry for a live socket.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+            assert!(conn.client_gone(), "buffered={buffered}");
+            assert_eq!(conn.read_body(if buffered { 2 } else { 4 }).unwrap().last(), Some(&b'\n'));
         }
     }
 

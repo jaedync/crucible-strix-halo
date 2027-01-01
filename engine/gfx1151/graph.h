@@ -2,6 +2,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include "hip_checks.h"
+
 namespace crucible {
 
 // ROCm 10.2 can leave a barrier on the null stream after instantiation.
@@ -18,10 +20,7 @@ inline hipError_t InstantiateGraph(hipGraphExec_t* out, hipGraph_t graph) {
     status = last == hipErrorNotReady ? hipSuccess : last;
   }
   if (status != hipSuccess) {
-    const auto cleanup = hipGraphExecDestroy(exec);
-    if (cleanup != hipSuccess) {
-      // Preserve the primary query error while keeping the destroy status observed.
-    }
+    HIP_OK_CLEANUP(hipGraphExecDestroy(exec));  // The caller reports the query error.
     return status;
   }
   *out = exec;

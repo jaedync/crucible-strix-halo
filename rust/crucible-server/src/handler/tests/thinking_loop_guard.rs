@@ -71,6 +71,25 @@ fn stop_in_close_on_the_last_token() {
 }
 
 #[test]
+fn a_client_that_leaves_during_the_close_gets_no_continuation() {
+    let turns = [turn(&["Plan"], "length"), turn(&["extra"], "stop")];
+    for stream in [false, true] {
+        let body = json(&format!(
+            r#"{{"messages":[{{"role":"user","content":"Go"}}],"enable_thinking":true,"max_tokens":10,"max_thinking_tokens":1,"stream":{stream}}}"#
+        ));
+        let seen = Submissions::default();
+        serve(CHAT, &body, false, |record| {
+            let mut jobs = Jobs::new("qwen4", &turns, &["</think>"], false, seen.clone());
+            jobs.leaves = Some(record);
+            jobs
+        });
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the engine got a job for a client that left");
+        assert!(seen[0].job.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+#[test]
 fn stage2_closes_runaway_qwen_thinking_loop_and_delivers_answer() {
     let mut first_pieces = loop_pieces(8, 600, "loop");
     first_pieces.push(EOS.into());

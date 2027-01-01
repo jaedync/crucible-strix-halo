@@ -248,7 +248,7 @@ __global__ void __launch_bounds__(256) ReferenceMhcDynamicStreamsF16Kernel(
 void TestHeadScreenNonfiniteBlocks() {
   constexpr int n = 65, keep = kGlm5DraftQ2TopBlocks;
   std::vector<float> maxima(2 * n, -INFINITY);
-  // Lane 0 sees a NaN before two tied maxima. Nonfinite values sort last by block ID.
+  // Lane 0 of the first three waves holds a NaN and two tied maxima. Nonfinite values sort last by block ID.
   maxima[0] = NAN;
   maxima[1] = INFINITY;
   maxima[32] = maxima[64] = -1.f;
@@ -258,16 +258,41 @@ void TestHeadScreenNonfiniteBlocks() {
   maxima[n + 12] = INFINITY;
   DevBuf<float> peaks(maxima);
   DevBuf<int> chosen(2 * keep);
-  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(2), dim3(32), 0, nullptr,
+  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(2), dim3(256), 0, nullptr,
                      peaks.ptr, n, chosen.ptr, keep);
   HIP_CHECK(hipGetLastError());
   const std::vector<int> expected{32, 64, 7, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7};
   CheckParity("Q2 nonfinite block order", chosen.ToHost() == expected ? 0.f : 1.f, 0.f);
 }
 
+// With more than 256 blocks, a thread holds several blocks. Neighbors in a thread are 256 blocks apart.
+void TestHeadScreenManyBlocks() {
+  constexpr int keep = 32;
+  for (int n : {257, 1210, 2048}) {
+    std::vector<float> maxima(n);
+    for (int i = 0; i < n; ++i) maxima[i] = -1.f - float(i % 97);
+    for (int i = 5; i < n; i += 256) maxima[i] = 2.f;
+    for (int i = 9; i < n; i += 256) maxima[i] = (i / 256) % 2 ? 0.f : -0.f;
+    maxima[11] = NAN;
+    maxima[n - 1] = INFINITY;
+    std::vector<int> expected(n);
+    std::iota(expected.begin(), expected.end(), 0);
+    auto rank = [&](int i) { return std::isfinite(maxima[i]) ? maxima[i] : -INFINITY; };
+    std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return rank(a) > rank(b); });
+    expected.resize(keep);
+    DevBuf<float> peaks(maxima);
+    DevBuf<int> chosen(keep);
+    hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(1), dim3(256), 0, nullptr, peaks.ptr, n, chosen.ptr, keep);
+    HIP_CHECK(hipGetLastError());
+    CheckParity("Q2 block order with several blocks in a thread", chosen.ToHost() == expected ? 0.f : 1.f, 0.f);
+  }
+}
+
 // A different group and token in every row detects shifts between WMMA fragments and group pairs.
-void TestHeadScreenRows() {
-  constexpr int rows = 16, vocab = 128 * rows, h = 4096;
+// With an odd block count, the last two-block workgroup owns one block.
+void TestHeadScreenRows(int rows) {
+  constexpr int h = 4096;
+  const int vocab = 128 * rows;
   std::vector<__half> x(rows * h, __float2half(0.f)), scales(vocab * 64, __float2half(0.f));
   std::vector<uint4> codes(vocab * 64, make_uint4(~0u, ~0u, ~0u, ~0u));
   for (int r = 0; r < rows; ++r) {
@@ -2893,6 +2918,36 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
                                   std::fabs(probs[2]), std::fabs(probs[3]), std::fabs(probs[4])});
     CheckParity("P1 ArgmaxRows tie-break + NaN/+Inf/-Inf + softmax prob",
                 std::max(ids_ok ? 0.0f : 1.0f, p_err), 1.0e-5f);
+
+    // Rows that start at any float offset, and vocabularies with a scalar tail.
+    for (int small : {1, 3, 5, 6, 7, 1023, 1025, 1030}) {
+      constexpr int kRows = 4;
+      std::vector<float> h(size_t(kRows) * small);
+      for (size_t i = 0; i < h.size(); ++i) h[i] = -float((i * 7919u) % 1031u);
+      std::vector<int> expected(kRows);
+      for (int r = 0; r < kRows; ++r) {
+        expected[size_t(r)] = (r * 5 + small - 1) % small;
+        h[size_t(r) * small + expected[size_t(r)]] = 1.0f + float(r);
+      }
+      DevBuf<float> d_small(h);
+      DevBuf<int> d_small_id(kRows);
+      hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(kRows), dim3(256), 0, nullptr, d_small.ptr, kRows, small,
+                         d_small_id.ptr, nullptr);
+      HIP_CHECK(hipDeviceSynchronize());
+      CheckParity("ArgmaxRows small and unaligned rows", d_small_id.ToHost() == expected ? 0.0f : 1.0f, 0.0f);
+    }
+
+    // Every wave must read the row maximum, not the partial sum of a faster wave.
+    {
+      constexpr int kRows = 8192, kSmall = 256;
+      DevBuf<float> d_flat(std::vector<float>(size_t(kRows) * kSmall, 0.0f)), d_flat_prob(kRows);
+      DevBuf<int> d_flat_id(kRows);
+      hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(kRows), dim3(256), 0, nullptr, d_flat.ptr, kRows, kSmall,
+                         d_flat_id.ptr, d_flat_prob.ptr);
+      HIP_CHECK(hipDeviceSynchronize());
+      CheckParity("ArgmaxRows equal logits", d_flat_prob.ToHost() == std::vector<float>(kRows, 1.0f / kSmall) ? 0.0f : 1.0f,
+                  0.0f);
+    }
   }
 
   // 5. Glm5NextWriteTokensKernel (n=1, 16, 32).
@@ -3979,7 +4034,9 @@ int main() {
   TestPrefillProjections(rng);
   TestPrefillProjectionBounds(rng);
   TestHeadScreenNonfiniteBlocks();
-  TestHeadScreenRows();
+  TestHeadScreenManyBlocks();
+  TestHeadScreenRows(16);
+  TestHeadScreenRows(15);
   TestTargetHead();
 
   // Mission 5: 8-wave PF=4 WMMA DecodeK6, DraftHeadQ2 build/GEMV/rescore/argmax, batched DSA compress+snap, RestoreVerifyKernel.
@@ -4061,7 +4118,7 @@ int main() {
           hipLaunchKernelGGL(Glm5NextDraftQ2GemvKernel<4>, dim3(V_q / 128), dim3(256), size_t(B_r) * 8192u, nullptr,
                              d_words.ptr, d_scales.ptr, d_xh.ptr, V_q, d_got.ptr, d_max.ptr);
         }
-        hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(B_r), dim3(32), 0, nullptr,
+        hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(B_r), dim3(256), 0, nullptr,
                            d_max.ptr, V_q / 128, d_chosen.ptr);
         hipLaunchKernelGGL(Glm5NextDraftQ2RescoreK6Kernel, dim3(kGlm5DraftQ2TopBlocks, 4, B_r), dim3(256), 2048u, nullptr,
                            d_tiles.ptr, d_svh.ptr, d_xh.ptr, d_chosen.ptr, d_part.ptr, d_done.ptr, d_got.ptr, H_q, V_q);

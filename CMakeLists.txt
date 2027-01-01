@@ -424,6 +424,7 @@ patch_xgrammar(grammar_parser.cc 0005-repeat-bound-overflow.patch)
 patch_xgrammar(grammar_compiler.cc 0006-compile-dfa-and-parser-reuse.patch)
 patch_xgrammar(tokenizer_info.cc 0009-trie-subtree-prefix.patch)
 patch_xgrammar(structural_tag.cc 0011-shared-tag-prefix.patch)
+patch_xgrammar(grammar_printer.cc 0012-ebnf-hex-escapes.patch)
 
 add_library(crucible_xgr_core STATIC ${XGR_ALL_SRCS})
 set_target_properties(crucible_xgr_core PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)

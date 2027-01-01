@@ -118,6 +118,7 @@ pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
     /// A remote prefill can take seconds during submit. Let the caller interrupt that wait.
+    /// The default does not look at the client. A backend that queues its jobs must override it.
     fn submit_checked(
         &self,
         ids: &[i64],
@@ -159,6 +160,18 @@ pub trait Backend: Send + Sync {
     /// backend.continue_job(first, ids, request, **options)
     fn continue_job(&self, _first: &JobRef, _ids: &[i64], _request: &Request, _options: &Dict) -> Res<JobRef> {
         Err(ApiError::status("continue_job is not supported", 500).into())
+    }
+    /// continue_job for a client that can leave. The default does not look at the client: a batch engine can cancel the
+    /// job later. A backend that cannot, or that wraps another one, must override it.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        _gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        self.continue_job(first, ids, request, options)
     }
     /// getattr(backend, "context", None)
     fn context(&self) -> Value {

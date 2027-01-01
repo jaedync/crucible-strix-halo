@@ -269,7 +269,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
   Dsv41PagedOpenResult OpenSequence(int slot_idx, uint64_t req_id, uint64_t seq_id, const StateTenant& base_tenant,
                                     std::string_view policy_key, std::span<const int> prompt_ids, Images imgs,
                                     bool need_mtp, std::string_view cache_control, bool allow_hit,
-                                    PrefixUse use = PrefixUse::Prompt) {
+                                    PrefixUse use = PrefixUse::Prompt, size_t shared_prefix_tokens = 0) {
     Dsv41PagedOpenResult out;
     if (!BeginOpen(slot_idx, seq_id, out.error)) return out;
     out.effective_tenant = cache_control == "bypass" ? BypassTenant() : Dsv41PolicyTenant(base_tenant, policy_key);
@@ -288,7 +288,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
         return HasDiskCheckpoint(key, lookup, blocks * kKvPageTokens) || matches_tail(key, blocks);
       };
       ReloadSpilledPrefix(lookup.tenant, lookup.ids, lookup.spans, matches_tail, usable);
-      match = FindPagedMatch(lookup, /*allow_reload=*/true);
+      match = FindPagedMatch(lookup, /*allow_reload=*/true, shared_prefix_tokens);
     }
     out.matched_tokens = match.tokens;
     Windows windows = Windows::Encoder;
@@ -296,6 +296,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
                                 out.matched_tokens, out.error,
                                 [&] { return RestoreCheckpoint(slot_idx, match, windows); }, use);
     if (!out.admitted) out.matched_tokens = 0;
+    checkpoints_.MarkSharedGridPrefix(seq_id, shared_prefix_tokens, out.matched_tokens);
     out.matched_mtp_valid = out.matched_tokens > 0 && windows == Windows::Dspark;
     out.matched_decoder_valid = out.matched_tokens > 0 && windows != Windows::Encoder;
     return out;
@@ -304,7 +305,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
   // Captures an O(1) turn checkpoint at ids.size() tokens. Returns false when the state is not coherent
   // (invariant 3) or the boundary splits an image.
   bool CaptureCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& eff_tenant, std::span<const int> ids,
-                         Images imgs, const Dsv41CheckpointState& state, bool refresh) {
+                         Images imgs, const Dsv41CheckpointState& state, bool refresh, size_t shared_prefix_tokens = 0) {
     if (ids.empty() || state.tokens != ids.size()) return false;
     Dsv41CheckpointState st = state;
     st.written_tokens = std::min(state.written_tokens, WrittenTokens(seq_id));
@@ -313,9 +314,11 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     const Windows windows = !st.decoder_window_valid ? Windows::Encoder : (mtp ? Windows::Dspark : Windows::Decoder);
     PruneOrphans();
     if (ids.size() % kKvPageTokens == 0) {
-      return CaptureGridCheckpoint(slot_idx, seq_id, ids.size() / kKvPageTokens - 1, windows, refresh);
+      const bool saved = CaptureGridCheckpoint(slot_idx, seq_id, ids.size() / kKvPageTokens - 1, windows, refresh);
+      if (saved && ids.size() == shared_prefix_tokens) checkpoints_.MarkSharedGridPrefix(seq_id, ids.size(), ids.size());
+      return saved;
     }
-    CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, windows, refresh);
+    CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, windows, refresh, ids.size() == shared_prefix_tokens);
     return true;
   }
 
@@ -439,7 +442,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
   }
 
   void CaptureOffGridCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& tenant, std::span<const int> ids,
-                                Images imgs, Windows windows, bool refresh) {
+                                Images imgs, Windows windows, bool refresh, bool shared) {
     const size_t n = ids.size();
     const int page = int(n / kKvPageTokens), rem = int(n % kKvPageTokens);
     const size_t tail_bytes = geom_.PartialTailBytes(rem);
@@ -463,7 +466,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
         match_key = Dsv41PrivatePrefixKey(tenant, ids, ToDsv41ImageSpanDescs(imgs, cfg_.vision));
       }
       if (it->last_full_key && it->last_full_key != match_key) continue;
-      checkpoints_.TouchOffGrid(it);
+      checkpoints_.TouchOffGrid(it, shared);
       if (key && !it->last_full_key) {
         std::vector<int>(suffix.begin(), suffix.end()).swap(it->suffix);
         it->last_full_key = key;
@@ -486,7 +489,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
                        .tail_bytes = {},
                        .charge = charge};
     extract(entry);
-    checkpoints_.InsertOffGrid(std::move(entry));
+    checkpoints_.InsertOffGrid(std::move(entry), shared);
   }
 
   bool RestoreCheckpoint(int slot_idx, const Match& match, Windows& windows) {
@@ -511,7 +514,7 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     return true;
   }
 
-  Match FindPagedMatch(const Lookup& lookup, bool allow_reload) {
+  Match FindPagedMatch(const Lookup& lookup, bool allow_reload, size_t shared_prefix_tokens = 0) {
     const PrefixPlan plan = pool_.PlanPrefix(lookup.tenant, lookup.ids, lookup.spans);
     const size_t full_pages = plan.matched_nodes.size();
     Match best;
@@ -526,11 +529,13 @@ class Dsv41PagedKvManager : public PagedKvCoordinator<Dsv41PagedKvPolicy> {
     auto& entries = checkpoints_.OffGrid();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       const size_t pages = it->tokens / kKvPageTokens;
-      if (it->tokens <= best.tokens || pages > full_pages) continue;
+      if ((it->tokens <= best.tokens && it->tokens != shared_prefix_tokens) || pages > full_pages) continue;
       // PlanPrefix checked every full page against the tree, including the tokens
       // and parent. Its last matched hash covers the entire canonical prefix.
       if (it->last_full_key && it->last_full_key->prefix_block_hash != plan.matched_hashes[pages - 1]) continue;
-      if (CanResume(*it, lookup)) best = {.tokens = it->tokens, .off_grid = it, .grid_id = 0};
+      if (!CanResume(*it, lookup)) continue;
+      if (it->tokens == shared_prefix_tokens) checkpoints_.MarkSharedOffGrid(*it);
+      if (it->tokens > best.tokens) best = {.tokens = it->tokens, .off_grid = it, .grid_id = 0};
     }
     if (!allow_reload || !SpillStore()) return best;
     // Host checkpoints and physical pages have separate lifetimes. Peek stays RAM-only.

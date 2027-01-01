@@ -1,13 +1,23 @@
 //! Integration tests of the serial EngineBackend on the Python fake engine (tests/fake_engine.py): the cases
 //! of server/tests/test_backend.py and the serial cases of test_backend_paths.py. Each test names its Python test.
-use super::backend::{os_environ, EngineConfig, Shared, SubmitOptions};
-use super::error::SchedError;
-use super::lines::{int_of, CaptureSink};
-use super::serial::{serial_submit, EngineBackend, SerialOptions};
-use super::sync::BoundedQueue;
+use super::backend::{os_environ, EngineConfig, PixelStore, Shared, SubmitOptions};
+use super::clock::Clock;
+use super::error::{SchedError, SchedResult};
+use super::job::{PixelFiles, SchedJob};
+use super::lines::{int_of, CaptureSink, LineSink};
+use super::link::EngineLink;
+use super::serial::{
+    payload_line, send_unless_cancelled, serial_submit, serial_work, EngineBackend, SerialOptions,
+};
+use super::sync::{lock, BoundedQueue, Event};
 use super::testkit::*;
-use crucible_chat::Value;
-use std::sync::Arc;
+use crate::error::Fail;
+use crate::traits::Backend;
+use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn none() -> SubmitOptions {
     SubmitOptions::new()
@@ -367,4 +377,226 @@ fn test_serial_prefix_cache_logging_opt_in_and_default_off() {
     assert!(lines[0].contains(r#""client_request_id": "serial-sess-1""#), "{}", lines[0]);
     assert!(lines[0].contains(r#""prompt_tokens": 4"#), "{}", lines[0]);
     assert!(lines[0].contains(r#""cache_control": "auto""#), "{}", lines[0]);
+}
+
+// ---- a client that leaves before the engine has its request
+
+/// Counts the pixel files that the backend wrote and removed.
+#[derive(Clone, Default)]
+struct CountedPixels {
+    written: Arc<AtomicUsize>,
+    removed: Arc<AtomicUsize>,
+}
+
+impl PixelFiles for CountedPixels {
+    fn paths(&self) -> Vec<String> {
+        vec!["unused".into()]
+    }
+    fn remove(&self) {
+        self.removed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl PixelStore for CountedPixels {
+    fn write(&self, images: &[crate::vision::VisionImage]) -> SchedResult<Box<dyn PixelFiles>> {
+        self.written.fetch_add(images.len(), Ordering::SeqCst);
+        Ok(Box::new(self.clone()))
+    }
+}
+
+/// A request with one image, and its submit options.
+fn request_with_image() -> (crate::request::Request, Dict) {
+    let mut with_image = request(3);
+    with_image.images = vec![crate::vision::VisionImage {
+        width: 32,
+        height: 32,
+        rgb: Arc::from(vec![0u8; 32 * 32 * 3]),
+        digest: "abc".into(),
+        unit: crate::vision::UNIT,
+        row_end: false,
+        downsample_ratio: 0,
+    }];
+    (with_image, crate::dict! {"image_offsets" => Value::List(vec![Value::Int(0)])})
+}
+
+/// The prompt IDs of each line that the fake engine read.
+fn sent_ids(scratch: &Scratch) -> Vec<Value> {
+    scratch.read("commands.jsonl").lines().map(v).filter_map(|r| r.get("ids").cloned()).collect()
+}
+
+#[test]
+fn a_submit_of_a_client_that_left_never_enters_the_serial_queue() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands.jsonl");
+    let pixels = CountedPixels::default();
+    let b = serial_with(32, &[("FAKE_REQUEST_LOG", &log)], |o| o.pixels = Some(Arc::new(pixels.clone())));
+    let (with_image, options) = request_with_image();
+    // The backend looks at the client before it builds the job, and again before the queue takes the job.
+    for leaves_at in [1, 2] {
+        let mut looks = 0;
+        let mut gone = || {
+            looks += 1;
+            looks >= leaves_at
+        };
+        let submitted = b.submit_checked(&[50], &with_image, &options, &mut gone);
+        assert!(matches!(submitted, Err(Fail::Gone(_))), "look {leaves_at}");
+        assert_eq!(b.shared.request_load(), (0, 0));
+        assert_eq!(pixels.written.load(Ordering::SeqCst), leaves_at - 1);
+        assert_eq!(pixels.removed.load(Ordering::SeqCst), leaves_at - 1);
+    }
+    let stays = b.submit_checked(&[9], &request(3), &Dict::new(), &mut || false).expect("submit");
+    assert_eq!(collect(&b.shared.find_job(&stays).expect("a job of this backend")), range(10, 13));
+    let ids = sent_ids(&scratch);
+    assert!(ids.len() == 1 && same(ids.first(), "[9]"), "{ids:?}");
+}
+
+#[test]
+fn a_continuation_of_a_client_that_left_never_reaches_the_serial_engine() {
+    let scratch = Scratch::new();
+    let log = scratch.file("commands.jsonl");
+    let pixels = CountedPixels::default();
+    let b = serial_with(32, &[("FAKE_REQUEST_LOG", &log)], |o| o.pixels = Some(Arc::new(pixels.clone())));
+    let (with_image, options) = request_with_image();
+    let first = b.submit(&[5], &request(3), &Dict::new()).expect("submit");
+    let first_job = b.shared.find_job(&first).expect("a job of this backend");
+    for leaves_at in [1, 2] {
+        let mut looks = 0;
+        let mut gone = || {
+            looks += 1;
+            looks >= leaves_at
+        };
+        let next = b.continue_job_checked(&first, &[50], &with_image, &options, &mut gone);
+        assert!(matches!(next, Err(Fail::Gone(_))), "look {leaves_at}");
+        assert_eq!(pixels.written.load(Ordering::SeqCst), leaves_at - 1);
+        assert_eq!(pixels.removed.load(Ordering::SeqCst), leaves_at - 1);
+    }
+    let next = b.continue_job_checked(&first, &[9], &request(3), &Dict::new(), &mut || false).expect("continue");
+    let next = b.shared.find_job(&next).expect("a job of this backend");
+    assert!(next.after.as_ref().is_some_and(|after| Arc::ptr_eq(after, &first_job)) && first_job.is_cancelled());
+    assert_eq!(collect(&next), range(10, 13));
+    let ids = sent_ids(&scratch);
+    assert!(same(ids.last(), "[9]") && !ids.iter().any(|ids| same(Some(ids), "[50]")), "{ids:?}");
+}
+
+/// An engine that answers each request with two tokens and a done event.
+#[derive(Default)]
+struct TwoTokenLink {
+    sent: Mutex<Vec<String>>,
+    events: Mutex<VecDeque<Value>>,
+    /// The client of this job leaves when the engine makes its second token.
+    leaves: Mutex<Option<Arc<SchedJob>>>,
+}
+
+impl EngineLink for TwoTokenLink {
+    fn send(&self, line: &str) -> SchedResult<()> {
+        lock(&self.sent).push(line.into());
+        let answer = [r#"{"event":"token","id":1}"#, r#"{"event":"token","id":2}"#, r#"{"event":"done"}"#];
+        lock(&self.events).extend(answer.map(v));
+        Ok(())
+    }
+    fn recv(&self, _timeout: f64) -> Option<Value> {
+        let event = lock(&self.events).pop_front();
+        if event.as_ref().and_then(|e| int_of(e.get("id"))) == Some(2) {
+            if let Some(job) = lock(&self.leaves).take() {
+                job.cancel_job();
+            }
+        }
+        event
+    }
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+    fn poll(&self) -> Option<i64> {
+        None
+    }
+    fn wait(&self, _timeout: f64) -> Option<i64> {
+        None
+    }
+    fn shutdown(&self, _flush_seconds: f64, _sink: &dyn LineSink) -> SchedResult<()> {
+        Ok(())
+    }
+    fn join_reader(&self, _timeout: f64) -> bool {
+        true
+    }
+}
+
+/// The client of this job leaves at the next read of the clock.
+#[derive(Default)]
+struct LeavingClock(Mutex<Option<Arc<SchedJob>>>);
+
+impl Clock for LeavingClock {
+    fn monotonic(&self) -> f64 {
+        if let Some(job) = lock(&self.0).take() {
+            job.cancel_job();
+        }
+        0.0
+    }
+}
+
+/// Runs the worker on two jobs, the second with the ID 9, until the second has its done event. Returns the two jobs.
+fn run_two_jobs(
+    clock: &Arc<LeavingClock>,
+    link: &Arc<TwoTokenLink>,
+    prepare: impl FnOnce(&Arc<SchedJob>),
+) -> [Arc<SchedJob>; 2] {
+    let shared = Arc::new(Shared::new(EngineConfig::default(), clock.clone(), Arc::new(CaptureSink::default())));
+    let jobs = [50, 9].map(|id| serial_submit(&shared, &[id], &request(2), &none()).expect("submit"));
+    prepare(&jobs[0]);
+    let worker = std::thread::spawn({
+        let (shared, link) = (shared.clone(), link.clone());
+        move || serial_work(&shared, link.as_ref(), &Arc::new(Event::new()))
+    });
+    wait_for("an idle worker", || shared.request_load() == (0, 0));
+    shared.close_jobs();
+    worker.join().expect("the worker ends");
+    assert!(shared.fatal().is_none());
+    jobs
+}
+
+fn kinds(job: &SchedJob) -> Vec<String> {
+    std::iter::from_fn(|| job.events.get_nowait())
+        .map(|event| event.get("event").and_then(Value::as_str).unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn a_job_that_ends_before_the_send_never_reaches_the_serial_engine() {
+    let (clock, link) = (Arc::new(LeavingClock::default()), Arc::new(TwoTokenLink::default()));
+    // The worker reads the clock after it took the job and before it sends the line.
+    let [left, stays] = run_two_jobs(&clock, &link, |job| *lock(&clock.0) = Some(job.clone()));
+    assert!(left.is_cancelled() && kinds(&left).is_empty());
+    assert_eq!(kinds(&stays), ["token", "token", "done"]);
+    let sent = lock(&link.sent);
+    assert!(sent.len() == 1 && sent[0].contains("[9]"), "{sent:?}");
+}
+
+/// The worker makes the line of a job that has none. A cancel in this time must stop the send.
+#[test]
+fn a_job_cancelled_after_its_line_is_ready_never_reaches_the_serial_engine() {
+    let (clock, log) = (Arc::new(LeavingClock::default()), Arc::new(CaptureSink::default()));
+    let shared = Shared::new(EngineConfig::default(), clock, log);
+    let prepared = serial_submit(&shared, &[50], &request(2), &none()).expect("submit");
+    let encoded = SchedJob::new(super::job::payload(&[50], 2));
+    for (job, owned) in [(prepared, false), (encoded, true)] {
+        let link = TwoTokenLink::default();
+        let line = || payload_line(&job).expect("a line");
+        assert_eq!(matches!(line(), Cow::Owned(_)), owned);
+        assert!(send_unless_cancelled(&link, &job, line()).expect("send"));
+        assert!(lock(&link.sent).len() == 1 && lock(&link.sent)[0].contains("[50]"));
+
+        let late = line();
+        job.cancel_job();
+        assert!(!send_unless_cancelled(&link, &job, late).expect("no send"));
+        assert_eq!(lock(&link.sent).len(), 1);
+    }
+}
+
+/// The engine protocol has no cancel line, so the worker reads the events of the job to their end.
+#[test]
+fn a_job_cancelled_during_its_run_gets_no_more_events() {
+    let (clock, link) = (Arc::new(LeavingClock::default()), Arc::new(TwoTokenLink::default()));
+    let [left, stays] = run_two_jobs(&clock, &link, |job| *lock(&link.leaves) = Some(job.clone()));
+    assert_eq!(kinds(&left), ["token"]);
+    assert_eq!(kinds(&stays), ["token", "token", "done"]);
+    assert_eq!(lock(&link.sent).len(), 2);
 }

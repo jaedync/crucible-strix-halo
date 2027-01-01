@@ -342,6 +342,11 @@ struct Turn {
   bool Finished() const { return stopped || generated >= req.max_tokens || limited || (grammar && grammar->DeadEnd()); }
   bool Cache() const { return req.cache_control != "bypass"; }
   bool Refresh() const { return req.cache_control == "refresh"; }
+  size_t SharedStart() const {
+    if (req.shared_prefix_tokens <= 0 || req.ids.empty()) return 0;
+    // PrefillCheckpoints rounds a hint down and skips cuts inside an image.
+    return AlignSafeCheckpointPos(size_t(req.shared_prefix_tokens), kKvPageTokens, req.ids.size() - 1, images);
+  }
   const sampling::Options& Active() const { return req.phases.Active(base, phase.phase); }
   int DraftLimit(const Options& opts, size_t slots) const {
     if (limited) return 0;
@@ -443,7 +448,8 @@ class RuntimeSession final : public Hy4Session {
     const auto start = SteadyNowSeconds();
     auto match = Mutate([&] {
       return kv_.OpenSequence(physical, id, turn.slot_generation, req.tenant, "target", req.ids, turn.images,
-                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()));
+                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()),
+                              turn.SharedStart());
     });
     if (!match.admitted) {
       turns_.erase(it);
@@ -566,7 +572,7 @@ class RuntimeSession final : public Hy4Session {
   void Capture(Turn& t) {
     if (!t.Cache() || t.limited || t.history.size() <= t.cached) return;
     const auto start = SteadyNowSeconds();
-    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh());
+    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh(), t.SharedStart());
     t.capture_seconds += SteadyNowSeconds() - start;
   }
   void Release(Turn& t, bool pause, bool capture) {

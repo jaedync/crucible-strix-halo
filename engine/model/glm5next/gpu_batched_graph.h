@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_dsa_dispatch.h"
 #include "gpu_kda_kernels.h"
 #include "gpu_mla_dsa_kernels.h"
@@ -35,22 +36,9 @@ inline void CaptureOrReplayBatchedGraph(Glm5NextDeviceWorkspace& ws,
                                         hipStream_t exec_stream, EmitFn&& emit) {
   hipGraphExec_t exec = ws.FindBatchedDecodeGraph(key);
   if (!exec) {
-    HIP_OK(hipStreamBeginCapture(exec_stream, hipStreamCaptureModeThreadLocal));
-    hipGraph_t graph = nullptr;
-    try {
-      emit(exec_stream);
-    } catch (...) {
-      if (hipStreamEndCapture(exec_stream, &graph) == hipSuccess && graph) {
-        const hipError_t destroy_err = hipGraphDestroy(graph);
-        (void)destroy_err;
-      }
-      throw;
-    }
-    HIP_OK(hipStreamEndCapture(exec_stream, &graph));
-    const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
-    const hipError_t destroy_err = hipGraphDestroy(graph);
-    HIP_OK(inst_err);
-    HIP_OK(destroy_err);
+    HipGraphCapture capture(exec_stream);
+    emit(exec_stream);
+    HIP_OK(crucible::InstantiateGraph(&exec, capture.Finish()));
     ws.StoreBatchedDecodeGraph(key, exec);
   }
   HIP_OK(hipGraphLaunch(exec, exec_stream));

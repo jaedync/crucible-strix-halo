@@ -5,6 +5,7 @@
 
 #include "forward_graph_cache.h"
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_exl3.h"
 #include "gpu_kernels.h"
 #include "gpu_decode_gqa16.h"
@@ -856,11 +857,9 @@ inline std::vector<int> SampleMuseLogitsGpu(
   if (n_rows <= 0 || n_rows > kSampleMaxRows || vocab <= 0 || stride < vocab) {
     throw std::invalid_argument("muse_glimmer: invalid GPU sampling dimensions");
   }
-  struct SyncGuard {
-    hipStream_t s;
-    bool active = true;
-    ~SyncGuard() { if (active) (void)hipStreamSynchronize(s); }
-  } guard{stream};
+  std::vector<int> out;
+  HipStreamSyncGuard guard{stream};
+  out.resize(static_cast<size_t>(n_rows));
 
   MuseLogitMaxChunkKernel<<<dim3(kSampleChunks, n_rows), 256, 0, stream>>>(
       ws.logits, stride, vocab, ws.sample_chunk_ids, ws.sample_chunk_vals);
@@ -878,10 +877,9 @@ inline std::vector<int> SampleMuseLogitsGpu(
         ws.sample_chunk_ids, ws.sample_chunk_rates, ws.sample_temps, ws.sample_out_ids);
   }
   HIP_OK(hipGetLastError());
-  std::vector<int> out(static_cast<size_t>(n_rows));
   HIP_OK(hipMemcpyAsync(out.data(), ws.sample_out_ids, size_t(n_rows) * sizeof(int), hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 

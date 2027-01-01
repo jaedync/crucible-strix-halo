@@ -3458,69 +3458,7 @@ __device__ __forceinline__ void Glm5NextMlaFlash64HeadWmmaBody(
 // Eliminates 64x redundant per-head FP8 KV reads & scalar FMA at pos > 2048 (9.7 ms -> ~2.5 ms at T=4!).
 // ---------------------------------------------------------------------------
 
-// Stage 1: 128-block (2 half-R blocks per head -> zero wave tail on 40 CUs!) F16 W_uk absorb -> BF16 q_abs[B, nh, 512].
-// Reads W_uk ONCE across all B_act tokens. Grid: (nh, 2), Block: 256 threads. SCRATCH=0.
-template <int B_CAP>
-__global__ void __launch_bounds__(256) Glm5NextMlaAbsorbQDecodeBf16Kernel(
-    const float* __restrict__ q_bxnhxd, const __half* __restrict__ w_uk_hxDxR,
-    int B_act, int n_heads, int qk_dim, uint16_t* __restrict__ out_qabs_bf16_bxnhx512) {
-  static_assert(B_CAP == 1 || B_CAP == 4 || B_CAP == 8 || B_CAP == 16);
-  constexpr int R = 512;
-  const int h = static_cast<int>(blockIdx.x);
-  const int half_r = static_cast<int>(blockIdx.y);  // 0 -> cols 0..255, 1 -> cols 256..511
-  if (h >= n_heads || half_r >= 2 || B_act <= 0 || qk_dim <= 0 || qk_dim > kMlaMaxHeadDim) return;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int col = half_r * 256 + tid;
-  const size_t q_row_stride = static_cast<size_t>(n_heads) * static_cast<size_t>(qk_dim);
-
-  alignas(16) __shared__ float s_q[B_CAP * kMlaMaxHeadDim];  // <= 16 KiB at B_CAP=16 -> 3 WGs/CU!
-  for (int b = 0; b < B_act; ++b) {
-    if (tid < qk_dim) {
-      s_q[b * kMlaMaxHeadDim + tid] =
-          q_bxnhxd[static_cast<size_t>(b) * q_row_stride + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) + tid];
-    }
-  }
-  __syncthreads();
-
-  const __half* wuk = w_uk_hxDxR + static_cast<size_t>(h) * static_cast<size_t>(qk_dim) * static_cast<size_t>(R) + col;
-  float acc[B_CAP];
-#pragma unroll
-  for (int b = 0; b < B_CAP; ++b) acc[b] = 0.0f;
-
-  // The weight rows of the next step load while the lanes add the rows of this step.
-  constexpr int kStep = 4;
-  __half next[kStep] = {};
-  auto fetch = [&](int d) {
-#pragma unroll
-    for (int i = 0; i < kStep; ++i) {
-      if (d + i < qk_dim) next[i] = wuk[static_cast<size_t>(d + i) * static_cast<size_t>(R)];
-    }
-  };
-  fetch(0);
-  for (int d = 0; d < qk_dim; d += kStep) {
-    float w[kStep];
-#pragma unroll
-    for (int i = 0; i < kStep; ++i) w[i] = __half2float(next[i]);
-    fetch(d + kStep);
-#pragma unroll
-    for (int b = 0; b < B_CAP; ++b) {
-      if (b >= B_act) break;
-#pragma unroll
-      for (int i = 0; i < kStep; ++i) {
-        if (d + i < qk_dim) acc[b] = fmaf(s_q[b * kMlaMaxHeadDim + d + i], w[i], acc[b]);
-      }
-    }
-  }
-
-#pragma unroll
-  for (int b = 0; b < B_CAP; ++b) {
-    if (b < B_act) {
-      out_qabs_bf16_bxnhx512[(static_cast<size_t>(b) * static_cast<size_t>(n_heads) + static_cast<size_t>(h)) * R +
-                             static_cast<size_t>(col)] = DsaF32ToBf16(acc[b]);
-    }
-  }
-}
+// Stage 1 (gpu_absorb_query.h): F16 W_uk absorb -> BF16 q_abs[B, nh, 512].
 
 // Stage 2a: Split-K Shared-KV 64-Head BF16 WMMA online softmax across Glm5NextMlaDecodeBatchArgs (T=1..16).
 // Loads each FP8 KV row ONCE for ALL 64 heads (64x less KV traffic!) and splits 2048 keys across S_k blocks

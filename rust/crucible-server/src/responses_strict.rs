@@ -138,7 +138,6 @@ fn validate_strict_tool(function: &Dict, parameters: &Value, work: &mut WorkBudg
     // Clone clears pointer-keyed caches while keeping counters; always sync back so rejected tools spend budget too.
     let mut trial = work.clone();
     let result = (|| -> Option<Value> {
-        trial.inspect(parameters).ok()?;
         let mut f = Dict::with_capacity(function.len() + 2);
         let mut had_params = false;
         for (k, v) in function {
@@ -174,19 +173,12 @@ fn validate_strict_tool(function: &Dict, parameters: &Value, work: &mut WorkBudg
 /// Python code catches ApiError and SchemaLimitError here: a refusal is the fallback, not an error of the request.
 fn fits(
     function: &Dict,
+    parameters: &Value,
     budget: &Budget,
     work: &mut WorkBudget,
     choice: Option<&Value>,
     form: CallForm,
 ) -> Option<Budget> {
-    let default_params;
-    let parameters = match function.get("parameters").filter(|p| !p.is_null()) {
-        Some(p) => p,
-        None => {
-            default_params = empty_parameters();
-            &default_params
-        }
-    };
     let is_counted = counted(function, choice);
     let mut trial = budget.clone();
     if is_counted {
@@ -235,6 +227,7 @@ fn strict_budget(
             }
             Some("json_schema") => {
                 if let Some(schema) = answer_schema(answer) {
+                    grammar_work_budget().inspect(&schema).ok()?;
                     let schema = canonicalize(&schema, "text.format").ok()?.into_owned();
                     nodes.inspect(&schema).ok()?;
                     grammar.check(&schema, "text.format").ok()?;
@@ -260,6 +253,7 @@ fn strict_budget(
         if !unset.contains(&i) && matches!(function.get("strict"), Some(Value::Bool(true))) {
             let parameters =
                 function.get("parameters").filter(|p| !p.is_null()).cloned().unwrap_or_else(empty_parameters);
+            grammar_work_budget().inspect(&parameters).ok()?;
             let counted = canonicalize(&parameters, "tools").ok()?;
             nodes.inspect(&counted).ok()?;
             grammar.check(&counted, "tools").ok()?;
@@ -298,6 +292,7 @@ fn apply_default(
         budget = None;
     }
     let mut work = WorkBudget::new();
+    let default_params = empty_parameters();
     let mut probes = 0usize;
     for &i in unset {
         // tools[i]["function"]: chat_tools makes every tool a dict with a function dict.
@@ -315,8 +310,15 @@ fn apply_default(
                 None
             }
             Some(b) => {
-                probes += 1;
-                fits(function, b, &mut work, choice, form)
+                // Rejected rewrites spend source work too. A bulk inspect can refuse a large list
+                // while enough space remains to validate a later, smaller tool.
+                let parameters = function.get("parameters").filter(|p| !p.is_null()).unwrap_or(&default_params);
+                if work.inspect(parameters).is_ok() {
+                    probes += 1;
+                    fits(function, parameters, b, &mut work, choice, form)
+                } else {
+                    None
+                }
             }
             None => None,
         };
@@ -690,6 +692,29 @@ mod tests {
         let options = crate::api::ValidateOptions::new("test");
         let req = crate::api::validate_request(&body, "chat", &options).unwrap();
         assert!(req.constraint.is_none());
+    }
+
+    #[test]
+    fn refused_one_of_probes_spend_the_request_budget() {
+        let mut tools = vec![];
+        for i in 0..24 {
+            let params = Value::Dict(crate::dict! {
+                "type" => "object", "examples" => vec![Value::Null; 3500],
+                "oneOf" => vec![Value::Bool(true), Value::Bool(true)],
+            });
+            let function = Value::Dict(crate::dict! {"name" => format!("tool{i}"), "parameters" => params});
+            tools.push(Value::Dict(crate::dict! {"type" => "function", "function" => function}));
+        }
+        // This otherwise valid tool no longer fits after the rejected candidates.
+        let examples = vec!["{}"; 3500].join(",");
+        tools.push(json(&format!(
+            r#"{{"type":"function","function":{{"name":"last","parameters":{{"type":"object","examples":[{examples}]}}}}}}"#
+        )));
+        let unset = (0..tools.len()).collect();
+        let probes = apply_default(&mut tools, &unset, None, None, true, true, None);
+        let last = tools.last().unwrap().get("function").unwrap();
+        assert!(matches!(last.get("strict"), Some(Value::Bool(false))));
+        assert!((1..tools.len()).contains(&probes), "{probes} probes");
     }
 
     #[test]

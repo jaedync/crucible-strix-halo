@@ -621,8 +621,14 @@ __device__ __forceinline__ bool DFlashBetter(float v, int id, float bv, int bid)
   return v > bv || (v == bv && (bid < 0 || (id >= 0 && id < bid)));
 }
 
+struct DFlashBest {
+  float v;
+  int id;
+};
+
 // Block argmax over 256 threads with (value desc, id asc) order. Returns the winner to every thread.
-__device__ __forceinline__ void DFlashBlockArgmax(float& v, int& id, float* sv, int* si) {
+// Consecutive rounds use different halves of best, so one barrier separates all writes from all reads.
+__device__ __forceinline__ void DFlashBlockArgmax(float& v, int& id, DFlashBest (*best)[8], int round) {
 #pragma unroll
   for (int m = 1; m < 32; m <<= 1) {
     const float ov = __shfl_xor(v, m);
@@ -630,27 +636,25 @@ __device__ __forceinline__ void DFlashBlockArgmax(float& v, int& id, float* sv, 
     if (DFlashBetter(ov, oi, v, id)) v = ov, id = oi;
   }
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+  DFlashBest* waves = best[round & 1];
+  if (lane == 0) waves[wave] = {v, id};
   __syncthreads();
-  if (lane == 0) sv[wave] = v, si[wave] = id;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    for (int w = 1; w < 8; ++w) {
-      if (DFlashBetter(sv[w], si[w], sv[0], si[0])) sv[0] = sv[w], si[0] = si[w];
-    }
+  v = waves[0].v;
+  id = waves[0].id;
+#pragma unroll
+  for (int w = 1; w < 8; ++w) {
+    if (DFlashBetter(waves[w].v, waves[w].id, v, id)) v = waves[w].v, id = waves[w].id;
   }
-  __syncthreads();
-  v = sv[0];
-  id = si[0];
 }
 
 // Stage 1: grid (kDFlashTopKChunks, rows), 256 threads. Top-k of logits[row][chunk] by k argmax passes.
+// A thread keeps its best remaining candidate and rescans only after that candidate wins a pass.
 // Caches up to 25 floats/thread in registers (covers 204,800 vocab at 32 chunks) for 1 global read instead of k.
 // tmp layout [row][chunk][k]. k <= kDFlashMaxTopK, n = unpadded vocab.
 __global__ void __launch_bounds__(256) DFlashTopKChunkKernel(const float* __restrict__ logits, int stride, int n,
                                                              int k, int* __restrict__ tmp_ids,
                                                              float* __restrict__ tmp_vals) {
-  __shared__ float sv[8];
-  __shared__ int si[8];
+  __shared__ DFlashBest best[2][8];
   const int ch = blockIdx.x, r = blockIdx.y;
   const int chunk = (n + kDFlashTopKChunks - 1) / kDFlashTopKChunks;
   const int begin = ch * chunk, end = min(n, begin + chunk);
@@ -668,38 +672,36 @@ __global__ void __launch_bounds__(256) DFlashTopKChunkKernel(const float* __rest
   }
   float prev_v = INFINITY;
   int prev_id = -1;
-  bool have_prev = false;
+  float bv = -INFINITY;
+  int bid = -1;
+  bool scan = true;
   for (int j = 0; j < k; ++j) {
-    float bv = -INFINITY;
-    int bid = -1;
-    if (!have_prev || prev_id >= 0) {
+    if (scan) {
+      bv = -INFINITY;
+      bid = -1;
+      auto offer = [&](float v, int i) {
+        const bool after = prev_id < 0 || v < prev_v || (v == prev_v && i > prev_id);
+        if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
+      };
       if (use_reg) {
 #pragma unroll
         for (int t = 0; t < kRegCap; ++t) {
           const int i = begin + t * 256 + int(threadIdx.x);
-          if (i < end) {
-            const float v = rvals[t];
-            const bool after = !have_prev || v < prev_v || (v == prev_v && i > prev_id);
-            if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
-          }
+          if (i < end) offer(rvals[t], i);
         }
       } else {
-        for (int i = begin + int(threadIdx.x); i < end; i += 256) {
-          const float v = row[i];
-          const bool after = !have_prev || v < prev_v || (v == prev_v && i > prev_id);
-          if (after && DFlashBetter(v, i, bv, bid)) bv = v, bid = i;
-        }
+        for (int i = begin + int(threadIdx.x); i < end; i += 256) offer(row[i], i);
       }
-    }
-    DFlashBlockArgmax(bv, bid, sv, si);
-    if (threadIdx.x == 0) {
-      const size_t o = (size_t(r) * kDFlashTopKChunks + ch) * k + j;
-      tmp_ids[o] = bid;
-      tmp_vals[o] = bid >= 0 ? bv : -INFINITY;
     }
     prev_v = bv;
     prev_id = bid;
-    have_prev = true;
+    DFlashBlockArgmax(prev_v, prev_id, best, j);
+    if (threadIdx.x == 0) {
+      const size_t o = (size_t(r) * kDFlashTopKChunks + ch) * k + j;
+      tmp_ids[o] = prev_id;
+      tmp_vals[o] = prev_id >= 0 ? prev_v : -INFINITY;
+    }
+    scan = bid >= 0 && bid == prev_id;
   }
 }
 
@@ -707,8 +709,7 @@ __global__ void __launch_bounds__(256) DFlashTopKChunkKernel(const float* __rest
 __global__ void __launch_bounds__(256) DFlashTopKMergeKernel(const int* __restrict__ tmp_ids,
                                                              const float* __restrict__ tmp_vals, int k,
                                                              int* __restrict__ cand_ids, float* __restrict__ unary) {
-  __shared__ float sv[8];
-  __shared__ int si[8];
+  __shared__ DFlashBest best[2][8];
   const int r = blockIdx.x, m = kDFlashTopKChunks * k;
   const int* ids = tmp_ids + size_t(r) * m;
   const float* vals = tmp_vals + size_t(r) * m;
@@ -725,7 +726,7 @@ __global__ void __launch_bounds__(256) DFlashTopKMergeKernel(const int* __restri
       const bool after = !have_prev || v < prev_v || (v == prev_v && id > prev_id);
       if (after && DFlashBetter(v, id, bv, bid)) bv = v, bid = id;
     }
-    DFlashBlockArgmax(bv, bid, sv, si);
+    DFlashBlockArgmax(bv, bid, best, j);
     if (threadIdx.x == 0) {
       cand_ids[r * k + j] = bid >= 0 ? bid : 0;
       unary[r * k + j] = bid >= 0 ? bv : -INFINITY;

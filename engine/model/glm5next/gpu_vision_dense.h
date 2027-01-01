@@ -74,6 +74,18 @@ __global__ void __launch_bounds__(256) DenseFp32(const float* __restrict__ w, co
   }
 }
 
+// One 16-value LDS row. Lanes of a wave read 16 consecutive rows. With the pad, the eight rows of one LDS clock use
+// different banks.
+struct alignas(16) PadRow {
+  _Float16 v[24];
+};
+__device__ __forceinline__ GemmH16 LoadRow(const PadRow& row) {
+  GemmH16 h;
+  __builtin_memcpy(&h, row.v, sizeof(h));
+  return h;
+}
+__device__ __forceinline__ void StoreRow(PadRow& row, GemmH16 h) { __builtin_memcpy(row.v, &h, sizeof(h)); }
+
 // Transpose the K tiles, not their contents. Consecutive wave loads fetch
 // consecutive rows instead of one cache line from each of 32 distant pages.
 __global__ void __launch_bounds__(256) PackDense(const float* __restrict__ src, int rows, int width,
@@ -89,15 +101,15 @@ __global__ void __launch_bounds__(256) PackDense(const float* __restrict__ src, 
 __global__ void __launch_bounds__(128) DensePacked(const GemmH16* __restrict__ w, const float* bias,
                                                   const GemmH16* __restrict__ x, int rows, int cols, int width,
                                                   float* __restrict__ y) {
-  __shared__ GemmH16 a[2][128], b[2][128];
+  __shared__ PadRow a[2][128], b[2][128];
   const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
   const int row = blockIdx.y * 128, col = blockIdx.x * 128;
   const int qi = (wave >> 1) * 64 + (lane & 15), wi = (wave & 1) * 64 + (lane & 15);
   const auto* xp = x + min(row + tid, rows - 1);
   const auto* wp = w + col + tid;
   GemmF8 acc[4][4] = {};
-  a[0][tid] = *xp;
-  b[0][tid] = *wp;
+  StoreRow(a[0][tid], *xp);
+  StoreRow(b[0][tid], *wp);
 #pragma nounroll
   for (int k = 0; k < width / 16; ++k) {
     const int s = k & 1;
@@ -106,18 +118,18 @@ __global__ void __launch_bounds__(128) DensePacked(const GemmH16* __restrict__ w
     GemmGroupSync();
     GemmH16 q[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) q[i] = a[s][qi + i * 16];
+    for (int i = 0; i < 4; ++i) q[i] = LoadRow(a[s][qi + i * 16]);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const GemmH16 weight = b[s][wi + j * 16];
+      const GemmH16 weight = LoadRow(b[s][wi + j * 16]);
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         acc[j][i] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(q[i], weight, acc[j][i]);
       }
       __builtin_amdgcn_sched_barrier(0);
     }
-    a[s ^ 1][tid] = xf;
-    b[s ^ 1][tid] = wf;
+    StoreRow(a[s ^ 1][tid], xf);
+    StoreRow(b[s ^ 1][tid], wf);
   }
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -135,9 +147,11 @@ __global__ void __launch_bounds__(128) DensePacked(const GemmH16* __restrict__ w
 }
 }  // namespace vision
 
+// With x_packed, the scratch starts with the packed copy of x that the last call with the same x, rows, cols, width and
+// scratch left there.
 inline void LaunchGlm5NextVisionDense(const float* w, const float* bias, const float* x, int rows,
                                       int cols, int width, float* y, hipStream_t stream,
-                                      float* scratch = nullptr, size_t capacity = 0) {
+                                      float* scratch = nullptr, size_t capacity = 0, bool x_packed = false) {
   if (rows >= 16 && cols % 128 == 0 && width % 8 == 0) {
     const dim3 grid(cols / 128, (rows + 127) / 128);
     const size_t x_tiles = size_t(rows) * (width / 16), w_tiles = size_t(cols) * (width / 16);
@@ -145,7 +159,7 @@ inline void LaunchGlm5NextVisionDense(const float* w, const float* bias, const f
         x_tiles <= UINT32_MAX && w_tiles <= UINT32_MAX && !NumericsExact()) {
       auto* xp = reinterpret_cast<GemmH16*>(scratch);
       auto* wp = xp + x_tiles;
-      vision::PackDense<<<(x_tiles + 255) / 256, 256, 0, stream>>>(x, rows, width, xp);
+      if (!x_packed) vision::PackDense<<<(x_tiles + 255) / 256, 256, 0, stream>>>(x, rows, width, xp);
       HIP_OK(hipGetLastError());
       vision::PackDense<<<(w_tiles + 255) / 256, 256, 0, stream>>>(w, cols, width, wp);
       HIP_OK(hipGetLastError());

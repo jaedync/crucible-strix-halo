@@ -35,12 +35,6 @@ __global__ void CheckZeroKernel(const uint32_t* src, size_t words, unsigned* non
   }
 }
 
-Model MakeStubModel() {
-  Model m{};
-  for (int l = 0; l < kLayers; ++l) m.L[l].attn = IsQsa(l);
-  return m;
-}
-
 size_t QueryFreeBytes() {
   HIP_OK(hipDeviceSynchronize());
   size_t free_b = 0, total_b = 0;
@@ -233,7 +227,8 @@ void VerifySlabInvariantsAndRoundTrip(const Model& m) {
 }  // namespace
 
 int main() {
-  const Model m = MakeStubModel();
+  Model m{};
+  for (int l = 0; l < kLayers; ++l) m.L[l].attn = IsQsa(l);
   const size_t gdn_layers = size_t(kLayers - kLayers / kQsaPeriod);
   const size_t pend_bytes = SequenceState::PendBytes();
 

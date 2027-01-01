@@ -12,6 +12,7 @@
 //   position. GQA-3 shares each KV load across three sibling query heads.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_forward_graph.h"
 #include "gpu_slot_attention.h"
 
@@ -22,15 +23,6 @@
 namespace crucible::inkling2 {
 
 inline constexpr int kInkling2MaxDecodeSlots = 8;
-
-// Synchronizes stream if an exception leaves after async H2D copies from host stack buffers.
-struct SlotStreamSyncGuard {
-  hipStream_t stream = nullptr;
-  bool active = true;
-  ~SlotStreamSyncGuard() {
-    if (active) (void)hipStreamSynchronize(stream);
-  }
-};
 
 inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkling2DeviceWorkspace& ws) {
   const auto& g = dw.geom;
@@ -520,11 +512,11 @@ inline std::vector<float> ForwardSlotBatchGpu(
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
                             nullptr, capture, abl);
   }
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr, capture, abl);
   auto out = FinishSlotBatch(dw, slots, ws, stream, logits_mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 
@@ -553,14 +545,14 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture, abl);
   });
   // Guard declared after positions so unwind drains async H2D copies before positions leaves scope.
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipMemcpyAsync(pos_dev_, positions.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipGraphLaunch(entry->handle, stream));
   ws.h_cur = entry->extra.h_cur;
   ws.h_next = entry->extra.h_next;
   auto out = FinishSlotBatch(dw, slots, ws, stream, mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 
@@ -762,7 +754,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     prep.bf16_act = bf16_act_rounding ? 1 : 0;
     LaunchInklingAttnPrep(prep, stream);
 
-    // Attention projections (N rows: Wmma128 reads weights ONCE for N > 32, Wmma32 for 16..32).
+    // Attention projections (N rows: the packed WMMA path reads the weights ONCE for N >= 16).
     if (lw.wq.IsExl3()) {
       Exl3ProjectionBatch batch;
       batch.Add(lw.wq, ws.q_in, ws.q_lin, d, q_dim);
@@ -770,13 +762,8 @@ inline void ForwardVerifySlotBatchOnDevice(
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      const size_t xh_need = CheckedMul3(size_t(batch.count), size_t(n), size_t(d) * sizeof(__half));
-      if (!exact && n > 32 && n <= 64 && xh_need <= gu_bytes) {
-        LaunchExl3Wmma64Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-      } else if (!exact && n > 64 && xh_need <= gu_bytes) {
-        LaunchExl3Wmma128Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-      } else if (!exact && n >= 16) {
-        LaunchExl3Wmma32Projections(batch, n, stream);
+      if (!exact && n >= 16) {
+        LaunchExl3WmmaProjections(batch, n, ws.expert_gu, gu_bytes, stream);
       } else {
         LaunchExl3Projections(batch, n, stream);
       }
@@ -867,16 +854,11 @@ inline void ForwardVerifySlotBatchOnDevice(
     WithKvElement(slots.front()->kv_format, attention);
     HIP_OK(hipGetLastError());
 
-    // o_proj (N rows): Wmma32 launches 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for N <= 64.
-    const size_t xh_need_o = CheckedMul3(size_t(n), size_t(q_dim), sizeof(__half));
-    if (!exact && n > 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 && xh_need_o <= gu_bytes) {
+    // o_proj (N rows): 32-row tiles launch 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for 32 < N <= 64.
+    if (!exact && n >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma128Projections(obatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-    } else if (!exact && n >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
-      Exl3ProjectionBatch obatch;
-      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma32Projections(obatch, n, stream);
+      LaunchExl3WmmaProjections(obatch, n, ws.expert_gu, gu_bytes, stream, n > 64 ? 128 : 32);
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
@@ -989,21 +971,10 @@ inline void ForwardVerifySlotBatchOnDevice(
   HIP_OK(hipGetLastError());
 
   const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
-  const size_t xh_need_u = CheckedMul3(size_t(n), size_t(d), sizeof(__half));
-  if (!exact && n > 32 && n <= 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
-      xh_need_u <= gu_bytes) {
+  if (!exact && n >= 16 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0) {
     Exl3ProjectionBatch ubatch;
     ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma64Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-  } else if (!exact && n > 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
-             xh_need_u <= gu_bytes) {
-    Exl3ProjectionBatch ubatch;
-    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma128Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-  } else if (!exact && n >= 16 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0) {
-    Exl3ProjectionBatch ubatch;
-    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma32Projections(ubatch, n, stream);
+    LaunchExl3WmmaUnembed(ubatch, n, ws.expert_gu, gu_bytes, stream);
   } else {
     RunInkling2Linear(dw.unembed, ws.h_next, n, unembed_stride, ws.logits, ws, stream);
   }

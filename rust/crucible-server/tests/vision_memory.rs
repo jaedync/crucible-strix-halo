@@ -40,6 +40,10 @@ fn peak<T>(run: impl FnOnce() -> T) -> (T, i64) {
 }
 
 fn gray_png(width: u32, height: u32) -> Vec<u8> {
+    png_rows(width, height, 0, 1)
+}
+
+fn png_rows(width: u32, height: u32, color: u8, channels: usize) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut chunk = |kind: &[u8; 4], data: &[u8]| {
         let mut crc = flate2::Crc::new();
@@ -50,9 +54,9 @@ fn gray_png(width: u32, height: u32) -> Vec<u8> {
         png.extend(data);
         png.extend(crc.sum().to_be_bytes());
     };
-    let header = [&width.to_be_bytes()[..], &height.to_be_bytes()[..], &[8, 0, 0, 0, 0]].concat();
+    let header = [&width.to_be_bytes()[..], &height.to_be_bytes()[..], &[8, color, 0, 0, 0]].concat();
     chunk(b"IHDR", &header);
-    let mut row = vec![200; width as usize + 1];
+    let mut row = vec![200; width as usize * channels + 1];
     row[0] = 0; // no filter
     let mut pixels = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     for _ in 0..height {
@@ -61,6 +65,14 @@ fn gray_png(width: u32, height: u32) -> Vec<u8> {
     chunk(b"IDAT", &pixels.finish().expect("zlib stream"));
     chunk(b"IEND", &[]);
     png
+}
+
+#[test]
+fn rgba_png_does_not_hold_four_full_size_buffers() {
+    let png = png_rows(2048, 2048, 6, 4);
+    let (image, bytes) = peak(|| decode_bytes(&png, &VisionSettings::default(), 0).expect("decodes"));
+    assert!(image.rgb.iter().all(|&c| c == 212));
+    assert!(bytes <= 48 * MIB, "{bytes} bytes");
 }
 
 #[test]

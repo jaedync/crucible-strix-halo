@@ -14,10 +14,11 @@ use super::job::SchedJob;
 use super::lines::{self, LineSink, StderrSink};
 use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::sync::{lock, Event};
-use crate::error::Res;
+use crate::error::{Fail, Res};
 use crate::request::Request;
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -176,20 +177,6 @@ impl EngineBackend {
         serial_submit(&self.shared, ids, request, options)
     }
 
-    /// server/backend.py: continue_job. The serial worker runs jobs in order.
-    pub fn continue_with(
-        &self,
-        job: &Arc<SchedJob>,
-        ids: &[i64],
-        request: &Request,
-        options: &SubmitOptions,
-    ) -> SchedResult<Arc<SchedJob>> {
-        let options = SubmitOptions { after: Some(job.clone()), ..options.clone() };
-        let follow = self.submit_job(ids, request, &options)?;
-        job.cancel_job();
-        Ok(follow)
-    }
-
     /// session_counts(): the serial worker serves one request at a time.
     pub fn counts(&self) -> (i64, i64) {
         (if lock(&self.shared.owned).is_empty() { 0 } else { 1 }, 1)
@@ -216,6 +203,28 @@ pub fn serial_submit(
     Ok(job)
 }
 
+/// serial_submit for a client that can leave. Its job could wait long for the one session, so the queue must not get
+/// it.
+fn serial_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> Res<Arc<SchedJob>> {
+    if gone() {
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    let job = build_job(shared, ids, request, options)?;
+    // The build can take time. No worker removes the pixel files of a job that is not in the queue.
+    if gone() {
+        super::fork::remove_pixels(&job);
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    enqueue(shared, &job, None)?;
+    Ok(job)
+}
+
 /// server/backend.py: EngineBackend._work. One job at a time: the payload line, then the events to done or error.
 pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Arc<Event>) {
     let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), SERIAL_FAILED);
@@ -238,6 +247,28 @@ pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Ar
     }
 }
 
+/// json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python. A prepared prompt has its line.
+pub(super) fn payload_line(job: &SchedJob) -> SchedResult<Cow<'_, str>> {
+    if let Some(prompt) = &job.payload.prompt {
+        return Ok(Cow::Borrowed(prompt.line()));
+    }
+    super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
+        .map(Cow::Owned)
+        .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })
+}
+
+/// The engine has no cancel line: it runs each request that it gets to the end. This is the last chance to stop.
+pub(super) fn send_unless_cancelled(link: &dyn EngineLink, job: &SchedJob, line: Cow<'_, str>) -> SchedResult<bool> {
+    if job.is_cancelled() {
+        return Ok(false);
+    }
+    match line {
+        Cow::Borrowed(line) => link.send(line)?,
+        Cow::Owned(line) => link.send_owned(line)?,
+    }
+    Ok(true)
+}
+
 fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> SchedResult<()> {
     if let Some(fatal) = shared.fatal() {
         return Err(SchedError::Protocol(fatal));
@@ -254,13 +285,8 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         };
         turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
     });
-    // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
-    if let Some(prompt) = &job.payload.prompt {
-        link.send(prompt.line())?;
-    } else {
-        let line = super::backend::dumps_line(&Value::Dict(job.payload.clone()), true)
-            .ok_or_else(|| SchedError::Other { kind: "ValueError".into(), at: "backend.py: json.dumps".into() })?;
-        link.send_owned(line)?;
+    if !send_unless_cancelled(link, job, payload_line(job)?)? {
+        return Ok(());
     }
     loop {
         let mut event = shared.next_event(link)?;
@@ -310,15 +336,38 @@ impl Backend for EngineBackend {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
         Ok(job)
     }
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        let job = serial_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
+        Ok(job)
+    }
     fn has_continue_job(&self) -> bool {
         true
     }
     fn continue_job(&self, first: &JobRef, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
+        self.continue_job_checked(first, ids, request, options, &mut || false)
+    }
+    /// server/backend.py: continue_job. The serial worker runs jobs in order.
+    fn continue_job_checked(
+        &self,
+        first: &JobRef,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
         let first = self.shared.find_job(first).ok_or_else(|| {
             crate::error::Fail::unexpected("AttributeError", "backend.continue_job: not a job of this backend")
         })?;
-        let job = self.continue_with(&first, ids, request, &SubmitOptions::from_dict(options))?;
-        Ok(job)
+        let options = SubmitOptions { after: Some(first.clone()), ..SubmitOptions::from_dict(options) };
+        let follow = serial_submit_checked(&self.shared, ids, request, &options, gone)?;
+        first.cancel_job();
+        Ok(follow)
     }
     fn context(&self) -> Value {
         Value::Int(self.shared.config().context)

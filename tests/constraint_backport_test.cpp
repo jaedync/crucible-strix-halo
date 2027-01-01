@@ -1,4 +1,4 @@
-// Upstream XGrammar changes that Crucible applies as patches (third_party/patches/xgrammar/0007 to 0011): every mask
+// Upstream XGrammar changes that Crucible applies as patches (third_party/patches/xgrammar/0007 to 0012): every mask
 // equals the mask of a matcher without cached masks, or what a matcher accepts token by token.
 #include <xgrammar/xgrammar.h>
 
@@ -244,9 +244,9 @@ void SharedTagPrefix() {
                                   R"({"type":"const_string","value":"v"},"end":"</c>"}]}})", vocab.info);
   assert(!Contains(with_token.ToString(), "tags_with_separator_suffixes"));
   checked += CheckPrefixes(compiler.CompileGrammar(with_token), vocab, {"", "<call>é"});
-  // The compiler can print and parse a grammar. The parser reads all hex digits after \x, so "\xe9" "b" is two characters
-  // and "\xe9b" is one: a split after the é, or in the hex digits after it, changes the language. The printed literal ends
-  // at a NUL byte.
+  // Before patch 12, the printer could emit "\xe9b" for "éb". The parser reads all hex digits after \x,
+  // so splitting after é or between the following hex digits changed the language. Patch 11 still avoids
+  // those splits. A NUL byte still ends the printed literal.
   for (const auto& names : {std::vector<std::string>{"éb", "éc"}, std::vector<std::string>{"éab", "éac"}}) {
     assert(Contains(FromTag(tags(names), vocab.info).ToString(), R"(("<call>" tags_with_separator_suffixes))"));
   }
@@ -254,6 +254,44 @@ void SharedTagPrefix() {
   const auto with_nul = FromTag(tags({"a\\u0000x", "a\\u0000y"}), vocab.info);
   assert(!Contains(with_nul.ToString(), "tags_with_separator_suffixes"));
   std::printf("PASS: separated tags share the begin prefix (%d mask bits)\n", checked);
+}
+
+// Patch 12. The compiler cache uses the printed EBNF as both its key and its input. If the printer
+// emits \xe9c for the first two characters of éclair, the parser reads one character (U+0E9C).
+void CachedLiterals() {
+  const std::string legal = R"("éclair")", corrupt = "\"\u0e9clair\"";
+  const Vocab vocab({legal, corrupt, "\"", "é", "clair", "\xc3", "\xa9"});
+  const auto source = FromSchema(R"({"enum":["éclair"]})");
+  for (bool cache : {false, true}) {
+    xgrammar::GrammarCompiler compiler(vocab.info, 1, cache);
+    for (int pass = 0; pass < 2; ++pass) {
+      const auto grammar = compiler.CompileGrammar(source);
+      assert(Matches(grammar, legal) && !Matches(grammar, corrupt));
+      xgrammar::GrammarMatcher matcher(grammar);
+      assert((Mask(matcher, int(vocab.tokens.size()))[0] & 3u) == 1u);
+      CheckPrefixes(grammar, vocab, {"", "\"", "\"\xc3", "\"é"});
+    }
+    for (char digit : std::string("0123456789abcdefABCDEF")) {
+      const std::string text = std::string("õ") + digit + "A0";
+      const auto literal = xgrammar::Grammar::FromEBNF("root ::= \"" + text + "\"");
+      assert(Matches(compiler.CompileGrammar(literal), text));
+    }
+    // An explicit variable-width escape still denotes one character.
+    const auto long_hex = compiler.CompileGrammar(xgrammar::Grammar::FromEBNF(R"(root ::= "\xf5e")"));
+    assert(Matches(long_hex, "\u0f5e") && !Matches(long_hex, "õe"));
+  }
+  std::puts("PASS: cached and uncached literals keep adjacent hex digits");
+}
+
+void PrintedEscapes() {
+  for (const char* expression : {R"([\u00f5e])", R"([\u00f0-\u00f5e])", R"ebnf(Substring("\u00f5e"))ebnf",
+                                 R"ebnf(Regex("\u00f5e"))ebnf", R"("\u0001A")", R"("\\xe9c")"}) {
+    const auto printed = xgrammar::Grammar::FromEBNF(std::string("root ::= ") + expression).ToString();
+    assert(xgrammar::Grammar::FromEBNF(printed).ToString() == printed);
+  }
+  const auto plain = xgrammar::Grammar::FromEBNF(R"(root ::= "ézé")");
+  assert(Contains(plain.ToString(), R"(\xe9z\xe9)"));
+  std::puts("PASS: EBNF escapes survive a second parse");
 }
 
 // Patch 8. The mask cache of a matcher is keyed by the parser configuration. The tokens that close a nested
@@ -407,6 +445,8 @@ int main() {
   OptionalProperties();
   UnchangedForms();
   SharedTagPrefix();
+  CachedLiterals();
+  PrintedEscapes();
   AcceptedBitset();
   MaskCacheDepths();
   MaskCacheLimit();
