@@ -837,13 +837,9 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     while (args.Next()) {
       if (args.Is("--conversation-cache-mib") || args.Is("--cache-mib")) {
         start.session.cache_mib = args.Int(0, kServeMaxCacheMib);
-      } else if (ParseCommonServeFlag(args, kLimits, start) || ParsePagedServeFlag(args, start) ||
-                 ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
-        continue;
-      } else if (IsIgnoredFlag(args.Flag())) {
-        (void)args.Value();
-      } else {
-        args.Refuse("unknown argument: " + args.Flag());
+      } else if (!ParseCommonServeFlag(args, kLimits, start) && !ParsePagedServeFlag(args, start) &&
+                 !ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
+        SkipOrRefuseServeFlag(args);
       }
     }
     if (start.draft_tree && (start.draft_dir.empty() || start.streams != 1)) {
@@ -870,12 +866,6 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
 
  private:
   friend class PluginBatchServe<Inkling2HostServe>;
-
-  // The host passes these to every family. Each takes a value, and this engine has no use for it.
-  static bool IsIgnoredFlag(std::string_view flag) {
-    constexpr std::string_view kIgnored[] = {"--profile", "--admission-reserve-mib", "--fit", "--kv-cache-dtype"};
-    return std::ranges::find(kIgnored, flag) != std::end(kIgnored);
-  }
 
   static void ParseCommand(std::string_view line, BatchEnvelope& cmd) {
     cmd = ParseStrictBatchEnvelope(line, {.label = kCaps.request.label,

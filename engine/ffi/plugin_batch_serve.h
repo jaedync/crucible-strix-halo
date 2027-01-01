@@ -162,6 +162,17 @@ inline bool ParseDraftServeFlag(ServeArgs& args, std::string_view family, bool g
   return true;
 }
 
+// The last step of a flag chain. The host passes the flags of this list to every family, each with a value, and an
+// engine without a use for one skips it. Any other flag is a mistake that must not start the engine with a default.
+inline void SkipOrRefuseServeFlag(ServeArgs& args) {
+  constexpr std::string_view kSkipped[] = {"--profile", "--admission-reserve-mib", "--fit", "--kv-cache-dtype"};
+  if (std::ranges::find(kSkipped, args.Flag()) != std::end(kSkipped)) {
+    (void)args.Value();
+  } else {
+    args.Refuse("unknown argument: " + args.Flag());
+  }
+}
+
 inline void CheckShortStreams(std::string_view family, const PluginServeStart& start, const char* bound) {
   if (start.short_streams > 0 && start.short_streams >= start.streams)
     RefuseServeStart(family, std::string("--short-streams must be ") + bound);
