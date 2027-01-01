@@ -422,7 +422,9 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   // Request 2 (same tenant) opens concurrently and shares the 2 full prefix pages with zero copies!
   std::vector<int> shared2 = shared;
   shared2.push_back(42);
-  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, shared2, {}, 16, "auto", true);
+  const auto first_hint = mgr.Checkpoints().Grid().begin()->second.record.shared_use;
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, shared2, {}, 16, "auto", true, PrefixUse::Prompt, 128);
+  CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > first_hint);
   CHECK(r2.admitted && r2.matched_tokens == 128);
   CHECK(storage.slot_kda[1][0] == 0x77);
   auto p2 = mgr.PageSpan(2);
@@ -2752,8 +2754,10 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
       const auto meta_before = mgr.Pool().GetNodeGdpCheckpoint(b2_node);
       CHECK(!meta_before || !mgr.Checkpoints().FindGrid(meta_before->checkpoint_id));
 
-      auto opened = mgr.OpenSequence(0, 3, 3, kLocalTenant, p193, {}, 16, "auto", true);
+      CHECK(!mgr.Checkpoints().OffGrid().front().record.shared_use);
+      auto opened = mgr.OpenSequence(0, 3, 3, kLocalTenant, p193, {}, 16, "auto", true, PrefixUse::Prompt, 127);
       CHECK(opened.admitted);
+      CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > 0);
       // Reload must not evict best.off_grid when optional StoreGrid rejects the reload over budget,
       // and must not attach a dangling pool checkpoint ID to block 2.
       CHECK(mgr.OffGridCheckpointCountForTest() == 1u);

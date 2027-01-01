@@ -348,7 +348,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
   Hy4FlashPagedOpenResult OpenSequence(int slot, uint64_t request, uint64_t seq, const StateTenant& tenant,
                                        std::string_view policy, Tokens ids, Images images = {},
                                        std::string_view cache_control = "auto", bool allow_hit = true,
-                                       PrefixUse use = PrefixUse::Prompt) {
+                                       PrefixUse use = PrefixUse::Prompt, size_t shared_start = 0) {
     Hy4FlashPagedOpenResult out;
     if (!BeginOpen(slot, seq, out.error)) return out;
     if (ids.empty() || ids.size() > h4::kMaxContext) {
@@ -371,6 +371,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
     out.admitted = AdmitAndBind(slot, request, seq, out.effective_tenant, ids, images, out.matched_tokens, out.error,
                                 [&] { return Restore(slot, match); }, use);
     if (!out.admitted) out.matched_tokens = 0;
+    checkpoints_.MarkSharedGridPrefix(seq, shared_start, out.matched_tokens);
     return out;
   }
 

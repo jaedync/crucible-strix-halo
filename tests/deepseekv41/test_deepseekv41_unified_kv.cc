@@ -410,7 +410,10 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     // Same tenant and policy: share both full pages with zero copies and restore the O(1) checkpoint.
     auto shared2 = shared;
     shared2.push_back(42);
-    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true);
+    const auto first_hint = mgr.Checkpoints().Grid().begin()->second.record.shared_use;
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true,
+                               PrefixUse::Prompt, 128);
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > first_hint);
     CHECK(r2.admitted && r2.matched_tokens == 128);
     CHECK(storage.slot_ckpt[1][0] == 0x77 && storage.slot_ckpt[1].back() == 0x77);
     auto p2 = Pages(mgr, 2);
@@ -537,8 +540,10 @@ static void TestOffGridCheckpointPartialTailAndMtp() {
   auto p2 = p;
   p2.push_back(11);
   p2.push_back(12);
-  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true);
+  const auto tail_hint = mgr.Checkpoints().OffGrid().front().record.shared_use;
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true, PrefixUse::Prompt, 100);
   CHECK(r2.admitted && r2.matched_tokens == 100u && r2.matched_mtp_valid);
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > tail_hint);
   CHECK(storage.slot_ckpt[1][0] == 0x42);
   auto s2 = Pages(mgr, 2);
   CHECK(s2.size() == 2u && s2[0] == s1[0]);

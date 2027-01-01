@@ -265,7 +265,15 @@ void TestCheckpoints() {
   CHECK(Prefix(m.Geom(), restored, 2) == Prefix(m.Geom(), page, 2));
   m.ReleaseSequence(1, 2, true);
   m.ReleaseSequence(0, 1, true);
-  auto hit = m.OpenSequence(1, 13, 3, kLocalTenant, "fast", ids, images);
+  crucible::ffi::OpenRequest request;
+  request.ids = ids;
+  request.shared_prefix_tokens = 131;
+  f::Turn turn(13, 3, 1, 256, request, false, {});
+  turn.images.assign(images.begin(), images.end());
+  CHECK(turn.SharedStart() == 128);
+  auto hit = m.OpenSequence(1, 13, 3, kLocalTenant, "fast", ids, images, "auto", true,
+                            crucible::PrefixUse::Prompt, turn.SharedStart());
+  CHECK(m.Checkpoints().Grid().begin()->second.record.shared_use == 4);
   CHECK(hit.admitted && hit.matched_tokens == 128 && m.WrittenTokens(3) == 128);
   second.CheckRestore(key.first(128), grid, 61);
   m.ReleaseSequence(1, 3, true);

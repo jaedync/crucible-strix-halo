@@ -448,7 +448,8 @@ class RuntimeSession final : public Hy4Session {
     const auto start = SteadyNowSeconds();
     auto match = Mutate([&] {
       return kv_.OpenSequence(physical, id, turn.slot_generation, req.tenant, "target", req.ids, turn.images,
-                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()));
+                              req.cache_control, config_.slot_resume, ClassifyPrefix(req.penalty_prompt, req.ids.size()),
+                              turn.SharedStart());
     });
     if (!match.admitted) {
       turns_.erase(it);
@@ -457,7 +458,6 @@ class RuntimeSession final : public Hy4Session {
     return Mutate([&] {
       auto& slot = model_->Slot(physical);
       turn.cached = match.matched_tokens;
-      kv_.Checkpoints().MarkSharedGridPrefix(turn.slot_generation, turn.SharedStart(), turn.cached);
       turn.tenant = match.effective_tenant;
       if (!turn.cached) slot.Reset(model_->Stream());
       slot.pos = int(turn.cached);
