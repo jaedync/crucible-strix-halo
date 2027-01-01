@@ -33,6 +33,7 @@ def slot_fields(slot):
         yield from (rows['k'], rows['n'])
     request = slot['req']
     yield from (request[key] for key in ('on', 'kind', 'cursor', 'cached', 'count', *FLAGS, 'endOut'))
+    yield slot['did']['gave']
     for index in range(3):
         yield from (slot['pts'][index][key] for key in ('n', 'k', 'kind', 'mine', 'cold', 'out'))
 
@@ -65,7 +66,7 @@ def stage_step(state):
 
 # The check record, the driver and the line of a start state and of a step.
 PARTS = {
-    'session': ('fv.json', 'replay_driver.cpp', session_start, session_step),
+    'session': ('walks.fv.json', 'replay_driver.cpp', session_start, session_step),
     'stage': ('stage.fv.json', 'stage_driver.cpp', stage_start, stage_step),
 }
 

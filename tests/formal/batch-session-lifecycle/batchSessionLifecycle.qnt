@@ -17,7 +17,11 @@ module batchSessionLifecycle {
   type Req = { on: bool, kind: str, life: str, cursor: int, cached: int, count: int, held: bool, due: bool, ends: int,
                tail: bool, ckpt: bool, fcopy: bool, grid: bool, core: bool, live: bool, bulk: bool, twin: bool,
                tried: bool, cold: bool, endOut: str, endRes: bool }
-  type Slot = { rows: Rows, res: Rows, pts: int -> Point, req: Req }
+  // What the current command did on a slot (ghost). over: the open took a longer host tail than the slot's own tail.
+  // gave: the Frontier points that the open handed to the host. from: the saved outputs that gave a first token, of: the
+  // prompt of that token, twin: a copy brought them. gone: a request left after count tokens and ends prompt ends.
+  type Did = { over: bool, gave: int, from: str, of: str, twin: bool, gone: bool, count: int, ends: int }
+  type Slot = { rows: Rows, res: Rows, pts: int -> Point, req: Req, did: Did }
   // tails: the longest host tail of prompt A. fronts: the host frontiers at GRID. recent: the slot left last.
   type World = { slots: int -> Slot, tails: int, fronts: Set[str], recent: int, opens: int, poisoned: bool }
   type Cmd = { op: str, slot: int, kind: str, arg: str }
@@ -28,8 +32,9 @@ module batchSessionLifecycle {
   pure val IDLE: Req = { on: false, kind: "", life: "", cursor: 0, cached: 0, count: 0, held: false, due: false, ends: 0,
                          tail: false, ckpt: false, fcopy: false, grid: false, core: false, live: false, bulk: false,
                          twin: false, tried: false, cold: false, endOut: "", endRes: false }
+  pure val NOTHING: Did = { over: false, gave: 0, from: "", of: "", twin: false, gone: false, count: 0, ends: 0 }
   pure val VACANT: World = {
-    slots: SLOTS.mapBy(_ => { rows: NOROWS, res: NOROWS, pts: BANKS.mapBy(_ => EMPTY), req: IDLE }),
+    slots: SLOTS.mapBy(_ => { rows: NOROWS, res: NOROWS, pts: BANKS.mapBy(_ => EMPTY), req: IDLE, did: NOTHING }),
     tails: 0, fronts: Set(), recent: -1, opens: 0, poisoned: false,
   }
   pure def top(a: int, b: int): int = if (a > b) a else b
@@ -52,6 +57,8 @@ module batchSessionLifecycle {
     Set(36, 46, 55, 56, most).filter(m => m <= most and canon(r.k, m) == canon(q, m)).fold(0, (a, b) => top(a, b))
   }
   pure def auto(q: str): bool = q != "N" and q != "R" and q != "X"
+  // A PD ticket without its state leaves the local prompt (batch_session_open.h:86-117, batch_session_slots.h:10-20).
+  pure def local(q: str, arg: str): str = if (q == "R" and arg == "miss") "A" else q
 
   // The hooks of each mode (batch_session_hooks.h). A PD sender keeps no tail and no point (batch_prefix_hooks.h:92-94).
   pure def hasPoints(m: str): bool = m != "export"
@@ -149,6 +156,7 @@ module batchSessionLifecycle {
     val s = w.slots.get(id)
     if (s.req.on and s.req.due) finish(m, s, canon(s.req.kind, len(s.req.kind))) else s
   }) }
+  pure def leave(s: Slot, count: int): Did = { ...s.did, gone: true, count: count, ends: s.req.ends }
   // batch_session_publish.h:131-195,286-303: the token, then the tail and the release, or the hold.
   pure def publish(m: str, s: Slot): Slot = {
     val r = s.req
@@ -156,7 +164,7 @@ module batchSessionLifecycle {
     val n = len(r.kind) + count - 1
     val kept = grow(s.rows, r.kind, n, s.rows.clean and count == 1)
     val resident = if (hasPoints(m) and r.kind != "N") kept else NOROWS
-    if (count == (if (r.life == "one") 1 else 2)) { rows: kept, res: resident, pts: forget(s), req: IDLE }
+    if (count == (if (r.life == "one") 1 else 2)) { rows: kept, res: resident, pts: forget(s), req: IDLE, did: leave(s, count) }
     else { ...s, req: { ...r, count: count, held: r.life == "pause" } }
   }
   pure def place(w: World, id: int, s: Slot): World =
@@ -173,18 +181,21 @@ module batchSessionLifecycle {
   // batch_session_open.h:8-146,178-356: FreeSlot, the claim, PlanResume, LeaveSlotState, RestoreFromTiers.
   // arg refuse: the copy hook gives no rows. hit, miss: whether the PD ticket has its state (:86-117).
   pure def open(m: str, w: World, asked: str, arg: str): { w: World, id: int } = {
-    val q = if (asked == "R" and arg == "miss") "A" else asked
+    val q = local(asked, arg)
     val id = freeSlot(m, w, q)
     val s = w.slots.get(id)
     val pd = asked == "R" and arg == "hit"
-    val live = resumable(s, q)
-    val from = if (live) -1 else donor(m, w, id, q)
+    val held = resumable(s, q)
+    val over = held and hostTail(w, q) > s.res.n // HostTailFirst (batch_session_hooks.h:42-46), with no pending rows
+    val live = held and not(over)
+    val from = if (held) -1 else donor(m, w, id, q)
     val mineBest = best(s, q, p => pointFits(q, p))
-    val own = if (live or from >= 0 or not(auto(q)) or peek(w, q) >= rowsOf(s, mineBest)) -1 else mineBest
+    val own = if (held or from >= 0 or not(auto(q)) or peek(w, q) >= rowsOf(s, mineBest)) -1 else mineBest
     val p = if (own < 0) EMPTY else s.pts.get(own)
     // GuardFrontiers, then drop or release (batch_session_slots.h:212-220, batch_session_open.h:213-221).
     val keep = if (live) 999 else p.n
-    val handed = BANKS.filter(i => s.pts.get(i).kind == "Frontier" and s.pts.get(i).n > keep).map(i => s.pts.get(i).k)
+    val given = BANKS.filter(i => s.pts.get(i).kind == "Frontier" and s.pts.get(i).n > keep)
+    val handed = given.map(i => s.pts.get(i).k)
     val freed = s.res.n > 0 and p.kind != "Frontier" and s.res.k == "A"
     val host = { ...w, fronts: w.fronts.union(handed), tails: if (freed) top(w.tails, s.res.n) else w.tails }
     val copied = from >= 0 and arg != "refuse"
@@ -204,7 +215,8 @@ module batchSessionLifecycle {
               endOut: endOut, endRes: endOut != "" }
     val floor = if (live or own >= 0) n else 0 // SlotCheckpoints::Keep, batch_session_open.h:310
     val pts = BANKS.mapBy(i => if (s.pts.get(i).n > floor) EMPTY else { ...s.pts.get(i), mine: false })
-    val bound = { rows: { k: k, n: n, clean: clean }, res: NOROWS, pts: pts, req: r }
+    val bound = { rows: { k: k, n: n, clean: clean }, res: NOROWS, pts: pts, req: r,
+                  did: { ...NOTHING, over: over, gave: given.size() } }
     val kept = if (copied) keepFrontier(m, bound).s else bound
     val started = if (asTail and endOut == "") save(m, kept, "Start", "") else kept
     { w: { ...host, slots: w.slots.set(id, started), opens: w.opens + 1 }, id: id }
@@ -276,7 +288,9 @@ module batchSessionLifecycle {
   // batch_session_prefill.h:509-520: no row runs. Only a twin copy brings outputs that the slot does not hold.
   pure def resumeEnd(m: str, w: World, id: int): World = {
     val s = w.slots.get(id)
-    place(w, id, publish(m, finish(m, { ...s, req: { ...s.req, endOut: "" } }, if (s.req.twin) s.req.endOut else "")))
+    val r = s.req
+    val taken = { ...s, req: { ...r, endOut: "" }, did: { ...s.did, from: r.endOut, of: r.kind, twin: r.twin } }
+    place(w, id, publish(m, finish(m, taken, if (r.twin) r.endOut else "")))
   }
   pure def prefill(m: str, w: World, id: int, ok: bool): World = {
     val now = if (w.slots.get(id).req.endOut != "") w else place(w, id, copies(m, w, id, ok))
@@ -300,15 +314,21 @@ module batchSessionLifecycle {
     val s = w.slots.get(id)
     val at = s.req.cursor + s.req.count - 1
     val r = { ...IDLE, on: true, kind: q, life: "run", cursor: at, cached: at, tail: true, live: true, bulk: true, tried: true }
-    place(w, id, { ...s, pts: forget(s), req: r })
+    place(w, id, { ...s, pts: forget(s), req: r, did: leave(s, s.req.count) })
   }
-  // batch_session_slots.h:7-27: what the slots hold for the prompt. A ticket waits for its state, not for the disk.
-  pure def floorOf(w: World, q: str): int = if (not(auto(q))) 0 else SLOTS.fold(0, (a, id) => {
+  // batch_session_slots.h:21-27: what the slots hold for the prompt.
+  pure def floorOf(w: World, q: str): int = SLOTS.fold(0, (a, id) => {
     val s = w.slots.get(id)
     top(a, top(if (resumable(s, q)) s.res.n else 0, rowsOf(s, best(s, q, p => pointFits(q, p)))))
   })
-  pure def off(w: World, id: int): World =
-    place(w, id, { ...w.slots.get(id), pts: forget(w.slots.get(id)), req: IDLE })
+  // batch_session_slots.h:7-45: the floor that the stage hook gets, or -1 when it is not called. A PD ticket with its
+  // state needs no disk. Without the state, the disk is asked for the local prompt (batch_prefix_hooks.h:88-91).
+  pure def stage(w: World, asked: str, arg: str): int =
+    if (auto(local(asked, arg))) floorOf(w, local(asked, arg)) else -1
+  pure def off(w: World, id: int): World = {
+    val s = w.slots.get(id)
+    place(w, id, { ...s, pts: forget(s), req: IDLE, did: leave(s, s.req.count) })
+  }
 
   // A refused command settles the prompt ends and changes no other state (batch_session_validate.h:7-25).
   pure def apply(m: str, old: World, c: Cmd): Out = {
@@ -321,7 +341,7 @@ module batchSessionLifecycle {
       else if (s.req.cursor >= len(s.req.kind) and s.req.endOut == "") { w: w, out: "refused", n: 0 }
       else { w: prefill(m, w, c.slot, c.arg == "ok"), out: "ok", n: 0 })
     else if (c.op == "batch") { w: batch(m, w, c.arg == "ok"), out: "ok", n: 0 }
-    else if (c.op == "step") {
+    else if (c.op == "step") { // batch_session_decode.h:59-93
       val ids = if (c.slot == 0 and c.arg == "both") [0, 1] else [c.slot]
       val ran = ids.foldl(w, (a, id) => place(a, id, publish(m, { ...a.slots.get(id), rows: { ...a.slots.get(id).rows, clean: false } })))
       // The tails are saved after both requests ended, so a slot with a tail is the later one (batch_session_publish.h:283-303).
@@ -331,7 +351,7 @@ module batchSessionLifecycle {
     else if (c.op == "append") { w: extend(w, c.slot, c.kind), out: "ok", n: 0 }
     else if (c.op == "release") { w: place(w, c.slot, { ...s, req: { ...s.req, held: false, life: "run" } }), out: "ok", n: 0 }
     else if (c.op == "close") { w: off(w, c.slot), out: "ok", n: 0 }
-    else if (c.op == "stage") { w: old, out: "ok", n: floorOf(old, c.kind) }
+    else if (c.op == "stage") { w: old, out: "ok", n: stage(old, c.kind, c.arg) }
     else if (c.op == "probe") { w: old, out: "poisoned", n: 0 }
     else if (c.op == "restart") { w: VACANT, out: "ok", n: 0 } // the host starts the worker again
     else { w: w, out: "refused", n: 0 }
@@ -360,7 +380,8 @@ module batchSessionLifecycle {
     val steps = going.map(id => cmd("step", id, "", "one")).union(if (going == SLOTS) Set(cmd("step", 0, "", "both")) else Set())
     val holds = held.map(id => Set(cmd("release", id, "", ""), cmd("append", id, "D", ""), cmd("append", id, "E", ""))).flatten()
     val closes = SLOTS.filter(id => w.slots.get(id).req.on).map(id => cmd("close", id, "", ""))
-    val stages = if (m == "export" or not(PROBES) or w.opens < OPENS - 1) Set() else kinds(m).map(q => cmd("stage", 0, q, ""))
+    val stages = if (m == "export" or not(PROBES) or w.opens < OPENS - 1) Set()
+      else kinds(m).map(q => (if (q == "R") lives(m, q) else Set("run")).map(a => cmd("stage", 0, q, a))).flatten()
     val bad = if (not(late)) Set() else
       (if (free) Set() else Set(cmd("open-full", 0, "", "")))
         .union(SLOTS.filter(id => w.slots.get(id).req.count > 0).map(id => cmd("prefill-again", id, "", "")))
@@ -396,18 +417,26 @@ module batchSessionLifecycle {
     val pair = c.op == "batch" or c.arg == "both" or c.op == "restart"
     val checks = Set(
       { name: "frontier", ok: o.out == "poisoned" or c.op == "restart" or held(w).subseteq(held(o.w)) },
+      // Another slot can hold the same point, so the host must have each dropped one itself.
+      { name: "handover", ok: c.op != "open" or {
+          val lost = BANKS.filter(i => { val p = s.pts.get(i)  p.kind == "Frontier" and not(BANKS.exists(j =>
+            and { t.pts.get(j).kind == "Frontier", t.pts.get(j).n == p.n, t.pts.get(j).k == p.k })) })
+          t.did.gave == lost.size() and lost.forall(i => o.w.fronts.contains(s.pts.get(i).k)) } },
       { name: "frame", ok: o.out == "poisoned" or pair or o.w.slots.get(1 - id) == (if (quiet and c.op == "stage") old else w).slots.get(1 - id) },
       { name: "refusal", ok: o.out != "refused" or o.w == w },
       { name: "reader", ok: c.op != "stage" or o.w == old },
       { name: "lease", ok: c.op != "open" or (not(s.req.on) and t.req.on) },
       { name: "empty-launch", ok: o.out != "ok" or c.op != "prefill" or s.req.endOut != "" or s.req.cursor < len(s.req.kind) },
-      { name: "first-token", ok: o.out != "ok" or c.op != "prefill" or s.req.endOut == "" or s.req.endOut == canon(s.req.kind, len(s.req.kind)) },
       { name: "prompt-end", ok: o.out != "ok" or not(Set("step", "append", "release", "close").contains(c.op)) or SLOTS.forall(i =>
           BANKS.forall(j => { val a = w.slots.get(i).pts.get(j)  val b = o.w.slots.get(i).pts.get(j)  a.n == b.n and a.kind == b.kind })) },
       { name: "one-copy", ok: c.op != "prefill" or o.out != "ok" or not(s.req.tried or s.req.cursor > 0) or t.req.cached == s.req.cached or not(t.req.on) },
       { name: "append", ok: c.op != "append" or and { t.req.cached == s.rows.n, t.rows.n == s.rows.n, BANKS.forall(i => not(t.pts.get(i).mine)) } },
-      { name: "floor", ok: c.op != "stage" or c.kind == "R" or SLOTS.forall(i => old.slots.get(i).req.on) or {
-          val after = open(m, w, c.kind, "run")
+      { name: "poison", ok: and {
+          o.w.poisoned == (c.arg == "crash" or (old.poisoned and c.op != "restart")), (o.out == "poisoned") == o.w.poisoned,
+          c.op != "probe" or o.w == old } },
+      { name: "local-stage", ok: c.op != "stage" or (o.n < 0) == (c.arg == "hit" or c.kind == "N") },
+      { name: "floor", ok: c.op != "stage" or SLOTS.forall(i => old.slots.get(i).req.on) or {
+          val after = open(m, w, c.kind, c.arg)
           val r = after.w.slots.get(after.id).req
           not(r.live or r.ckpt or r.fcopy) or r.cached <= o.n } },
     )
@@ -421,8 +450,9 @@ module batchSessionLifecycle {
   action step = {
     nondet turn = TURNS.oneOf()
     nondet c = choice(mode, world, turn).oneOf()
-    val o = apply(mode, world, c)
-    all { mode' = mode, world' = o.w, last' = { c: c, out: o.out, n: o.n }, broken' = audit(mode, world, c, o) }
+    val now = { ...world, slots: SLOTS.mapBy(id => { ...world.slots.get(id), did: NOTHING }) }
+    val o = apply(mode, now, c)
+    all { mode' = mode, world' = o.w, last' = { c: c, out: o.out, n: o.n }, broken' = audit(mode, now, c, o) }
   }
 
   val slots = SLOTS.map(id => world.slots.get(id))
@@ -459,26 +489,29 @@ module batchSessionLifecycle {
     s.req.endOut != "" implies (s.req.cursor == len(s.req.kind) and s.req.cached == s.req.cursor and s.req.count == 0 and s.req.endRes),
     (s.req.count == 0 and mode != "export" and s.req.cursor == len(s.req.kind)) implies s.req.endOut != "",
   })
-  // The prompt end runs once, after the first token and before the next device work of the request.
+  // The prompt end runs once, after the first token and before the next device work of the request or its end.
   val promptEndOnce = running.forall(s => and {
     s.req.ends == (if (s.req.count > 0 and not(s.req.due)) 1 else 0), s.req.due implies s.req.count == 1,
-  })
+  }) and slots.forall(s => s.did.gone implies s.did.ends == (if (s.did.count > 0) 1 else 0))
   val holdAtPause = running.forall(s => s.req.held == (s.req.life == "pause" and s.req.count == 1))
   val contracts = broken == Set()
-  val frontierKept = not(broken.contains("frontier"))
+  val frontierKept = not(broken.contains("frontier")) and not(broken.contains("handover"))
   val peerUntouched = not(broken.contains("frame"))
   val refusalChangesNothing = not(broken.contains("refusal")) and not(broken.contains("reader"))
   val leaseIsFree = not(broken.contains("lease"))
   val launchHasRows = not(broken.contains("empty-launch"))
-  val firstTokenIsOwn = not(broken.contains("first-token"))
+  // Saved outputs give the first token of their own prompt only, also when the same command copied them.
+  val firstTokenIsOwn = slots.forall(s => s.did.from == (if (s.did.of == "") "" else canon(s.did.of, len(s.did.of))))
   val settledBeforeWork = not(broken.contains("prompt-end"))
   val oneCopyAttempt = not(broken.contains("one-copy"))
   val appendKeepsRows = not(broken.contains("append"))
   val floorCoversSlots = not(broken.contains("floor"))
-  val poisonIsFinal = world.poisoned implies last.out == "poisoned"
+  val stageOnlyForLocal = not(broken.contains("local-stage"))
+  val poisonIsFinal = not(broken.contains("poison"))
 
   val seen = last.c.op
-  val seenReq = world.slots.get(if (seen == "open") last.n else last.c.slot).req
+  val seenSlot = world.slots.get(if (seen == "open") last.n else last.c.slot)
+  val seenReq = seenSlot.req
   val witnessTail = not(seen == "open" and seenReq.live)
   val witnessHostTail = not(seen == "open" and seenReq.tail and not(seenReq.live) and not(seenReq.ckpt))
   // A prefill passes over a point of the other slot that is longer than what it takes, because its state is not cold.
@@ -507,7 +540,8 @@ module batchSessionLifecycle {
   val witnessHeader = not(seen == "prefill" and seenReq.ckpt and not(seenReq.twin) and not(seenReq.cold) and seenReq.tried)
   val witnessRefusedCopy = not(seen == "prefill" and last.c.arg == "refuse")
   val witnessRefusedOpenCopy = not(seen == "open" and last.c.arg == "refuse")
-  val witnessBatchTwin = not(seen == "batch" and slots.exists(s => s.req.twin))
+  val witnessBatchTwin = not(seen == "batch" and slots.exists(s => s.req.twin and not(s.req.endRes)))
+  val witnessBatchTwinEnd = not(seen == "batch" and slots.exists(s => s.req.twin and s.req.endRes))
   val witnessTicket = not(seen == "open" and seenReq.endRes and seenReq.kind == "R")
   val witnessTicketMoves = not(seen == "open" and last.c.arg == "miss" and last.n == 1)
   val witnessSent = not(mode == "export" and last.out == "refused" and seen == "prefill")
@@ -518,5 +552,10 @@ module batchSessionLifecycle {
   val witnessHeldStep = seen != "step-held"
   val witnessForeignAppend = seen != "append-other"
   val witnessStage = not(seen == "stage" and last.n == 55)
-  val witnessOne = not(seen == "prefill" and world.slots.get(last.c.slot).res.n == 54)
+  val witnessStageTicket = not(seen == "stage" and last.c.arg == "hit")
+  val witnessStageLost = not(seen == "stage" and last.c.arg == "miss" and last.n == GRID)
+  // The host has 55 rows of the prompt and the slot 54, so the open gives the slot's Frontier point to the host.
+  val witnessLongerHostTail = not(seen == "open" and seenSlot.did.over and seenSlot.did.gave == 1)
+  val witnessOne = not(seen == "prefill" and seenSlot.res.n == 54)
+  val witnessOneTwinEnd = not(seen == "prefill" and seenSlot.res.n == 54 and seenSlot.did.twin)
 }

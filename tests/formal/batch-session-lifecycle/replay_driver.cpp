@@ -166,7 +166,10 @@ struct Cache {
   std::map<std::pair<int, int>, Tokens> buffers;
   std::map<int, std::pair<Tokens, std::string>> held;  // slot: the resident tail and its content
   bool copies = true, ticket = false;
-  size_t floor = 0;
+  // What the current command did: the frontiers that a slot gave to the host, and the prompts and floors of stage calls.
+  std::map<int, int> handed;
+  std::vector<std::pair<Tokens, size_t>> staged;
+  std::map<int, SlotCheckpoint> copied;  // slot: the point that a prefill command copied to it
   std::map<uint64_t, int> exported;  // request: the sends of its state
 
   static std::string Content(const ServeRequest& r) { return r.tenant == OtherTenant() ? "T" : "A"; }
@@ -217,11 +220,17 @@ struct Cache {
       held[engine.selected] = {rows, Content(r)};
       return crucible::BatchResident{rows.size(), 0, false};
     };
-    hooks.resume = [this](const ServeRequest&, crucible::BatchResident resident) -> BatchRestore {
+    hooks.resume = [this](const ServeRequest& r, crucible::BatchResident resident) -> BatchRestore {
       Need(engine.rows.at(engine.selected).size() == resident.length, "a slot resume after the rows of the tail changed");
+      if (crucible::HostTailFirst(HostTail(r), 0, resident)) {
+        engine.rows[engine.selected] = Rows("A", HostTail(r));
+        return {HostTail(r), false, 0, true};
+      }
       return {resident.length, false, resident.replay, true, true, resident.guarded};
     };
-    hooks.resume_host = [](const ServeRequest&, crucible::BatchResident) { return false; };
+    hooks.resume_host = [this](const ServeRequest& r, crucible::BatchResident resident) {
+      return crucible::HostTailFirst(HostTail(r), 0, resident);
+    };
     hooks.release = [this](int slot, bool) {
       const auto& [rows, content] = held.at(slot);
       Need(Starts(engine.rows.at(slot), rows), "a release after the rows of the tail changed");
@@ -244,6 +253,7 @@ struct Cache {
     hooks.frontier_fits = [](const ServeRequest& r, const SlotCheckpoint& point) { return point.hist.size() < r.ids.size(); };
     hooks.handover = [this](int slot, int index, const SlotCheckpoint& point) {
       Holds(slot, index, point, "a handover");
+      ++handed[slot];
       fronts.insert(point.tenant == OtherTenant() ? "T" : "A");
     };
     hooks.frontier_copy = [this](const ServeRequest&, int from, int index, const SlotCheckpoint& point) {
@@ -252,11 +262,17 @@ struct Cache {
     hooks.point_copy = [this](const ServeRequest&, int from, int index, const SlotCheckpoint& point) {
       return Copy(from, index, point);
     };
-    hooks.stage = [this](const ServeRequest&, size_t rows, const crucible::BatchStageQueue&) {
-      floor = rows;
-      return crucible::BatchStage{};
+    hooks.stage = [this](const ServeRequest& r, size_t floor, const crucible::BatchStageQueue& queue) {
+      Need(r.pd_ticket.empty() && r.cache_control == "auto", "a disk read for a prompt that is not local");
+      Need(queue.position == 0 && queue.read && queue.job == 42, "a disk read for another turn of the queue");
+      staged.emplace_back(r.ids, floor);
+      return crucible::BatchStage{"reading", floor + 1};
     };
-    if (mode == "pd")
+    if (mode == "pd") {
+      hooks.pd_skip_stage = [this](const ServeRequest& r, bool front) {
+        Need(!r.pd_ticket.empty() && front, "the receiver looks for a ticket of another turn");
+        return ticket;
+      };
       hooks.pd_claim = [this](const ServeRequest& r) -> crucible::BatchCacheHooks::PdRestore {
         if (r.pd_ticket.empty() || !ticket) return {};
         return [this](const ServeRequest& request) {
@@ -267,6 +283,7 @@ struct Cache {
           return hit;
         };
       };
+    }
     return hooks;
   }
   // As SlotCheckpointIO::CopyTo: reads the donor's stream. The stream stays selected, so the session must select its own.
@@ -277,17 +294,35 @@ struct Cache {
     engine.SelectStream(from);
     if (!copies) return 0;
     engine.rows[target] = point.hist;
+    copied.insert_or_assign(target, point);
     return point.hist.size();
   }
+};
+
+// Where a request started, as each event reports it.
+struct Origin {
+  size_t cached = 0;
+  bool tail = false, live = false, ckpt = false, fcopy = false, end = false;
+  bool operator==(const Origin&) const = default;
+};
+std::ostream& operator<<(std::ostream& out, const Origin& o) {
+  return out << o.cached << " rows, tail=" << o.tail << " slot=" << o.live << " point=" << o.ckpt << " copy=" << o.fcopy
+             << " end=" << o.end;
+}
+// A running request as its client sees it. sent: the tokens that its events gave. origin: as the model has it.
+struct Running {
+  uint64_t id = 0, generation = 0;
+  std::string kind;
+  int sent = 0, limit = 0, pause = 0;
+  Origin origin;
 };
 
 struct World {
   Engine engine;
   Cache cache;
   crucible::BatchSession<Engine> session;
-  std::map<int, uint64_t> ids;       // the running request of a slot
-  std::map<int, std::string> kinds;  // and its prompt
-  std::map<int, int> sent, limits;   // the tokens that its events gave, and its max_tokens
+  std::map<int, Running> running;          // by slot
+  std::array<uint64_t, 2> generations{};  // the opens of a slot
   uint64_t next = 1;
   explicit World(const std::string& mode) : cache{engine, mode}, session(engine, 2) {
     session.SetCoreRows(16);
@@ -339,14 +374,15 @@ void CompareRequest(World& world, int slot, Line& model) {
   const bool on = model.Bool();
   const std::string kind = model.Word();
   const std::string name = "slot " + std::to_string(slot) + " ";
-  Same(name + "has a request", world.ids.contains(slot), on);
+  Same(name + "has a request", world.running.contains(slot), on);
   std::array<int, 3> numbers;  // cursor, cached, count
   for (int& x : numbers) x = model.Int();
   std::array<bool, 13> flags;  // held, due, tail, ckpt, fcopy, grid, core, live, bulk, twin, tried, cold, end_resumed
   for (bool& x : flags) x = model.Bool();
   const std::string outputs = model.Word();
   if (!on) return;
-  const auto& state = *world.session.active_.at(world.ids.at(slot));
+  world.running.at(slot).origin = {size_t(numbers[1]), flags[2], flags[7], flags[3], flags[4], flags[12]};
+  const auto& state = *world.session.active_.at(world.running.at(slot).id);
   Same(name + "slot", state.slot, slot);
   Need(state.options.ids == Prompt(kind), name + "runs another prompt than " + kind);
   Same(name + "has a ticket", !state.options.pd_ticket.empty(), kind == "R" || kind == "X");
@@ -354,12 +390,16 @@ void CompareRequest(World& world, int slot, Line& model) {
   Same(name + "cached", state.cached, size_t(numbers[1]));
   Same(name + "count", state.count, size_t(numbers[2]));
   Same(name + "last token", state.last, numbers[2] ? Next(state.options.ids.back()) : -1);
-  Same(name + "tokens in events", world.sent.at(slot), numbers[2]);
+  Same(name + "tokens in events", world.running.at(slot).sent, numbers[2]);
   if (world.cache.mode == "export")
     Same(name + "sends", world.cache.exported[state.id], int(size_t(numbers[0]) == state.options.ids.size()));
-  const bool due = std::ranges::any_of(world.session.prompt_ends_, [&](const auto& end) { return end.id == state.id; });
+  const auto queued = std::ranges::count_if(world.session.prompt_ends_, [&](const auto& end) {
+    return end.id == state.id && end.token == Next(state.options.ids.back()) &&
+           end.start + size_t(end.rows) == state.options.ids.size();
+  });
+  Same(name + "queued prompt ends", queued, std::ptrdiff_t(flags[1]));
   const std::array<std::pair<const char*, bool>, 13> real{{
-      {"held", state.held}, {"prompt end queued", due}, {"from_tail", state.from_tail},
+      {"held", state.held}, {"prompt end queued", queued == 1}, {"from_tail", state.from_tail},
       {"from_checkpoint", state.from_checkpoint}, {"frontier_copy", state.frontier_copy}, {"grid_point", state.grid_point},
       {"core_point", state.core_point}, {"slot_resume", state.slot_resume}, {"append_bulk", state.append_bulk},
       {"twin", state.twin}, {"header_tried", state.header_tried}, {"cold_plan", state.cold_plan},
@@ -384,6 +424,7 @@ void CompareSlot(World& world, int slot, Line& model) {
     Same(name + "tail of another tenant", resident->tenant == OtherTenant(), tail == "T");
   }
   CompareRequest(world, slot, model);
+  Same(name + "frontiers given to the host", world.cache.handed[slot], model.Int());
   for (int index = 0; index < crucible::kSlotCheckpoints; ++index) {
     const std::string point = name + "point " + std::to_string(index) + " ";
     const size_t at = size_t(model.Int());
@@ -398,7 +439,8 @@ void CompareSlot(World& world, int slot, Line& model) {
     Same(point + "kind", std::string(Word(real->kind)), kind);
     Same(point + "cold", real->cold, cold);
     Same(point + "of another tenant", real->tenant == OtherTenant(), held == "T");
-    const bool owned = world.ids.contains(slot) && world.session.active_.at(world.ids.at(slot))->owner == real->owner;
+    const bool owned =
+        world.running.contains(slot) && world.session.active_.at(world.running.at(slot).id)->owner == real->owner;
     Same(point + "is the request's own", owned, mine);
     Same(point + "has outputs", real->outputs != nullptr, !outputs.empty());
     if (real->outputs) Same(point + "outputs", real->outputs->greedy, Next(Prompt(outputs).back()));
@@ -421,41 +463,69 @@ void Compare(World& world, Line& model) {
     used[slot] = std::max(world.session.slot_used_[slot], tail ? tail->used : 0);
   }
   // FreeSlot reads the order only between free slots. An open drops the tail of its slot with the tail's tick.
-  if (recent >= 0 && world.ids.empty()) Same("slot left last", used[size_t(recent)] > used[size_t(1 - recent)], true);
-  Same("requests", world.session.active_.size(), world.ids.size());
+  if (recent >= 0 && world.running.empty()) Same("slot left last", used[size_t(recent)] > used[size_t(1 - recent)], true);
+  Same("requests", world.session.active_.size(), world.running.size());
   for (int slot = 0; slot < 2; ++slot) CompareSlot(world, slot, model);
+  for (const auto& end : world.session.prompt_ends_) Need(world.session.active_.contains(end.id), "a prompt end without a request");
   std::string rest;
   if (model.in >> rest) Fail("the state line is long");
 }
 
-// What the events of one command say about a request.
-struct Sent { int tokens = 0; bool held = false, done = false; };
-void CheckEvents(World& world, const std::vector<BatchEvent>& events) {
-  std::map<uint64_t, Sent> sent;
-  for (const auto& event : events) {
-    Sent& seen = sent[event.request_id];
-    Need(!seen.done, "an event after the end of its request");
-    Need(!event.error, "an error event: " + event.error.value_or(""));
-    if (event.token) {
-      const auto at = std::ranges::find(world.ids, event.request_id, &std::pair<const int, uint64_t>::second);
-      Need(at != world.ids.end(), "a token of a request that does not run");
-      const size_t rows = Prompt(world.kinds.at(at->first)).size() + size_t(++world.sent.at(at->first));
-      Same("token of slot " + std::to_string(at->first), *event.token, Rows(world.kinds.at(at->first), rows).back());
-      ++seen.tokens;
-    }
-    seen.held |= event.held;
-    seen.done |= event.done;
+// The fields that each event of a request has. ends: the event ends the request.
+void CheckEvent(const BatchEvent& event, const Running& request, bool token, bool ends, bool held) {
+  const std::string name = "event of request " + std::to_string(request.id) + ": ";
+  Need(!event.error, name + "error " + event.error.value_or(""));
+  Same(name + "request", event.request_id, request.id);
+  Same(name + "generation", event.slot_generation, request.generation);
+  Same(name + "has a token", event.token.has_value(), token);
+  Same(name + "done", event.done, ends);
+  Same(name + "held", event.held, held);
+  Need(!event.stopped && !event.paused && !event.pool_limit, name + "another end than max_tokens");
+  Same(name + "prompt tokens", event.prompt_tokens, held ? 0 : Prompt(request.kind).size());
+  Same(name + "completion tokens", event.completion_tokens, size_t(token || ends ? request.sent : 0));
+}
+void CheckOpened(const std::vector<BatchEvent>& events, const Running& request, size_t cached) {
+  Same("events of an open", events.size(), size_t(1));
+  CheckEvent(events[0], request, false, false, false);
+  Same("cached tokens of an open", events[0].cached_tokens, cached);
+  Same("slot context of an open", events[0].slot_context, 128);
+}
+// The origin in a token or done event. A copy of the same command comes before the token.
+void CheckOrigin(World& world, const BatchEvent& event, int slot) {
+  Origin origin = world.running.at(slot).origin;
+  if (const auto copy = world.cache.copied.find(slot); copy != world.cache.copied.end()) {
+    const bool frontier = copy->second.kind == CheckpointKind::Frontier;
+    const size_t rows = copy->second.hist.size();
+    origin = {rows, !frontier, false, !frontier, frontier, rows == Prompt(world.running.at(slot).kind).size()};
   }
-  std::vector<int> ended;
-  for (const auto& [slot, id] : world.ids) {
-    const auto& active = world.session.active_;
-    const bool runs = active.contains(id);
-    Same("done event of slot " + std::to_string(slot), sent[id].done, !runs);
-    if (runs) Same("held event of slot " + std::to_string(slot), sent[id].held, sent[id].tokens && active.at(id)->held);
-    if (!runs) Same("tokens of the ended slot " + std::to_string(slot), world.sent.at(slot), world.limits.at(slot));
-    if (!runs) ended.push_back(slot);
+  const Origin real{event.cached_tokens, event.cache_tail, event.slot_resume, event.checkpoint_resume,
+                    event.frontier_copy, event.end_resume};
+  Same("origin in an event of slot " + std::to_string(slot), real, origin);
+  Need(!event.cache_shared && !event.tail_replay, "an event names a shared or a replayed state");
+}
+// The events of one command on `slots`: at most one token for each request, and its end or its hold directly after it.
+// ordered: the requests answer in the order of the command.
+void CheckEvents(World& world, const std::vector<BatchEvent>& events, std::set<int> slots, bool ordered) {
+  for (auto event = events.begin(); event != events.end();) {
+    const auto found = std::ranges::find(world.running, event->request_id, [](const auto& entry) { return entry.second.id; });
+    Need(found != world.running.end() && slots.erase(found->first) == 1, "an event of request " +
+             std::to_string(event->request_id) + ", which has no event due");
+    auto& [slot, request] = *found;
+    Need(!ordered || slots.empty() || slot < *slots.begin(), "the requests of a step answer out of order");
+    ++request.sent;
+    CheckEvent(*event, request, true, false, false);
+    CheckOrigin(world, *event, slot);
+    Same("token of slot " + std::to_string(slot), *event->token,
+         Rows(request.kind, Prompt(request.kind).size() + size_t(request.sent)).back());
+    ++event;
+    const bool ends = request.sent == request.limit, held = !ends && request.sent == request.pause;
+    Same("slot " + std::to_string(slot) + " runs", world.session.active_.contains(request.id), !ends);
+    if (!ends && !held) continue;
+    Need(event != events.end(), "the last event of slot " + std::to_string(slot) + " is missing");
+    if (ends) CheckOrigin(world, *event, slot), Same("slot context of a done event", event->slot_context, 128);
+    CheckEvent(*event++, request, false, ends, held);
+    if (ends) world.running.erase(found);
   }
-  for (const int slot : ended) world.ids.erase(slot), world.kinds.erase(slot);
 }
 
 template <class Call>
@@ -471,7 +541,7 @@ std::string Refused(Call&& call) {
 // After a device failure every call refuses and no request goes away.
 void Probe(World& world) {
   const size_t active = world.session.active_.size();
-  const uint64_t id = world.ids.begin()->second;
+  const uint64_t id = world.running.begin()->second.id;
   const std::vector<std::pair<const char*, std::function<void()>>> calls{
       {"open", [&] { world.session.Open(99, Make(world, "A"), true); }},
       {"prefill", [&] { world.session.Prefill(id); }},
@@ -490,48 +560,56 @@ struct Command { std::string op, kind, arg, out; int slot = 0, n = 0; };
 
 std::string Run(World& world, const Command& c) {
   auto& session = world.session;
-  const auto id = [&] { return world.ids.at(c.slot); };
-  const auto events = [&](auto&& call) { CheckEvents(world, call()); };
+  const auto id = [&] { return world.running.at(c.slot).id; };
+  const auto events = [&](std::set<int> slots, auto&& call) {
+    CheckEvents(world, call(), std::move(slots), c.op == "step");
+  };
   world.cache.copies = c.arg != "refuse";
+  world.cache.ticket = c.arg == "hit";
+  world.cache.handed.clear();
+  world.cache.copied.clear();
   if (c.op == "open") {
-    world.cache.ticket = c.arg == "hit";
     const uint64_t open = world.next++;
-    const auto opened = session.Open(open, Make(world, c.kind, c.arg), true);
+    const ServeRequest request = Make(world, c.kind, c.arg);
+    const auto opened = session.Open(open, request, true);
     const auto& state = *session.active_.at(open);
     Same("the slot of the open", state.slot, c.n);
-    Need(opened.size() == 1 && !opened[0].token && opened[0].cached_tokens == state.cached, "the opened event");
-    Need(!world.ids.contains(state.slot), "an open took the slot of a running request");
-    world.ids[state.slot] = open;
-    world.kinds[state.slot] = c.kind;
-    world.sent[state.slot] = 0, world.limits[state.slot] = state.options.max_tokens;
+    Need(!world.running.contains(state.slot), "an open took the slot of a running request");
+    const uint64_t generation = ++world.generations.at(size_t(state.slot));
+    world.running[state.slot] = {open, generation, c.kind, 0, request.max_tokens, int(request.pause_at), {}};
+    CheckOpened(opened, world.running[state.slot], state.cached);
     return "ok";
   }
   if (c.op == "prefill") {
     world.engine.crash = c.arg == "crash";
     world.engine.launches.clear();
-    const auto out = Refused([&] { events([&] { return session.Prefill(id()); }); });
+    const auto out = Refused([&] { events({c.slot}, [&] { return session.Prefill(id()); }); });
     if (out == "ok") Need(world.engine.launches.size() <= 1, "a prefill command ran more than one launch");
     return c.arg == "crash" && session.Poisoned() ? "poisoned" : out;
   }
-  if (c.op == "batch") return events([&] { return session.PrefillBatch({world.ids.at(0), world.ids.at(1)}); }), "ok";
-  if (c.op == "step") {
-    std::vector<uint64_t> ids{id()};
-    if (c.arg == "both") ids = {world.ids.at(0), world.ids.at(1)};
-    return events([&] { return session.Step(ids); }), "ok";
+  if (c.op == "batch" || c.arg == "both") {
+    const std::vector<uint64_t> ids{world.running.at(0).id, world.running.at(1).id};
+    return events({0, 1}, [&] { return c.op == "batch" ? session.PrefillBatch(ids) : session.Step(ids); }), "ok";
   }
+  if (c.op == "step") return events({c.slot}, [&] { return session.Step({id()}); }), "ok";
   if (c.op == "append") {
-    const auto opened = session.Append(id(), Make(world, c.kind));
-    Need(opened.size() == 1 && opened[0].cached_tokens == 54, "the appended event");
-    world.kinds[c.slot] = c.kind;
-    world.sent[c.slot] = 0, world.limits[c.slot] = 2;
+    const ServeRequest request = Make(world, c.kind);
+    const auto opened = session.Append(id(), request);
+    Running& running = world.running.at(c.slot);
+    running = {running.id, running.generation, c.kind, 0, request.max_tokens, 0, {}};
+    CheckOpened(opened, running, 54);
     return "ok";
   }
   if (c.op == "release") return session.ReleaseHold(id()), "ok";
-  if (c.op == "close") return session.Close(id()), world.ids.erase(c.slot), world.kinds.erase(c.slot), "ok";
+  if (c.op == "close") return session.Close(id()), world.running.erase(c.slot), "ok";
   if (c.op == "stage") {
-    world.cache.floor = 0;
-    session.Stage(Make(world, c.kind));
-    Same("stage floor", world.cache.floor, size_t(c.n));
+    auto& staged = world.cache.staged;
+    staged.clear();
+    const auto reply = session.Stage(Make(world, c.kind), 0, true, 42);
+    Same("stage calls", staged.size(), size_t(c.n >= 0));
+    Same("stage reply", reply.state, std::string(staged.empty() ? "none" : "reading"));
+    if (!staged.empty()) Same("stage floor", staged[0].second, size_t(c.n));
+    Need(staged.empty() || staged[0].first == Prompt(c.kind), "a disk read for another prompt");
     return "ok";
   }
   if (c.op == "probe") return Probe(world), "poisoned";
