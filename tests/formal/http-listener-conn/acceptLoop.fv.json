@@ -1,0 +1,62 @@
+{
+  "spec": "acceptLoop.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "780fae14d0972bb62662fc4313a2514e7debd1f6",
+  "invariants": [
+    "noSpin",
+    "failureHasLine",
+    "oneLineEach"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/listener.rs",
+      "what": "Server::serve: poll, accept, the sleep and the log line of a failed accept"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "Three connections and three times without a free file.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-no-sleep",
+      "mirrors": "rust/crucible-server/src/listener.rs, serve without the sleep after a failed accept",
+      "replace": [
+        {
+          "from": "val after = \"sleep\"",
+          "to": "val after = \"poll\""
+        }
+      ],
+      "expect": {
+        "violates": "noSpin"
+      }
+    },
+    {
+      "name": "mutant-no-line",
+      "mirrors": "rust/crucible-server/src/listener.rs, serve without the log line",
+      "replace": [
+        {
+          "from": "val logs = not(quiet)",
+          "to": "val logs = false"
+        }
+      ],
+      "expect": {
+        "violates": "failureHasLine"
+      }
+    },
+    {
+      "name": "mutant-line-each-time",
+      "mirrors": "rust/crucible-server/src/listener.rs, serve without the log interval",
+      "replace": [
+        {
+          "from": "val logs = not(quiet)",
+          "to": "val logs = true"
+        }
+      ],
+      "expect": {
+        "violates": "oneLineEach"
+      }
+    }
+  ]
+}
