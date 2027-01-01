@@ -1005,7 +1005,7 @@ mod tests {
             let other = Value::Dict(crate::dict! {"const" => Value::Int(-n)});
             schema = Value::Dict(crate::dict! {"oneOf" => vec![schema, other]});
         }
-        let error = super::canonicalize(&schema, "tools").err().expect("rewrite work limit");
+        let error = super::canonicalize(&schema, "tools").expect_err("rewrite work limit");
         assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_WORK"), "{}", error.message);
     }
 

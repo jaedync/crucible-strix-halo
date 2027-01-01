@@ -19,7 +19,7 @@ fn repeated_schema_paths_have_a_cumulative_byte_limit() {
     let mut names = Dict::new();
     names.insert("a".repeat(32 * 1024), array);
     let schema = Value::Dict(crate::dict! {"type" => "object", "properties" => Value::Dict(names)});
-    let error = answer_request(&schema).err().expect("path budget");
+    let error = answer_request(&schema).expect_err("path budget");
     assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")));
     assert!(error.message.contains("MAX_SCHEMA_PATH_BYTES"), "{}", error.message);
 }
