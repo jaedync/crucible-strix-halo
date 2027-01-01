@@ -81,7 +81,18 @@ inline void ReadMoe(JsonFields& text, KimiK3Geometry& g) {
   if (text.Find({"topk_method"})) text.RequireText("topk_method", "noaux_tc");
 }
 
-inline std::vector<int> ReadIndexer(JsonFields& text, KimiK3Geometry& g) {
+// Some loaders keep copies of the index fields beside dsa_config or at the top level. A copy must agree.
+inline void RequireEqualCopies(JsonFields& fields, const KimiK3Geometry& g) {
+  fields.AllowOnlyInt("index_num_heads", g.index_heads);
+  fields.AllowOnlyInt("index_n_heads", g.index_heads);
+  fields.AllowOnlyInt("index_head_dim", g.index_head_dim);
+  fields.AllowOnlyInt("index_topk", g.index_topk);
+  fields.AllowOnlyInt("index_topk_freq", 1);
+  fields.AllowOnlyInt("index_rope_dim", 0);
+  if (fields.Find({"index_k_norm_type"})) fields.RequireText("index_k_norm_type", "layernorm");
+}
+
+inline std::vector<int> ReadIndexer(JsonFields& top, JsonFields& text, KimiK3Geometry& g) {
   JsonFields dsa(text.Require({"dsa_config"}), "text_config.dsa_config");
   g.index_heads = dsa.Int({"index_num_heads", "index_n_heads"});
   g.index_head_dim = dsa.Int({"index_head_dim"});
@@ -99,13 +110,8 @@ inline std::vector<int> ReadIndexer(JsonFields& text, KimiK3Geometry& g) {
   dsa.Ignore({"indexer_use_fp8", "index_skip_topk_offset"});
   const std::vector<int> layers = dsa.Ints({"dsa_layers", "layers"});
   dsa.RefuseUnread();
-  // One loader keeps copies of these fields beside dsa_config. A copy must agree.
-  text.AllowOnlyInt("index_num_heads", g.index_heads);
-  text.AllowOnlyInt("index_n_heads", g.index_heads);
-  text.AllowOnlyInt("index_head_dim", g.index_head_dim);
-  text.AllowOnlyInt("index_topk", g.index_topk);
-  text.AllowOnlyInt("index_topk_freq", 1);
-  text.AllowOnlyInt("index_rope_dim", 0);
+  RequireEqualCopies(top, g);
+  RequireEqualCopies(text, g);
   return layers;
 }
 
@@ -144,7 +150,7 @@ inline KimiK3Descriptor ParseKimiK3Config(std::string_view json) {
 
   std::vector<int> dsa_layers;
   if (d.variant == Variant::kK31) {
-    dsa_layers = detail::ReadIndexer(text, g);
+    dsa_layers = detail::ReadIndexer(top, text, g);
   } else if (text.Find({"dsa_config"})) {
     text.Refuse("dsa_config", "is not a field of kimi_k3");
   }

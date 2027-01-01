@@ -164,7 +164,8 @@ struct KimiK3State {
 };
 
 // The recurrent part of a state at a token prefix. A recurrent state cannot go back, and a cache of token rows can: a
-// restore cuts the rows that the slot still has.
+// restore cuts the rows that the slot still has. Those rows can come from a later pass over the same tokens. When the two
+// passes used different attention paths, they agree only within rounding, and so does the restored state.
 struct KimiK3Checkpoint {
   KimiK3Geometry geometry;
   KimiK3Schedule schedule;
@@ -179,11 +180,12 @@ namespace detail {
 }
 
 inline bool KdaStatesFit(const std::vector<KdaState>& kda, const KimiK3Geometry& g, const KimiK3Schedule& s) {
+  RequireMatches(g, s);
   if (kda.size() != size_t(g.layers)) return false;
-  const KdaState used(g), unused;
+  const size_t width = size_t(g.KdaWidth()), d = size_t(g.kda_head_dim), past = size_t(g.kda_conv_taps - 1);
   for (size_t l = 0; l < kda.size(); ++l) {
-    const KdaState& want = s.attention[l] == AttentionKind::kKda ? used : unused;
-    if (kda[l].matrix.size() != want.matrix.size() || kda[l].history.size() != want.history.size()) return false;
+    const size_t used = s.attention[l] == AttentionKind::kKda ? width : 0;
+    if (kda[l].matrix.size() != used * d || kda[l].history.size() != 3 * used * past) return false;
   }
   return true;
 }

@@ -295,6 +295,34 @@ void TestAbsorbedEqualsDecompressed() {
   CHECK_REFUSES(k3::GlobalAttention(w, index, g, rows[0], cache, 20, k3::AttentionPath::kAbsorbed), "position");
   cache.index.clear();  // the cache of a dense layer
   CHECK_REFUSES(k3::GlobalAttention(w, index, g, rows[0], cache, 3, k3::AttentionPath::kAbsorbed), "index row");
+  const Values one = {1};
+  CHECK_REFUSES(k3::SelectTokens({}, TinyGeometry(false), one, one, {}, 0), "index");  // K3 has no index
+}
+
+// The rank key at the cut is the scaled score as one FP32 value. 2,047 keys are clear winners, and two keys compete for
+// the last place. The scale is 1/sqrt(2), so the raw scores 1.5 + a and 1.5 + b are compared after that product.
+void TestRankPrecisionAtTheCut() {
+  auto g = TinyGeometry(false);
+  g.index_heads = 1;
+  g.index_head_dim = 2;
+  g.index_topk = 2048;
+  k3::IndexerWeights index;
+  index.wq_b = {1, 1};
+  index.weights_proj = {1};
+  const Values one = {1};
+  int ties = 0, later_wins = 0;
+  for (int a = 0; a < 16; ++a) {
+    for (int b = a; b < 16; ++b) {
+      k3::GlobalCache cache;
+      for (int t = 0; t < 2047; ++t) cache.index.insert(cache.index.end(), {2, 0});
+      cache.index.insert(cache.index.end(), {1.5f, float(a) * 0x1p-24f, 1.5f, float(b) * 0x1p-24f});
+      const auto key = [](int step) { return float((1.5 + step * 0x1p-24) / std::sqrt(2.0)); };
+      const bool tie = key(a) == key(b);
+      (tie ? ties : later_wins) += 1;
+      CHECK(k3::SelectTokens(index, g, one, one, cache, 2048).back() == (tie ? 2047 : 2048));
+    }
+  }
+  CHECK(ties > 16 && later_wins > 16);  // ties between different raw scores also occur
 }
 
 void TestSelectTokens() {
@@ -467,6 +495,7 @@ int main() {
   TestKdaLayer();
   TestExtraKeyChannels();
   TestAbsorbedEqualsDecompressed();
+  TestRankPrecisionAtTheCut();
   TestSelectTokens();
   TestDsaAtLimits();
   TestRouting();

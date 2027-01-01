@@ -179,6 +179,8 @@ inline Rows Global(const k3::LayerWeights& lw, const Rows& x, const k3::KimiK3Ge
           score[size_t(s)] += head_weight[size_t(j)] * std::max(dot, 0.0);
         }
       }
+      // The contract ranks the scaled score as one FP32 value.
+      for (double& a : score) a = double(float(a / std::sqrt(double(g.index_heads * g.index_head_dim))));
       const std::vector<char> in = BestK(score, g.index_topk);
       for (int s = 0; s <= t; ++s) visible[size_t(s)] = in[size_t(s)];
     }

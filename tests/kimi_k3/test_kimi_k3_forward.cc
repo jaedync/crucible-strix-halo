@@ -183,6 +183,12 @@ void TestRestore() {
   CHECK_REFUSES(k3::RestoreCheckpoint(saved, other), "prefix");
   CHECK(state.tokens == joined && k3::Forward(w, Tokens{5}, state, AttentionPath::kDecompressed) == before);
 
+  // The same damage in the state and in its checkpoint does not hide it.
+  auto unscheduled = state;
+  unscheduled.schedule.attention.clear();
+  const auto same_damage = k3::SaveCheckpoint(unscheduled);
+  CHECK_REFUSES(k3::RestoreCheckpoint(same_damage, unscheduled), "schedule");
+
   // A damaged state or checkpoint is refused before a pass reads it.
   auto damaged = saved;
   damaged.kda.clear();
@@ -236,6 +242,9 @@ void TestRefusedInput() {
   CHECK_REFUSES(broken([](auto& b) { b.schedule.attention[3] = k3::AttentionKind::kGatedMla; })(), "schedule");
   CHECK_REFUSES(broken([](auto& b) { std::swap(b.schedule.mlp[0], b.schedule.mlp[1]); })(), "schedule");
   CHECK_REFUSES(broken([](auto& b) { b.schedule.kda_layers = INT32_MAX; })(), "schedule");
+  auto no_frequency = w.geometry;
+  no_frequency.moe_layer_freq = 0;
+  CHECK_REFUSES(k3::RequireMatches(no_frequency, w.schedule), "moe_layer_freq");
 }
 
 // An error in the middle of a step leaves the slot as it was before the step.

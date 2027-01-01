@@ -237,6 +237,9 @@ void TestConfig() {
             .unrecognized_fields.empty());
   CHECK_REFUSES(edited(true, [](auto& c) { c.text["index_n_heads"] = "123"; })(), "index_n_heads");
   CHECK_REFUSES(edited(true, [](auto& c) { c.text["index_topk"] = "6"; })(), "index_topk");
+  CHECK_REFUSES(edited(true, [](auto& c) { c.top["index_topk"] = "7"; })(), "index_topk");
+  CHECK_REFUSES(edited(true, [](auto& c) { c.text["index_k_norm_type"] = "\"rmsnorm\""; })(), "index_k_norm_type");
+  CHECK_REFUSES(edited(true, [](auto& c) { c.top["index_k_norm_type"] = "\"rmsnorm\""; })(), "index_k_norm_type");
   CHECK(edited(true, [](auto& c) { c.dsa["index_n_heads"] = "2"; })().geometry.index_heads == 2);
   CHECK(edited(true,
                [](auto& c) {

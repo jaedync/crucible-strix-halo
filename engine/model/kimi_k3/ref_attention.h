@@ -59,6 +59,7 @@ inline void AppendGlobalRow(const MlaWeights& w, const IndexerWeights& indexer, 
 inline std::vector<int> SelectTokens(const IndexerWeights& indexer, const KimiK3Geometry& g, std::span<const float> x,
                                      std::span<const float> query_latent, const GlobalCache& cache, int position) {
   const size_t heads = size_t(g.index_heads), d = size_t(g.index_head_dim);
+  if (!g.HasDsa()) throw std::invalid_argument("kimi_k3 reference: the geometry has no token index");
   if (cache.index.size() / d <= size_t(position))
     throw std::invalid_argument("kimi_k3 reference: the query position has no index row");
   const std::vector<float> query = Multiply(indexer.wq_b, query_latent),

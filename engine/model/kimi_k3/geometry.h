@@ -146,6 +146,7 @@ inline KimiK3Schedule BuildKimiK3Schedule(const KimiK3Geometry& g, std::span<con
 
 // A schedule that a caller built or edited by hand must still agree with the geometry and with its own counts.
 inline void RequireMatches(const KimiK3Geometry& g, const KimiK3Schedule& s) {
+  RequireValid(g);
   const AttentionKind global = g.HasDsa() ? AttentionKind::kGatedDsa : AttentionKind::kGatedMla;
   bool ok = s.attention.size() == size_t(g.layers) && s.mlp.size() == size_t(g.layers);
   int kda = 0, moe = 0;
