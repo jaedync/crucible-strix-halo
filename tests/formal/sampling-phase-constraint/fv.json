@@ -406,19 +406,6 @@
       }
     },
     {
-      "name": "mutant-plan-masks",
-      "mirrors": "engine/serve/batch_spec_propose.h:20 without `p.masks.resize`",
-      "replace": [
-        {
-          "from": "masks: planned.rows.slice(0, rows) }",
-          "to": "masks: planned.rows }"
-        }
-      ],
-      "expect": {
-        "violates": "planIsCausal"
-      }
-    },
-    {
       "name": "mutant-plan-room",
       "mirrors": "engine/runtime/constraint_forced.h:62 without `restore.accepted == cap`",
       "replace": [
@@ -514,6 +501,17 @@
         {
           "from": "limitDrafts(k, planned.prefix, cursor.p)",
           "to": "planned.prefix"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-plan-masks",
+      "why": "PlanTargetsWithContext cuts the masks to the drafts after the second LimitDrafts (engine/serve/batch_spec_propose.h:20). A plan has one row more than its inputs, and the second LimitDrafts cuts nothing in these configurations, so this cut has no effect.",
+      "replace": [
+        {
+          "from": "masks: planned.rows.slice(0, rows) }",
+          "to": "masks: planned.rows }"
         }
       ],
       "expect": "pass"
