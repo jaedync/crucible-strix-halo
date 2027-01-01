@@ -373,6 +373,8 @@ int main(int argc, char** argv) {
         {"--streams", "2", "--short-streams", "2", "--short-ctx", "16", "--ctx", "32"},
         {"--streams", "2", "--short-streams", "0", "--short-ctx", "16", "--ctx", "32"},
         {"--streams", "2", "--short-streams", "1", "--short-ctx", "32", "--ctx", "32"},
+        {"--streams", "2", "--stream", "1"},
+        {"--streams", "2", "--dflash-adaptive"},
     };
     for (const auto& a : bad_args_cases) {
       crucible_serve_cfg_t scfg{};

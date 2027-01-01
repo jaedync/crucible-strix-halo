@@ -626,6 +626,26 @@ struct Checkpoints {
     Write("glm", R"({"model_type":"glm5_next","architectures":["Glm5NextForCausalLM"],"vocab_size":128,"hidden_size":64,
       "intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"kv_lora_rank":16,
       "qk_nope_head_dim":8,"qk_rope_head_dim":8,"v_head_dim":8,"q_lora_rank":16,"index_head_dim":8,"index_n_heads":2,
+// A mistyped flag must stop the start, not change the run without a word.
+void TestInkling2Flags() {
+  using namespace ffi::inkling2;
+  const auto start = [](std::vector<std::string> args) {
+    g_mock = {};
+    const auto& g = crucible::inkling2::kInkling2Tiny;
+    g_mock.info = {.vocab = 128, .context = 64, .prefill_rows = 16, .eos = 2, .layers = g.layers, .hidden = g.hidden};
+    Inkling2HostServe serve({"model", args}, [](std::string_view) {},
+                            [](const ffi::LoadConfig&, const std::string&, bool) {
+                              return std::make_unique<MockEngine<Family::kInkling2>>();
+                            });
+  };
+  for (const char* flag : {"--stream", "--dflash-adaptive", "64"})
+    CHECK_TEXT(ErrorOf([&] { start({"--ctx", "64", flag}); }), "inkling2 serve: unknown argument: " + std::string(flag));
+  // The host sends these to every family.
+  start({"--profile", "balanced", "--admission-reserve-mib", "4096", "--fit", "off", "--kv-cache-dtype", "fp16", "--streams", "2"});
+  CHECK(g_mock.slots == 2);
+  CHECK_TEXT(ErrorOf([&] { start({"--fit"}); }), "inkling2 serve: missing value for --fit");
+}
+
       "index_topk":4,"index_kpool":4,"kda_num_heads":2,"kda_head_dim":8,"kda_short_conv_kernel":4,"hc_mult":4,
       "num_nextn_predict_layers":0,"max_position_embeddings":512,"eos_token_id":[2],
       "layer_types":["kda","full_attention"],"mlp_layer_types":["dense","dense"]})");
@@ -872,3 +892,4 @@ int main() {
   TestNemoKeepsItsVerifier(checkpoints);
   std::puts("plugin_batch_serve_test: pass");
 }
+  TestInkling2Flags();
