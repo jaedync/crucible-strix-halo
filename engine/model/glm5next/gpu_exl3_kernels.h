@@ -11,6 +11,7 @@
 #include "../../gfx1151/common.h"
 #include "../../layers/numerics.h"
 #include "arena_plan.h"
+#include "gpu_block_select.h"
 #include "gpu_lane_ops.h"
 #include "gpu_moe_kernels.h"
 #include "gpu_prefill_pack.h"
@@ -1934,46 +1935,11 @@ __global__ void __launch_bounds__(256) Glm5NextDraftQ2ArgmaxKernel(
   }
 }
 
-__global__ void __launch_bounds__(32) Glm5NextDraftQ2TopKBlocksKernel(
+__global__ void __launch_bounds__(256) Glm5NextDraftQ2TopKBlocksKernel(
     const float* __restrict__ maxima, int n_blocks, int* __restrict__ chosen, int blocks = kGlm5DraftQ2TopBlocks) {
-  __shared__ float s_m[2048];
-  __shared__ uint8_t s_used[2048];
-  const int r = static_cast<int>(blockIdx.x);
-  const int lane = static_cast<int>(threadIdx.x);
-  const int nb = (n_blocks < 2048) ? n_blocks : 2048;
-  for (int j = lane; j < nb; j += 32) {
-    const float v = maxima[static_cast<size_t>(r) * static_cast<size_t>(n_blocks) + static_cast<size_t>(j)];
-    s_m[j] = isfinite(v) ? v : -INFINITY;
-    s_used[j] = 0u;
-  }
-  __syncthreads();
-  for (int slot = 0; slot < blocks; ++slot) {
-    float bv = -INFINITY;
-    int bi = -1;
-    for (int j = lane; j < nb; j += 32) {
-      if (!s_used[j]) {
-        const float v = s_m[j];
-        if (bi < 0 || v > bv || (v == bv && j < bi)) {
-          bv = v;
-          bi = j;
-        }
-      }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      const float ov = __shfl_xor(bv, off, 32);
-      const int oi = __shfl_xor(bi, off, 32);
-      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
-        bv = ov;
-        bi = oi;
-      }
-    }
-    if (lane == 0) {
-      chosen[r * blocks + slot] = bi;
-      if (bi >= 0) s_used[bi] = 1u;
-    }
-    __syncthreads();
-  }
+  const size_t r = blockIdx.x;
+  SelectGlm5TopBlocks<kHeadScreenMaxBlocks>(maxima + r * n_blocks, min(n_blocks, kHeadScreenMaxBlocks), blocks,
+                                            chosen + r * blocks);
 }
 
 __global__ void __launch_bounds__(256) Glm5NextDraftQ2RescoreK6Kernel(

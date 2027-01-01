@@ -24,11 +24,13 @@ These 14 headers have no HIP dependency and compile on CPU-only hosts under ASan
 
 ## GPU files
 
-These 19 files implement the Wave32 `gfx1151` runtime for `libcrucible_glm5next.so`:
+These 26 files implement the Wave32 `gfx1151` runtime for `libcrucible_glm5next.so`:
 
-- `gpu_mhc_kernels.h`, `gpu_kda_kernels.h`, `gpu_kda_wy.h`, `gpu_mla_dsa_kernels.h`, `gpu_moe_kernels.h`: text trunk kernels for mHC, KDA (including 32-row WY recurrence), MLA/DSA, and MoE/MTP (`SCRATCH=0`).
+- `gpu_mhc_kernels.h`, `gpu_kda_kernels.h`, `gpu_kda_wy.h`, `gpu_mla_dsa_kernels.h`, `gpu_absorb_query.h`, `gpu_moe_kernels.h`: text trunk kernels for mHC, KDA (including 32-row WY recurrence), MLA/DSA, and MoE/MTP (`SCRATCH=0`).
+- `gpu_dsa_fast_kernels.h`, `gpu_dsa_topk.h`, `gpu_dsa_dispatch.h`: DSA index scoring, key selection for 1 to 16 rows, and their dispatch.
+- `gpu_batched_graph.h`: batched decode and verify graph. `gpu_lane_ops.h`: DPP lane moves and wave reductions.
 - `gpu_vision_kernels.h`, `gpu_vision_attention.h`, `gpu_vision_dense.h`: `glm5_next_vision` kernels, including tiled bidirectional attention and WMMA/FP32 dense projections.
-- `gpu_exl3_kernels.h`, `gpu_head_screen.h`, `gpu_prefill_pack.h`, `gpu_prefill_projection.h`: EXL3 `mul1` dispatch (`K=2..8`, `K2.5`/`K3.5`), shared Q2 head screen, prefill packing, and full-tile FP16 WMMA prefill projections.
+- `gpu_exl3_kernels.h`, `gpu_head_screen.h`, `gpu_block_select.h`, `gpu_prefill_pack.h`, `gpu_prefill_projection.h`: EXL3 `mul1` dispatch (`K=2..8`, `K2.5`/`K3.5`), shared Q2 head screen, prefill packing, and full-tile FP16 WMMA prefill projections.
 - `gpu_moe_rows.h`, `gpu_wide_rows.h`, `f16_tiles.h`: multi-row decode kernels for 5 to 32 expert rows, 17 to 32 `K=6` rows, and 1 to 16 F16 rows.
 - `gpu_state.h`: `Glm5NextUnifiedKvSlab` paged KV segments, per-slot O(1) KDA and rolling-tail state, MTP rollback buffers, and shared workspace.
 - `gpu_weights.h`: 3-arena device weight allocator and validated streaming loader (EXL3 `mul1`, dense BF16/F16/F32, and split EXL3 or dense vision QKV).
