@@ -43,11 +43,18 @@ inline int ValidateLinear(st::Checkpoint& ck, const std::string& p, int I, int O
 }
 
 // The text that stops a --vision start on a checkpoint that stores the vision tower as plain HF tensors.
-// The EXL3 tower of the stock weights is the file vision_k6.safetensors of the quantized repo (server/vision.py has the same text).
+// For Flash-Next, the EXL3 tower of the stock weights is the file vision_k6.safetensors of the quantized repo. The Qwen4
+// towers have another output width. rust/crucible-server/src/vision/mod.rs has the same texts.
 inline std::string VisionTowerMissingText() {
   return "this checkpoint stores the vision tower as plain BF16 tensors (for example model.visual.blocks.0.attn.qkv.weight), "
-         "and the engine runs the EXL3 tower. Put the file vision_k6.safetensors in the model folder: "
+         "and the engine runs the EXL3 tower. "
+#ifdef QWEN4_MODEL_TARGET
+         "Put the EXL3 tower of this model in the model folder as vision_k6.safetensors: "
+         "docs/QWEN4.md shows how to make the file for Qwen4-35B-A3B. The Qwen3.8-Flash-Next tower does not fit. "
+#else
+         "Put the file vision_k6.safetensors in the model folder: "
          "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 --local-dir <model folder>. "
+#endif
          "The images are exact only when the weights of the HF tower are the stock weights; the engine does not compare them";
 }
 

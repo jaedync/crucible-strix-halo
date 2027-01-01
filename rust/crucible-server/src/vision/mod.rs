@@ -196,6 +196,12 @@ pub const TOWER_MISSING: &str = concat!(
     "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 --local-dir <model folder>. ",
     "The images are exact only when the weights of the HF tower are the stock weights; the engine does not compare them"
 );
+pub const QWEN4_TOWER_MISSING: &str = concat!(
+    "this checkpoint stores the vision tower as plain BF16 tensors (for example model.visual.blocks.0.attn.qkv.weight), ",
+    "and the engine runs the EXL3 tower. Put the EXL3 tower of this model in the model folder as vision_k6.safetensors: ",
+    "docs/QWEN4.md shows how to make the file for Qwen4-35B-A3B. The Qwen3.8-Flash-Next tower does not fit. ",
+    "The images are exact only when the weights of the HF tower are the stock weights; the engine does not compare them"
+);
 pub const DECODE_ERROR: &str = "The image could not be decoded.";
 
 const VISION_INDEX_JSON_LIMITS: crucible_chat::pyjson::LoadLimits =
@@ -216,7 +222,17 @@ pub fn is_hy4(folder: &Path) -> bool {
         .is_some_and(|config| config.get("model_type").and_then(Value::as_str) == Some("hy_v4_flash"))
 }
 
-/// tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None. Reads the index only.
+/// The text for a checkpoint with a plain HF tower and no vision_k6.safetensors. The Flash-Next tower does not fit Qwen4.
+pub fn hf_tower_missing(checkpoint: &Path) -> &'static str {
+    if crate::cli::formats::is_qwen4(checkpoint) {
+        QWEN4_TOWER_MISSING
+    } else {
+        TOWER_MISSING
+    }
+}
+
+/// tower_fault: the family's missing-tower text when --vision cannot run on this folder, else None. Reads the config and
+/// the index only.
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if is_hy4(checkpoint) {
         return Some(HY4_TOWER_MISSING);
@@ -250,7 +266,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if names.contains_key("model.visual.blocks.0.attn.qkv.weight")
         && !names.contains_key("model.visual.blocks.0.attn.q_proj.trellis")
     {
-        return Some(TOWER_MISSING);
+        return Some(hf_tower_missing(checkpoint));
     }
     None
 }

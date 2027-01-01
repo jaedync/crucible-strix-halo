@@ -14,13 +14,8 @@ pub const VISION_DEGRADED_NOTE: &str =
 pub const QWEN_MAX_PIXELS: i64 = 2560 * 1440;
 pub const HY4_MAX_PIXELS: i64 = 2048 * 2048;
 pub const HY4_TOWER_MISSING: &str = "the engine does not run the Hy4-flash vision tower yet";
-pub const TOWER_MISSING: &str = "this checkpoint stores the vision tower as plain BF16 tensors (for example \
-model.visual.blocks.0.attn.qkv.weight), and the engine runs the EXL3 tower. Put the file vision_k6.safetensors in the \
-model folder: hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 \
---local-dir <model folder>. The images are exact only when the weights of the HF tower are the stock weights; the \
-engine does not compare them";
 
-/// vision.tower_fault: TOWER_MISSING when --vision cannot run on this folder, else None.
+/// vision.tower_fault: the family's missing-tower text when --vision cannot run on this folder, else None.
 pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
     if super::is_hy4flash(checkpoint) {
         return (!super::hy4flash_vision(checkpoint)).then_some("Hy4.1 requires the packed vit. vision tensors");
@@ -67,7 +62,7 @@ pub fn tower_fault(checkpoint: &Path) -> Option<&'static str> {
         return None;
     }
     (has("model.visual.blocks.0.attn.qkv.weight") && !has("model.visual.blocks.0.attn.q_proj.trellis"))
-        .then_some(TOWER_MISSING)
+        .then(|| crate::vision::hf_tower_missing(checkpoint))
 }
 
 /// Inspect `model.safetensors.index.json` (`weight_map`) or single-shard `model.safetensors` header.
