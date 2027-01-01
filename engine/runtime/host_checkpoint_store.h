@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -40,6 +41,7 @@ struct CheckpointRecord {
   uint64_t id = 0;      // the number of its save
   uint64_t before = 0;  // the ID of the nearest checkpoint before it in the same text at the last save; 0: none
   CheckpointUse use;
+  uint64_t shared_use = 0;  // order of the last explicit shared-start hint, independent of ordinary resumes
 };
 
 // Suffix() gives the tokens after the page of last_full_key.
@@ -92,6 +94,12 @@ class HostCheckpointStore {
   void TouchGrid(uint64_t cid) noexcept {
     if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.use = {saves_, ++uses_};
   }
+  // The family has matched the tenant, text and images. An ordinary hit must not promote a shared start.
+  void MarkSharedGrid(uint64_t cid) noexcept {
+    if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.shared_use = ++shared_uses_;
+  }
+  void MarkSharedOffGrid(OffGridEntry& entry) noexcept { entry.record.shared_use = ++shared_uses_; }
+
   struct RecycleScope {
     HostCheckpointStore& store;
     bool prev = false;
@@ -199,16 +207,20 @@ class HostCheckpointStore {
   void EvictFor(size_t bytes, size_t budget, const CheckpointPlace& incoming, std::span<const uint64_t> pinned = {},
                 const OffGridEntry* protected_off = nullptr) {
     while (TotalBytes() + bytes > budget) {
-      const auto ranked = Rank(incoming);
-      const Ranked* victim = nullptr;
+      auto ranked = Rank(incoming);
+      ReserveSharedStarts(ranked, budget);
+      const Ranked* ordinary = nullptr;
+      const Ranked* reserved = nullptr;
       for (const Ranked& c : ranked) {
         const bool keeps = c.off_grid ? &**c.off_grid == protected_off
                                       : !c.grid_id || std::find(pinned.begin(), pinned.end(), c.grid_id) != pinned.end();
         if (keeps) continue;
+        auto& victim = c.reserved ? reserved : ordinary;
         const bool cheaper = !victim || c.cost < victim->cost ||
                              (c.cost == victim->cost && c.use.order < victim->use.order);
         if (cheaper) victim = &c;
       }
+      const Ranked* victim = ordinary ? ordinary : reserved;
       if (!victim) return;
       if (victim->off_grid) EraseOffGrid(*victim->off_grid);
       else EraseGrid(victim->grid_id);
@@ -229,6 +241,8 @@ class HostCheckpointStore {
     size_t to_end = 0;        // the tokens from it to the nearest end of its text
     size_t saved_tokens = 0;  // the tokens that only it saves
     double cost = 0.0;
+    bool reserved = false;
+    bool IsEnd() const noexcept { return continued != 1 || (record && record->shared_use); }
   };
   static constexpr size_t kNone = std::numeric_limits<size_t>::max();
   // This far before the end of its text, a checkpoint costs half. QsaUnifiedKvController has the same value.
@@ -378,13 +392,28 @@ class HostCheckpointStore {
     }
   }
 
-  // An end is a checkpoint that no other one continues, or that two or more continue: then a client has gone back to it.
+  // Only live checkpoints compete for a quarter of the effective budget. A large tail must not
+  // displace smaller starts that fit. Pins take precedence even when only reserved entries can leave.
+  static void ReserveSharedStarts(std::vector<Ranked>& ranked, size_t budget) {
+    std::vector<Ranked*> shared;
+    for (Ranked& c : ranked)
+      if (c.at.tokens && c.record && c.record->shared_use) shared.push_back(&c);
+    std::ranges::sort(shared, std::greater<>(), [](const Ranked* c) { return c->record->shared_use; });
+    size_t room = budget / 4;
+    for (Ranked* c : shared) {
+      if (c->bytes > room) continue;
+      c->reserved = true;
+      room -= c->bytes;
+    }
+  }
+
+  // A client can return to a shared start even when only one conversation continues it.
   static void MeasureEnds(std::vector<Ranked>& all) {
     for (const Ranked& c : all)
       if (c.before != kNone) ++all[c.before].continued;
     for (const Ranked& end : all) {
-      if (end.continued == 1) continue;
-      for (size_t at = end.before; at != kNone && all[at].continued == 1; at = all[at].before)
+      if (!end.IsEnd()) continue;
+      for (size_t at = end.before; at != kNone && !all[at].IsEnd(); at = all[at].before)
         all[at].to_end = end.at.tokens - all[at].at.tokens;
     }
   }
@@ -395,6 +424,7 @@ class HostCheckpointStore {
   uint64_t last_grid_id_ = 0;
   uint64_t saves_ = 0;
   uint64_t uses_ = 0;
+  uint64_t shared_uses_ = 0;
   GridMap grid_;
   std::unordered_set<uint64_t> upgraded_;
   std::unordered_map<uint64_t, uint64_t> in_flight_upgrades_;
