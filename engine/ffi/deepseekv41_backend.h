@@ -11,6 +11,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -674,6 +675,8 @@ class DeepseekV41Session : public SessionBackend {
   }
   virtual Events OpenWithImages(uint64_t id, const OpenRequest& request,
                                 std::vector<crucible::deepseekv41::Dsv41ImageInput> images) = 0;
+  // True when an open that runs out of memory leaves no trace in the session.
+  virtual bool OpenCommitsLast() const noexcept { return false; }
   virtual Events PrefillChunk(uint64_t id, size_t& cursor) = 0;
   virtual void SetEngramTokenMap(std::vector<int> token_map) = 0;
   virtual bool HasVisionLoaded() const noexcept { return false; }
@@ -800,6 +803,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
 
   SessionInfo Info() const override { return info_; }
   bool Poisoned() const override { return false; }
+  bool OpenCommitsLast() const noexcept override { return true; }
   bool HasVisionLoaded() const noexcept override { return model_ != nullptr && model_->Weights().vision.loaded; }
   uint64_t VisionImagesEncoded() const noexcept override { return vision_images_encoded_; }
   const std::vector<float>& LastCompletedLogits() const noexcept { return last_completed_logits_; }
@@ -961,6 +965,13 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     int mtp_rows = 0;
     std::vector<int> restored_hist;
     std::vector<int> restored_cache_key;
+    // All that the open allocates comes before the first write to the slot. The client gets a recoverable error for an
+    // open without memory and never closes it, so the slot must stay free.
+    Events opened(1);
+    OpenRequest kept_request = request;
+    crucible::ConversationPolicy kept_policy = policy;
+    std::vector<crucible::deepseekv41::Dsv41EncodedImageSpan> encoded_spans(images.size());
+    std::vector<uint8_t> encoded_image_flags(images.size(), 0u);
     if (!use_host_hit && in_slot_hit) {
       restored_tokens = in_slot_len;
       restored_hist = chosen->resident_history;
@@ -970,15 +981,17 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       if (cache_) cache_->Touch(restored_cache_key, policy);
     } else if (use_host_hit && model_) {
       const double t0 = SteadyNowSeconds();
+      restored_hist = host_hit->snapshot->hist;
+      restored_cache_key = host_hit->snapshot->cache_key;
+      chosen->resident_valid = false;  // A restore that fails half-way leaves rows of two conversations.
       crucible::deepseekv41::Dsv41CpuStateView view(cfg_, chosen->cpu_state, dspark_ ? &chosen->dspark_state : nullptr);
       host_hit->snapshot->snap.Restore(view);
       restore_s = std::max(0.0, SteadyNowSeconds() - t0);
-      restored_tokens = host_hit->snapshot->hist.size();
-      restored_hist = host_hit->snapshot->hist;
-      restored_cache_key = host_hit->snapshot->cache_key;
+      restored_tokens = restored_hist.size();
       dec_rows = host_hit->snapshot->snap.decoder_window_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
       mtp_rows = host_hit->snapshot->snap.mtp_window_valid ? std::min<int>(static_cast<int>(restored_tokens), W) : 0;
     } else {
+      chosen->resident_valid = false;
       if (model_) chosen->cpu_state.Reset();
       if (dspark_) chosen->dspark_state.Reset();
     }
@@ -991,8 +1004,8 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     chosen->request_id = id;
     chosen->generation = ++next_gen_;
     chosen->last_used_tick = ++slot_tick_;
-    chosen->req = request;
-    chosen->policy = policy;
+    chosen->req = std::move(kept_request);
+    chosen->policy = std::move(kept_policy);
     chosen->exact_mode = exact_mode;
     chosen->prefill_cursor = restored_tokens;
     chosen->cached_tokens = restored_tokens;
@@ -1013,19 +1026,19 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     chosen->full_cache_key = std::move(req_cache_key);
     chosen->images = std::move(images);
     chosen->staged_images = std::move(staged_images);
-    chosen->encoded_spans.assign(chosen->images.size(), crucible::deepseekv41::Dsv41EncodedImageSpan{});
-    chosen->encoded_image_flags.assign(chosen->images.size(), 0u);
+    chosen->encoded_spans = std::move(encoded_spans);
+    chosen->encoded_image_flags = std::move(encoded_image_flags);
     chosen->pending_logits.clear();
     chosen->sampler = std::move(sampler);
     chosen->grammar = std::move(grammar);
 
-    Event ev;
+    Event& ev = opened.front();
     ev.kind = CRUCIBLE_EVENT_OPENED;
     ev.request_id = id;
     ev.slot_generation = chosen->generation;
     ev.slot_context = chosen->capacity;
     ev.cached_tokens = restored_tokens;
-    return {ev};
+    return opened;
   }
 
   Events PrefillChunk(uint64_t id, size_t& cursor) override {
@@ -2061,7 +2074,14 @@ class DeepseekV41HostServe final : public PluginBatchServe<DeepseekV41HostServe,
   // The session owns the slots of this family, so these three pass the request ID on.
   Events Open(Dsv41Envelope& cmd) {
     if (!cmd.has_request || cmd.id == 0) RefuseOpen(kCaps.request.label, "invalid open");
-    return dynamic_cast<DeepseekV41Session&>(*session_).OpenWithImages(cmd.id, cmd.request, std::move(cmd.images));
+    auto& session = dynamic_cast<DeepseekV41Session&>(*session_);
+    try {
+      return session.OpenWithImages(cmd.id, cmd.request, std::move(cmd.images));
+    } catch (const std::bad_alloc&) {
+      // The ID can also be one that runs, so the loop cannot close it: a session that took the slot has lost it.
+      lost_request_ = lost_request_ || !session.OpenCommitsLast();
+      throw;
+    }
   }
   Events Prefill(Dsv41Envelope& cmd, std::optional<size_t>& cursor) {
     size_t position = 0;

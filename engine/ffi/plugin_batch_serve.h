@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -68,8 +69,8 @@ class ServeArgs {
   }
   const std::string& Flag() const { return flag_; }
   bool Is(std::string_view flag) const { return flag_ == flag; }
-  std::string_view Value() {
   // No value starts with two dashes: a flag in its place means that the value is missing. A path can start with "./".
+  std::string_view Value() {
     if (next_ == args_.size() || args_[next_].starts_with("--")) Refuse("missing value for " + flag_);
     return args_[next_++];
   }
@@ -446,15 +447,15 @@ class PluginBatchServe : public ServeBackend {
       Self().ParseCommand(line, cmd);
       if (RunControl(cmd)) {
         end();
-        return std::nullopt;
         if (ended_) return ExitStatus();
+        return std::nullopt;
       }
       const Events events = Dispatch(cmd, cursor);
       try {
         EmitEvents(events);
       } catch (...) {
         // The client gets an error for this open, so it never closes the request.
-        if (cmd.op == "open" && std::ranges::none_of(events, EndsRequest)) Self().Close(cmd.id);
+        if (cmd.op == "open" && std::ranges::none_of(events, EndsRequest)) DropFailedOpen(cmd.id);
         throw;
       }
     } catch (const FatalError&) {
@@ -462,10 +463,10 @@ class PluginBatchServe : public ServeBackend {
     } catch (const std::exception& e) {
       // A request that failed to parse before the op field still gets the boundary of an open.
       if (cmd.op.empty() && cmd.has_request) cmd.op = "open";
-      Emit(FormatCommandErrorJson(e.what(), cmd.op == "open" && !session_->Poisoned()));
+      Emit(FormatCommandErrorJson(e.what(), cmd.op == "open" && !Broken()));
     }
     end();
-    if (!session_->Poisoned()) return std::nullopt;
+    if (!Broken()) return std::nullopt;
     ended_ = true;
     return 1;
   }
@@ -479,7 +480,8 @@ class PluginBatchServe : public ServeBackend {
   explicit PluginBatchServe(LineSink sink) : sink_(std::move(sink)) {}
 
   Family& Self() { return static_cast<Family&>(*this); }
-  int ExitStatus() const { return session_ && session_->Poisoned() ? 1 : 0; }
+  bool Broken() const { return lost_request_ || (session_ && session_->Poisoned()); }
+  int ExitStatus() const { return Broken() ? 1 : 0; }
   void Emit(const std::string& line) {
     if (sink_) sink_(line);
   }
@@ -520,21 +522,29 @@ class PluginBatchServe : public ServeBackend {
     } catch (const FatalError&) {
       throw;  // The loop ends, and the device may be lost: no more calls.
     } catch (...) {
-      slots_.Release(cmd.id);
       DropFailedOpen(cmd.id);
       throw;
     }
   }
-  // A session can take the request and then fail to make its events. The client gets an error and never closes it.
+  // A session can take the request and then fail to make its events. The client gets an error and never closes it, so
+  // the loop does. The lease goes last: a slot is free only after the session gave it back.
   void DropFailedOpen(uint64_t id) {
-    if (session_->Poisoned()) return;
+    if (Broken()) return;
     try {
       session_->Close(id);
     } catch (const FatalError&) {
       throw;
-    } catch (const std::exception&) {
-      return;  // The session did not take the request. The client gets the error of the open.
+    } catch (const std::exception& e) {
+      // No command can reach a request that stays in the session, so the error of the open must not promise a recovery.
+      lost_request_ = !IsInvalidArgument(e);
     }
+    slots_.Release(id);
+  }
+  // The answer of a session to an ID that it does not know: it did not take the request.
+  static bool IsInvalidArgument(const std::exception& e) {
+    const auto* failure = dynamic_cast<const Failure*>(&e);
+    if (failure) return failure->Status() == CRUCIBLE_E_INVALID_ARGUMENT;
+    return dynamic_cast<const std::invalid_argument*>(&e) != nullptr;
   }
   struct PlainOpen {
     OpenRequest request;
@@ -567,6 +577,7 @@ class PluginBatchServe : public ServeBackend {
   // A late cache hit advances the cursor without computing these rows in this command.
   size_t prefill_restored_ = 0;
   bool ended_ = false;
+  bool lost_request_ = false;  // The session can hold a request that the client was told is gone.
   EngineInfo info_;
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
