@@ -14,7 +14,7 @@ use super::job::SchedJob;
 use super::lines::{self, LineSink, StderrSink};
 use super::link::{stop_cause, EngineLink, SubprocessLink};
 use super::sync::{lock, Event};
-use crate::error::Res;
+use crate::error::{Fail, Res};
 use crate::request::Request;
 use crate::traits::{Backend, JobRef};
 use crucible_chat::{Dict, Value};
@@ -216,6 +216,28 @@ pub fn serial_submit(
     Ok(job)
 }
 
+/// serial_submit for a client that can leave. Its job could wait long for the one session, so the queue must not get
+/// it.
+fn serial_submit_checked(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+    gone: &mut dyn FnMut() -> bool,
+) -> Res<Arc<SchedJob>> {
+    if gone() {
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    let job = build_job(shared, ids, request, options)?;
+    // The build can take time. No worker removes the pixel files of a job that is not in the queue.
+    if gone() {
+        super::fork::remove_pixels(&job);
+        return Err(Fail::Gone("BrokenPipeError"));
+    }
+    enqueue(shared, &job, None)?;
+    Ok(job)
+}
+
 /// server/backend.py: EngineBackend._work. One job at a time: the payload line, then the events to done or error.
 pub fn serial_work(shared: &Arc<Shared>, link: &dyn EngineLink, worker_done: &Arc<Event>) {
     let _done = WorkerDoneGuard::new(shared.clone(), worker_done.clone(), SERIAL_FAILED);
@@ -254,6 +276,10 @@ fn serial_run(shared: &Shared, link: &dyn EngineLink, job: &Arc<SchedJob>) -> Sc
         };
         turn.insert("queued".into(), Value::Bool(now - submit > QUEUED_SECONDS));
     });
+    // The engine has no cancel line: it runs each request that it gets to the end. This is the last chance to stop.
+    if job.is_cancelled() {
+        return Ok(());
+    }
     // json.dumps(job.payload, separators=(",", ":")): allow_nan stays on, as in Python.
     if let Some(prompt) = &job.payload.prompt {
         link.send(prompt.line())?;
@@ -308,6 +334,16 @@ impl Backend for EngineBackend {
     }
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef> {
         let job = self.submit_job(ids, request, &SubmitOptions::from_dict(options))?;
+        Ok(job)
+    }
+    fn submit_checked(
+        &self,
+        ids: &[i64],
+        request: &Request,
+        options: &Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> Res<JobRef> {
+        let job = serial_submit_checked(&self.shared, ids, request, &SubmitOptions::from_dict(options), gone)?;
         Ok(job)
     }
     fn has_continue_job(&self) -> bool {

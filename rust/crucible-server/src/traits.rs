@@ -118,6 +118,7 @@ pub trait Backend: Send + Sync {
     /// backend.submit(ids, request, **options)
     fn submit(&self, ids: &[i64], request: &Request, options: &Dict) -> Res<JobRef>;
     /// A remote prefill can take seconds during submit. Let the caller interrupt that wait.
+    /// The default does not look at the client. A backend that queues its jobs must override it.
     fn submit_checked(
         &self,
         ids: &[i64],
