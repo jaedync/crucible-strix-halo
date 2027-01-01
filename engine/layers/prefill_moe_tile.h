@@ -1165,7 +1165,7 @@ struct PcNoXProd {
 // Eliminates ~128 GB of dead dirty xg/xu DRAM writebacks across 40 layers at 43K while staying 100% bit-exact.
 // Low 16 bits of fx_ready[u] count completed X items (<= 24); high 16 bits count completed G pairs (<= per = 4).
 constexpr int kPcRingLead = 48;  // up to 2 full 192-row units ahead; clamped per-unit by ring_xcap at u + 3 (< 16)
-static_assert((size_t)kPrefillMoeTileRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
+static_assert((size_t)kPrefillMoeTileLaunchRows * kSlots * kHidden >= (size_t)kPcRingUnits * 2 * kTileRows * kHidden,
               "xg buffer must fit the 16-unit ring for every tile-path launch");
 
 template <bool RING>

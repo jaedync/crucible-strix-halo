@@ -48,16 +48,19 @@ constexpr bool PrefillMoeTileKmax(int kmax) {
   return kmax==5 || kmax==6 || kmax==7 || kmax==8 || kmax==kPrefillMoeK7Half || kmax==kPrefillMoeK8Half ||
          kmax==kPrefillMoeK6Low;
 }
-// Qwen4 can reuse the 192-row kernels as soon as the packed shape reaches RM6.
-// Below that boundary the smaller shapes still need the plain scratch buffers.
+// Keep the allocation boundary independent of the kernel crossover. Phase routes above
+// 16 experts also use the plain reservation to select their launch length.
 #ifdef QWEN4_MODEL_TARGET
-constexpr int kPrefillMoeTileRows = 1024;
+constexpr int kPrefillMoeTileRows = 3072;
+constexpr int kPrefillMoeTileLaunchRows = 1024;  // first packed RM6 shape
 constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6 || kmax == 7 || kmax == 8; }
 #else
 constexpr int kPrefillMoeTileRows = 1536;
+constexpr int kPrefillMoeTileLaunchRows = kPrefillMoeTileRows;
 constexpr bool PrefillMoePcKmax(int kmax) { return kmax == 5 || kmax == 6; }
 #endif
-constexpr bool PrefillMoeTileLaunch(int rows) { return rows >= kPrefillMoeTileRows; }
+static_assert(kPrefillMoeTileLaunchRows <= kPrefillMoeTileRows);
+constexpr bool PrefillMoeTileLaunch(int rows) { return rows >= kPrefillMoeTileLaunchRows; }
 // CRUCIBLE_MOE_DOWN_LIVE: the waves of a 192-row down item multiply only the row tiles that hold rows of the expert
 // (default), or all 12 row tiles (0, the rollback). The same bits (TileDownCleanItem, prefill_moe_tile.h).
 constexpr bool PrefillMoeDownLiveText(const char* v) {

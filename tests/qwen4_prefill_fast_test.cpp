@@ -22,7 +22,7 @@ using namespace crucible;
 
 void TestMoeTileAndPcThresholds() {
 #ifdef QWEN4_MODEL_TARGET
-  static_assert(kPrefillMoeTileRows == 1024);
+  static_assert(kPrefillMoeTileRows == 3072);
   static_assert(!PrefillMoeTileLaunch(1023));
   static_assert(PrefillMoeTileLaunch(1024));
   static_assert(PrefillMoeTileLaunch(2048));
@@ -143,6 +143,14 @@ void TestStagePlanFitsNewPlainThreshold() {
     if (launch >= 8192) assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
 #else
     assert(std::max(ap.bytes, mp.bytes) == std::max(ap.bytes, mp_base.bytes));
+#endif
+#ifdef QWEN4_MODEL_TARGET
+    // An earlier kernel crossover must not reduce the scratch reservation for wide routes.
+    for (int width = 17; width <= 32; ++width) {
+      const int rows = PhaseMoePrefillRowLimit(width, int(launch), mp.slots, mp.plain_slots, true,
+                                               kPrefillMoeTileRows, 4096);
+      assert(rows == 3071 * (kPhaseTileMaxTopK + 1) / (width + 1));
+    }
 #endif
     const int prime_rows = PhaseMoePrefillRowLimit(12, int(launch), mp.slots, mp.plain_slots, true,
                                                    kPrefillMoeTileRows, 4096);
