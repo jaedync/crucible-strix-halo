@@ -10,6 +10,7 @@
 //   One stream synchronization at the end. Returns up to max_tokens draft ids.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "dflash_device_state.h"
 #include "gpu_dflash_kernels.h"
 #include "gpu_forward.h"
@@ -176,13 +177,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
   if (opt.q_rows) opt.q_rows->resize(size_t(P) * K);
   if (opt.cand_ids) opt.cand_ids->resize(size_t(P) * K);
   if (opt.hidden) opt.hidden->resize(size_t(P) * D);
-  struct StreamSyncGuard {
-    hipStream_t s;
-    bool armed = true;
-    ~StreamSyncGuard() {
-      if (armed) (void)hipStreamSynchronize(s);
-    }
-  } sync_guard{stream};
+  HipStreamSyncGuard sync_guard{stream};
   HIP_OK(hipMemcpyAsync(tokens.data(), ws.out_tokens, sizeof(int) * size_t(P), hipMemcpyDeviceToHost, stream));
   if (opt.q_rows) {
     HIP_OK(hipMemcpyAsync(opt.q_rows->data(), ws.qrows, sizeof(float) * opt.q_rows->size(), hipMemcpyDeviceToHost,
@@ -197,7 +192,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
                           stream));
   }
   HIP_OK(hipStreamSynchronize(stream));
-  sync_guard.armed = false;
+  sync_guard.Dismiss();
   tokens.resize(size_t(max_tokens));
   return tokens;
 }
@@ -317,16 +312,10 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   HIP_OK(hipGetLastError());
 
   std::vector<int> flat(static_cast<size_t>(N_prop));
-  struct SyncGuard {
-    hipStream_t s;
-    bool armed = true;
-    ~SyncGuard() {
-      if (armed) (void)hipStreamSynchronize(s);
-    }
-  } guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(flat.data(), ws.out_tokens, sizeof(int) * size_t(N_prop), hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
-  guard.armed = false;
+  guard.Dismiss();
 
   std::vector<std::vector<int>> out(static_cast<size_t>(B));
   for (int b = 0; b < B; ++b) {

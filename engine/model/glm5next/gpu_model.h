@@ -47,6 +47,7 @@ inline std::optional<Glm5NextMlaSplitKScratchPlan> PlanGlm5NextMlaSplitKScratch(
 
 #ifndef GLM5NEXT_SPLITK_SCRATCH_ONLY
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #include "../../layers/ablation_inplace_device.h"
 #include "../../layers/numerics.h"
 #include "cpu_ref.h"
@@ -388,8 +389,14 @@ struct Glm5NextStepProfiler {
   static constexpr bool on = false;
 #endif
   hipStream_t stream = nullptr;
-  hipEvent_t e0 = nullptr;
-  hipEvent_t e1 = nullptr;
+  // A separate owner for each event releases the first if the second creation throws.
+  struct Event {
+    hipEvent_t handle = nullptr;
+    Event() { if constexpr (on) HIP_OK(hipEventCreate(&handle)); }
+    Event(const Event&) = delete;
+    Event& operator=(const Event&) = delete;
+    ~Event() { if (handle) HIP_OK_CLEANUP(hipEventDestroy(handle)); }
+  } e0, e1;
   double mhc_ms = 0.0;
   double mhc_dyn_ms = 0.0;
   double mhc_sink_ms = 0.0;
@@ -421,27 +428,16 @@ struct Glm5NextStepProfiler {
   double head_ms = 0.0;
   double mtp_ms = 0.0;
 
-  explicit Glm5NextStepProfiler(hipStream_t s) : stream(s) {
-    if constexpr (on) {
-      (void)hipEventCreate(&e0);
-      (void)hipEventCreate(&e1);
-    }
-  }
-  ~Glm5NextStepProfiler() {
-    if constexpr (on) {
-      if (e0) (void)hipEventDestroy(e0);
-      if (e1) (void)hipEventDestroy(e1);
-    }
-  }
+  explicit Glm5NextStepProfiler(hipStream_t s) : stream(s) {}
   void Start() {
-    if constexpr (on) (void)hipEventRecord(e0, stream);
+    if constexpr (on) HIP_OK(hipEventRecord(e0.handle, stream));
   }
   void Stop(double& bucket) {
     if constexpr (on) {
-      (void)hipEventRecord(e1, stream);
-      (void)hipEventSynchronize(e1);
+      HIP_OK(hipEventRecord(e1.handle, stream));
+      HIP_OK(hipEventSynchronize(e1.handle));
       float ms = 0.0f;
-      (void)hipEventElapsedTime(&ms, e0, e1);
+      HIP_OK(hipEventElapsedTime(&ms, e0.handle, e1.handle));
       bucket += static_cast<double>(ms);
     } else {
       (void)bucket;
@@ -1203,7 +1199,7 @@ inline bool RunMoeSublayerGpu(const Glm5NextGeometry& g, const Glm5NextDeviceMoe
   struct Guard {
     float* p;
     ~Guard() {
-      if (p) (void)hipFree(p);
+      if (p) HIP_OK_CLEANUP(hipFree(p));
     }
   } guard{d_routed};
   for (int t = 0; t < T; ++t) {
@@ -2591,8 +2587,8 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
     float* embeds = nullptr;
     int* slots = nullptr;
     ~ImgGuard() {
-      if (embeds) (void)hipFree(embeds);
-      if (slots) (void)hipFree(slots);
+      if (embeds) HIP_OK_CLEANUP(hipFree(embeds));
+      if (slots) HIP_OK_CLEANUP(hipFree(slots));
     }
   } img_g;
 
@@ -2776,19 +2772,9 @@ inline void Glm5NextForwardTokensCoreGpu(const Glm5NextDeviceWeights& dw, const 
     const void* abl_key = abl.Active() ? static_cast<const void*>(abl.abl) : nullptr;
     hipGraphExec_t exec = ws.FindDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, abl_key);
     if (!exec) {
-      HIP_OK(hipStreamBeginCapture(exec_stream, hipStreamCaptureModeThreadLocal));
-      hipGraph_t graph = nullptr;
-      try {
-        emit_trunk(exec_stream);
-      } catch (...) {
-        (void)hipStreamEndCapture(exec_stream, &graph);
-        if (graph) (void)hipGraphDestroy(graph);
-        throw;
-      }
-      HIP_OK(hipStreamEndCapture(exec_stream, &graph));
-      const hipError_t inst_err = crucible::InstantiateGraph(&exec, graph);
-      (void)hipGraphDestroy(graph);
-      HIP_OK(inst_err);
+      HipGraphCapture capture(exec_stream);
+      emit_trunk(exec_stream);
+      HIP_OK(crucible::InstantiateGraph(&exec, capture.Finish()));
       ws.StoreDecodeGraph(st.state_uid, &dw, verify_snap, gkey_t, last_row_only, exec, abl_key);
     }
     HIP_OK(hipGraphLaunch(exec, exec_stream));

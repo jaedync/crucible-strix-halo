@@ -12,6 +12,7 @@
 //   position. GQA-3 shares each KV load across three sibling query heads.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_forward_graph.h"
 #include "gpu_slot_attention.h"
 
@@ -22,15 +23,6 @@
 namespace crucible::inkling2 {
 
 inline constexpr int kInkling2MaxDecodeSlots = 8;
-
-// Synchronizes stream if an exception leaves after async H2D copies from host stack buffers.
-struct SlotStreamSyncGuard {
-  hipStream_t stream = nullptr;
-  bool active = true;
-  ~SlotStreamSyncGuard() {
-    if (active) (void)hipStreamSynchronize(stream);
-  }
-};
 
 inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkling2DeviceWorkspace& ws) {
   const auto& g = dw.geom;
@@ -520,11 +512,11 @@ inline std::vector<float> ForwardSlotBatchGpu(
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
                             nullptr, capture, abl);
   }
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr, capture, abl);
   auto out = FinishSlotBatch(dw, slots, ws, stream, logits_mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 
@@ -553,14 +545,14 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture, abl);
   });
   // Guard declared after positions so unwind drains async H2D copies before positions leaves scope.
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipMemcpyAsync(pos_dev_, positions.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipGraphLaunch(entry->handle, stream));
   ws.h_cur = entry->extra.h_cur;
   ws.h_next = entry->extra.h_next;
   auto out = FinishSlotBatch(dw, slots, ws, stream, mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 

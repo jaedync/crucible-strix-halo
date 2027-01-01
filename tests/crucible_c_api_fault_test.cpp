@@ -84,6 +84,7 @@ std::string LastError() {
 enum class FaultMode {
   kNone,
   kHipFailInStep,
+  kLaunchFailInStep,
   kHipCleanupInStep,
   kHipFailAfterThrowInLoad,
   kHipFailInLoad,
@@ -139,6 +140,10 @@ class MockSession final : public crucible::ffi::SessionBackend {
   }
 
   crucible::ffi::Events Step(const std::vector<uint64_t>&) override {
+    if (g_ctrl.mode == FaultMode::kLaunchFailInStep) {
+      if (g_ctrl.oom_before_hip >= 0) g_alloc_left = g_ctrl.oom_before_hip;
+      crucible::ThrowHipError("model", "mock_step_launch", "hipErrorIllegalAddress");
+    }
     if (g_ctrl.mode == FaultMode::kHipFailInStep) {
       if (g_ctrl.oom_before_hip >= 0) g_alloc_left = g_ctrl.oom_before_hip;
       crucible::HipFailed("hipErrorIllegalAddress", __FILE__, __LINE__, "mock_step_hip");
@@ -277,8 +282,8 @@ void TestCruH7HipFailedOomPoisonsEngineAndSession() {
     CHECK(crucible::RecordedDeviceFailures() == before);
   }
 
-  // Sweep OOM countdown across HipFailed formatting and MapException copying.
-  for (long countdown = 0; countdown <= 6; ++countdown) {
+  // Include a successful allocation path, plus OOM during both error formatting and status mapping.
+  const auto check_failure = [](FaultMode mode, long countdown) {
     g_ctrl.mode = FaultMode::kNone;
     g_ctrl.oom_before_hip = -1;
     crucible_load_cfg_t lcfg = MakeLoadCfg();
@@ -290,7 +295,7 @@ void TestCruH7HipFailedOomPoisonsEngineAndSession() {
     crucible_session_t* session = nullptr;
     CHECK_RC(crucible_session_create(engine, &scfg, &session), CRUCIBLE_OK);
 
-    g_ctrl.mode = FaultMode::kHipFailInStep;
+    g_ctrl.mode = mode;
     g_ctrl.oom_before_hip = countdown;
     const uint64_t id = 1;
     int32_t rc = crucible_session_step(session, &id, 1, NoopEventCb, nullptr);
@@ -303,6 +308,10 @@ void TestCruH7HipFailedOomPoisonsEngineAndSession() {
     CHECK_RC(crucible_engine_copy_logits(engine, 0, 1, logits.data(), logits.size()), CRUCIBLE_E_POISONED);
     CHECK_RC(crucible_session_free(session), CRUCIBLE_OK);
     CHECK_RC(crucible_engine_free(engine), CRUCIBLE_OK);
+  };
+  for (long countdown = -1; countdown <= 6; ++countdown) {
+    check_failure(FaultMode::kHipFailInStep, countdown);
+    check_failure(FaultMode::kLaunchFailInStep, countdown);
   }
 
   // HipCleanupFailed under immediate OOM must also poison both session and engine and return CRUCIBLE_E_DEVICE.

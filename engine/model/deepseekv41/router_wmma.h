@@ -89,6 +89,7 @@ constexpr int RouterWmmaRoundingUnits(int width) { return 2 * 32 + width / (16 *
 #include <string>
 
 #include "../../gfx1151/cache_hints.h"
+#include "../../gfx1151/hip_checks.h"
 
 namespace crucible::deepseekv41 {
 
@@ -261,7 +262,7 @@ __global__ void __launch_bounds__(kRouterWmmaThreads) Dsv41RouterWmmaKernel(
 }
 
 // Router logits for the default prefill path. Throws std::invalid_argument for an unsupported shape or pointer
-// and std::runtime_error when the launch fails.
+// and reports a failed launch as FatalError(kDevice) in the C ABI or std::runtime_error in the CLI.
 inline void RunRouterPrefillWmma(const float* x, const __half* w, int rows, int width, int cols, float* logits,
                                  hipStream_t stream) {
   if (const char* why = RouterWmmaShapeError(rows, width, cols))
@@ -275,9 +276,7 @@ inline void RunRouterPrefillWmma(const float* x, const __half* w, int rows, int 
                   static_cast<unsigned>((rows + kRouterWmmaTileRows - 1) / kRouterWmmaTileRows));
   hipLaunchKernelGGL(Dsv41RouterWmmaKernel, grid, dim3(kRouterWmmaThreads), 0, stream, x, w, rows, width, cols,
                      logits);
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess)
-    throw std::runtime_error(std::string("RunRouterPrefillWmma: launch failed: ") + hipGetErrorString(err));
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 gpu launch failed", "RunRouterPrefillWmma");
 }
 
 }  // namespace crucible::deepseekv41

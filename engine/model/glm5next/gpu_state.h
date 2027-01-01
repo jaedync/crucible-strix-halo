@@ -702,7 +702,7 @@ struct Glm5NextDeviceState {
 
   void Release() noexcept {
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     total_bytes = 0;
@@ -728,7 +728,7 @@ struct Glm5NextKdaRollbackBuffer : Glm5NextRollbackLayout {
     if (total_bytes > 0) HIP_OK(hipMalloc(&base, total_bytes));
   }
   ~Glm5NextKdaRollbackBuffer() {
-    if (base) (void)hipFree(base);
+    if (base) HIP_OK_CLEANUP(hipFree(base));
   }
   Glm5NextKdaRollbackBuffer(const Glm5NextKdaRollbackBuffer&) = delete;
   Glm5NextKdaRollbackBuffer& operator=(const Glm5NextKdaRollbackBuffer&) = delete;
@@ -1074,14 +1074,14 @@ struct Glm5NextDeviceWorkspace {
   void ClearDecodeGraphs() noexcept {
     for (int i = 0; i < kMaxDecodeGraphs; ++i) {
       if (decode_graphs[i].exec) {
-        (void)hipGraphExecDestroy(decode_graphs[i].exec);
+        HIP_OK_CLEANUP(hipGraphExecDestroy(decode_graphs[i].exec));
         decode_graphs[i] = DecodeGraphEntry{};
       }
     }
     decode_graph_next = 0;
     for (int i = 0; i < kMaxBatchedDecodeGraphs; ++i) {
       if (batched_decode_graphs[i].exec) {
-        (void)hipGraphExecDestroy(batched_decode_graphs[i].exec);
+        HIP_OK_CLEANUP(hipGraphExecDestroy(batched_decode_graphs[i].exec));
         batched_decode_graphs[i] = BatchedDecodeGraphEntry{};
       }
     }
@@ -1098,7 +1098,7 @@ struct Glm5NextDeviceWorkspace {
   void StoreBatchedDecodeGraph(const BatchedDecodeGraphKey& key, hipGraphExec_t exec) noexcept {
     const int idx = batched_decode_graph_next;
     batched_decode_graph_next = (batched_decode_graph_next + 1) % kMaxBatchedDecodeGraphs;
-    if (batched_decode_graphs[idx].exec) (void)hipGraphExecDestroy(batched_decode_graphs[idx].exec);
+    if (batched_decode_graphs[idx].exec) HIP_OK_CLEANUP(hipGraphExecDestroy(batched_decode_graphs[idx].exec));
     batched_decode_graphs[idx] = BatchedDecodeGraphEntry{key, exec};
   }
 
@@ -1118,7 +1118,7 @@ struct Glm5NextDeviceWorkspace {
                         hipGraphExec_t exec, const void* abl_p = nullptr) noexcept {
     const int idx = decode_graph_next;
     decode_graph_next = (decode_graph_next + 1) % kMaxDecodeGraphs;
-    if (decode_graphs[idx].exec) (void)hipGraphExecDestroy(decode_graphs[idx].exec);
+    if (decode_graphs[idx].exec) HIP_OK_CLEANUP(hipGraphExecDestroy(decode_graphs[idx].exec));
     decode_graphs[idx] = DecodeGraphEntry{uid, dw_p, snap_p, abl_p, T, last_row_only, exec, moe_route};
   }
 
@@ -1246,11 +1246,11 @@ struct Glm5NextDeviceWorkspace {
   void Release() noexcept {
     ClearDecodeGraphs();
     if (graph_stream) {
-      (void)hipStreamDestroy(graph_stream);
+      HIP_OK_CLEANUP(hipStreamDestroy(graph_stream));
       graph_stream = nullptr;
     }
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     streams_f32_full = true;

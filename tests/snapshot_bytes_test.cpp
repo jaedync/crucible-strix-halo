@@ -145,7 +145,31 @@ void LazyLeaseNeedsNoMemory() {
   assert(staging.Buffers() == buffers && PinnedCount() == others + buffers);
 }
 
+void ReaderCleanupFailure() {
+  const FatalScope scope(FatalMode::kThrow);
+  SnapshotChunkPool pool;
+  pool.SetPinnedLimit(0);
+  on_free = [] { HipCleanupFailed("mock", __FILE__, __LINE__, "hipHostFree"); };
+  std::thread reader([&] {
+    // Pin succeeds, but the pool cannot grow its list of idle chunks.
+    allocations_left = 0;
+    try {
+      (void)pool.Take();
+      assert(false);
+    } catch (const std::bad_alloc&) {
+      allocations_left = -1;
+    }
+    assert(CurrentFatalMode() == FatalMode::kExit);
+  });
+  reader.join();
+  on_free = {};
+  const auto before = RecordedDeviceFailures();
+  pool.StopReserve();
+  assert(RecordedDeviceFailures() == before + 1 && PinnedCount() == 0);
+}
+
 int main() {
+  ReaderCleanupFailure();
   ReleaseNeedsNoMemory();
   allocations = frees = worker_allocations = 0;  // the counts below start here
   auto& pool = SnapshotChunkPool::Instance();

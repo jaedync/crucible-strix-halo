@@ -1494,7 +1494,7 @@ class DFlash2Drafter {
         uint16_t* ptr = nullptr;
         ~StageGuard() {
           if (ptr) {
-            (void)hipDeviceSynchronize();
+            HIP_OK_CLEANUP(hipDeviceSynchronize());
             HIP_OK_CLEANUP(hipFree(ptr));
           }
         }

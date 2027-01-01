@@ -15,6 +15,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #endif
 
 #include <algorithm>
@@ -282,9 +283,7 @@ inline const uint16_t* RowMajorBf16(const GpuLinearRef& lin) {
 #ifdef __HIPCC__
 
 inline void CheckHip(hipError_t err, const char* what) {
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("nemochonk dflash2 HIP error in ") + what + ": " + hipGetErrorString(err));
-  }
+  CheckHipDevice(err, "nemochonk dflash2 HIP error", what);
 }
 
 struct DevBuf {
@@ -325,7 +324,7 @@ struct DevBuf {
   }
   void Reset() noexcept {
     if (ptr) {
-      (void)hipFree(ptr);
+      HIP_OK_CLEANUP(hipFree(ptr));
       ptr = nullptr;
       bytes = 0;
     }
@@ -1130,11 +1129,11 @@ class GpuRuntime {
  private:
   void DestroyGraphExecsOnly() noexcept {
     if (graph_linear_) {
-      (void)hipGraphExecDestroy(graph_linear_);
+      HIP_OK_CLEANUP(hipGraphExecDestroy(graph_linear_));
       graph_linear_ = nullptr;
     }
     if (graph_tree_) {
-      (void)hipGraphExecDestroy(graph_tree_);
+      HIP_OK_CLEANUP(hipGraphExecDestroy(graph_tree_));
       graph_tree_ = nullptr;
     }
   }
@@ -1142,11 +1141,11 @@ class GpuRuntime {
   void DestroyGraphs() noexcept {
     DestroyGraphExecsOnly();
     if (sync_event_) {
-      (void)hipEventDestroy(sync_event_);
+      HIP_OK_CLEANUP(hipEventDestroy(sync_event_));
       sync_event_ = nullptr;
     }
     if (draft_stream_) {
-      (void)hipStreamDestroy(draft_stream_);
+      HIP_OK_CLEANUP(hipStreamDestroy(draft_stream_));
       draft_stream_ = nullptr;
     }
     graph_emb_ = nullptr;
