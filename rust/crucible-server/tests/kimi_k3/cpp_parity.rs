@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const CPP_DIGEST: &str = "9ccb8af1c24e682187b7eda8c3ac8bbf5ae4a6fddaf1d3af612da6b30a186456";
+const CPP_DIGEST: &str = "8a7a3b501a68880e5ed4b50f687f0fe36a9b8397aea6bcb4670900bf789ab3f8";
 const PLANS: usize = 20_000;
 const CONFIGS: usize = 6_000;
 const INVENTORIES: usize = 24;
@@ -351,8 +351,9 @@ fn random_config(random: &mut Random) -> String {
             0 => drop(section.remove(&key)),
             1..3 => {
                 let (name, value) = (word(random, EXTRA), value(random));
-                // The C++ reader lists an index field of K3 as unread. This reader refuses it, so it is not a case.
-                if pro || !name.starts_with("index_") {
+                // The C++ reader lists an index size of K3 as unread. This reader refuses it, so it is not a case.
+                let size = ["index_num_heads", "index_n_heads", "index_head_dim", "index_topk"];
+                if pro || !size.contains(&name.as_str()) {
                     section.insert(name, value);
                 }
             }

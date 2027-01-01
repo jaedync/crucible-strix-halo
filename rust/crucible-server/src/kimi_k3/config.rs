@@ -162,6 +162,9 @@ fn require_equal_copies(fields: &mut Fields, g: &Geometry) -> Result<(), Error> 
     fields.allow_only_int("index_n_heads", g.index_heads)?;
     fields.allow_only_int("index_head_dim", g.index_head_dim)?;
     fields.allow_only_int("index_topk", g.index_topk)?;
+    if !g.has_dsa() {
+        return Ok(());
+    }
     fields.allow_only_int("index_topk_freq", 1)?;
     fields.allow_only_int("index_rope_dim", 0)?;
     fields.allow_only_text("index_k_norm_type", "layernorm")

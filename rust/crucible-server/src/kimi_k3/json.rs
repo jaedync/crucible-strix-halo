@@ -3,6 +3,7 @@
 use super::Error;
 use crate::Value;
 use crucible_chat::pyjson::loads;
+use crucible_chat::surrogates::Scope;
 use indexmap::IndexMap;
 
 /// The level of the deepest value. The root is at level 0.
@@ -21,6 +22,8 @@ pub(super) enum Json<'a> {
 }
 
 pub(super) fn parse(text: &str) -> Result<Json<'_>, Error> {
+    // A lone surrogate is an error here, also in a thread that serves a request and keeps them.
+    let _scope = Scope::request();
     let mut reader = Reader { text, rest: text };
     let value = reader.value(0)?;
     reader.skip_space();

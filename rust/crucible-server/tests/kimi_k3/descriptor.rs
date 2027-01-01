@@ -1,5 +1,6 @@
 //! Layer schedules, geometry bounds and the configuration reader.
 use crate::fixture::*;
+use crucible_chat::surrogates;
 use crucible_server::kimi_k3::config::{parse_config, Descriptor, Variant};
 use crucible_server::kimi_k3::geometry::{AttentionKind, Geometry, MlpKind, Schedule};
 use crucible_server::kimi_k3::Error;
@@ -258,6 +259,9 @@ fn the_variant_and_the_index_must_agree() {
         assert!(with_text(false, key, "0").unwrap().unrecognized_fields.is_empty());
         assert!(with_top(false, key, "null").is_ok());
     }
+    // A mode without a size selects nothing, so it is only an unread field.
+    let mode = with_text(false, "index_topk_freq", "0").unwrap();
+    assert_eq!(mode.unrecognized_fields, ["text_config.index_topk_freq"]);
 
     // The same rule for a descriptor that a caller changes.
     for pro in [false, true] {
@@ -414,6 +418,18 @@ fn an_unknown_text_field_is_reported() {
     assert_eq!(extra.unrecognized_fields, ["text_config.new_gate"]);
     assert!(extra.has_vision);
     assert!(!with_top(false, "vision_config", "null").unwrap().has_vision);
+}
+
+/// A thread that serves a request can hold a block of characters that stand for lone surrogates.
+#[test]
+fn a_lone_surrogate_is_refused_in_each_thread() {
+    let _scope = surrogates::Scope::request();
+    for block in [None, surrogates::candidates().next()] {
+        surrogates::set(block);
+        let config = with_text(false, "new_field", r#""\ud800""#);
+        assert!(matches!(config, Err(Error::Json(_))), "{block:?}");
+        assert_eq!(surrogates::active(), block);
+    }
 }
 
 #[test]
