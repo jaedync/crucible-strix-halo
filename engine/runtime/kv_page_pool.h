@@ -1080,14 +1080,22 @@ class KvPagePool {
            nodes_[probation_leaves_.front()].last_use <= nodes_[protected_leaves_.front()].last_use;
   }
 
-  void RemoveFromEvictionList(uint32_t node_id) noexcept {
+  // The place of a leaf that left its eviction list: `at` is the leaf after it in the list of `tier`.
+  struct LeafGap {
+    EvictionTier tier = EvictionTier::None;
+    std::list<uint32_t>::iterator at{};
+  };
+
+  LeafGap RemoveFromEvictionList(uint32_t node_id) noexcept {
     TreeNode& node = nodes_[node_id];
+    LeafGap gap{node.in_eviction_list, {}};
     if (node.in_eviction_list == EvictionTier::Probation) {
-      probation_leaves_.erase(node.list_it);
+      gap.at = probation_leaves_.erase(node.list_it);
     } else if (node.in_eviction_list == EvictionTier::Protected) {
-      protected_leaves_.erase(node.list_it);
+      gap.at = protected_leaves_.erase(node.list_it);
     }
     node.in_eviction_list = EvictionTier::None;
+    return gap;
   }
 
   // A reload uses the whole prefix, as an open does. The pages of one reload share a stamp, so only the first walk is long.
@@ -1100,20 +1108,26 @@ class KvPagePool {
     AddToEvictionListIfColdLeaf(node_id);
   }
 
-  void AddToEvictionListIfColdLeaf(uint32_t node_id) {
+  void AddToEvictionListIfColdLeaf(uint32_t node_id) { AddToEvictionListIfColdLeaf(node_id, LeafGap{}); }
+  // `near`: where the search for the place starts, when it is in the list of this node. The place does not depend on it.
+  void AddToEvictionListIfColdLeaf(uint32_t node_id, LeafGap near) {
     TreeNode& node = nodes_[node_id];
     if (!node.alive || node.in_eviction_list != EvictionTier::None) return;
     const PageDesc& page = pages_[static_cast<size_t>(node.page_id)];
     if (page.state != PageState::ColdCached || !node.children.empty()) return;
     // Oldest use first. The parent of an evicted leaf is as old as the leaf, so it goes next in its list: the pool gives up
     // one conversation from its end and does not take the end of each one in turn.
+    const EvictionTier tier = node.proven ? EvictionTier::Protected : EvictionTier::Probation;
     auto& leaves = node.proven ? protected_leaves_ : probation_leaves_;
     auto at = leaves.end();
     if (!leaves.empty() && nodes_[leaves.back()].last_use > node.last_use) {
-      at = std::find_if(leaves.begin(), leaves.end(), [&](uint32_t id) { return nodes_[id].last_use >= node.last_use; });
+      // The place is before the first leaf that is not older.
+      at = near.tier == tier ? near.at : leaves.begin();
+      while (at != leaves.begin() && nodes_[*std::prev(at)].last_use >= node.last_use) --at;
+      while (at != leaves.end() && nodes_[*at].last_use < node.last_use) ++at;
     }
     node.list_it = leaves.insert(at, node_id);
-    node.in_eviction_list = node.proven ? EvictionTier::Protected : EvictionTier::Probation;
+    node.in_eviction_list = tier;
   }
 
   void QueueWriteThrough(uint32_t node_id) {
@@ -1277,7 +1291,8 @@ class KvPagePool {
     return dedup_count;
   }
 
-  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id) {
+  // `gap`: the place that the node had in its eviction list. Its parent is as old or newer, so it goes near there.
+  std::optional<GdpCheckpointMeta> DetachColdLeafNode(uint32_t node_id, LeafGap gap) {
     TreeNode& node = nodes_[node_id];
     const uint32_t parent_id = node.parent;
     std::optional<GdpCheckpointMeta> evicted_gdp = node.gdp_checkpoint;
@@ -1304,7 +1319,7 @@ class KvPagePool {
         *it = parent.children.back();
         parent.children.pop_back();
       }
-      AddToEvictionListIfColdLeaf(parent_id);
+      AddToEvictionListIfColdLeaf(parent_id, gap);
     }
     return evicted_gdp;
   }
@@ -1376,8 +1391,7 @@ class KvPagePool {
         AddToEvictionListIfColdLeaf(page.tree_node);
       } else {
         const uint32_t node_id = page.tree_node;
-        RemoveFromEvictionList(node_id);
-        DetachColdLeafNode(node_id);
+        DetachColdLeafNode(node_id, RemoveFromEvictionList(node_id));
         page.state = PageState::Free;
         page.tree_node = kInvalidTreeNode;
         page.partial_len = 0;

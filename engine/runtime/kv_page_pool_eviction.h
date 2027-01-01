@@ -125,14 +125,14 @@ inline EvictResult KvPagePool::EvictOneColdLeaf(PoolClock clock, bool allow_spil
       return EvictResult{};
     }
   }
-  leaves.erase(victim);
+  const LeafGap gap{out.from_probation ? EvictionTier::Probation : EvictionTier::Protected, leaves.erase(victim)};
   ++(out.from_probation ? stats_.probation_evictions : stats_.protected_evictions);
 
   TreeNode& node = nodes_[node_id];
   node.in_eviction_list = EvictionTier::None;
   const int32_t page_id = node.page_id;
   const PageKey key = node.key;
-  out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id);
+  out.evicted_gdp_checkpoint = DetachColdLeafNode(node_id, gap);
 
   PageDesc& page = pages_[static_cast<size_t>(page_id)];
   page.tree_node = kInvalidTreeNode;

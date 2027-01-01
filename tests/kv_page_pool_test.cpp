@@ -10,12 +10,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace crucible;
@@ -439,6 +441,59 @@ void TestProbationBeforeProtectedLruEviction() {
   CHECK(pool.Counts().cold_cached_pages == 0);
   CHECK(pool.Counts().free_pages == 8);
   pool.CheckInvariants();
+}
+
+// Stranded conversations all get the age 0. The pool still gives up all of one before it takes a page of the next one.
+static void TestEqualAgeEvictsWholeConversations() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  std::map<int32_t, uint64_t> owner;
+  for (uint64_t id : {1, 2, 3}) {
+    CHECK(pool.OpenSequence(id, kLocalTenant, MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens), {}, {}, id));
+    for (int block = 0; block < 3; ++block) owner[pool.GetPageTableView(id).page_ids[block]] = id;
+    if (id == 3) CHECK(pool.AttachGdpCheckpoint(id, 2, id, 4096));
+    CHECK(pool.ReleaseSequence(id));
+  }
+  CHECK(pool.ExpireStrandedPages(2.0, {}, [](uint64_t) { return true; }) == 6);
+  std::vector<uint64_t> order;
+  while (pool.ColdLeafCount()) {
+    const auto evicted = pool.EvictOneColdLeaf({}, false, KvPagePool::EvictOrder::LeastRecentlyUsed);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{2, 2, 2, 1, 1, 1, 3, 3, 3}));
+}
+
+// The pages of one round of SSD reloads share an age. The first victim is here the second leaf of the list, because the first
+// one has a partial state. Its parent goes before all leaves of that age, not to the place that the victim had.
+static void TestEqualAgeParentGoesFirst() {
+  KvPagePoolConfig cfg;
+  cfg.total_pages = 16;
+  KvPagePool pool(cfg);
+  std::map<int32_t, uint64_t> owner;
+  for (uint64_t id : {1, 2}) {
+    const auto tokens = MakeTokens(int32_t(id) * 1000, 3 * kKvPageTokens);
+    for (size_t blocks = 1; blocks <= 3; ++blocks) {
+      int32_t page = kInvalidPageId;
+      CHECK(pool.ReloadColdPage(kLocalTenant, std::span(tokens).first(blocks * kKvPageTokens), {}, {}, page));
+      owner[page] = id;
+    }
+  }
+  CHECK(pool.OpenSequence(3, kLocalTenant, MakeTokens(3000, kKvPageTokens), {}, {}, 3));
+  owner[pool.GetPageTableView(3).page_ids[0]] = 3;
+  CHECK(pool.ReleaseSequence(3));
+  bool first = true;
+  pool.SetTailCharge([&](const PageKey&) { return KvPagePool::TailCharge{.count = std::exchange(first, false) ? 1u : 0u}; },
+                     [](KvPagePool::TailStates&) {});
+  std::vector<uint64_t> order;
+  while (pool.ColdLeafCount()) {
+    using Order = KvPagePool::EvictOrder;
+    const auto evicted = pool.EvictOneColdLeaf({}, false, order.empty() ? Order::UnprovenFirst : Order::LeastRecentlyUsed);
+    order.push_back(owner.at(evicted.page_id));
+    pool.CheckInvariants();
+  }
+  CHECK((order == std::vector<uint64_t>{2, 2, 2, 1, 1, 1, 3}));
 }
 
 // 5. SSD spill saturation tests: 0 MB/s, 50 MB/s burst, daily wear cap, queue-full, and thermal >= 73 C.
@@ -2231,6 +2286,8 @@ int main() {
   TestTenantAndMultimodalIsolation();
   TestTenantChainSharesPromptAndIsolatesReply();
   TestProbationBeforeProtectedLruEviction();
+  TestEqualAgeEvictsWholeConversations();
+  TestEqualAgeParentGoesFirst();
   TestSpillBudgetAndPoolSaturation();
   TestStrictFifoAndAntiStarvation();
   TestDeadlockFreedom16ConcurrentGrowingSequences();
