@@ -394,6 +394,13 @@ void TestServeFlags() {
   start.short_streams = 0;
   CHECK_TEXT(ErrorOf([&] { ffi::CheckShortStreams("fam", start, "< --streams"); }),
              "fam serve: --short-ctx requires --short-streams > 0");
+  // A path that starts with two dashes needs a "./" before it.
+  const std::vector<std::string> paths{"--state-dir", "--cache", "--state-dir", "./--cache"};
+  ffi::ServeArgs dashes("fam", paths);
+  CHECK(dashes.Next());
+  CHECK_TEXT(ErrorOf([&] { ffi::ParsePagedServeFlag(dashes, start); }), "fam serve: missing value for --state-dir");
+  CHECK(dashes.Next() && dashes.Is("--cache") && dashes.Next() && ffi::ParsePagedServeFlag(dashes, start));
+  CHECK_TEXT(start.session.state_dir, "./--cache");
   const std::vector<std::string> cut{"--ctx"};
   ffi::ServeArgs missing("fam", cut);
   CHECK(missing.Next());
@@ -651,6 +658,8 @@ void TestInkling2Flags() {
 }
 
 struct Checkpoints {
+  CHECK_TEXT(ErrorOf([&] { start({"--streams", "2", "--state-dir", "--dflash-adaptive"}); }),
+             "inkling2 serve: missing value for --state-dir");
   fs::path root;
   Checkpoints() {
     std::string name = (fs::temp_directory_path() / "plugin-batch-serve-XXXXXX").string();

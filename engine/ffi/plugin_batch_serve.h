@@ -69,7 +69,8 @@ class ServeArgs {
   const std::string& Flag() const { return flag_; }
   bool Is(std::string_view flag) const { return flag_ == flag; }
   std::string_view Value() {
-    if (next_ == args_.size()) Refuse("missing value for " + flag_);
+  // No value starts with two dashes: a flag in its place means that the value is missing. A path can start with "./".
+    if (next_ == args_.size() || args_[next_].starts_with("--")) Refuse("missing value for " + flag_);
     return args_[next_++];
   }
   int Int(int low, int high) { return ParseStrictServeInt(family_, Value(), low, high, flag_); }
@@ -155,7 +156,7 @@ inline bool ParseDraftServeFlag(ServeArgs& args, std::string_view family, bool g
   if (!args.Is("--dflash")) return false;
   const auto dir = args.Value();
   const bool control = std::ranges::any_of(dir, [](unsigned char c) { return c < 32 || c == 127; });
-  if (!gpu_plugin || !start.draft_dir.empty() || dir.empty() || dir.starts_with("--") || dir.size() > 4096 || control)
+  if (!gpu_plugin || !start.draft_dir.empty() || dir.empty() || dir.size() > 4096 || control)
     throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                      std::string(family) + ": --dflash requires one draft directory and the GPU plugin");
   start.draft_dir = std::string(dir);
@@ -163,15 +164,11 @@ inline bool ParseDraftServeFlag(ServeArgs& args, std::string_view family, bool g
 }
 
 // The last step of a flag chain. The host passes the flags of this list to every family, each with a value, and an
-// engine without a use for one skips it. Any other flag is a mistake that must not start the engine with a default,
-// also when it stands where the value of a skipped flag is missing.
+// engine without a use for one skips it. Any other flag is a mistake that must not start the engine with a default.
 inline void SkipOrRefuseServeFlag(ServeArgs& args) {
   constexpr std::string_view kSkipped[] = {"--profile", "--admission-reserve-mib", "--fit", "--kv-cache-dtype"};
-  if (std::ranges::find(kSkipped, args.Flag()) != std::end(kSkipped)) {
-    if (args.Value().starts_with("--")) args.Refuse("missing value for " + args.Flag());
-  } else {
-    args.Refuse("unknown argument: " + args.Flag());
-  }
+  if (std::ranges::find(kSkipped, args.Flag()) == std::end(kSkipped)) args.Refuse("unknown argument: " + args.Flag());
+  (void)args.Value();
 }
 
 inline void CheckShortStreams(std::string_view family, const PluginServeStart& start, const char* bound) {
