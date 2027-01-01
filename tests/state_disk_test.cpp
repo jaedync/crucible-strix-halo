@@ -88,9 +88,24 @@ std::atomic<int> walk_fault_errno = 0, walk_fault_hits = 0;
 std::string walk_fault_mark;
 std::mutex walk_fault_mutex;
 std::map<DIR*, int> walk_fault_seen;
+// While it is not negative: the limit that the thread gets in local_allocations_left at the end of its walk of the folder
+// whose path ends with walk_fault_mark.
+long walk_end_allocations = -1;
 extern "C" struct dirent64* readdir64(DIR* dir) {
   static const auto real = reinterpret_cast<struct dirent64* (*)(DIR*)>(::dlsym(RTLD_NEXT, "readdir64"));
   const int fault = walk_fault_errno.load();
+  if (!fault && walk_end_allocations >= 0) {
+    struct dirent64* const entry = real(dir);
+    if (entry) return entry;
+    const int saved = errno;
+    char link[64], path[4096];
+    std::snprintf(link, sizeof link, "/proc/self/fd/%d", ::dirfd(dir));
+    const ssize_t n = ::readlink(link, path, sizeof path);
+    if (n > 0 && std::string_view(path, size_t(n)).ends_with(walk_fault_mark))
+      local_allocations_left = std::exchange(walk_end_allocations, -1);
+    errno = saved;
+    return nullptr;
+  }
   if (!fault) return real(dir);
   const int saved = errno;  // the caller reads errno after a null return: keep the value it set
   char link[64], path[4096];
@@ -126,6 +141,39 @@ extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr, voi
     return EAGAIN;
   }
   return real(thread, attr, start, arg);
+}
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+// An error while a start reads the folder. The fstatat of the name that ends with stat_fault_name (when it is not empty)
+// fails with EIO. With fstats_left >= 0, the fstat of that file after so many good ones fails in its place. The pread after
+// preads_left good ones (-1: none fails) fails with pread_fault. preads_failed counts the failed reads.
+std::string stat_fault_name;
+std::atomic<long> fstats_left = -1, preads_left = -1, preads_failed = 0;
+int pread_fault = EIO;
+extern "C" int fstat(int fd, struct stat* out) noexcept {
+  if (fstats_left >= 0) {
+    char link[64], path[4096];
+    std::snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    const ssize_t n = ::readlink(link, path, sizeof path);
+    if (n > 0 && std::string_view(path, size_t(n)).ends_with(stat_fault_name) && fstats_left.fetch_sub(1) == 0) {
+      stat_fault_name.clear();
+      errno = EIO;
+      return -1;
+    }
+  }
+  return int(::syscall(SYS_fstat, fd, out));
+}
+extern "C" int fstatat(int dir, const char* name, struct stat* out, int flags) noexcept {
+  if (fstats_left < 0 && !stat_fault_name.empty() && std::string_view(name).ends_with(stat_fault_name)) {
+    errno = EIO;
+    return -1;
+  }
+  return int(::syscall(SYS_newfstatat, dir, name, out, flags));
+}
+extern "C" ssize_t pread(int fd, void* data, size_t bytes, off_t offset) {
+  if (preads_left >= 0 && preads_left.fetch_sub(1) == 0) { ++preads_failed; errno = pread_fault; return -1; }
+  return ::syscall(SYS_pread64, fd, data, bytes, offset);
 }
 #include "../engine/gfx1151/limits.h"
 #include "../engine/runtime/state_disk.h"
@@ -3106,6 +3154,218 @@ std::shared_ptr<TestSnapshot> MakeBlockSnap(const std::vector<int>& hist, uint8_
   return snapshot;
 }
 
+// A stopped tier with two states of one branch. Both list shared_block, and only `longer` lists private_block.
+struct TwoStateTier {
+  Logs logs;
+  StateDiskOptions options;
+  const std::vector<int> prompt;
+  std::shared_ptr<TestSnapshot> shorter, longer;
+  fs::path dir, shared_block, private_block, longer_state;
+  uint64_t bytes = 0;
+
+  explicit TwoStateTier(const std::string& name, int salt = 0) : options(Options("u", logs, name)), prompt(Tokens(400, salt)) {
+    options.block_rows = 128;
+    options.block_head_bytes = 4096;
+    options.block_tail_bytes = 512;
+    shorter = Snapshot(260), longer = Snapshot(390);
+    Disk disk(options);
+    Spill(disk, shorter);
+    Spill(disk, longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 2 && disk.Blocks() == 3);
+    const auto meta = disk.Best(prompt, Policy(), false, Any);
+    assert(meta && meta->blocks.size() == 3);
+    dir = disk.Directory();
+    shared_block = dir / meta->blocks.front(), private_block = dir / meta->blocks.back(), longer_state = dir / meta->name;
+    bytes = DiskFileBytes(dir);
+    assert(disk.Bytes() == bytes);
+  }
+  std::shared_ptr<TestSnapshot> Snapshot(size_t n) const {
+    return MakeBlockSnap({prompt.begin(), prompt.begin() + n}, 12, options.block_head_bytes, options.block_tail_bytes);
+  }
+  void Reads(Disk& disk, const TestSnapshot& want) const {
+    const auto meta = disk.Best(prompt, Policy(), false, Any);
+    assert(meta && StageWait(disk, *meta).state == StageState::Ready);
+    Equal(*disk.Ready(prompt, Policy(), false, Any).snapshot, want);
+  }
+};
+
+// An open error of a start (EACCES here, EMFILE or EIO in service) says nothing about the file, so no good file leaves.
+void RebuildKeepsUnreadableFiles() {
+  if (::geteuid() == 0) return;  // root opens a mode-0000 file
+  TwoStateTier tier("unreadable");
+  for (const auto& path : {tier.shared_block, tier.private_block, tier.longer_state}) {
+    {
+      ScopedChmod guard(path, 0000, 0600);
+      Disk disk(tier.options);
+      assert(fs::exists(path) && DiskFileBytes(tier.dir) == tier.bytes && disk.Bytes() == tier.bytes);
+      assert(disk.Entries() == (path == tier.shared_block ? 0 : 1));
+      assert(tier.logs.Has("state_disk rebuild kept_files=") && tier.logs.Has(" reason=io errno=13"));
+    }
+    Disk recovered(tier.options);
+    assert(recovered.Entries() == 2 && recovered.Blocks() == 3 && recovered.Bytes() == tier.bytes);
+    tier.Reads(recovered, *tier.longer);
+  }
+}
+
+// An I/O error of a start keeps the files too: in the metadata, or in any read of a header. A name without metadata can be a
+// file of the user, so it never leaves for the cap.
+void RebuildKeepsFilesAfterIoErrors() {
+  TwoStateTier tier("io-error");
+  tier.options.io_threads = 1;
+  for (const auto& path : {tier.shared_block, tier.private_block, tier.longer_state}) {
+    // -1: the fstatat. 0 and 1: the fstat at the open, and the fstat for the size.
+    for (const long fstats : {-1, 0, 1}) {
+      fstats_left = fstats;
+      stat_fault_name = path.filename();
+      { Disk disk(tier.options); assert(disk.Entries() == (path == tier.shared_block ? 0 : 1)); }
+      assert(fstats_left == -1 && stat_fault_name.empty() == (fstats >= 0));
+      stat_fault_name.clear();
+      assert(DiskFileBytes(tier.dir) == tier.bytes);
+    }
+  }
+  for (long good = 0;; ++good) {
+    preads_failed = 0;
+    preads_left = good;
+    { const Disk disk(tier.options); }
+    preads_left = -1;
+    assert(DiskFileBytes(tier.dir) == tier.bytes);
+    if (!preads_failed) {
+      assert(good >= 5);  // 3 blocks and 2 states
+      break;
+    }
+    assert(tier.logs.Has("state_disk rebuild kept_files=") && tier.logs.Has(" reason=io errno=5"));
+  }
+  const fs::path pipe = tier.dir / FreeName('0', ".block");
+  assert(::mkfifo(pipe.c_str(), 0600) == 0);
+  stat_fault_name = pipe.filename();
+  {
+    auto options = tier.options;
+    options.budget = tier.bytes - 1;
+    Disk disk(options);
+    assert(fs::is_fifo(pipe) && disk.Entries() == 1 && disk.Bytes() <= options.budget);
+  }
+  stat_fault_name.clear();
+  // A read that a signal interrupts runs again. Then a file with a wrong header is broken, not unreadable.
+  { std::fstream(tier.shared_block, std::ios::in | std::ios::out | std::ios::binary).put('x'); }
+  pread_fault = EINTR;
+  preads_left = 0;
+  { const Disk disk(tier.options); }
+  pread_fault = EIO;
+  assert(preads_left == -1 && !fs::exists(tier.shared_block));
+}
+
+// A start that has no memory from some point of the rebuild on can fail, but it deletes nothing.
+void RebuildWithoutMemoryKeepsFiles() {
+  TwoStateTier tier("no-memory");
+  tier.options.io_threads = 1;  // the reads run on this thread, which has the limit
+  walk_fault_mark = "/no-memory/" + tier.options.directory;
+  size_t failed = 0;
+  for (long after = 0;; ++after) {
+    allocations_failed = 0;
+    walk_end_allocations = after;
+    try {
+      const Disk disk(tier.options);
+    } catch (const std::exception&) {
+      ++failed;
+    }
+    assert(walk_end_allocations == -1);
+    local_allocations_left = -1;
+    assert(DiskFileBytes(tier.dir) == tier.bytes);
+    if (!allocations_failed) break;
+  }
+  assert(failed > 10);
+  Disk recovered(tier.options);
+  assert(recovered.Entries() == 2);
+  tier.Reads(recovered, *tier.longer);
+}
+
+// The cap holds with unreadable files, and the files that this process cannot use leave before a state that it can use.
+void UnreadableFilesYieldToTheCap() {
+  if (::geteuid() == 0) return;
+  {
+    TwoStateTier tier("unreadable-start");
+    tier.options.budget = tier.bytes - fs::file_size(tier.longer_state) - fs::file_size(tier.private_block);
+    ScopedChmod guard(tier.longer_state, 0000, 0600);
+    Disk disk(tier.options);
+    assert(disk.Entries() == 1 && disk.Bytes() == tier.options.budget && DiskFileBytes(tier.dir) == disk.Bytes());
+    assert(!fs::exists(tier.longer_state) && !fs::exists(tier.private_block));
+    tier.Reads(disk, *tier.shorter);
+  }
+  {
+    TwoStateTier tier("unreadable-write");
+    tier.options.budget = tier.bytes;
+    ScopedChmod guard(tier.longer_state, 0000, 0600);
+    Disk disk(tier.options);
+    assert(disk.Entries() == 1 && disk.Bytes() == tier.bytes);
+    Spill(disk, Make(Tokens(10, 500), 4096, 1));
+    assert(disk.Drain(kDrainS) && disk.Entries() == 2 && disk.Stats().evicted == 0);
+    assert(disk.Bytes() == DiskFileBytes(tier.dir) && disk.Bytes() <= tier.options.budget);
+    tier.Reads(disk, *tier.shorter);
+  }
+  {
+    TwoStateTier tier("unreadable-all");
+    tier.options.budget = tier.bytes;
+    for (const auto& item : fs::directory_iterator(tier.dir)) fs::permissions(item.path(), fs::perms::none);
+    fs::permissions(tier.dir / ".lock", fs::perms::owner_read | fs::perms::owner_write);
+    Disk disk(tier.options);
+    assert(disk.Entries() == 0 && disk.Bytes() == tier.bytes && DiskFileBytes(tier.dir) == tier.bytes);
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1);
+    assert(disk.Bytes() == DiskFileBytes(tier.dir) && disk.Bytes() <= tier.options.budget);
+    tier.Reads(disk, *tier.longer);
+  }
+  {
+    TwoStateTier tier("unreadable-count");
+    tier.options.max_states = 1;
+    ScopedChmod guard(tier.longer_state, 0000, 0600);
+    Disk disk(tier.options);
+    assert(disk.Entries() == 1 && !fs::exists(tier.longer_state) && disk.Bytes() == DiskFileBytes(tier.dir));
+    tier.Reads(disk, *tier.shorter);
+  }
+  // Too many states: a state file leaves, and each block that the other state needs stays. (The order of the names depends
+  // on the tokens.)
+  for (int salt = 1; salt <= 4; ++salt) {
+    TwoStateTier tier("unreadable-count-blocks", salt);
+    tier.options.max_states = 1;
+    {
+      ScopedChmod guard(tier.shared_block, 0000, 0600);
+      const Disk disk(tier.options);
+      assert(disk.Entries() == 0);
+    }
+    const Disk recovered(tier.options);
+    assert(recovered.Entries() == 1);
+    fs::remove_all(tier.dir);
+  }
+}
+
+// A write of a state that the start could not read: a refusal keeps each file, and a success counts each file once.
+void UnreadableStateIsWrittenAgain() {
+  if (::geteuid() == 0) return;
+  TwoStateTier tier("unreadable-again");
+  uint64_t free_bytes = 0;
+  tier.options.free_space = [&] { return free_bytes; };
+  {
+    ScopedChmod guard(tier.longer_state, 0000, 0600);
+    Disk disk(tier.options);
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Bytes() == tier.bytes);
+    assert(tier.logs.Has("result=refused reason=full") && DiskFileBytes(tier.dir) == tier.bytes);
+  }
+  free_bytes = uint64_t(1) << 40;
+  {
+    ScopedChmod guard(tier.longer_state, 0000, 0600);
+    Disk disk(tier.options);
+    assert(disk.Entries() == 1);
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 2 && disk.Blocks() == 3);
+    assert(disk.Bytes() == tier.bytes && DiskFileBytes(tier.dir) == tier.bytes);
+    tier.Reads(disk, *tier.longer);
+  }
+  Disk recovered(tier.options);
+  assert(recovered.Entries() == 2 && recovered.Blocks() == 3 && recovered.Bytes() == tier.bytes);
+  tier.Reads(recovered, *tier.longer);
+}
+
 // CRU-H9: OOM-countdown sweep across PrepareWriteBlocks (pins/held), WriteBlock, WriteStateFile (written tracking),
 // and CommitWriteIndex (blocks_, index_, Prune). Every bad_alloc before commit must leave Bytes(), Blocks(), Entries(),
 // pins, refs, and on-disk files exact; every commit must match Stats().written and DiskFileBytes().
@@ -3602,6 +3862,11 @@ int main(int argc, char** argv) {
     else if (name == "ReaderContainsFaults") ReaderContainsFaults();
     else if (name == "ThreadsContainLogFaults") ThreadsContainLogFaults();
     else if (name == "RebuildSkipsLinksAndPipes") RebuildSkipsLinksAndPipes();
+    else if (name == "RebuildKeepsUnreadableFiles") RebuildKeepsUnreadableFiles();
+    else if (name == "RebuildKeepsFilesAfterIoErrors") RebuildKeepsFilesAfterIoErrors();
+    else if (name == "UnreadableStateIsWrittenAgain") UnreadableStateIsWrittenAgain();
+    else if (name == "RebuildWithoutMemoryKeepsFiles") RebuildWithoutMemoryKeepsFiles();
+    else if (name == "UnreadableFilesYieldToTheCap") UnreadableFilesYieldToTheCap();
     else if (name == "ReadRefusesLinksAndPipes") ReadRefusesLinksAndPipes();
     else if (name == "WriteLedgerIsARegularFile") WriteLedgerIsARegularFile();
     else if (name == "SpaceChecksSaturate") SpaceChecksSaturate();
@@ -3636,6 +3901,11 @@ int main(int argc, char** argv) {
   ReaderContainsFaults();
   ThreadsContainLogFaults();
   RebuildSkipsLinksAndPipes();
+  RebuildKeepsUnreadableFiles();
+  RebuildKeepsFilesAfterIoErrors();
+  RebuildWithoutMemoryKeepsFiles();
+  UnreadableFilesYieldToTheCap();
+  UnreadableStateIsWrittenAgain();
   ReadRefusesLinksAndPipes();
   WriteLedgerIsARegularFile();
   SpaceChecksSaturate();
