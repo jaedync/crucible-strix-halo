@@ -66,7 +66,8 @@ The server uses selector confidence and each request’s observed matches to all
 It scores expected output per cycle using a static 16-row tile cost estimate from short C4 EXL3 runs on Radeon 8060S.
 This estimate ignores context length and graph capture overhead.
 The target processes the selected prefixes and one anchor per lane in one packed pass.
-Single requests and exact mode keep their usual linear path. The flag cannot be combined with `--dflash-tree` or `--dflash-adaptive`.
+With one active request, ragged mode uses standard fixed-width linear verification without adaptive width selection.
+Exact mode disables ragged. The flag cannot be combined with `--dflash-tree` or `--dflash-adaptive`.
 
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
