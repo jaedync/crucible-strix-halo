@@ -284,6 +284,31 @@ target_link_libraries(glm5next_unified_kv_test PRIVATE crucible_host Threads::Th
 target_compile_options(glm5next_unified_kv_test PRIVATE -O2 -UNDEBUG)
 add_test(NAME glm5next_unified_kv_test COMMAND glm5next_unified_kv_test)
 
+# Kimi K3 and K3.1 host tests: descriptor and inventory, byte planner, reference operations and tiny forward parity.
+add_executable(kimi_k3_descriptor_test tests/kimi_k3/test_kimi_k3_descriptor.cc)
+target_include_directories(kimi_k3_descriptor_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(kimi_k3_descriptor_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(kimi_k3_descriptor_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME kimi_k3_descriptor_test COMMAND kimi_k3_descriptor_test)
+
+add_executable(kimi_k3_byte_plan_test tests/kimi_k3/test_kimi_k3_byte_plan.cc)
+target_include_directories(kimi_k3_byte_plan_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(kimi_k3_byte_plan_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(kimi_k3_byte_plan_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME kimi_k3_byte_plan_test COMMAND kimi_k3_byte_plan_test)
+
+add_executable(kimi_k3_ref_ops_test tests/kimi_k3/test_kimi_k3_ref_ops.cc)
+target_include_directories(kimi_k3_ref_ops_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(kimi_k3_ref_ops_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(kimi_k3_ref_ops_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME kimi_k3_ref_ops_test COMMAND kimi_k3_ref_ops_test)
+
+add_executable(kimi_k3_forward_test tests/kimi_k3/test_kimi_k3_forward.cc)
+target_include_directories(kimi_k3_forward_test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_link_libraries(kimi_k3_forward_test PRIVATE crucible_host Threads::Threads)
+target_compile_options(kimi_k3_forward_test PRIVATE -O2 -UNDEBUG)
+add_test(NAME kimi_k3_forward_test COMMAND kimi_k3_forward_test)
+
 # DeepSeek-V4.1-Flash (deepseek_v41) pure-host C++20 unit tests and synthetic parity driver.
 add_executable(deepseekv41_config_arena_test tests/deepseekv41/test_deepseekv41_config_arena.cc)
 target_include_directories(deepseekv41_config_arena_test PRIVATE "${CMAKE_SOURCE_DIR}")
