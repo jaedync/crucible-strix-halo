@@ -77,7 +77,7 @@ inline constexpr SwitchInfo kSwitches[] = {
   {"CRUCIBLE_NEMO_TRUNK", K::kProfile, "unset", "model", 0, 0, SR, "Nano full-k54 EXL3 trunk directory (read only; non-exact inference); native_prefill=all (exact MXFP8 plus 4-to-6-bit compact GDP) is ON by default in non-exact mode, override with ,native_prefill[=all|mx8|bf16|fp32_gdp|off]"},
   {"CRUCIBLE_PACKED_ROWS", K::kExactSpeed, "auto", "serve", 0, 20, SR, "packed verify rows: unset auto (16 at C=2..3 and up to 32 on Flash-Next; 24 at C=3 and up to 32 on Qwen4; 8 at C=1); 8..32 fixed"},
   {"CRUCIBLE_PAGED_CUT", K::kExactSpeed, "1", "runtime", 0, 20, SR, "1 (default): with the paged KV pool and join rows, the last launch of a prompt that runs alone passes the last 64-token page boundary and copies the fixed state there for its checkpoint (one more fixed slab on the device); 0: the launch ends at the boundary and the 9 to 72 rows after it take a launch of their own"},
-  {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "0", "layers", 0, 20, SR, "1: fuse Qwen4 int8 HC dots+mix (R=1..16) into a 36/40-WG resident persistent kernel (layers/persistent_decode.h); bitwise equal to unfused HcQ8Dots+HcQ8Mix; 0 (default) unfused"},
+  {"CRUCIBLE_PERSISTENT_DECODE", K::kExactSpeed, "auto", "layers", 0, 20, SR, "unset: fuse Qwen4 int8 HC dots and mix on eligible single rows with lookahead on gfx1151 (clang 24+); 1: enable eligible passes of 1 to 16 rows; 0: keep separate launches"},
   {"CRUCIBLE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},
   {"CRUCIBLE_PERSISTENT_GDN_PREFETCH", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro"},
   {"CRUCIBLE_PERSISTENT_HC_PIPE", K::kBuild, "2", "layers", 0, 0, N, "compile-time macro"},

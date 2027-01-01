@@ -339,8 +339,14 @@ void TestWorkItemScheduleAndCombineCounters() {
 void TestEligibilityAndFallbacks() {
 #ifdef QWEN4_MODEL_TARGET
   static_assert(kMoeSgStageMaxR == 4);
+  static_assert(MoeSgStageGridCap(kMoeB128Stage, 1, 4, 6, false) == 52);
+  static_assert(MoeSgStageGridCap(kMoeB128Stage, 1, 4, 6, true) == 40);
+  static_assert(MoeSgStageGridCap(kMoeB128Stage, 1, 4, 8, false) == 40);
+  static_assert(MoeSgStageGridCap(kMoeB128Stage, 2, 4, 6, false) == 50);
+  static_assert(MoeSgStageGridCap(kMoeB128Hold, 1, 4, 6, false) == 40);
 #else
   static_assert(kMoeSgStageMaxR == 5);
+  static_assert(MoeSgStageGridCap(kMoeB128Stage, 1, 4, 6, false) == 50);
 #endif
   // Clean stock EXL3 supported (kr, ks) pairs at R = 1..kMoeSgStageMaxR with mode 13 are eligible.
   const std::pair<int, int> supported_k[] = {{4, 6}, {4, 8}, {5, 8}, {6, 8}, {3, 7}, {35, 7}, {4, 7}};

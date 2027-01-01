@@ -45,8 +45,8 @@ inline constexpr int kPersistentHcQ8MaxRows = 8;
 inline constexpr int kPersistentHcQ8Tiles = (kRank + kStreams + 15) / 16;
 inline constexpr int kPersistentHcQ8Pad = kPersistentHcQ8Tiles * 16;
 
-// Runtime switch (CRUCIBLE_PERSISTENT_DECODE): default 0 (unfused HcQ8Dots + HcQ8Mix is faster on gfx1151);
-// 1 enables the bitwise-equal 36/40-WG resident PersistentHcQ8Kernel across R=1..16 on Qwen4.
+// Explicit opt-in applies to all eligible row counts. With the switch unset, the engine
+// separately checks single-row occupancy on gfx1151.
 inline bool PersistentDecodeSwitchOn() {
   const char* v = ::crucible::SwitchText("CRUCIBLE_PERSISTENT_DECODE");
   if (!v || !*v) return false;
@@ -74,6 +74,13 @@ constexpr bool PersistentHcQ8Eligible(bool enabled, int R, bool has_q8, int look
                                       bool overlap_active = false) {
   return enabled && !overlap_active && R >= 1 && R <= kPersistentHcQ8Rows && has_q8 &&
          PersistentHcQ8GridWgs(lookahead_blocks, max_resident_wgs) >= 16;
+}
+
+// Only the measured single-row configuration uses automatic fusion. Reserve the lookahead
+// blocks from the 40-block budget and require the whole grid to fit before entering the barrier.
+constexpr bool AutoHcQ8(int rows, int lookahead_blocks, int resident_blocks, bool overlap_active) {
+  return rows == 1 && lookahead_blocks > 0 && resident_blocks >= kPersistentMaxResidentWgs &&
+         PersistentHcQ8Eligible(true, rows, true, lookahead_blocks, kPersistentMaxResidentWgs, overlap_active);
 }
 
 static_assert(kHidden % kPersistentMaxWorkgroups == 0);
@@ -183,8 +190,9 @@ struct PersistentGridBarrier {
       }
       __builtin_trap();
     }
-    __syncthreads();
+    // Every wave must publish its stores before thread zero signals the other blocks.
     __threadfence();
+    __syncthreads();
     if (threadIdx.x == 0) {
       const uint32_t arrived =
           __hip_atomic_fetch_add(count, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;

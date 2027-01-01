@@ -62,9 +62,9 @@ int main() {
   }
   assert(crucible::PrefillMoeTileKmax(crucible::kPrefillMoeK8Half));
   for (const int k : {0,1,2,3,4,9,25,35,55,95}) assert(!crucible::PrefillMoeTileKmax(k));
-  // prefill-rows: the tile path starts at kPrefillMoeTileRows (1,536 on Flash-Next, 3,072 on Qwen4).
-  static_assert(!crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows - 1));
-  static_assert(crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileRows) &&
+  // Qwen4 uses tiles below the plain allocation boundary.
+  static_assert(!crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileLaunchRows - 1));
+  static_assert(crucible::PrefillMoeTileLaunch(crucible::kPrefillMoeTileLaunchRows) &&
                 crucible::PrefillMoeTileLaunch(8192) && crucible::PrefillMoeTileLaunch(8320) &&
                 crucible::PrefillMoeTileLaunch(32768));
   // CRUCIBLE_MOE_DOWN_LIVE: on unless 0; any other word stops the engine.
