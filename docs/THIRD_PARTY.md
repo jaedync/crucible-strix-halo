@@ -87,6 +87,11 @@ The following permissive open-source projects informed clean-room ports, kernel 
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
 | [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
 
+Crucible also credits these public ideas, which came before the related Crucible work:
+
+- [powderluv/plasm](https://github.com/powderluv/plasm) (MIT) showed a 2-bit `lm_head` screen on December 8, 2026 ([commit](https://github.com/powderluv/plasm/commit/350891b)). Crucible added its 2-bit head screen (`engine/exl3/head_screen.h`) on December 15, 2026.
+- `outsider` described the Panel16 weight layout in the `#llms` Discord channel on December 4, 2026, and `sh1roi_` ([Cheblan](https://github.com/Cheblan), author of `faf`) suggested there on December 6, 2026 that an engine pack the weights while it loads them. Crucible added load-time weight packing and its panel prefill kernels (`engine/model/nemochonk/kernels/panel.h`) on December 17, 2026.
+
 The offline MXFP4 converter uses two Apache-2.0 format references:
 
 - [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).

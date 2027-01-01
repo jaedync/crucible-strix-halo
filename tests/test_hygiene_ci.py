@@ -163,88 +163,54 @@ class HygieneScanTests(unittest.TestCase):
         res = hygiene_scan.scan_repo(ROOT, ancestry=not self._is_shallow_repo(ROOT))
         self.assertEqual(res["findings"], [], f"unexpected hygiene findings: {res['findings'][:10]}")
 
-    def test_cleanroom_tracker_and_copyleft_ref_rules_catch_leaks_and_allow_normal_code(self):
+    def test_tracker_id_rule_catches_leaks_and_allows_normal_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             # Construct synthetic strings dynamically so this test stays hygiene-clean itself.
-            cheb = "Cheb" + "lan"
-            peo = "peonist-" + "ai"
-            hal = "halogen-" + "flash-server"
-            (t / "bad_wave_2d.h").write_text("// fast path (" + "W14" + "-28)\n")
-            (t / "bad_wave_1d.h").write_text("// value proj (" + "W15" + "-4)\n")
-            (t / "bad_wave_0pad.h").write_text("// zero-padded (" + "W05" + "-12a)\n")
-            (t / "bad_wave_under.h").write_text("// foo_" + "W2" + "-20_bar\n")
-            (t / "bad_abs_dash.h").write_text("// scout (" + "abs" + "-7 Rank 1)\n")
-            (t / "bad_abs_cap.h").write_text("// scout (" + "Abs" + "3)\n")
-            (t / "bad_copyleft_repo.h").write_text("// from " + cheb + "/faf\n")
-            (t / "bad_copyleft_org.h").write_text("// see https://github.com/" + cheb + "\n")
-            (t / "bad_copyleft_arch.h").write_text("// from " + "faf-" + "archive\n")
-            (t / "bad_copyleft_under.h").write_text("// from my_" + "faf_" + "archive\n")
-            (t / "bad_prop_org.h").write_text("// from " + peo + "\n")
-            (t / "bad_prop_repo.h").write_text("// from " + peo + "/" + hal + "\n")
-            (t / "bad_prop_bare.h").write_text("// from " + hal + "_v2\n")
+            bad = {
+                "bad_wave_2d.h": "// fast path (" + "W14" + "-28)\n",
+                "bad_wave_1d.h": "// value proj (" + "W15" + "-4)\n",
+                "bad_wave_0pad.h": "// zero-padded (" + "W05" + "-12a)\n",
+                "bad_wave_under.h": "// foo_" + "W2" + "-20_bar\n",
+                "bad_abs_dash.h": "// scout (" + "abs" + "-7 Rank 1)\n",
+                "bad_abs_cap.h": "// scout (" + "Abs" + "3)\n",
+            }
+            for name, text in bad.items():
+                (t / name).write_text(text)
             (t / "ok_code.h").write_text(
                 "// W1 W2 W4A16 w1-16 abs(x) abs0 abs1 abs_diff H2D FP16\n"
                 "int w = abs(-42); // w1_proj W2_norm\n"
             )
-            (t / "tools/rival/patches").mkdir(parents=True)
-            (t / "tools/rival/README.md").write_text("Compare against " + cheb + "/faf.\n")
-            (t / "tools/rival/patches/fix.patch").write_text("# Upstream " + cheb + "/faf\n")
-            # Negative allowlist boundary: same-line archive ref or proprietary ref must still fail in tools/rival/.
-            (t / "tools/rival/bad_same_line.md").write_text(
-                "Compare " + cheb + "/faf and " + cheb + "/faf-" + "archive.\n"
+            res = hygiene_scan.scan_repo(t, allow_path=None, vendored_path=None, ancestry=False)
+            self.assertEqual(
+                {(f["path"], f["rule"]) for f in res["findings"]},
+                {(name, "internal-tracker-id") for name in bad},
             )
-            (t / "tools/repro").mkdir(parents=True)
-            (t / "tools/repro/README.md").write_text(
-                "Pack " + peo + "/halogen-qwen3.8-flash-next and image " + peo + "/" + hal + "\n"
-            )
-            (t / "tools/repro/readme_rows.py").write_text("# https://github.com/" + peo + "/" + hal + ".\n")
-            # Negative allowlist boundary: unpinned rival org repo must fail in tools/repro/.
-            (t / "tools/repro/bad_extra.py").write_text("# " + peo + "/halogen-other\n")
 
-            res = hygiene_scan.scan_repo(
-                t,
-                allow_path=ROOT / "tools/ci/hygiene_allow.toml",
-                vendored_path=None,
-                ancestry=False,
+    def test_copyleft_rule_catches_license_headers_and_allows_credit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            spdx, gnu = "SPDX-License-" + "Identifier: ", "GNU " + "{}General Public " + "License"
+            bad = {
+                "bad_agpl.h": "// " + spdx + "AGPL-3.0-only\n",
+                "bad_gpl.py": "# " + spdx + "GPL-2.0-or-later\n",
+                "bad_lgpl_expr.c": "/* " + spdx + "(MIT OR LGPL-2.1-only) */\n",
+                "bad_gnu.txt": gnu.format("") + "\n",
+                "bad_gnu_affero.txt": gnu.format("Affero ") + "\n",
+            }
+            for name, text in bad.items():
+                (t / name).write_text(text)
+            (t / "ok_apache.h").write_text("// " + spdx + "Apache-2.0\n")
+            # A credit that names a project and its license must pass, whatever that license is.
+            (t / "THIRD_PARTY.md").write_text(
+                "Idea from [Cheblan/faf](https://github.com/Cheblan/faf) (AGPL-3.0-only).\n"
+                "Idea from peonist-ai/halogen-flash-server.\n"
             )
-            by_file = {(f["path"], f["rule"]) for f in res["findings"]}
-            for name in ("bad_wave_2d.h", "bad_wave_1d.h", "bad_wave_0pad.h", "bad_wave_under.h", "bad_abs_dash.h", "bad_abs_cap.h"):
-                self.assertIn((name, "internal-tracker-id"), by_file)
-            for name in (
-                "bad_copyleft_repo.h",
-                "bad_copyleft_org.h",
-                "bad_copyleft_arch.h",
-                "bad_copyleft_under.h",
-                "bad_prop_org.h",
-                "bad_prop_repo.h",
-                "bad_prop_bare.h",
-                "tools/rival/bad_same_line.md",
-                "tools/repro/bad_extra.py",
-            ):
-                self.assertIn((name, "copyleft-or-proprietary-ref"), by_file)
-            for ok_path in (
-                "ok_code.h",
-                "tools/rival/README.md",
-                "tools/rival/patches/fix.patch",
-                "tools/repro/README.md",
-                "tools/repro/readme_rows.py",
-            ):
-                self.assertNotIn((ok_path, "internal-tracker-id"), by_file)
-                self.assertNotIn((ok_path, "copyleft-or-proprietary-ref"), by_file)
-            # Negative allowlist check specifically inside allowlisted README.md (same-line leak).
-            (t / "tools/rival/README.md").write_text(
-                "Compare " + cheb + "/faf and " + cheb + "/faf-" + "archive.\n"
+            res = hygiene_scan.scan_repo(t, allow_path=None, vendored_path=None, ancestry=False)
+            self.assertEqual(
+                {(f["path"], f["rule"]) for f in res["findings"]},
+                {(name, "copyleft-license-header") for name in bad},
             )
-            res2 = hygiene_scan.scan_repo(
-                t,
-                allow_path=ROOT / "tools/ci/hygiene_allow.toml",
-                vendored_path=None,
-                ancestry=False,
-            )
-            rival_hits = [f for f in res2["findings"] if f["path"] == "tools/rival/README.md"]
-            self.assertEqual(len(rival_hits), 1)
-            self.assertEqual(rival_hits[0]["rule"], "copyleft-or-proprietary-ref")
 
 
 class LinkAndImportTests(unittest.TestCase):

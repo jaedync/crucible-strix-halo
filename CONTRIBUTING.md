@@ -12,6 +12,7 @@ A contribution enters under the same license.
 Do not copy third-party code without its license and its required notices.
 Do not copy code, coined design names, design documents, or parameter sets from copyleft (`AGPL`, `GPL`) or proprietary repositories into Crucible.
 When a change uses an algorithm, kernel technique, or compatibility rule informed by a permissive open-source project (`MIT`, `Apache-2.0`, `BSD`, `HPND`, `CC0-1.0`), verify its SPDX license and credit the upstream repository, license, and PR or document URL in the pull request description and [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) (plus `NOTICE` when required).
+Credit an idea that you learned from any other public source, such as a chat post or a project with another license, in the same two places: name the person or project and link the source when you can.
 When a rival benchmark requires a local patch to an external binary, check upstream open pull requests first, publish the exact diff under `tools/rival/patches/`, and credit the upstream author and pull request.
 Do not put internal tracker IDs in public code comments.
 Do not include model weights, personal prompts, credentials or private machine details.

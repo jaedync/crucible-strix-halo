@@ -4,7 +4,7 @@
 Enforces repository hygiene directly in the public repo without storing private hostnames or secrets:
 1. Generic structural leak checks across tracked text files (personal home paths, RFC 1918 / RFC 6598
    private IPv4 addresses, mDNS .local hostnames, email addresses, internal agent tracker IDs, and
-   unallowlisted copyleft or proprietary repository references), skipping verified vendored files.
+   copyleft license headers), skipping verified vendored files.
 2. Forbidden private path denylist (ops/, report/, results/, docs/findings/, non-public deploy/, private
    ops/night-runner script patterns).
 3. Git root-commit ancestry guard: HEAD must descend from the public root commit and must never contain
@@ -129,18 +129,13 @@ RULES: tuple[Rule, ...] = (
         "internal agent tracker ID",
     ),
     Rule(
-        "copyleft-or-proprietary-ref",
+        "copyleft-license-header",
         re.compile(
-            r"(?<![A-Za-z0-9])(?:"
-            r"Cheblan/faf(?:[-_]archive)?"
-            r"|Cheblan"
-            r"|faf[-_]archive"
-            r"|peonist[-_]ai(?:/halogen[-_][A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
-            r"|halogen[-_]flash[-_]server"
-            r")(?![A-Za-z0-9])",
+            r"SPDX-License-Identifier:[^\n]*?(?<![A-Za-z])(?:A|L)?GPL-"
+            r"|GNU\s+(?:Affero\s+|Lesser\s+|Library\s+)?General\s+Public\s+License",
             re.IGNORECASE,
         ),
-        "unallowlisted copyleft or proprietary repository reference",
+        "copyleft license header or license text",
     ),
 )
 
