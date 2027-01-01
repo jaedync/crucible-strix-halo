@@ -228,7 +228,6 @@ inline OpenRequest ParseOpenFields(std::string_view json) {
       [&](const std::string& name, st::Scanner& s, OpenRequest& r) {
         if (name == "images") r.images = ParseImages(s);
         else if (name == "constraint") r.constraint = ParseConstraintSpecObj(s);
-        else if (name == "cache_breakpoints") r.cache_breakpoints = ParseCacheBreakpoints(s);
         else if (name == "default_stop") default_stop = ReadFieldBool(s, name);
         else if (name == "slot_context") r.slot_context = ReadFieldInt(s, kCaps.request, name);
         else if (name == "top_logprobs") r.top_logprobs = ReadFieldInt(s, kCaps.request, name);

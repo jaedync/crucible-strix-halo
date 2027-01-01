@@ -740,6 +740,7 @@ void TestSession() {
   std::vector<float> last;
   f::RuntimeSession<SequenceTarget> session(config, f::ModelInfo(config, true, true), config.session,
       std::move(compute), std::move(storage), options, {}, last, 6);
+  CHECK(f::ParseOpenFields(R"({"ids":[2,5],"cache_breakpoints":[1,2]})").cache_breakpoints == Ids({1, 2}));
   auto req = f::ParseOpenFields(R"({"ids":[2,120002,120120,5,6],"max_tokens":11,"spec":7,"top_logprobs":2})");
   size_t cursor = 0;
   for (uint64_t id : {4, 9}) {

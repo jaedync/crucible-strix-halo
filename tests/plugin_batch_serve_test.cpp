@@ -106,6 +106,7 @@ void TestOpenFields() {
                           R"("min_p":0.1,"seed":18446744073709551615,"presence_penalty":1,"frequency_penalty":-1,)"
                           R"("repetition_penalty":1.5,"penalty_prompt":2,"cache_control":"refresh","cache_tail":"guard",)"
                           R"("cache_prefix_tokens":1,"shared_prefix_tokens":2,"draft_q":0.1,"draft_head":"x","rope":"y",)"
+                          R"("cache_breakpoints":[0,1,2],)"
                           R"("mtp_prefix":1,"draft_adapt":1,"draft_detail":1,"lookup":5,"lookup_min":6,"ablate":0,)"
                           R"("tenant":"00000000000000000000000000000000000000000000000000000000000000ff"})");
   CHECK((r.ids == std::vector<int>{1, 2}) && r.max_tokens == 7 && r.spec == 3 && !r.default_stop &&
@@ -113,6 +114,7 @@ void TestOpenFields() {
   CHECK(r.temperature == 0.5 && r.top_k == 4 && r.top_p == 0.9 && r.min_p == 0.1 && r.seed == UINT64_MAX);
   CHECK(r.presence_penalty == 1 && r.frequency_penalty == -1 && r.repetition_penalty == 1.5 && r.penalty_prompt == 2);
   CHECK(r.cache_control == "refresh" && r.cache_prefix_tokens == 1 && r.shared_prefix_tokens == 2);
+  CHECK((r.cache_breakpoints == std::vector<int>{0, 1, 2}));
   CHECK(r.lookup == 5 && r.lookup_min == 6 && !r.ablate && r.tenant[31] == 0xff);
 
   struct Case {
@@ -738,6 +740,27 @@ void TestTenantBoundary(const Checkpoints& checkpoints) {
 
 bool Has(const std::string& line, std::string_view text) { return line.find(text) != std::string::npos; }
 
+// The server sends cache_breakpoints to every family whose ready line offers it.
+void TestCacheBreakpoints(const Checkpoints& checkpoints) {
+  const auto open = [](const std::string& breakpoints) {
+    return R"({"op":"open","request_id":1,"request":{"ids":[3,4],"max_tokens":4,"cache_breakpoints":)" + breakpoints + "}}";
+  };
+  int offered = 0;
+  for (const Family family : kFamilies) {
+    auto run = Start(family, checkpoints.For(family));
+    if (!Has(run->lines[0], R"("cache_breakpoints":true)")) continue;
+    ++offered;
+    CHECK(!run->Send(open("[1,2]")) && Has(run->lines.at(0), R"("event":"opened")"));
+    CHECK((g_mock.opened.cache_breakpoints == std::vector<int>{1, 2}));
+    for (const char* invalid : {"[3]", "[-1]", "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]"}) {
+      run = Start(family, checkpoints.For(family));
+      CHECK(!run->Send(open(invalid)) && Has(run->lines.at(0), "cache_breakpoints") &&
+            run->lines[0].ends_with(R"("recoverable":true})"));
+    }
+  }
+  CHECK(offered >= 2);  // Inkling 2 and Muse-Glimmer always offer it.
+}
+
 void TestLoopContract(const Checkpoints& checkpoints) {
   const std::string open = R"({"op":"open","request_id":1,"request":{"ids":[3,4],"max_tokens":4}})";
   for (const Family family : kFamilies) {
@@ -1104,6 +1127,7 @@ int main() {
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);
+  TestCacheBreakpoints(checkpoints);
   TestLoopContract(checkpoints);
   TestCommandAfterShutdown(checkpoints);
   TestShutdownOutOfMemory(checkpoints);
