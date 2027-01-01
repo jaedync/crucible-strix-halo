@@ -17,11 +17,14 @@
 #include <fstream>
 #include <new>
 #include <random>
+#include <set>
 #include <unistd.h>
 
 static std::atomic<size_t> g_allocations{0};
+static thread_local long g_fail_in = -1;  // The allocations before the one that fails. Negative: none fails.
 [[gnu::noinline]] void* operator new(std::size_t size) {
   ++g_allocations;
+  if (g_fail_in >= 0 && g_fail_in-- == 0) throw std::bad_alloc();
   if (void* p = std::malloc(size ? size : 1)) return p;
   throw std::bad_alloc();
 }
@@ -258,11 +261,11 @@ void TestEnvelope() {
   const Case cases[] = {
       {R"({"op":"ping","op":"ping"})", "duplicate batch command field"},
       {R"({"op":"ping","x":1})", "unknown batch command field: x"},
+      {R"({"cmd":"ping"})", "unknown batch command field: cmd"},
+      {R"({"cmd":"close","request_id":1})", "unknown batch command field: cmd"},
       {R"({"op":"ping","request_id":1})", "ping takes no extra fields"},
       {R"({"op":"open","request_id":0,"request":{}})", "open requires a positive request_id and request object"},
       {R"({"op":"open","request_id":1})", "open requires a positive request_id and request object"},
-      {R"({"cmd":"ping"})", "unknown batch command field: cmd"},
-      {R"({"cmd":"close","request_id":1})", "unknown batch command field: cmd"},
       {R"({"op":"step","request_ids":[]})", "step and verify_step require unique positive request_ids"},
       {R"({"op":"step","request_ids":[1,1]})", "step and verify_step require unique positive request_ids"},
       {R"({"op":"verify_step","request_ids":[0]})", "step and verify_step require unique positive request_ids"},
@@ -453,6 +456,7 @@ struct Mock {
   ffi::Events reply;           // The events of the next step.
   bool poisoned = false, poison_open = false, refuse_open = false, poison_step = false, fatal_step = false, refuse_load = false;
   int settles = 0, closes = 0, slots = 0, ticks = 0;
+  std::set<uint64_t> live;  // The requests that the session opened and did not close.
 };
 Mock g_mock;
 
@@ -481,7 +485,9 @@ class MockSession : public Base {
     e.request_id = id;
     e.slot_generation = id;
     e.slot_context = request.slot_context ? request.slot_context : g_mock.info.context;
-    return {e};
+    ffi::Events out{e};
+    g_mock.live.insert(id);
+    return out;
   }
   ffi::Events Step(const std::vector<uint64_t>& ids) override {
     if (g_mock.fatal_step) throw crucible::FatalError(crucible::FatalKind::kDevice, 3, "device lost");
@@ -498,7 +504,10 @@ class MockSession : public Base {
   ffi::Events SpecStep(uint64_t id) override { return Step({id}); }
   void Settle() override { ++g_mock.settles; }
   void TickMaintenance() override { ++g_mock.ticks; }
-  void Close(uint64_t) override { ++g_mock.closes; }
+  void Close(uint64_t id) override {
+    ++g_mock.closes;
+    g_mock.live.erase(id);
+  }
 };
 
 struct PlainSession final : MockSession<ffi::SessionBackend> {
@@ -617,15 +626,6 @@ void TestMuseDraftFlags() {
   CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);
 }
 
-struct Checkpoints {
-  fs::path root;
-  Checkpoints() {
-    std::string name = (fs::temp_directory_path() / "plugin-batch-serve-XXXXXX").string();
-    CHECK(mkdtemp(name.data()));
-    root = name;
-    Write("glm", R"({"model_type":"glm5_next","architectures":["Glm5NextForCausalLM"],"vocab_size":128,"hidden_size":64,
-      "intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"kv_lora_rank":16,
-      "qk_nope_head_dim":8,"qk_rope_head_dim":8,"v_head_dim":8,"q_lora_rank":16,"index_head_dim":8,"index_n_heads":2,
 // A mistyped flag must stop the start, not change the run without a word.
 void TestInkling2Flags() {
   using namespace ffi::inkling2;
@@ -646,6 +646,15 @@ void TestInkling2Flags() {
   CHECK_TEXT(ErrorOf([&] { start({"--fit"}); }), "inkling2 serve: missing value for --fit");
 }
 
+struct Checkpoints {
+  fs::path root;
+  Checkpoints() {
+    std::string name = (fs::temp_directory_path() / "plugin-batch-serve-XXXXXX").string();
+    CHECK(mkdtemp(name.data()));
+    root = name;
+    Write("glm", R"({"model_type":"glm5_next","architectures":["Glm5NextForCausalLM"],"vocab_size":128,"hidden_size":64,
+      "intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"kv_lora_rank":16,
+      "qk_nope_head_dim":8,"qk_rope_head_dim":8,"v_head_dim":8,"q_lora_rank":16,"index_head_dim":8,"index_n_heads":2,
       "index_topk":4,"index_kpool":4,"kda_num_heads":2,"kda_head_dim":8,"kda_short_conv_kernel":4,"hc_mult":4,
       "num_nextn_predict_layers":0,"max_position_embeddings":512,"eos_token_id":[2],
       "layer_types":["kda","full_attention"],"mlp_layer_types":["dense","dense"]})");
@@ -729,6 +738,26 @@ void TestLoopContract(const Checkpoints& checkpoints) {
     CHECK(run->serve->Finish() == 0);
     const bool settles = family != Family::kInkling2 && family != Family::kGlm;
     CHECK(g_mock.settles == (settles ? 1 : 0));
+  }
+}
+
+// A command after the shutdown must not look like a command that ran and printed nothing.
+void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
+  for (const Family family : kFamilies) {
+    auto run = Start(family, checkpoints.For(family));
+    CHECK(!run->Send(R"({"op":"shutdown"})") && run->lines.size() == 1);
+    CHECK(run->lines[0].starts_with(R"({"event":"batch_end","op":"shutdown",)"));
+    const auto exit = run->Send(R"({"op":"ping"})");
+    if (family == Family::kNemo) CHECK(!exit && run->lines.size() == 2 && Has(run->lines[0], "has ended"));
+    else CHECK(exit == 0 && run->lines.empty());
+    CHECK(run->serve->Finish() == 0);
+
+    // A poisoned loop keeps its own status.
+    if (family == Family::kNemo) continue;
+    run = Start(family, checkpoints.For(family));
+    g_mock.poisoned = true;
+    CHECK(run->Send(R"({"op":"step","request_ids":[1]})") == 1);
+    CHECK(run->Send(R"({"op":"ping"})") == 1 && run->lines.empty());
   }
 }
 
@@ -821,6 +850,45 @@ void TestSlotRelease(const Checkpoints& checkpoints) {
   }
 }
 
+// An allocation can fail at each point of an open. The host closes no request after an error reply, so the session must
+// not keep one.
+void TestOpenOutOfMemory(const Checkpoints& checkpoints) {
+  const auto open = [](int id) {
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
+  };
+  const std::string first = open(1);
+  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm, Family::kDeepseek}) {
+    int refused = 0;
+    for (long allocations = 0;; ++allocations) {
+      auto run = Start(family, checkpoints.For(family));
+      run->lines.reserve(4);
+      bool ended = false;
+      g_fail_in = allocations;
+      try {
+        CHECK(!run->Send(first));
+      } catch (const std::bad_alloc&) {
+        ended = true;  // The batch_end line itself: the C layer ends the loop.
+      }
+      const bool failed = g_fail_in < 0;
+      g_fail_in = -1;
+      if (!failed) break;
+      if (ended) continue;
+      if (Has(run->lines.at(0), "\"opened\"")) {
+        CHECK(g_mock.live.contains(1));
+      } else {
+        ++refused;
+        CHECK(run->lines.at(0).starts_with(R"({"event":"error")"));
+        CHECK(g_mock.live.empty());
+        run->Send(open(2));
+        CHECK(Has(run->lines.at(0), "\"opened\""));
+      }
+      run->Send(open(3));
+      CHECK(Has(run->lines.at(0), "\"opened\"") && g_mock.live.size() == 2);
+    }
+    CHECK(refused > 10);
+  }
+}
+
 // The idle operations drive the maintenance of the session.
 void TestMaintenance(const Checkpoints& checkpoints) {
   for (const Family family : {Family::kGlm, Family::kDeepseek, Family::kNemo}) {
@@ -880,16 +948,18 @@ int main() {
   TestEventLines();
   TestServeFlags();
   TestMuseDraftFlags();
+  TestInkling2Flags();
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);
   TestLoopContract(checkpoints);
+  TestCommandAfterShutdown(checkpoints);
   TestRequestBeforeOp(checkpoints);
   TestPoisonAndFatal(checkpoints);
   TestSlotPolicy(checkpoints);
   TestSlotRelease(checkpoints);
+  TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);
   TestNemoKeepsItsVerifier(checkpoints);
   std::puts("plugin_batch_serve_test: pass");
 }
-  TestInkling2Flags();

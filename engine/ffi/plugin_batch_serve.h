@@ -423,7 +423,7 @@ template <class Family, class Envelope = BatchEnvelope>
 class PluginBatchServe : public ServeBackend {
  public:
   std::optional<int> Command(std::string_view line) final {
-    if (ended_) return std::nullopt;
+    if (ended_) return ExitStatus();
     const double start = SteadyNowSeconds();
     Envelope cmd;
     prefill_restored_ = 0;
@@ -439,7 +439,14 @@ class PluginBatchServe : public ServeBackend {
         end();
         return std::nullopt;
       }
-      EmitEvents(Dispatch(cmd, cursor));
+      const Events events = Dispatch(cmd, cursor);
+      try {
+        EmitEvents(events);
+      } catch (...) {
+        // The client gets an error for this open, so it never closes the request.
+        if (cmd.op == "open" && std::ranges::none_of(events, EndsRequest)) Self().Close(cmd.id);
+        throw;
+      }
     } catch (const FatalError&) {
       throw;
     } catch (const std::exception& e) {
@@ -496,10 +503,14 @@ class PluginBatchServe : public ServeBackend {
                     std::string(label) + "no free slot fits the requested prompt and max_tokens");
     request.slot_context = slots_.Context(slot);
     Self().ValidateOpen(request);
-    const size_t prompt = request.ids.size();
-    Events events = Self().OpenSession(cmd.id, open);
-    slots_.Bind(cmd.id, slot, prompt);
-    return events;
+    // Before the session opens: a lease that cannot be made must not leave a request without one.
+    slots_.Bind(cmd.id, slot, request.ids.size());
+    try {
+      return Self().OpenSession(cmd.id, open);
+    } catch (...) {
+      slots_.Release(cmd.id);
+      throw;
+    }
   }
   struct PlainOpen {
     OpenRequest request;
@@ -562,12 +573,15 @@ class PluginBatchServe : public ServeBackend {
     return {};
   }
 
+  static bool EndsRequest(const Event& e) {
+    return e.kind == CRUCIBLE_EVENT_DONE || e.kind == CRUCIBLE_EVENT_ERROR || e.kind == kEventPaused;
+  }
+
   void EmitEvents(const Events& events) {
     for (const Event& e : events) {
       const auto* lease = slots_.Find(e.request_id);
       Emit(FormatPluginEventJson(e, lease ? lease->context : e.slot_context));
-      if (e.kind == CRUCIBLE_EVENT_DONE || e.kind == CRUCIBLE_EVENT_ERROR || e.kind == kEventPaused)
-        slots_.Release(e.request_id);
+      if (EndsRequest(e)) slots_.Release(e.request_id);
     }
   }
 };

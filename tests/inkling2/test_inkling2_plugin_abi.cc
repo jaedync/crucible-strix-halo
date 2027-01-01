@@ -722,6 +722,9 @@ int main(int argc, char** argv) {
     const std::string shut = R"({"op":"shutdown"})";
     CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
     CHECK(lines.size() == before_shut + 1 && lines[before_shut].find("\"op\":\"shutdown\"") != std::string::npos);
+    // The loop has ended: a later command is refused, not run without a line.
+    CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_E_POISONED);
+    CHECK(lines.size() == before_shut + 1);
 
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);

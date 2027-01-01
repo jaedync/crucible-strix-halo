@@ -92,6 +92,7 @@ enum class FaultMode {
   kServeThrowInCommand,
   kServeBadAllocInFinish,
   kServeEmitLineInCommand,
+  kServeEndsInCommand,
   kArmOomAfterBackendOpen,
 };
 
@@ -100,6 +101,7 @@ struct FaultControl {
   long oom_before_hip = -1;
   std::atomic<int> live_serves{0};
   std::atomic<int> serve_finishes{0};
+  int serve_exit = 0;
 };
 
 FaultControl g_ctrl;
@@ -220,6 +222,7 @@ class MockServe final : public crucible::ffi::ServeBackend {
     if (g_ctrl.mode == FaultMode::kServeEmitLineInCommand) {
       sink_(R"({"event":"batch_end","op":"ping"})");
     }
+    if (g_ctrl.mode == FaultMode::kServeEndsInCommand) return g_ctrl.serve_exit;
     return std::nullopt;
   }
 
@@ -418,6 +421,36 @@ void TestCruH8ServeOperationAndStopOom() {
     CHECK(exit_status == 1);
     CHECK(g_ctrl.live_serves.load() == 0);
   }
+}
+
+// A loop that ended refuses every line, also a malformed one. A shutdown is no failure: the stop after it still flushes
+// the states and reports success.
+void TestCommandsOfAnEndedLoop() {
+  const char* args[] = {"--streams", "1"};
+  crucible_serve_cfg_t cfg{};
+  cfg.struct_size = sizeof cfg;
+  cfg.checkpoint = "mock";
+  cfg.args = args;
+  cfg.n_args = 2;
+  for (const int exit : {0, 1}) {
+    g_ctrl.mode = FaultMode::kNone;
+    g_ctrl.serve_finishes = 0;
+    g_ctrl.serve_exit = exit;
+    crucible_serve_t* serve = nullptr;
+    CHECK_RC(crucible_serve_start(&cfg, NoopLineCb, nullptr, &serve, nullptr), CRUCIBLE_OK);
+    CHECK_RC(crucible_serve_command(serve, "{\n}", 3), CRUCIBLE_E_INVALID_ARGUMENT);
+    CHECK_RC(crucible_serve_command(serve, nullptr, 1), CRUCIBLE_E_INVALID_ARGUMENT);
+    g_ctrl.mode = FaultMode::kServeEndsInCommand;
+    CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
+    CHECK((LastError().find("poisoned") != std::string::npos) == (exit != 0));
+    CHECK_RC(crucible_serve_command(serve, "{}", 2), CRUCIBLE_E_POISONED);
+    CHECK_RC(crucible_serve_command(serve, "{\n}", 3), CRUCIBLE_E_POISONED);
+    CHECK_RC(crucible_serve_command(serve, nullptr, 1), CRUCIBLE_E_POISONED);
+    int32_t status = -1;
+    CHECK_RC(crucible_serve_stop(serve, &status), exit ? CRUCIBLE_E_POISONED : CRUCIBLE_OK);
+    CHECK(status == exit && g_ctrl.serve_finishes.load() == (exit ? 0 : 1) && g_ctrl.live_serves.load() == 0);
+  }
+  g_ctrl.mode = FaultMode::kNone;
 }
 
 // CRU-M1: OOM at session->active.insert must not leak slot 0; interleaved prefill PART_END must not heap-allocate.
@@ -665,6 +698,7 @@ int main(int argc, char** argv) {
   const std::string only = argc > 1 ? argv[1] : "";
   if (only.empty() || only == "h7") TestCruH7HipFailedOomPoisonsEngineAndSession();
   if (only.empty() || only == "h8") TestCruH8ServeOperationAndStopOom();
+  if (only.empty() || only == "ended") TestCommandsOfAnEndedLoop();
   if (only.empty() || only == "m1") TestCruM1SessionOpenOomAndPrefillPartEnd();
   if (only.empty() || only == "m6") TestCruM6LoadUnwindStaleErrorAndCallbackReentrancy();
   std::puts("crucible_c_api_fault_test: PASS");
