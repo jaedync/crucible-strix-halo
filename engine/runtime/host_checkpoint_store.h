@@ -99,6 +99,11 @@ class HostCheckpointStore {
     if (const auto it = grid_.find(cid); it != grid_.end()) it->second.record.shared_use = ++shared_uses_;
   }
   void MarkSharedOffGrid(OffGridEntry& entry) noexcept { entry.record.shared_use = ++shared_uses_; }
+  // A longer hit skips capture at the shared boundary. Only follow full pages of this sequence.
+  void MarkSharedGridPrefix(uint64_t seq, size_t tokens, size_t matched) {
+    if (!tokens || tokens > matched || tokens % kKvPageTokens) return;
+    if (const auto meta = pool_.GetGdpCheckpoint(seq, tokens / kKvPageTokens - 1)) MarkSharedGrid(meta->checkpoint_id);
+  }
 
   struct RecycleScope {
     HostCheckpointStore& store;
@@ -170,9 +175,10 @@ class HostCheckpointStore {
   // Entries can change in place. Only the methods below add, remove or recharge one.
   OffGridList& OffGrid() noexcept { return off_grid_; }
   const OffGridList& OffGrid() const noexcept { return off_grid_; }
-  void TouchOffGrid(OffGridIterator it) noexcept {
+  void TouchOffGrid(OffGridIterator it, bool shared_start = false) noexcept {
     off_grid_.splice(off_grid_.begin(), off_grid_, it);
     it->record.use = {saves_, ++uses_};
+    if (shared_start) MarkSharedOffGrid(*it);
   }
   // The place of an off-grid entry for the text `ids`, before the caller makes room for it. The key names its last full page.
   CheckpointPlace PlaceAfter(const std::optional<PageKey>& last_full_key, std::span<const int32_t> ids) const {
@@ -182,11 +188,12 @@ class HostCheckpointStore {
   void EvictForOffGrid(size_t charge, const std::optional<PageKey>& last_full_key, std::span<const int32_t> ids) {
     EvictFor(charge, std::max(cache_budget_bytes_, 2 * charge), PlaceAfter(last_full_key, ids));
   }
-  void InsertOffGrid(OffGridEntry entry) {
+  void InsertOffGrid(OffGridEntry entry, bool shared_start = false) {
     const auto ranked = Rank(PlaceAfter(entry.last_full_key, entry.TokenCount(), entry.Suffix()));
     entry.record = NewRecord(ranked);
     off_grid_.push_front(std::move(entry));
     off_grid_bytes_ += off_grid_.front().charge;
+    if (shared_start) MarkSharedOffGrid(off_grid_.front());
     EndSave(ranked);
   }
   OffGridIterator EraseOffGrid(OffGridIterator it) {

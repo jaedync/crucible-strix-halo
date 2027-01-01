@@ -230,7 +230,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
   Glm5NextPagedOpenResult OpenSequence(int slot_idx, uint64_t req_id, uint64_t seq_id, const StateTenant& base_tenant,
                                        std::span<const int> prompt_ids, const std::vector<Image>& imgs,
                                        uint32_t /*max_new_tokens*/, std::string_view cache_control, bool allow_hit,
-                                    PrefixUse use = PrefixUse::Prompt) {
+                                    PrefixUse use = PrefixUse::Prompt, size_t shared_prefix_tokens = 0) {
     Glm5NextPagedOpenResult out;
     if (!BeginOpen(slot_idx, seq_id, out.error)) return out;
     out.effective_tenant = cache_control == "bypass" ? BypassTenant() : base_tenant;
@@ -245,12 +245,13 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
       };
       const auto usable = [](const PageKey&, size_t) { return true; };
       ReloadSpilledPrefix(out.effective_tenant, ids, out.image_spans, matches_tail, usable);
-      match = FindPagedMatch(out.effective_tenant, ids, imgs, out.image_spans, /*allow_reload=*/true);
+      match = FindPagedMatch(out.effective_tenant, ids, imgs, out.image_spans, /*allow_reload=*/true, shared_prefix_tokens);
     }
     out.matched_tokens = match.tokens;
     out.admitted = AdmitAndBind(slot_idx, req_id, seq_id, out.effective_tenant, prompt_ids, out.image_spans,
                                 out.matched_tokens, out.error, [&] { return RestoreCheckpoint(slot_idx, match); }, use);
     if (!out.admitted) out.matched_tokens = 0;
+    checkpoints_.MarkSharedGridPrefix(seq_id, shared_prefix_tokens, out.matched_tokens);
     return out;
   }
 
@@ -262,7 +263,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
                                            const StateTenant& base_tenant, std::span<const int> prompt_ids,
                                            const std::vector<Image>& imgs, uint32_t max_new_tokens,
                                            std::string_view cache_control, bool allow_hit, ResetFn&& before_open,
-                                           PrefixUse use = PrefixUse::Prompt) {
+                                           PrefixUse use = PrefixUse::Prompt, size_t shared_prefix_tokens = 0) {
     Glm5NextPagedReopenResult res;
     if (slot_idx < 0 || size_t(slot_idx) >= MaxSlots() || new_seq_id == 0 || prompt_ids.empty() ||
         prompt_ids.size() > size_t(std::numeric_limits<int32_t>::max())) {
@@ -357,7 +358,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
     before_open();
     auto opened = OpenSequence(slot_idx, req_id, new_seq_id, base_tenant, prompt_ids, imgs, max_new_tokens,
-                               cache_control, allow_hit, use);
+                               cache_control, allow_hit, use, shared_prefix_tokens);
     cleanup.active = false;
     if (old_active && !(opened.admitted && new_seq_id == old_seq_id)) {
       ReleaseSequence(-1, old_seq_id, /*keep_in_cache=*/false);
@@ -372,13 +373,14 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
   // Keeps the KDA state after ids (and the rows of a partial last page) for later prompts.
   void CaptureCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& eff_tenant, std::span<const int> ids,
-                         const std::vector<Image>& imgs, bool refresh) {
+                         const std::vector<Image>& imgs, bool refresh, size_t shared_prefix_tokens = 0) {
     PruneOrphans();
     if (ids.empty() || !IsImageSafe(ids.size(), imgs)) return;
     if (ids.size() % kKvPageTokens == 0) {
       CaptureGridCheckpoint(slot_idx, seq_id, ids.size() / kKvPageTokens - 1, refresh);
+      if (ids.size() == shared_prefix_tokens) checkpoints_.MarkSharedGridPrefix(seq_id, ids.size(), ids.size());
     } else {
-      CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, refresh);
+      CaptureOffGridCheckpoint(slot_idx, seq_id, eff_tenant, ids, imgs, refresh, ids.size() == shared_prefix_tokens);
     }
   }
 
@@ -435,7 +437,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
   }
 
   void CaptureOffGridCheckpoint(int slot_idx, uint64_t seq_id, const StateTenant& tenant, std::span<const int> ids,
-                                const std::vector<Image>& imgs, bool refresh) {
+                                const std::vector<Image>& imgs, bool refresh, bool shared) {
     const size_t n = ids.size();
     const int page = int(n / kKvPageTokens), rem = int(n % kKvPageTokens);
     auto images = crucible::glm5next::ExtractGlm5NextCachedImageMeta(imgs, cfg_.vision, n);
@@ -456,7 +458,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
              crucible::glm5next::Glm5NextCachedImageMetaPrefixMatch(c.images, images, n);
     });
     if (same != entries.end()) {
-      checkpoints_.TouchOffGrid(same);
+      checkpoints_.TouchOffGrid(same, shared);
       if (!same->last_full_key) same->last_full_key = last_full_key();
       if (refresh) extract(*same);
       return;
@@ -471,7 +473,7 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
                        .tail_bytes = {},
                        .charge = charge};
     extract(entry);
-    checkpoints_.InsertOffGrid(std::move(entry));
+    checkpoints_.InsertOffGrid(std::move(entry), shared);
   }
 
   bool RestoreCheckpoint(int slot_idx, const Match& match) {
@@ -494,20 +496,21 @@ class Glm5NextPagedKvManager : public PagedKvCoordinator<Glm5NextPagedKvPolicy> 
 
   // ids: the prompt without its last token. allow_reload: read a grid payload from disk when only its page is resident.
   Match FindPagedMatch(const StateTenant& tenant, std::span<const int> ids, const std::vector<Image>& imgs,
-                       std::span<const ImageSpanDesc> spans, bool allow_reload) {
+                       std::span<const ImageSpanDesc> spans, bool allow_reload, size_t shared_prefix_tokens = 0) {
     const PrefixPlan plan = pool_.PlanPrefix(tenant, ids, spans);
     const size_t full_pages = plan.matched_nodes.size();
     Match best;
     auto& entries = checkpoints_.OffGrid();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       const size_t n = it->ids.size(), pages = n / kKvPageTokens;
-      if (n <= best.tokens || pages > full_pages || it->tenant != tenant) continue;
+      if ((n <= best.tokens && n != shared_prefix_tokens) || pages > full_pages || it->tenant != tenant) continue;
       if (!MatchesPrompt(*it, ids, imgs) || !IsImageSafe(n, imgs)) continue;
       // The tail and the KDA state continue the full pages below them, so those pages must be the ones of the capture.
       // A tail inside the first page has no full page to check.
       if (pages > 0 && it->last_full_key &&
           it->last_full_key->prefix_block_hash != plan.matched_hashes[pages - 1]) continue;
-      best = {.tokens = n, .off_grid = it, .grid_id = 0};
+      if (n == shared_prefix_tokens) checkpoints_.MarkSharedOffGrid(*it);
+      if (n > best.tokens) best = {.tokens = n, .off_grid = it, .grid_id = 0};
     }
     // Host state has its own budget. A page can still be resident after its checkpoint left RAM.
     for (size_t b = full_pages; b-- > 0;) {

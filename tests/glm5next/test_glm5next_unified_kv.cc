@@ -415,6 +415,9 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   mgr.MarkWrittenTokens(1, 128);
   mgr.CanonicalizeCompletedBlocks(0, 1, 2);
   mgr.CaptureCheckpoint(0, 1, kLocalTenant, shared, {}, false);
+  CHECK(!mgr.Checkpoints().Grid().begin()->second.record.shared_use);
+  mgr.CaptureCheckpoint(0, 1, kLocalTenant, shared, {}, false, shared.size());
+  CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > 0);
 
   // Request 2 (same tenant) opens concurrently and shares the 2 full prefix pages with zero copies!
   std::vector<int> shared2 = shared;

@@ -404,7 +404,8 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     std::memset(storage.slot_ckpt[0].data(), 0x77, storage.geom.checkpoint_bytes);
     mgr.MarkWrittenTokens(1, 128);
     mgr.CanonicalizeCompletedBlocks(0, 1, 2);
-    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false, 128));
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > 0);
 
     // Same tenant and policy: share both full pages with zero copies and restore the O(1) checkpoint.
     auto shared2 = shared;
@@ -527,7 +528,10 @@ static void TestOffGridCheckpointPartialTailAndMtp() {
   std::memset(storage.slot_ckpt[0].data(), 0x42, storage.geom.checkpoint_bytes);
   mgr.MarkWrittenTokens(1, 100);
   mgr.CanonicalizeCompletedBlocks(0, 1, 1);
-  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false));
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 99));
+  CHECK(!mgr.Checkpoints().OffGrid().front().record.shared_use);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 100));
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > 0);
   mgr.ReleaseSequence(0, 1, true);
 
   auto p2 = p;

@@ -1934,6 +1934,8 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
     for (int turn = 0; turn < 3; ++turn) {
       const auto gen = RunTurn(shared_session, uint64_t(200 + turn), s);
       assert(shared_session.OffGridCheckpointCountForTest() == 3);
+      for (const auto& c : shared_session.CheckpointsForTest().OffGrid())
+        assert((c.record.shared_use != 0) == (c.TokenCount() == 70));
       s.ids.insert(s.ids.end(), gen.begin(), gen.end());
       for (int i = 0; i < 13; ++i) s.ids.push_back(7000 + 31 * turn + i);
     }

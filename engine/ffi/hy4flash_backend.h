@@ -342,6 +342,11 @@ struct Turn {
   bool Finished() const { return stopped || generated >= req.max_tokens || limited || (grammar && grammar->DeadEnd()); }
   bool Cache() const { return req.cache_control != "bypass"; }
   bool Refresh() const { return req.cache_control == "refresh"; }
+  size_t SharedStart() const {
+    if (req.shared_prefix_tokens <= 0 || req.ids.empty()) return 0;
+    // PrefillCheckpoints rounds a hint down and skips cuts inside an image.
+    return AlignSafeCheckpointPos(size_t(req.shared_prefix_tokens), kKvPageTokens, req.ids.size() - 1, images);
+  }
   const sampling::Options& Active() const { return req.phases.Active(base, phase.phase); }
   int DraftLimit(const Options& opts, size_t slots) const {
     if (limited) return 0;
@@ -452,6 +457,7 @@ class RuntimeSession final : public Hy4Session {
     return Mutate([&] {
       auto& slot = model_->Slot(physical);
       turn.cached = match.matched_tokens;
+      kv_.Checkpoints().MarkSharedGridPrefix(turn.slot_generation, turn.SharedStart(), turn.cached);
       turn.tenant = match.effective_tenant;
       if (!turn.cached) slot.Reset(model_->Stream());
       slot.pos = int(turn.cached);
@@ -566,7 +572,7 @@ class RuntimeSession final : public Hy4Session {
   void Capture(Turn& t) {
     if (!t.Cache() || t.limited || t.history.size() <= t.cached) return;
     const auto start = SteadyNowSeconds();
-    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh());
+    kv_.CaptureCheckpoint(t.physical, t.slot_generation, t.tenant, t.history, t.images, t.Refresh(), t.SharedStart());
     t.capture_seconds += SteadyNowSeconds() - start;
   }
   void Release(Turn& t, bool pause, bool capture) {

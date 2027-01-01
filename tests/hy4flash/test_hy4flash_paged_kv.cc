@@ -215,7 +215,7 @@ void TestCheckpoints() {
   CHECK(opened.admitted && !opened.matched_tokens);
   const auto& tenant = opened.effective_tenant;
   auto capture = [&](size_t n) {
-    return m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(n), images);
+    return m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(n), images, false, n);
   };
   const auto key = std::span(ids);
   CHECK(!capture(64));
@@ -232,6 +232,7 @@ void TestCheckpoints() {
   const hy::Hy4RotaryState partial{{60, 61, 61}, 63};
   first.Commit(key.first(66), partial, 35);
   CHECK(capture(66) && capture(66));
+  CHECK(m.Checkpoints().OffGrid().front().record.shared_use == 2);
   CHECK(m.Checkpoints().OffGridCount() == 1);
   auto changed = images;
   changed[0].digest[0]++;
@@ -243,6 +244,7 @@ void TestCheckpoints() {
   m.CanonicalizeCompletedBlocks(0, 1, 2);
   first.Commit(key.first(128), grid, 61);
   CHECK(!capture(66) && capture(128));
+  CHECK(m.Checkpoints().Grid().begin()->second.record.shared_use == 3);
   CHECK(!m.CaptureCheckpoint(1, 1, tenant, key.first(128), images));
   CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images) == 128);
   CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images, "bypass") == 0);
