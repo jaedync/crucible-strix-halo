@@ -712,8 +712,8 @@ class KvSegmentController {
         << R"(,"daily_budget_bytes":)" << DailyBudgetJson(budget.Config())
         << R"(,"write_rate_mb_s":)" << std::setprecision(2) << (spill_store_ ? spill_store_->WriteRateMbPerSec() : 0.0)
         << R"(,"pending_bytes":)" << budget.PendingBytes()
-        << R"(,"pages_spilled_total":)" << pool_.Stats().spills_completed
-        << R"(,"pages_reloaded_total":)" << (spill_store_ ? spill_store_->PagesReloadedTotal() : 0);
+        << R"(,"pages_spilled_total":)" << pool_.Stats().spills_completed;
+    AppendSpillFileCounts(out, spill_store_.get());
     AppendSpillDrops(out, budget.Stats());
     out << '}';
   }
