@@ -57,6 +57,7 @@ inline std::optional<Glm5NextMlaSplitKScratchPlan> PlanGlm5NextMlaSplitKScratch(
 #include "gpu_kda_wy.h"
 #include "gpu_mhc_kernels.h"
 #include "gpu_mla_dsa_kernels.h"
+#include "gpu_absorb_query.h"
 #include "gpu_dsa_fast_kernels.h"
 #include "gpu_moe_kernels.h"
 #include "gpu_moe_rows.h"
@@ -343,18 +344,18 @@ inline bool LaunchMlaSplitKSparseWmma(const float* q_ptr, const __half* w_uk_f16
   float* o_part = ws.mla_o_lat;
 
   const dim3 abs_grid(static_cast<unsigned>(nh), 2u);
+  auto absorb = [&]<int Cap>() {
+    hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<Cap>, abs_grid, dim3(kGlm5AbsorbQThreads<Cap>), 0, stream,
+                       q_ptr, w_uk_f16, chunk, nh, Dq, qabs_bf16);
+  };
   if (chunk == 1) {
-    hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<1>, abs_grid, dim3(256), 0, stream, q_ptr, w_uk_f16, chunk,
-                       nh, Dq, qabs_bf16);
+    absorb.template operator()<1>();
   } else if (chunk <= 4) {
-    hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<4>, abs_grid, dim3(256), 0, stream, q_ptr, w_uk_f16, chunk,
-                       nh, Dq, qabs_bf16);
+    absorb.template operator()<4>();
   } else if (chunk <= 8) {
-    hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<8>, abs_grid, dim3(256), 0, stream, q_ptr, w_uk_f16, chunk,
-                       nh, Dq, qabs_bf16);
+    absorb.template operator()<8>();
   } else {
-    hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<16>, abs_grid, dim3(256), 0, stream, q_ptr, w_uk_f16, chunk,
-                       nh, Dq, qabs_bf16);
+    absorb.template operator()<16>();
   }
 
   hipLaunchKernelGGL(Glm5NextMlaFlash64HeadSplitKWmmaKernel,
@@ -2167,8 +2168,9 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
   float* d_g = b;
   float* d_u = c;
   float* d_mid = a;
+  auto dense = [](const Glm5NextLinearRef& w) { return w.dense_w && !w.IsExl3() && !w.IsDenseF16(); };
   auto linear = [&](const Glm5NextLinearRef& w, const float* x, int rows, int cols, float* y, bool force_fp32 = false) {
-    if (w.dense_w && !w.IsExl3() && !w.IsDenseF16()) {
+    if (dense(w)) {
       // B holds every full-width result except the up projection and split Q/K/V.
       // Those use C, so only the unused tail of the A input is safe to overwrite.
       const size_t used = y == b ? 0 : CheckedMul3(rows, w.in_dim, sizeof(float));
@@ -2179,6 +2181,24 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
       LaunchGlm5NextLinear(w, x, rows, cols, y, ws.exl3, stream);
     }
   };
+  // Consecutive projections of one input in A, with equal shapes. If the tail of A has space for the packed input and
+  // weight, all of them pack there, and the packed input of the first one stays valid for the others.
+  auto linears = [&](std::initializer_list<std::pair<const Glm5NextLinearRef*, float*>> group, const float* x, int rows,
+                     int cols) {
+    const int width = group.begin()->first->in_dim;
+    const size_t used = CheckedMul3(rows, width, sizeof(float));
+    const bool share = x == a && CheckedMul3(size_t(rows) + cols, width, sizeof(__half)) <= layout.panel_bytes - used &&
+                       std::all_of(group.begin(), group.end(),
+                                   [&](const auto& p) { return dense(*p.first) && p.first->in_dim == width; });
+    for (const auto& [w, y] : group) {
+      if (share) {
+        LaunchGlm5NextVisionDense(w->dense_w, w->bias, x, rows, cols, w->in_dim, y, stream, a + used / sizeof(float),
+                                  layout.panel_bytes - used, /*x_packed=*/w != group.begin()->first);
+      } else {
+        linear(*w, x, rows, cols, y);
+      }
+    }
+  };
 
   const size_t nh_elems = CheckedMulBytes(N_u, H_u);
   const size_t ni_elems = CheckedMulBytes(N_u, I_u);
@@ -2187,9 +2207,7 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_x, blk.norm1, N,
                        H, v.rms_norm_eps, d_norm);
     if (blk.split_qkv) {
-      linear(blk.q_proj, d_norm, N, H, d_q);
-      linear(blk.k_proj, d_norm, N, H, d_k);
-      linear(blk.v_proj, d_norm, N, H, d_vv);
+      linears({{&blk.q_proj, d_q}, {&blk.k_proj, d_k}, {&blk.v_proj, d_vv}}, d_norm, N, H);
       hipLaunchKernelGGL(Glm5NextVisionConcatQkvKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_q, d_k,
                          d_vv, N, H, d_qkv);
     } else {
@@ -2205,8 +2223,7 @@ inline std::vector<float> Glm5NextEncodeVisionGpu(const Glm5NextDeviceWeights& d
 
     hipLaunchKernelGGL(Glm5NextRmsNormKernel, dim3(static_cast<unsigned>(N)), dim3(256), 0, stream, d_x, blk.norm2, N,
                        H, v.rms_norm_eps, d_norm);
-    linear(blk.mlp_gate, d_norm, N, I, d_g);
-    linear(blk.mlp_up, d_norm, N, I, d_u);
+    linears({{&blk.mlp_gate, d_g}, {&blk.mlp_up, d_u}}, d_norm, N, I);
     hipLaunchKernelGGL(Glm5NextClampedSwiGluKernel, dim3(static_cast<unsigned>((ni_elems + 255u) / 256u)), dim3(256), 0,
                        stream, d_g, d_u, ni_elems, v.swiglu_limit, d_mid);
     linear(blk.mlp_down, d_mid, N, H, d_proj);
@@ -2265,18 +2282,25 @@ __global__ void __launch_bounds__(256) Glm5NextArgmaxRowsKernel(
   int best_i = 0;
   int found = 0;
   int bad = 0;
-  for (int i = tid; i < vocab; i += 256) {
-    const float v = row[i];
+  auto take = [&](float v, int i) {
     if (isnan(v) || v == INFINITY) {
       bad = 1;
-    } else if (isfinite(v)) {
-      if (!found || v > best_v) {
-        found = 1;
-        best_v = v;
-        best_i = i;
-      }
+    } else if (isfinite(v) && (!found || v > best_v)) {
+      found = 1;
+      best_v = v;
+      best_i = i;
     }
+  };
+  // A thread reads four neighbors at a time, in ascending order, so a tie keeps the smaller index. A row can start at
+  // any float, so memcpy loads them.
+  const unsigned whole = static_cast<unsigned>(vocab) & ~3u;
+  for (unsigned i = threadIdx.x * 4; i < whole; i += 1024) {
+    float v[4];
+    __builtin_memcpy(v, row + i, sizeof(v));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) take(v[k], static_cast<int>(i) + k);
   }
+  if (whole + threadIdx.x < static_cast<unsigned>(vocab)) take(row[whole + tid], static_cast<int>(whole) + tid);
   for (int o = 16; o > 0; o >>= 1) {
     const float ov = __shfl_xor(best_v, o, 32);
     const int oi = __shfl_xor(best_i, o, 32);
