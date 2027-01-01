@@ -177,10 +177,14 @@ impl Slots {
         ticket
     }
 
-    /// A free slot belongs to this ticket.
-    fn owns(&self, ticket: u64) -> bool {
+    /// Choose a victim for this waiter, unless a free slot belongs to it. The lock covers the check and the choice, so no
+    /// slot becomes free between them. Lock order: the slots, then the entries of `Unkeyed`.
+    fn unless_owned<T>(&self, ticket: u64, choose: impl FnOnce() -> Option<T>) -> Option<T> {
         let state = self.lock();
-        state.line.iter().position(|&t| t == ticket).is_some_and(|place| state.free > place)
+        let owned = state.line.iter().position(|&t| t == ticket).is_some_and(|place| state.free > place);
+        let victim = if owned { None } else { choose() };
+        drop(state);
+        victim
     }
 
     /// Wait for a slot with a ticket of `join`. The ticket leaves the line with the slot, or at the time limit.
@@ -259,7 +263,7 @@ impl Deadlines {
         self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (deadline, stream)| {
             let late = *deadline <= now;
             if late {
-                let _ = stream.shutdown(Shutdown::Both);
+                cut(stream);
             }
             !late
         });
@@ -285,6 +289,12 @@ pub fn address_key(address: Option<&str>) -> String {
         }
         Err(_) => a.to_string(),
     }
+}
+
+/// Shut down a connection whose entry goes. The caller holds the lock of the entry.
+fn cut(stream: &TcpStream) {
+    step("cut");
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 /// Unkeyed: the connections that have not passed the key check, oldest first.
@@ -324,7 +334,7 @@ impl Unkeyed {
         let mut out = vec![];
         items.retain(|(i, _, _, s)| {
             if drop.contains(i) {
-                let _ = s.shutdown(Shutdown::Both);
+                cut(s);
                 out.push(s.clone());
                 false
             } else {
@@ -363,7 +373,7 @@ impl Unkeyed {
             items.iter().position(|(_, _, t, _)| now - t >= tunables::get().unkeyed_grace_seconds)?
         };
         let victim = items.remove(index).3;
-        let _ = victim.shutdown(Shutdown::Both);
+        cut(&victim);
         Some(victim)
     }
 
@@ -470,6 +480,24 @@ fn leaves_in_backlog(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM))
 }
 
+/// The failed calls of the accept loop.
+struct AcceptFailures {
+    next_log: f64,
+}
+
+impl AcceptFailures {
+    /// True when the loop must wait for a file or for memory. Writes a log line at most once in ACCEPT_LOG_SECONDS.
+    fn must_wait(&mut self, error: &std::io::Error, log: &dyn crate::service::Log) -> bool {
+        let waits = leaves_in_backlog(error);
+        let now = monotonic();
+        if waits && now >= self.next_log {
+            self.next_log = now + ACCEPT_LOG_SECONDS;
+            log.stderr(&format!("server error: cannot accept connections: {error}\n"));
+        }
+        waits
+    }
+}
+
 /// The server side of handler_for(service).
 pub struct Server {
     pub service: Arc<Service>,
@@ -523,7 +551,7 @@ impl Server {
         use std::os::fd::AsRawFd;
         const POLL_MS: i32 = 50;
         let fd = listener.as_raw_fd();
-        let mut next_log = f64::NEG_INFINITY;
+        let mut failures = AcceptFailures { next_log: f64::NEG_INFINITY };
         while !self.stop.load(Ordering::SeqCst) {
             self.alive_at.store(monotonic().to_bits(), Ordering::SeqCst);
             let mut item = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -534,16 +562,12 @@ impl Server {
             }
             match listener.accept() {
                 Ok((stream, _)) => self.dispatch_accepted(stream),
-                Err(err) if leaves_in_backlog(&err) => {
-                    // The next poll returns at once for the same connection, so wait here for a file to close.
-                    let now = monotonic();
-                    if now >= next_log {
-                        next_log = now + ACCEPT_LOG_SECONDS;
-                        self.service.log.stderr(&format!("server error: cannot accept connections: {err}\n"));
+                Err(err) => {
+                    if failures.must_wait(&err, self.service.log.as_ref()) {
+                        // The next poll returns at once for the same connection, so wait here.
+                        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
                     }
-                    std::thread::sleep(Duration::from_millis(POLL_MS as u64));
                 }
-                Err(_) => {}
             }
         }
     }
@@ -621,8 +645,12 @@ impl Server {
 
     fn acquire_slot_after_unkeyed_eviction(self: &Arc<Self>, ticket: u64) -> Option<SlotPermit> {
         let unkeyed = self.unkeyed.as_ref()?;
-        // With a slot that became free since the accept loop looked, the waiter needs no victim.
-        let evicted = !self.slots.owns(ticket) && unkeyed.for_room().is_some();
+        // A slot can become free after the accept loop looked. Then the waiter needs no victim.
+        let victim = self.slots.unless_owned(ticket, || {
+            step("room");
+            unkeyed.for_room()
+        });
+        let evicted = victim.is_some();
         let wait = if evicted { EVICTION_WAIT_SECONDS } else { self.tunables().unkeyed_room_wait_seconds };
         step("line");
         self.slots.wait(ticket, wait).then(|| SlotPermit::new(self.clone()))
@@ -978,6 +1006,38 @@ mod tests {
         slots.leave(first);
         assert_eq!(served.recv_timeout(Duration::from_secs(20)), Ok(true));
         assert!(!slots.wait(second, 0.0), "a ticket is good for one slot");
+    }
+
+    #[derive(Default)]
+    struct Lines(Mutex<Vec<String>>);
+
+    impl crate::service::Log for Lines {
+        fn emit(&self, _line: &str) {}
+        fn stderr(&self, text: &str) {
+            self.0.lock().unwrap().push(text.into());
+        }
+    }
+
+    /// The accept loop waits after each error that leaves the connection in the backlog, and writes a line in each
+    /// interval of 10 seconds. Another error is the end of one connection, so the loop goes on at once.
+    #[test]
+    fn a_failed_accept_waits_and_writes_one_line_in_each_interval() {
+        use crate::pyval::TEST_MONOTONIC;
+        let previous = TEST_MONOTONIC.get();
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let (log, mut failures) = (Lines::default(), AcceptFailures { next_log: f64::NEG_INFINITY });
+            let error = std::io::Error::from_raw_os_error(code);
+            let other = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+            for (time, lines) in [(100.0, 1), (100.0, 1), (109.5, 1), (110.0, 2), (119.5, 2), (120.0, 3), (500.0, 4)] {
+                TEST_MONOTONIC.set(Some(time));
+                assert!(!failures.must_wait(&other, &log));
+                assert!(failures.must_wait(&error, &log), "{error}");
+                let written = log.0.lock().unwrap();
+                assert_eq!(written.len(), lines, "{error} at {time}");
+                assert!(written.iter().all(|line| line.contains(&error.to_string())), "{written:?}");
+            }
+        }
+        TEST_MONOTONIC.set(previous);
     }
 
     /// The server is full, and a waiter stands in line. The slot that becomes free is for the waiter, not for the next

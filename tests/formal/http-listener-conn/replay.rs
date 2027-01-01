@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::thread::JoinHandle;
 
+const SCRIPTED: &str = "scripted panic";
 const WAIT: Duration = Duration::from_secs(20);
 const BODY: &str = r#"{"messages":[{"role":"user","content":"Go"}],"max_tokens":4,"enable_thinking":false}"#;
 /// Bytes after the body: an empty line, as old clients send it, and the next request.
@@ -88,6 +89,12 @@ impl Pad {
         assert!(!late.timed_out(), "the thread reaches no stop");
         state.at
     }
+    /// Let the thread run to its end.
+    fn open(&self) {
+        self.state.lock().unwrap().free = true;
+        self.cv.notify_all();
+    }
+
     fn go(&self, go: Go) -> &'static str {
         let mut state = self.state.lock().unwrap();
         assert_ne!(state.at, "exited", "the thread has ended");
@@ -122,7 +129,7 @@ impl Job for Probe {
                     "event" => "done", "finish_reason" => "stop", "prompt_tokens" => 3, "completion_tokens" => 0
                 })))
             }
-            Go::Panic => std::panic::resume_unwind(Box::new("scripted panic")),
+            Go::Panic => std::panic::resume_unwind(Box::new(SCRIPTED)),
         }
     }
     fn cancel(&self) {
@@ -136,7 +143,8 @@ impl Backend for Engine {
     fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
         unreachable!("the handler uses submit_checked")
     }
-    /// sched/batch_backend.rs, check_submission: a caller that left gets no job.
+    /// A copy of the rule of check_submission (sched/batch_backend.rs): a caller that left gets no job. The tests of the
+    /// real queue are `cancelled_submission_*` in that file.
     fn submit_checked(&self, _: &[i64], _: &Request, _: &Dict, gone: &mut dyn FnMut() -> bool) -> Res<JobRef> {
         stop("submit");
         if gone() {
@@ -251,6 +259,27 @@ struct Run {
     ticket: u64,
     id: u64,
     answered: bool,
+    /// The trace had the panic of this handler.
+    scripted: bool,
+}
+
+/// Another thread holds the lock now.
+fn held<T>(lock: &Mutex<T>) -> bool {
+    matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Go on to the next stop of the model. The stops before it are inside one locked step, so their locks must be held.
+fn go_on(pad: &Pad, server: &Server) -> &'static str {
+    loop {
+        match pad.go(Go::On) {
+            "room" => assert!(held(&server.slots.state), "a slot can become free before the waiter chooses a victim"),
+            "cut" => {
+                let items = &server.unkeyed.as_ref().unwrap().items;
+                assert!(held(items), "a connection without an entry has an open socket");
+            }
+            at => return at,
+        }
+    }
 }
 
 struct Replay<'t> {
@@ -260,30 +289,35 @@ struct Replay<'t> {
     steps: &'t [Value],
 }
 
+/// A server with a key file, `slots` connections and `places` in the line.
+fn server(slots: usize, places: usize) -> Arc<Server> {
+    let service = Service::new(
+        Arc::new(Engine),
+        Arc::new(TestTokenizer),
+        ServiceOptions::default(),
+        Some(Arc::new(Key)),
+        None,
+        Arc::new(QuietLog),
+    );
+    Arc::new(Server {
+        service: Arc::new(service),
+        slots: Slots::new(slots),
+        waiters: Slots::new(places),
+        // The trace runs the work of the http-deadlines thread.
+        deadlines: Arc::new(Deadlines { started: AtomicBool::new(true), ..Default::default() }),
+        unkeyed: Some(Unkeyed { per_address_override: Some(1), ..Default::default() }),
+        next_id: AtomicU64::new(1),
+        stop: AtomicBool::new(false),
+        alive_at: AtomicU64::new(0),
+        tunables_override: None,
+    })
+}
+
 impl<'t> Replay<'t> {
     fn new(steps: &'t [Value]) -> Replay<'t> {
-        let service = Service::new(
-            Arc::new(Engine),
-            Arc::new(TestTokenizer),
-            ServiceOptions::default(),
-            Some(Arc::new(Key)),
-            None,
-            Arc::new(QuietLog),
-        );
-        let server = Server {
-            service: Arc::new(service),
-            slots: Slots::new(number(get(&steps[0], "free"))),
-            waiters: Slots::new(number(get(&steps[0], "places"))),
-            // The trace runs the work of the http-deadlines thread.
-            deadlines: Arc::new(Deadlines { started: AtomicBool::new(true), ..Default::default() }),
-            unkeyed: Some(Unkeyed { per_address_override: Some(1), ..Default::default() }),
-            next_id: AtomicU64::new(1),
-            stop: AtomicBool::new(false),
-            alive_at: AtomicU64::new(0),
-            tunables_override: None,
-        };
+        let start = |key| number(get(&steps[0], key));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        Replay { server: Arc::new(server), listener, runs: vec![], steps }
+        Replay { server: server(start("free"), start("places")), listener, runs: vec![], steps }
     }
 
     /// What a later action of connection `c` picks. The client sends its key and has its address before that action.
@@ -313,7 +347,7 @@ impl<'t> Replay<'t> {
             }));
             Ok(())
         });
-        self.runs.push(Run { pad, client, side, thread, ticket, id: 0, answered: false });
+        self.runs.push(Run { pad, client, side, thread, ticket, id: 0, answered: false, scripted: false });
     }
 
     /// Run the code that the action stands for.
@@ -337,11 +371,11 @@ impl<'t> Replay<'t> {
         match name {
             "evict" | "take" | "giveUp" | "leaveLine" | "readHead" | "readBody" | "submit" | "poll" | "clean"
             | "release" => {
-                run.pad.go(Go::On);
+                go_on(&run.pad, &server);
             }
             "begin" => {
                 run.id = server.next_id.load(Ordering::SeqCst);
-                run.pad.go(Go::On);
+                go_on(&run.pad, &server);
                 // Only `age` makes an entry old.
                 set_time(&server, run.id, f64::INFINITY);
             }
@@ -356,6 +390,7 @@ impl<'t> Replay<'t> {
                 run.pad.go(Go::Done { looks });
             }
             "panic" => {
+                run.scripted = true;
                 run.pad.go(Go::Panic);
             }
             "expire" => {
@@ -420,12 +455,17 @@ impl<'t> Replay<'t> {
         }
     }
 
-    fn end(self) {
-        for run in self.runs {
-            run.pad.state.lock().unwrap().free = true;
-            run.pad.cv.notify_all();
+    /// Let each thread run to its end. Only a handler with a panic in the trace can end with one, and with that one.
+    fn end(self, trace: usize) {
+        for (index, run) in self.runs.into_iter().enumerate() {
+            run.pad.open();
             let _ = run.side.shutdown(Shutdown::Both);
-            run.thread.into_iter().for_each(|thread| drop(thread.join()));
+            let Some(thread) = run.thread else { continue };
+            let panic = thread.join().err().map(|payload| match payload.downcast::<&str>() {
+                Ok(text) => text.to_string(),
+                Err(payload) => payload.downcast::<String>().map_or("no text".into(), |text| *text),
+            });
+            assert_eq!(panic.as_deref(), run.scripted.then_some(SCRIPTED), "trace {trace}, connection {}", index + 1);
         }
     }
 }
@@ -473,6 +513,69 @@ impl Run {
     }
 }
 
+/// Run `work` on a thread that stops at the `step` calls.
+fn gated(work: impl FnOnce() + Send + 'static) -> (Arc<Pad>, JoinHandle<()>) {
+    let pad = Arc::<Pad>::default();
+    let place = pad.clone();
+    let thread = std::thread::spawn(move || {
+        let _exit = Exit(place.clone());
+        PAD.set(Some(place));
+        work();
+    });
+    (pad, thread)
+}
+
+/// Connection 1 ends, and connection 2 gets old, while waiter 3 is between its look for a slot and its look for a
+/// victim. Waiter 3 then has the slot of connection 1, and must not shut down connection 2.
+#[test]
+fn no_slot_becomes_free_between_the_check_and_the_choice_of_a_victim() {
+    let (server, listener) = (server(0, 1), TcpListener::bind("127.0.0.1:0").unwrap());
+    let connection = || {
+        let client = connect(listener.local_addr().unwrap(), 1);
+        (client, listener.accept().unwrap().0)
+    };
+    let (_second, side) = connection();
+    let side = Arc::new(side);
+    server.unkeyed.as_ref().unwrap().add(2, &side, Some("127.0.0.1"));
+    set_time(&server, 2, f64::INFINITY);
+    let (third, stream) = connection();
+    let mut waiter = None;
+    server.dispatch_accepted_with(stream, |task| {
+        waiter = Some(gated(task));
+        Ok(())
+    });
+    let (pad, thread) = waiter.unwrap();
+    assert_eq!(pad.wait(), "room");
+    assert!(held(&server.slots.state), "a slot can become free before the waiter chooses a victim");
+    let first = server.clone();
+    let release = std::thread::spawn(move || first.slots.release());
+    assert_eq!(pad.go(Go::On), "line");
+    release.join().unwrap();
+    set_time(&server, 2, f64::NEG_INFINITY);
+    assert_eq!((pad.go(Go::On), pad.go(Go::On)), ("leave", "begin"));
+    assert!(!is_cut(&side));
+    drop(third);
+    pad.open();
+    thread.join().unwrap();
+}
+
+/// A handler that finds no entry after its deadline must find the socket cut.
+#[test]
+fn a_deadline_cuts_the_socket_under_the_lock_of_its_entry() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = connect(listener.local_addr().unwrap(), 1);
+    let side = Arc::new(listener.accept().unwrap().0);
+    let deadlines = Arc::new(Deadlines { started: AtomicBool::new(true), ..Default::default() });
+    deadlines.watch(1, &side, 0.0);
+    let late = deadlines.clone();
+    let (pad, thread) = gated(move || late.expire(f64::INFINITY));
+    assert_eq!(pad.wait(), "cut");
+    assert!(held(&deadlines.map), "a connection without an entry has an open socket");
+    assert_eq!(pad.go(Go::On), "exited");
+    assert!(is_cut(&side) && deadlines.map.lock().unwrap().is_empty());
+    thread.join().unwrap();
+}
+
 #[test]
 fn the_listener_follows_the_connection_model() {
     // A rebuild of the crate takes minutes, so new traces do not need one.
@@ -495,7 +598,7 @@ fn the_listener_follows_the_connection_model() {
             *actions.entry(action(step).to_string()).or_default() += 1;
             steps_seen += 1;
         }
-        replay.end();
+        replay.end(index);
         traces += 1;
     }
     println!("{traces} traces with {steps_seen} steps: {actions:?}");
