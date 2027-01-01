@@ -14,6 +14,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -355,6 +357,12 @@ void TestDiskWorkerCleanupTransfer() {
     pool.SetPinnedLimit(0);
     pool.Reserve(0);
     assert(crucible::RecordedDeviceFailures() == before + 1);
+    // A second engine can run without a reserve helper. Its failure must arrive inside an ABI call.
+    const auto next = pool.Take();
+    std::thread([&] { pool.Give(next); }).join();
+    const auto start = crucible::RecordedDeviceFailures();
+    pool.StopReserve();
+    assert(crucible::RecordedDeviceFailures() == start + 1);
     assert(LiveHostAllocs() == 0);
   }
   ResetMocks();
@@ -362,6 +370,25 @@ void TestDiskWorkerCleanupTransfer() {
 
 void TestReserveCleanupTransfer() {
   ResetMocks();
+  // A CLI owner must exit on collection, not on the worker that failed to free a chunk.
+  const pid_t child = fork();
+  assert(child >= 0);
+  if (child == 0) {
+    crucible::SnapshotChunkPool cli;
+    cli.SetPinnedLimit(crucible::SnapshotChunkPool::kChunkBytes);
+    g_fail_host_free_after = 0;
+    cli.Reserve(crucible::SnapshotChunkPool::kChunkBytes, [&] {
+      cli.SetPinnedLimit(0);
+      return true;
+    });
+    while (cli.Filling()) std::this_thread::yield();
+    cli.StopReserve();
+    std::_Exit(0);
+  }
+  int status = 0;
+  const auto waited = waitpid(child, &status, 0);
+  assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+
   const crucible::FatalScope scope(crucible::FatalMode::kThrow);
   crucible::SnapshotChunkPool pool;
   constexpr size_t chunk = crucible::SnapshotChunkPool::kChunkBytes;

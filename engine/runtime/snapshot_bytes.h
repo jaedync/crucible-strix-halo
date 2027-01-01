@@ -50,7 +50,10 @@ class SnapshotChunkPool {
   void SetPinnedLimit(size_t bytes) {
     {
       std::lock_guard lock(mutex_);
-      if (CurrentFatalMode() == FatalMode::kThrow) owner_failures_ = BackgroundDeviceFailures();
+      if (CurrentFatalMode() == FatalMode::kThrow) {
+        owner_failures_ = BackgroundDeviceFailures();
+        stop_ = false;  // A new engine can use the pool without ever starting a reserve helper.
+      }
       if (CurrentFatalMode() == FatalMode::kExit) owner_failures_.reset();
       pinned_limit_ = bytes;
       blocked_ = false;
@@ -73,9 +76,10 @@ class SnapshotChunkPool {
   // `bytes` idle, inside the pinned limit, and pins a chunk only when `may_pin` allows it (the host reserve). A pin
   // failure or a refusal stops it until the next call. Zero stops the growth; idle chunks stay, as evicted ones do.
   void Reserve(size_t bytes, std::function<bool()> may_pin = {}, bool touch_pages = false) {
+    unsigned long failures;
     {
       std::lock_guard lock(mutex_);
-      RecordDeviceFailures(std::exchange(helper_failures_, 0));
+      failures = std::exchange(helper_failures_, 0);
       reserve_ = bytes;
       touch_pages_ = touch_pages;
       may_pin_ = std::move(may_pin);
@@ -86,6 +90,7 @@ class SnapshotChunkPool {
         try { helper_ = std::thread([this] { Fill(); }); } catch (const std::exception&) {}
       }
     }
+    CollectFailures(failures);
     wake_.notify_all();
   }
   // Ends the helper and waits for its pin in progress: call it before the HIP runtime can go away.
@@ -99,8 +104,12 @@ class SnapshotChunkPool {
     }
     wake_.notify_all();
     if (helper.joinable()) helper.join();
-    std::lock_guard lock(mutex_);
-    RecordDeviceFailures(std::exchange(helper_failures_, 0));
+    unsigned long failures;
+    {
+      std::lock_guard lock(mutex_);
+      failures = std::exchange(helper_failures_, 0);
+    }
+    CollectFailures(failures);
   }
   // The helper pins now or has chunks left to pin (tests wait for it).
   bool Filling() const {
@@ -121,7 +130,7 @@ class SnapshotChunkPool {
         return chunk;
       }
     }
-    const SnapshotChunk chunk = Pin();
+    const SnapshotChunk chunk = PinChunk();
 #if CRUCIBLE_DEBUG_NONFINITE & 2
     std::memset(chunk.host, 0xFF, kChunkBytes);
 #endif
@@ -132,39 +141,53 @@ class SnapshotChunkPool {
         return chunk;
       }
     }
-    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    FreeChunk(chunk);
     throw std::bad_alloc();
   }
   // ~PinnedChunk calls it. The idle list has room for every pinned chunk (SnapshotChunkRoom), so it takes no heap memory.
   void Give(SnapshotChunk chunk) noexcept {
-    std::shared_ptr<std::atomic_ulong> owner;
     {
       std::lock_guard lock(mutex_);
       idle_.push_back(chunk);
-      if (CurrentFatalMode() == FatalMode::kExit) owner = owner_failures_;
     }
-    // A disk worker can release the last reference outside the owner's C ABI scope.
-    if (!owner) return FreeExcess();
-    const FatalScope record(FatalMode::kRecord);
-    const auto before = RecordedDeviceFailures();
     FreeExcess();
-    if (const auto failures = RecordedDeviceFailures() - before) {
+  }
+
+  // Lazy staging pins and releases chunks outside the pool's count.
+  static SnapshotChunk Pin() { return Instance().PinChunk(); }
+  void FreeChunk(SnapshotChunk chunk) noexcept {
+    // Disk readers and writers have no C ABI scope. Use the owner's policy for their rollback and release.
+    std::shared_ptr<std::atomic_ulong> owner;
+    if (CurrentFatalMode() == FatalMode::kExit) {
       std::lock_guard lock(mutex_);
-      // The disk writer can stop after StopReserve. A late failure belongs to this free, not the next engine.
-      if (stop_) owner->fetch_add(failures, std::memory_order_relaxed);
-      else helper_failures_ += failures;
+      owner = owner_failures_;
+    }
+    const FatalScope scope(owner ? FatalMode::kRecord : CurrentFatalMode());
+    const auto before = RecordedDeviceFailures();
+    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    if (owner && RecordedDeviceFailures() != before) {
+      std::lock_guard lock(mutex_);
+      // The disk worker can stop after StopReserve. A late failure belongs to this free, not the next engine.
+      if (stop_) owner->fetch_add(1, std::memory_order_relaxed);
+      else ++helper_failures_;
     }
   }
 
- public:
-  // One pinned chunk outside the pool's count (LazyStaging).
-  static SnapshotChunk Pin() {
+ private:
+  // The helper cannot exit the process. Apply the CLI policy on the owner, outside the pool lock.
+  static void CollectFailures(unsigned long failures) noexcept {
+    if (!failures) return;
+    if (CurrentFatalMode() == FatalMode::kExit)
+      HipCleanupFailed("on snapshot worker", __FILE__, __LINE__, "hipHostFree");
+    RecordDeviceFailures(failures);
+  }
+  SnapshotChunk PinChunk() {
     SnapshotChunk chunk;
     if (hipHostMalloc(&chunk.host, kChunkBytes) != 0) throw std::bad_alloc();
 #ifdef __HIPCC__
     void* device = nullptr;
     if (hipHostGetDevicePointer(&device, chunk.host, 0) != hipSuccess) {
-      HIP_OK_CLEANUP(hipHostFree(std::exchange(chunk.host, nullptr)));
+      FreeChunk(chunk);
       throw std::bad_alloc();
     }
     chunk.device = static_cast<uint8_t*>(device);
@@ -174,7 +197,6 @@ class SnapshotChunkPool {
     return chunk;
   }
 
- private:
   // Under the lock: the idle bytes are below the reserve and one more chunk fits the limit.
   bool Short() const {
     return idle_.size() * kChunkBytes < reserve_ && (pinned_ + 1) * kChunkBytes <= pinned_limit_;
@@ -204,7 +226,7 @@ class SnapshotChunkPool {
       std::optional<SnapshotChunk> chunk;
       try {
         if (!may_pin || may_pin()) {
-          chunk = Pin();
+          chunk = PinChunk();
           // HIP can defer host mappings until the first CPU write. For receive buffers,
           // fault them in on the reserve helper before publication, outside the lock.
           if (touch_pages) {
@@ -223,7 +245,7 @@ class SnapshotChunkPool {
           chunk.reset();  // the pool holds it now
         }
       }
-      if (chunk) HIP_OK_CLEANUP(hipHostFree(chunk->host));  // the pool could not keep it
+      if (chunk) FreeChunk(*chunk);  // the pool could not keep it
       FreeExcess();
       // Publish cleanup before reporting idle. Only Reserve and StopReserve run on the owner.
       std::lock_guard lock(mutex_);
@@ -245,7 +267,7 @@ class SnapshotChunkPool {
         idle_.pop_back();
         --pinned_;
       }
-      HIP_OK_CLEANUP(hipHostFree(chunk.host));
+      FreeChunk(chunk);
     }
   }
   mutable std::mutex mutex_;
@@ -360,7 +382,7 @@ class LazyStaging {
         return chunk;
       }
     }
-    HIP_OK_CLEANUP(hipHostFree(chunk.host));
+    SnapshotChunkPool::Instance().FreeChunk(chunk);
     throw std::bad_alloc();
   }
   void Release(SnapshotChunk chunk) noexcept {

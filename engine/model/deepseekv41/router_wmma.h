@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(kRouterWmmaThreads) Dsv41RouterWmmaKernel(
 }
 
 // Router logits for the default prefill path. Throws std::invalid_argument for an unsupported shape or pointer
-// and FatalError(kDevice) when the launch fails.
+// and reports a failed launch as FatalError(kDevice) in the C ABI or std::runtime_error in the CLI.
 inline void RunRouterPrefillWmma(const float* x, const __half* w, int rows, int width, int cols, float* logits,
                                  hipStream_t stream) {
   if (const char* why = RouterWmmaShapeError(rows, width, cols))
