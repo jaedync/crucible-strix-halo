@@ -87,6 +87,15 @@ The following permissive open-source projects informed clean-room ports, kernel 
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
 | [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
 
+Crucible also credits these earlier public ideas:
+
+- [powderluv/plasm](https://github.com/powderluv/plasm) (MIT) published a 2-bit `lm_head` screen on December 8, 2026 ([commit](https://github.com/powderluv/plasm/commit/350891b)). It informed the head screen for the main model (`engine/exl3/head_screen.h`), which Crucible released in v0.44.28. The 2-bit head for MTP drafts is earlier Crucible work from v0.32.0 (November 3, 2026).
+- [@TheBeaninator](https://github.com/TheBeaninator) (`outsider` on Discord) shared the Panel16 weight layout, from their engine `strixflerp`, on December 4, 2026 ([message](https://discord.com/channels/1384139280020148365/1384591615343198228/1578506871042482349)). They also contributed the register spill fix in [#13](https://github.com/jaedync/crucible-strix-halo/pull/13), which shipped in v0.38.0.
+- [@Cheblan](https://github.com/Cheblan) (`sh1roi_` on Discord), the author of [`faf`](https://github.com/Cheblan/faf), suggested on December 6, 2026 that an engine pack weights in the Panel16 layout while it loads them ([message](https://discord.com/channels/1384139280020148365/1384591615343198228/1579009489435107329)).
+
+Both messages are in the `#llms` channel of the [Strix Halo Homelab](https://strixhalo.wiki) Discord server, and the links open for its members.
+They came before the load-time weight packing and the panel prefill kernels for NemoChonk in v0.46.0 (`engine/model/nemochonk/kernels/panel.h`).
+
 The offline MXFP4 converter uses two Apache-2.0 format references:
 
 - [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
