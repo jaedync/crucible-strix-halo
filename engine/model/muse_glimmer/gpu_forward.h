@@ -256,7 +256,6 @@ inline void EnqueueMuseForwardSingleBody(
         SlotMeta8 meta{};
         meta.pos[0] = pos0;
         meta.swa_cap[0] = st.swa_cap;
-        meta.max_ctx[0] = st.max_ctx;
         MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, 1, (R + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, caches, stages, meta, R, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_tree, meta_dev);
@@ -473,7 +472,6 @@ inline void EnqueueMuseForwardSingle(
       graphs->host_meta = {};
       graphs->host_meta.pos[0] = pos0;
       graphs->host_meta.swa_cap[0] = st.swa_cap;
-      graphs->host_meta.max_ctx[0] = st.max_ctx;
       HIP_OK(hipMemcpyAsync(ws.meta_dev, &graphs->host_meta, sizeof(SlotMeta8), hipMemcpyHostToDevice, stream));
       meta_dev = ws.meta_dev;
     }
@@ -581,7 +579,9 @@ inline void EnqueueMuseForwardSlotsBody(
     const SlotMeta8* meta_dev) {
   const auto& g = dw.geom;
   const int B = int(slots.size());
-  const int R = B * rows_per_slot;
+  const int R = meta.offset[B];
+  // All linear prefixes fit one query tile, independent of the replay's partition.
+  const int tile_rows = rows_per_slot ? rows_per_slot : kMaxSpecDrafts + 1;
   const bool staged = !stagings.empty();
   const KvFormat fmt = slots[0]->kv_format;
   const bool exact = force_exact || crucible::NumericsExact();
@@ -611,12 +611,12 @@ inline void EnqueueMuseForwardSlotsBody(
           ws.q, ws.k, ws.v, caches, stages, meta, rows_per_slot,
           g.q_heads, g.kv_heads, g.head_dim, g.rms_norm_eps, dl.use_rope, g.rope_theta,
           dl.is_full, bf16_act, d_trees, meta_dev);
-      if (staged && UseMuseSpecGqa4(g, B, rows_per_slot, exact)) {
-        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(g.q_heads / 4, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
+      if (staged && UseMuseSpecGqa4(g, B, tile_rows, exact)) {
+        MuseAttnSpecSlotsGqa4Kernel<Kv><<<dim3(g.q_heads / 4, B, (tile_rows + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
-      } else if (!exact && staged && rows_per_slot >= 2 && g.head_dim == 128) {
-        MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (rows_per_slot + 15) / 16), 128, 0, stream>>>(
+      } else if (!exact && staged && tile_rows >= 2 && g.head_dim == 128) {
+        MuseAttnSpecSlotsWmmaKernel<Kv><<<dim3(g.q_heads, B, (tile_rows + 15) / 16), 128, 0, stream>>>(
             ws.q, ws.gate, caches, stages, meta, rows_per_slot, g.q_heads, g.kv_heads, attn_scale,
             g.sliding_window, dl.is_full, bf16_act, ws.attn, d_trees, meta_dev);
       } else if (!staged && rows_per_slot == 1 && !d_trees && g.head_dim == 128 &&
@@ -670,11 +670,14 @@ inline void EnqueueMuseForwardSlots(
     const std::vector<MuseDeviceState*>& slots, const std::vector<MuseVerifyStaging*>& stagings,
     int rows_per_slot, MuseDeviceWorkspace& ws, bool bf16_act, hipStream_t stream,
     MuseDFlashTapBuffer taps = {}, const std::vector<dflash::TreePaths>* trees = nullptr,
-    bool force_exact = false, MuseForwardGraphs* graphs = nullptr) {
+    bool force_exact = false, MuseForwardGraphs* graphs = nullptr, std::span<const int> offsets = {}) {
   const auto& g = dw.geom;
   const int B = int(slots.size());
-  const int R = B * rows_per_slot;
-  if (B <= 0 || B > kMaxSlotBatch || rows_per_slot <= 0 || int(tokens.size()) != R) {
+  const int R = int(tokens.size());
+  const bool packed = !offsets.empty();
+  if (B <= 0 || B > kMaxSlotBatch ||
+      (packed ? (rows_per_slot != 0 || trees || int(offsets.size()) != B + 1 || offsets.front() || offsets.back() != R)
+              : (rows_per_slot <= 0 || R != B * rows_per_slot))) {
     throw std::invalid_argument("muse_glimmer: invalid multi-slot batch dimensions");
   }
   if (R > ws.max_tokens || R > ws.max_logit_rows) {
@@ -702,18 +705,22 @@ inline void EnqueueMuseForwardSlots(
     if (!slots[size_t(b)] || !(slots[size_t(b)]->geom == g) || slots[size_t(b)]->kv_format != fmt) {
       throw std::invalid_argument("muse_glimmer: slot geometry or kv_format mismatch");
     }
-    if (slots[size_t(b)]->pos + rows_per_slot > slots[size_t(b)]->max_ctx) {
+    meta.offset[b + 1] = packed ? offsets[b + 1] : (b + 1) * rows_per_slot;
+    if (packed && (offsets[b + 1] <= offsets[b] || offsets[b + 1] > offsets[b] + kMaxSpecDrafts + 1)) {
+      throw std::invalid_argument("muse_glimmer: invalid packed verify width");
+    }
+    const int rows = meta.offset[b + 1] - meta.offset[b];
+    if (slots[size_t(b)]->pos + rows > slots[size_t(b)]->max_ctx) {
       throw std::out_of_range("muse_glimmer: slot context overflow");
     }
     if (staged) {
       auto* stg = stagings[size_t(b)];
-      if (!stg || !(stg->geom == g) || stg->kv_format != fmt || rows_per_slot > stg->max_rows) {
+      if (!stg || !(stg->geom == g) || stg->kv_format != fmt || rows > stg->max_rows) {
         throw std::invalid_argument("muse_glimmer: slot verify staging mismatch");
       }
     }
     meta.pos[b] = slots[size_t(b)]->pos;
     meta.swa_cap[b] = slots[size_t(b)]->swa_cap;
-    meta.max_ctx[b] = slots[size_t(b)]->max_ctx;
   }
   ws.pass_wait.Begin(false);
 
@@ -735,6 +742,7 @@ inline void EnqueueMuseForwardSlots(
     key.is_slots = true;
     key.n_slots = B;
     key.rows_per_slot = rows_per_slot;
+    key.packed_rows = packed ? R : 0;
     key.logits_mode = int(ForwardLogitsMode::kAllRows);
     key.bf16_act = bf16_act;
     key.kv_elem_bytes = int(KvElementBytes(fmt));
@@ -792,7 +800,7 @@ inline void EnqueueMuseForwardSlots(
     if (staged) {
       stagings[size_t(b)]->source = slots[size_t(b)];
       stagings[size_t(b)]->pos = meta.pos[b];
-      stagings[size_t(b)]->rows = rows_per_slot;
+      stagings[size_t(b)]->rows = meta.offset[b + 1] - meta.offset[b];
     } else {
       slots[size_t(b)]->pos += 1;
     }
@@ -1118,8 +1126,9 @@ inline void ProposeDFlashBatchBody(
   MuseDFlashLatticeKernel<<<dim3(K, total_p), 256, 0, stream>>>(
       w.sel_pred, w.sel_succ, ws.hproj, ws.cand, ws.unary, P, K, g.selector_rank,
       /*cap=*/0.0f, meta, ws.lattice, meta_dev);
+  // Unary logits are dead after lattice construction. Reuse that scratch for selected probabilities.
   MuseDFlashWalkKernel<<<B, 32, 0, stream>>>(
-      ws.lattice, ws.cand, P, K, meta, ws.path, ws.out_tokens, ws.qrows, meta_dev);
+      ws.lattice, ws.cand, P, K, meta, ws.path, ws.out_tokens, ws.qrows, ws.unary, meta_dev);
   HIP_OK(hipGetLastError());
 }
 
@@ -1128,7 +1137,7 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
     const std::vector<DFlashBatchSlotReq>& reqs, MuseDFlashDeviceWorkspace& ws, hipStream_t stream,
     std::vector<std::vector<int>>* out_cand_ids = nullptr,
     std::vector<std::vector<float>>* out_q_rows = nullptr,
-    bool force_exact = false, MuseDFlashGraphs* graphs = nullptr) {
+    bool force_exact = false, MuseDFlashGraphs* graphs = nullptr, std::vector<float>* confidence = nullptr) {
   const int B = int(reqs.size());
   if (B <= 0 || B > ws.max_batch || B > kMaxSlotBatch || !target_ws) {
     throw std::invalid_argument("muse_glimmer dflash: invalid batch proposal parameters");
@@ -1144,6 +1153,7 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   }
 
   MuseDFlashBatchMeta8 meta{};
+  meta.confidence = confidence != nullptr;
   for (int b = 0; b < B; ++b) {
     const auto& rq = reqs[size_t(b)];
     if (!rq.state || rq.anchor_token < 0 || rq.anchor_token >= g.vocab) {
@@ -1204,6 +1214,10 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
 
   std::vector<int> flat_toks(static_cast<size_t>(total_p));
   HIP_OK(hipMemcpyAsync(flat_toks.data(), ws.out_tokens, flat_toks.size() * sizeof(int), hipMemcpyDeviceToHost, stream));
+  if (confidence) {
+    confidence->resize(total_p);
+    HIP_OK(hipMemcpyAsync(confidence->data(), ws.unary, total_p * sizeof(float), hipMemcpyDeviceToHost, stream));
+  }
   std::vector<int> flat_cands;
   if (out_cand_ids) {
     flat_cands.resize(size_t(total_p) * size_t(K));

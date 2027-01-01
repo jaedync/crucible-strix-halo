@@ -642,6 +642,41 @@ static void TestPagedReplay(st::Checkpoint& ck, bool exact, hipStream_t stream) 
   for (int i = 0; i < 62; ++i) prefix[i] = i + 1;
   check_logits(prefix);
 
+  // Repartition the same four target rows on replay. Check every live row
+  // against padded verification with different positions and a page crossing.
+  {
+    MuseDeviceState other(g, 128, fmt);
+    ForwardTokensGpu(dw, std::span(prefix).first(9), other, ws, false, stream, ForwardLogitsMode::kSkipLogits);
+    MuseForwardGraphs packed;
+    const std::vector<int> tokens{2, 4, 6, 11, 13, 15};
+    auto run = [&](const std::vector<int>& input, std::span<const int> offsets) {
+      EnqueueMuseForwardSlots(dw, input, {&other, &paged}, {&a, &b}, offsets.empty() ? 3 : 0, ws, false, stream,
+                              {}, nullptr, exact, offsets.empty() ? nullptr : &packed, offsets);
+      std::vector<float> out(input.size() * g.vocab);
+      const size_t width = g.vocab * sizeof(float);
+      HIP_OK(hipMemcpy2DAsync(out.data(), width, ws.logits, ws.vocab_stride * sizeof(float),
+                              width, input.size(), hipMemcpyDeviceToHost, stream));
+      HIP_OK(hipStreamSynchronize(stream));
+      return out;
+    };
+    const auto reference = run(tokens, {});
+    for (int split : {1, 3}) {
+      auto input = tokens;
+      input.erase(input.begin() + split, input.begin() + 3);
+      input.resize(4);
+      const int offsets[] = {0, split, 4};
+      const auto result = run(input, offsets);
+      CHECK(a.rows == split && b.rows == 4 - split);
+      for (int r = 0; r < 4; ++r) {
+        const int src = r < split ? r : 3 + r - split;
+        for (int v = 0; v < g.vocab; ++v) {
+          CHECK(std::abs(result[r * g.vocab + v] - reference[src * g.vocab + v]) < (exact ? 1e-5f : 2.5e-2f));
+        }
+      }
+    }
+    if (!exact && !crucible::NumericsExact()) CHECK(packed.cache.stats().replays == 1);
+  }
+
   // First pass: copy the winning sibling from position 64 to 63. Second pass:
   // replay the same batch and decode graphs after relocating both physical pages.
   crucible::dflash::Tree tree;
@@ -2092,7 +2127,6 @@ static void TestDecodeGqa16Parity(hipStream_t stream) {
     paged_kvs.slot[b] = paged;
     meta.pos[b] = lens[b] - 1;
     meta.swa_cap[b] = 256;
-    meta.max_ctx[b] = kMaxLen;
   }
   for (bool is_full : {true, false}) {
     hipLaunchKernelGGL((MuseAttnSlotsExactKernel<Kv>), dim3(kQHeads, kSlots), dim3(32), 0, stream,

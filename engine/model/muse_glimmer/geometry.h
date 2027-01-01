@@ -10,6 +10,7 @@
 
 namespace crucible::muse_glimmer {
 
+inline constexpr int kMaxSlotBatch = 8;
 inline constexpr int kMaxLayers = 64;
 inline constexpr int kMaxSpecDrafts = 15;  // DFlash2 block_size = 16 -> 15 proposals + 1 anchor
 

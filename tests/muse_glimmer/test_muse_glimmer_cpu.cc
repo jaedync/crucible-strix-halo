@@ -895,6 +895,38 @@ void TestSecurityPr9(const fs::path& root) {
   }
 }
 
+void TestPackedPlan() {
+  MuseDraftCalibration history;
+  const float observations[] = {.9f, .5f, .1f};
+  history.Observe(observations, 1);
+  assert(history.Predict(.9f) > MuseDraftCalibration{}.Predict(.9f));
+  assert(history.Predict(.5f) < MuseDraftCalibration{}.Predict(.5f));
+  assert(history.Predict(.1f) == MuseDraftCalibration{}.Predict(.1f));  // censored
+
+  std::array<float, kMaxSpecDrafts> high, low{};
+  high.fill(1);
+  MusePackedPlan plan;
+  plan.Include(0, {}, high);
+  assert(plan.Choose(1)[0] == 15);
+  plan.Include(1, {}, low);
+  plan.Include(2, {}, low);
+  plan.Include(3, {}, low);
+  // 12 high-confidence drafts and four anchors fit one tile. A thirteenth
+  // draft needs another tile and cannot pay for it with these other lanes.
+  assert((plan.Choose(4) == MusePackedPlan::Widths{12, 0, 0, 0}));
+
+  MusePackedPlan mixed;
+  mixed.Include(0, {}, {});
+  mixed.Include(1, {}, std::span(high).first(1));
+  mixed.Include(2, {}, std::span(high).first(3));
+  mixed.Include(3, {}, std::span(high).first(7));
+  assert((mixed.Choose(4) == MusePackedPlan::Widths{0, 1, 3, 7}));
+
+  MusePackedPlan wide;
+  for (int b = 0; b < 4; ++b) wide.Include(b, {}, high);
+  assert((wide.Choose(4) == MusePackedPlan::Widths{11, 11, 11, 11}));
+}
+
 void TestDraftWidth() {
   MuseDraftCosts costs;
   auto width = [&](std::initializer_list<const MuseDraftHistory*> histories, int limit = 15) {
@@ -1535,6 +1567,7 @@ int main(int argc, char** argv) {
   TestReviewRegressionsH6M3();
   TestSecurityPr9(root);
   TestDraftWidth();
+  TestPackedPlan();
   TestVerifyDispatch();
   TestKvRemap<uint16_t>();
   TestKvRemap<float>();

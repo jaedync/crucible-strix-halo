@@ -54,9 +54,9 @@ void RunMuseForwardSlotsOnDeviceTu(
     const std::vector<MuseDeviceState*>& slots, const std::vector<MuseVerifyStaging*>& stagings,
     int rows_per_slot, MuseDeviceWorkspace& ws, bool bf16_act, hipStream_t stream,
     MuseDFlashTapBuffer taps, const std::vector<dflash::TreePaths>* trees, bool force_exact,
-    MuseForwardGraphs* graphs) {
+    MuseForwardGraphs* graphs, std::span<const int> offsets) {
   EnqueueMuseForwardSlots(dw, tokens, slots, stagings, rows_per_slot, ws, bf16_act, stream, taps, trees, force_exact,
-                          graphs);
+                          graphs, offsets);
 }
 
 void CompactMuseTreeTu(MuseDeviceState& st, MuseVerifyStaging& stage, MuseDFlashTapBuffer taps,
@@ -102,8 +102,8 @@ std::vector<std::vector<int>> ProposeMuseDFlashBatchTu(
     const MuseDFlashDeviceWeights& w, const MuseDeviceWeights& target, MuseDeviceWorkspace* target_ws,
     const std::vector<DFlashBatchSlotReq>& reqs, MuseDFlashDeviceWorkspace& ws, hipStream_t stream,
     std::vector<std::vector<int>>* out_cand_ids, std::vector<std::vector<float>>* out_q_rows,
-    MuseDFlashGraphs* graphs) {
-  return ProposeDFlashBatchGpu(w, target, target_ws, reqs, ws, stream, out_cand_ids, out_q_rows, false, graphs);
+    MuseDFlashGraphs* graphs, std::vector<float>* confidence) {
+  return ProposeDFlashBatchGpu(w, target, target_ws, reqs, ws, stream, out_cand_ids, out_q_rows, false, graphs, confidence);
 }
 
 }  // namespace crucible::muse_glimmer

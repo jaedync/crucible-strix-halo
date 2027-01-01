@@ -289,6 +289,8 @@ pub(super) fn build_engine_options<S: Startup>(
             engine_options.push("--dflash-tree".into());
         } else if args.flag("dflash_adaptive") {
             engine_options.push("--dflash-adaptive".into());
+        } else if args.flag("dflash_ragged") {
+            engine_options.push("--dflash-ragged".into());
         }
     }
     if let Some(l) = args.str("lora") {

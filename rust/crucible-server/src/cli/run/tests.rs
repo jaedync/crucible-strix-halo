@@ -2105,20 +2105,27 @@ fn dflash_adaptive_requires_linear_muse_glimmer_and_reaches_plugin() {
         argv.extend(extra.iter().map(|s| s.to_string()));
         let mut spy = SpyStartup::new(argv);
         assert_eq!(main(&mut spy), expected, "{}", spy.stderr);
+        let flag = if extra.contains(&"--dflash-ragged") { "--dflash-ragged" } else { "--dflash-adaptive" };
         if expected == Flow::Exit(2) {
-            assert!(spy.stderr.contains("--dflash-adaptive"), "{}", spy.stderr);
+            assert!(spy.stderr.contains(flag), "{}", spy.stderr);
         }
-        spy.engine_options.iter().any(|o| o == "--dflash-adaptive")
+        spy.engine_options.iter().any(|o| o == flag)
     };
     let config = dir.0.join("config.json");
     std::fs::write(&config, r#"{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text"}}"#).unwrap();
     assert!(!run(&["--dflash", ckpt], Flow::Return(0)));
+    let ragged = ["--dflash", ckpt, "--dflash-ragged"];
+    assert!(run(&ragged, Flow::Return(0)));
+    run(&["--dflash-ragged"], Flow::Exit(2));
+    run(&["--dflash", ckpt, "--dflash-tree", "--dflash-ragged"], Flow::Exit(2));
+    run(&["--dflash", ckpt, "--dflash-adaptive", "--dflash-ragged"], Flow::Exit(2));
     let adaptive = ["--dflash", ckpt, "--dflash-adaptive"];
     assert!(run(&adaptive, Flow::Return(0)));
     run(&["--dflash-adaptive"], Flow::Exit(2));
     run(&["--dflash", ckpt, "--dflash-tree", "--dflash-adaptive"], Flow::Exit(2));
     std::fs::write(&config, r#"{"model_type":"inkling2_loop","eos_token_id":200006}"#).unwrap();
     run(&adaptive, Flow::Exit(2));
+    run(&ragged, Flow::Exit(2));
 }
 
 #[test]

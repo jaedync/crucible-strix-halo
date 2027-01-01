@@ -60,6 +60,13 @@ Adaptive width is off by default and cannot be combined with `--dflash-tree`.
 The plugin uses recent accepted prefix lengths and measured pass times to choose a shared cap of 3, 7 or 15 drafts.
 Each request keeps its own `spec` limit. Exact mode disables adaptation.
 
+For experimental per-request widths, use `--dflash <drafter_dir> --dflash-ragged` in fast mode.
+Each active lane keeps its own `spec` cap. With 2–8 compatible requests, the assistant still drafts one full block per lane in a single batch.
+The server uses selector confidence and each request’s observed matches to allocate verification rows across lanes.
+It scores expected output per cycle using a 16-row tile cost estimate for EXL3 on Radeon 8060S.
+The target processes the selected prefixes and one anchor per lane in one packed pass.
+Single requests and exact mode keep their usual linear path. The flag cannot be combined with `--dflash-tree` or `--dflash-adaptive`.
+
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
 Decode throughput on `Honkware/Muse-Glimmer-1.5-30B-exl3-SC-4.0bpw` with `Honkware/Muse-Glimmer-1.5-30B-assistant-exl3-6.0bpw` (ROCm 10.2, `performance` profile, 3-run paired A/B/B/A):

@@ -78,7 +78,7 @@ void RunMuseForwardSlotsOnDeviceTu(
     const std::vector<MuseDeviceState*>& slots, const std::vector<MuseVerifyStaging*>& stagings,
     int rows_per_slot, MuseDeviceWorkspace& ws, bool bf16_act, hipStream_t stream,
     MuseDFlashTapBuffer taps, const std::vector<dflash::TreePaths>* trees, bool force_exact,
-    MuseForwardGraphs* graphs);
+    MuseForwardGraphs* graphs, std::span<const int> offsets = {});
 
 void CompactMuseTreeTu(MuseDeviceState& st, MuseVerifyStaging& stage, MuseDFlashTapBuffer taps,
                        int tap_row_base, const dflash::TreePaths& paths, int last, hipStream_t stream);
@@ -109,7 +109,7 @@ std::vector<std::vector<int>> ProposeMuseDFlashBatchTu(
     const MuseDFlashDeviceWeights& w, const MuseDeviceWeights& target, MuseDeviceWorkspace* target_ws,
     const std::vector<DFlashBatchSlotReq>& reqs, MuseDFlashDeviceWorkspace& ws, hipStream_t stream,
     std::vector<std::vector<int>>* out_cand_ids, std::vector<std::vector<float>>* out_q_rows,
-    MuseDFlashGraphs* graphs);
+    MuseDFlashGraphs* graphs, std::vector<float>* confidence = nullptr);
 
 }  // namespace crucible::muse_glimmer
 
@@ -132,6 +132,7 @@ struct MuseGpuRequest : muse_glimmer::MuseRequest<crucible::muse_glimmer::MuseDe
   std::optional<crucible::muse_glimmer::MuseDFlashDeviceState> dflash_state;
 
   crucible::muse_glimmer::MuseDraftHistory draft_history;
+  crucible::muse_glimmer::MuseDraftCalibration calibration;
 
   int DraftLimit() const noexcept { return std::min(req.spec, dflash_state->geom.Proposals()); }
 
@@ -205,6 +206,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
         dflash_(dflash),
         tree_enabled_(mode == DraftMode::Tree && dflash != nullptr),
         adaptive_width_(mode == DraftMode::Adaptive && dflash != nullptr && !crucible::NumericsExact()),
+        ragged_(mode == DraftMode::Ragged && !crucible::NumericsExact()),
         ws_(dw.geom,
             std::max({prefill_rows, VerifyCapacity(),
                       (dflash ? std::min(std::max(1, slots), crucible::muse_glimmer::kMaxSlotBatch) : 1) *
@@ -779,8 +781,10 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
       }
       const bool adapt = adaptive_width_ && !gpu_sample;
       const auto timer = adapt ? StartDraftTimer() : DraftTimer{};
+      std::vector<float> confidence;
       const auto proposals = crucible::muse_glimmer::ProposeMuseDFlashBatchTu(
-          *dflash_, dw_, &ws_, dreqs, *draft_ws_, stream_.handle, nullptr, nullptr, dflash_graphs_.get());
+          *dflash_, dw_, &ws_, dreqs, *draft_ws_, stream_.handle, nullptr, nullptr, dflash_graphs_.get(),
+          ragged_ ? &confidence : nullptr);
       std::vector<std::vector<int>> drafts(static_cast<size_t>(B));
       int max_d = 0;
       for (int b = 0; b < B; ++b) {
@@ -790,8 +794,22 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
       }
       if (max_d <= 0) return RunStep(ids);
 
-      const int kv_rows = 1 + max_d;
-      const int n_total = B * kv_rows;
+      auto scores = [&](int b) {
+        return std::span<const float>(confidence).subspan(b * (block - 1), drafts[b].size());
+      };
+      if (ragged_) {
+        crucible::muse_glimmer::MusePackedPlan plan;
+        for (int b = 0; b < B; ++b) plan.Include(b, reqs[b]->calibration, scores(b));
+        const auto widths = plan.Choose(B);
+        for (int b = 0; b < B; ++b) drafts[b].resize(widths[b]);
+      }
+
+      const int kv_rows = ragged_ ? 0 : 1 + max_d;
+      std::array<int, crucible::muse_glimmer::kMaxSlotBatch + 1> offsets{};
+      for (int b = 0; b < B; ++b) {
+        offsets[b + 1] = offsets[b] + (ragged_ ? 1 + int(drafts[b].size()) : kv_rows);
+      }
+      const int n_total = offsets[B];
       std::vector<int> verify_tokens(size_t(n_total), 0);
       std::vector<crucible::muse_glimmer::MuseDeviceState*> states(size_t(B), nullptr);
       std::vector<crucible::muse_glimmer::MuseVerifyStaging*> stagings(size_t(B), nullptr);
@@ -802,12 +820,12 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
         auto& r = *reqs[size_t(b)];
         states[size_t(b)] = &r.state;
         stagings[size_t(b)] = verify_stagings_[size_t(b)].get();
-        const int base = b * kv_rows;
-        verify_tokens[size_t(base)] = r.last_token;
-        for (int t = 0; t < int(drafts[size_t(b)].size()); ++t) verify_tokens[size_t(base + 1 + t)] = drafts[size_t(b)][size_t(t)];
-        for (int t = 1 + int(drafts[size_t(b)].size()); t < kv_rows; ++t) verify_tokens[size_t(base + t)] = r.last_token;
+        const int base = offsets[b];
+        const int rows = offsets[b + 1] - base;
+        std::fill_n(verify_tokens.begin() + base, rows, r.last_token);
+        std::copy(drafts[b].begin(), drafts[b].end(), verify_tokens.begin() + base + 1);
         if (gpu_sample) {
-          any_sampled |= r.FillVerifyParams(kv_rows, seeds.data() + base, positions.data() + base, temps.data() + base);
+          any_sampled |= r.FillVerifyParams(rows, seeds.data() + base, positions.data() + base, temps.data() + base);
         }
       }
 
@@ -816,7 +834,8 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
           &dflash_->geom, reinterpret_cast<float*>(draft_taps_.base), ws_.max_tokens};
       crucible::muse_glimmer::RunMuseForwardSlotsOnDeviceTu(
           dw_, verify_tokens, states, stagings, kv_rows, ws_, /*bf16_act=*/false, stream_.handle,
-          batch_cap, nullptr, false, forward_graphs_.get());
+          batch_cap, nullptr, false, forward_graphs_.get(),
+          std::span<const int>(offsets.data(), ragged_ ? B + 1 : 0));
       std::vector<int> drawn;
       if (gpu_sample) {
         drawn = crucible::muse_glimmer::SampleMuseLogitsGpuTu(
@@ -837,7 +856,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
       std::vector<int> tail_rows(size_t(B), 0);
       for (int b = 0; b < B; ++b) {
         auto& r = *reqs[size_t(b)];
-        const int base = b * kv_rows;
+        const int base = offsets[b];
         const int remaining = r.req.max_tokens - r.generated;
         auto is_stop = [&](int tok) { return r.IsStop(dw_.geom, tok); };
         auto& res = results[size_t(b)];
@@ -850,6 +869,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
           res = r.VerifyHostDraftRows(drafts[b], logits, vocab, remaining, is_stop);
           if (adapt) r.ObserveDraft(res, cap);
         }
+        if (ragged_ && !res.done) r.calibration.Observe(scores(b), res.accepted_drafts);
         tail_rows[size_t(b)] = base + res.committed_rows - 1;
         if (!res.done || ShouldCaptureTurnEnd(r)) {
           crucible::muse_glimmer::CommitMuseVerifyPrefixTu(r.state, *stagings[size_t(b)], res.committed_rows, stream_.handle);
@@ -1093,6 +1113,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
   const crucible::muse_glimmer::MuseDFlashDeviceWeights* dflash_ = nullptr;
   const bool tree_enabled_;
   const bool adaptive_width_;
+  const bool ragged_;
   crucible::muse_glimmer::MuseDeviceWorkspace ws_;
   crucible::muse_glimmer::MuseDraftCosts draft_costs_[crucible::muse_glimmer::kMaxSlotBatch + 1]{};
   std::vector<float> host_verify_logits_;
