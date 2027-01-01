@@ -819,9 +819,11 @@ inline OpenRequest ParseInkling2ServeRequest(std::string_view json_obj, int voca
                                 [](const std::string&, st::Scanner&, auto&) { return false; });
 }
 
+enum class DraftMode { Linear, Tree, Ragged };
+
 class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
  public:
-  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&, bool)>;
+  using EngineFactory = std::function<std::unique_ptr<EngineBackend>(const LoadConfig&, const std::string&, DraftMode)>;
   static constexpr const PluginServeCaps& kCaps = kInkling2ServeCaps;
 
   Inkling2HostServe(const ServeConfig& config, LineSink sink, EngineFactory factory = nullptr)
@@ -832,25 +834,32 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
                                         .max_short_streams = kInkling2MaxServeStreams,
                                         .max_prefill = kInkling2MaxPrefillRows};
     PluginServeStart start;
+    bool ragged = false;
     start.load.checkpoint = config.checkpoint;
     ServeArgs args(kCaps.family, config.args);
     while (args.Next()) {
       if (args.Is("--conversation-cache-mib") || args.Is("--cache-mib")) {
         start.session.cache_mib = args.Int(0, kServeMaxCacheMib);
+      } else if (args.Is("--dflash-ragged")) {
+        ragged = true;
       } else if (!ParseCommonServeFlag(args, kLimits, start) && !ParsePagedServeFlag(args, start) &&
                  !ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
         SkipOrRefuseServeFlag(args);
       }
     }
+    if (ragged && (start.draft_dir.empty() || start.draft_tree)) {
+      args.Refuse("--dflash-ragged requires linear --dflash");
+    }
     if (start.draft_tree && (start.draft_dir.empty() || start.streams != 1)) {
       throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2, "inkling2: --dflash-tree requires --dflash and --streams 1");
     }
+    const auto mode = ragged ? DraftMode::Ragged : start.draft_tree ? DraftMode::Tree : DraftMode::Linear;
     CheckShortStreams(kCaps.family, start, "strictly less than --streams");
     start.session.slots = start.streams;
     CheckPagedServeStart(kCaps.family, start.session);
     StartEngine(
         [&]() -> std::unique_ptr<EngineBackend> {
-          if (factory) return factory(start.load, start.draft_dir, start.draft_tree);
+          if (factory) return factory(start.load, start.draft_dir, mode);
           return std::make_unique<Inkling2HostEngine>(start.load);
         },
         start.session, [](const EngineInfo&) {});

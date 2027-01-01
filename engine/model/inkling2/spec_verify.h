@@ -1,4 +1,4 @@
-// Pure-host DSpark MTP speculative decode, tap collector, exact state rollback, and exact verify law
+// Pure-host DSpark MTP speculative decode, DFlash allocation, tap collector, rollback and exact verify law
 // for inkling2_loop (Inkling 2 Mini / Tiny).
 // Rank 3 (model/inkling2): stays below runtime/ and uses callbacks for token draws and provisional penalty updates,
 // matching Crucible's exact keyed sampling verify discipline (engine/runtime/sampling_penalty.h MatchAccept).
@@ -7,15 +7,19 @@
 #include "../../runtime/dflash_accept.h"
 #include "arena_plan.h"
 #include "cpu_forward.h"
+#include "dflash_geometry.h"
 #include "geometry.h"
 #include "mtp_cpu_forward.h"
 #include "mtp_geometry.h"
 #include "state.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -300,6 +304,104 @@ std::vector<int> TrimSpecDrafts(const std::vector<int>& raw_drafts, int max_draf
   }
   return out;
 }
+
+static_assert(kDFlashRtMaxBlock == kSplitVerifyMaxRows && kDFlashMaxSlotBatch == 8);
+
+// Calibrate each request's conditional match odds by depth.
+// Scale the current odds by observed / predicted match odds at this depth.
+// One virtual hit and miss on both sides keep the cold correction neutral.
+struct DraftCalibration {
+  int hits[kDFlashRtMaxBlock - 1]{}, trials[kDFlashRtMaxBlock - 1]{};
+  double expected[kDFlashRtMaxBlock - 1]{};
+
+  double Predict(int i, double q) const {
+    const double yes = q * (1 + hits[i]) * (1 + trials[i] - expected[i]);
+    const double no = (1 - q) * (1 + trials[i] - hits[i]) * (1 + expected[i]);
+    return yes / (yes + no);
+  }
+
+  void Observe(std::span<const float> verified, int accepted) {
+    if (verified.size() >= kDFlashRtMaxBlock || accepted < 0 || size_t(accepted) > verified.size()) {
+      throw std::invalid_argument("inkling2: inconsistent draft counts");
+    }
+    // The first mismatch is evidence. Later rows and the correction are not.
+    for (int i = 0; i < int(verified.size()) && i <= accepted; ++i) {
+      ++trials[i];
+      hits[i] += i < accepted;
+      expected[i] += verified[i];
+    }
+  }
+};
+
+// Estimated weight bytes per Mini SAGE step. K4 projections and experts,
+// K6 head and BF16 draft. Below WMMA dispatch, each EXL3 chunk reads
+// the projections and head again. Above 32 rows wo still uses 32-row tiles.
+inline double DraftStepBytes(int rows, int top_k) {
+  constexpr auto g = kInkling2Mini;
+  constexpr auto d = kInkling2MiniDFlash;
+  int reads = 1;
+  if (rows < 16) {
+    reads = 0;
+    for (int left = rows; left; left -= Exl3ChunkRows(g.hidden, left, 8)) ++reads;
+  }
+  const double target = .5 * g.LogicalApps() * g.hidden *
+      (reads * ((3 * g.q_heads + 2 * g.kv_heads) * g.head_dim + g.q_heads * g.d_rel) +
+       (rows > 32 ? g.q_heads * g.head_dim : 0));
+  const double draft = 2.0 * d.layers * d.hidden * (2 * d.QDim() + 2 * d.KvDim() + 3 * d.intermediate);
+  // Independent uniform top-k routes estimate the number of distinct expert
+  // matrices fetched once per visit. Real routing and cache reuse will differ.
+  const double experts = g.n_experts * (1 - std::pow(1 - double(top_k) / g.n_experts, rows));
+  const double moe = .5 * g.LogicalApps() * experts * 3 * g.hidden * g.moe_inter;
+  return target + moe + draft + (1 + reads) * .75 * g.hidden * g.vocab;
+}
+
+struct PackedPlan {
+  double prefix[kDFlashMaxSlotBatch][kDFlashRtMaxBlock]{};
+  int slots = 0;
+
+  void Include(const DraftCalibration& history, std::span<const float> confidence, bool ends_in_stop = false) {
+    if (slots >= kDFlashMaxSlotBatch || confidence.size() >= kDFlashRtMaxBlock) {
+      throw std::invalid_argument("inkling2: draft allocation exceeds batch or block capacity");
+    }
+    // The preceding row already draws STOP. Matching it cannot earn a bonus.
+    const int count = int(confidence.size()) - int(ends_in_stop);
+    double survival = 1;
+    for (int i = 0; i < count; ++i) {
+      const float q = confidence[i];
+      if (!(q >= 0 && q <= 1)) break;
+      survival *= history.Predict(i, q);
+      prefix[slots][i] = survival;
+    }
+    ++slots;
+  }
+
+  PackedVerifyRows Choose(int top_k) const {
+    if (slots < 2 || top_k < 1 || top_k > kInkling2Mini.MaxRouteK()) {
+      throw std::invalid_argument("inkling2: invalid allocation batch or route");
+    }
+    std::array<int, kDFlashMaxSlotBatch> widths;
+    widths.fill(1);  // One anchor guarantees a target draw for each lane.
+    auto best = widths;
+    double tokens = slots, rate = tokens / DraftStepBytes(slots, top_k);
+    // Merge decreasing survival probabilities. Score every reachable total
+    // because the next tiled launch can be cheaper than a shorter one.
+    for (int n = slots + 1;; ++n) {
+      int next = 0;
+      for (int b = 1; b < slots; ++b) {
+        if (prefix[b][widths[b] - 1] > prefix[next][widths[next] - 1]) next = b;
+      }
+      const double marginal = prefix[next][widths[next] - 1];
+      if (!(marginal > 0)) return PackedVerifyRows(std::span(best).first(slots));
+      ++widths[next];
+      tokens += marginal;
+      const double candidate = tokens / DraftStepBytes(n, top_k);
+      if (candidate > rate) {
+        rate = candidate;
+        best = widths;
+      }
+    }
+  }
+};
 
 // Proposes up to `max_drafts` tokens using the host DSpark MTP drafter without mutating `mtp_state`.
 template <class IsStopFn>

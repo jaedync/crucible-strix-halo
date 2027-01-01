@@ -605,7 +605,9 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
     g_mock.info.layers = g.layers;
     run->serve = std::make_unique<ffi::inkling2::Inkling2HostServe>(
         config, sink,
-        [](const ffi::LoadConfig&, const std::string&, bool) { return std::make_unique<MockEngine<Family::kInkling2>>(); });
+        [](const ffi::LoadConfig&, const std::string&, ffi::inkling2::DraftMode) {
+          return std::make_unique<MockEngine<Family::kInkling2>>();
+        });
   } else if (family == Family::kMuse) {
     run->serve = std::make_unique<ffi::muse_glimmer::MuseGlimmerHostServe>(
         config, sink,
@@ -652,11 +654,25 @@ void TestInkling2Flags() {
     g_mock = {};
     const auto& g = crucible::inkling2::kInkling2Tiny;
     g_mock.info = {.vocab = 128, .context = 64, .prefill_rows = 16, .eos = 2, .layers = g.layers, .hidden = g.hidden};
+    DraftMode mode = DraftMode::Linear;
     Inkling2HostServe serve({"model", args}, [](std::string_view) {},
-                            [](const ffi::LoadConfig&, const std::string&, bool) {
+                            [&](const ffi::LoadConfig&, const std::string&, DraftMode selected) {
+                              mode = selected;
                               return std::make_unique<MockEngine<Family::kInkling2>>();
                             });
+    return mode;
   };
+  CHECK(start({"--dflash", "draft"}) == DraftMode::Linear);
+  CHECK(start({"--dflash", "draft", "--dflash-tree"}) == DraftMode::Tree);
+  CHECK(start({"--dflash-ragged", "--dflash", "draft"}) == DraftMode::Ragged);
+  const char* error = "inkling2 serve: --dflash-ragged requires linear --dflash";
+  CHECK_TEXT(ErrorOf([&] { start({"--dflash-ragged"}); }), error);
+  CHECK_TEXT(ErrorOf([&] { start({"--dflash", "draft", "--dflash-tree", "--dflash-ragged"}); }), error);
+  CHECK_TEXT(ErrorOf([&] { start({"--dflash", "draft", "--dflash-ragged", "--dflash-adaptive"}); }),
+             "inkling2 serve: unknown argument: --dflash-adaptive");
+  CHECK_TEXT(ErrorOf([] {
+    Inkling2HostServe host({"model", {"--dflash-ragged", "--dflash", "draft"}}, [](std::string_view) {});
+  }), "inkling2: --dflash requires one draft directory and the GPU plugin");
   for (const char* flag : {"--stream", "--dflash-adaptive", "64"})
     CHECK_TEXT(ErrorOf([&] { start({"--ctx", "64", flag}); }), "inkling2 serve: unknown argument: " + std::string(flag));
   // The host sends these to every family.

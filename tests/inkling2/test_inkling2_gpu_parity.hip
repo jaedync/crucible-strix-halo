@@ -1867,6 +1867,76 @@ static void TestInkling2GatedPostConvParity() {
   std::puts("PASS: TestInkling2GatedPostConvParity (0-ULP stock/never, CPU parity, mixed batch/graph/verify)");
 }
 
+static void TestPackedVerify() {
+  const auto& g = kInkling2Tiny;
+  const auto& dg = kInkling2TinyDFlash;
+  const auto dw = UploadInkling2DenseWeights(MakeSyntheticWeights(g, 2092));
+  Inkling2DeviceWorkspace ws(g, 16, 8);
+  const int v = g.unpadded_vocab, f = dg.FeatureWidth();
+  DeviceArena taps(size_t(8 * f) * sizeof(float));
+  auto* data = reinterpret_cast<float*>(taps.base);
+  std::vector<float> expected;
+  std::vector<int> draws;
+  for (bool packed : {false, true}) {
+    Inkling2DeviceState a(g, packed ? 10 : 16), b(g, 32);
+    Inkling2VerifyStaging sa(g, packed ? 2 : 4), sb(g, 4);
+    (void)ForwardTokensGpu(dw, {1, 2, 3, 4, 5, 6, 7, 8}, a, ws, true);
+    (void)ForwardTokensGpu(dw, {4, 3, 2}, b, ws, true);
+    const std::vector<Inkling2DeviceState*> slots{&a, &b};
+    const std::vector<Inkling2VerifyStaging*> stages{&sa, &sb};
+    const std::vector<int> tokens = packed ? std::vector<int>{9, 7, 6, 5, 4}
+                                           : std::vector<int>{9, 9, 9, 9, 7, 6, 5, 4};
+    const int n = int(tokens.size());
+    DFlashTapBuffer cap{&dg, data, n};
+    if (packed) {
+      AssertThrows<std::out_of_range>([&] {
+        ValidateVerifySlotBatch(dw, tokens, slots, stages, PackedVerifyRows(std::array{3, 2}), ws, cap);
+      });
+      AssertThrows<std::invalid_argument>([&] {
+        ValidateVerifySlotBatch(dw, tokens, slots, stages, PackedVerifyRows(std::array{1, 3}), ws, cap);
+      });
+      const PackedVerifyRows rows(std::array{1, 4});
+      AssertThrows<std::invalid_argument>([&] {
+        ValidateVerifySlotBatch(dw, tokens, slots, {&sb, &sa}, rows, ws, cap);
+      });
+      ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stages, rows, ws, true, nullptr, cap);
+    } else {
+      ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stages, 4, ws, true, nullptr, cap);
+    }
+    assert(sa.rows == n - 4 && sb.rows == 4 && sa.pos == 8 && sb.pos == 3);
+    uint64_t seeds[8]{}, pos[8]{};
+    float temps[8]{};
+    for (int t = 0; t < 4; ++t) {
+      seeds[n - 4 + t] = 1729;
+      pos[n - 4 + t] = 4 + t;
+      temps[n - 4 + t] = .75f;
+    }
+    auto sampled = SampleLogitsOnGpu(ws, n, v, v, seeds, pos, temps, true, nullptr);
+    sampled.erase(sampled.begin() + 1, sampled.end() - 4);
+    for (int token : sampled) assert(token >= 0 && token < v);
+    std::vector<float> result;
+    for (auto [src, stride] : {std::pair{ws.logits, v}, std::pair{data, f}}) {
+      std::vector<float> buf(size_t(n) * stride);
+      HIP_OK(hipMemcpy(buf.data(), src, buf.size() * sizeof(float), hipMemcpyDeviceToHost));
+      result.insert(result.end(), buf.begin(), buf.begin() + stride);
+      result.insert(result.end(), buf.end() - 4 * stride, buf.end());
+    }
+    if (packed) AssertThrows<std::logic_error>([&] { CommitVerifyPrefix(a, sa, 2, nullptr); });
+    CommitVerifyPrefix(a, sa, 1, nullptr);
+    CommitVerifyPrefix(b, sb, 2, nullptr);
+    const auto next = ForwardSlotBatchGpu(dw, {11, 12}, slots, ws, true);
+    result.insert(result.end(), next.begin(), next.end());
+    assert(a.pos == 10 && b.pos == 6);
+    if (packed) {
+      assert(sampled == draws);
+      AssertSameBits(expected, result, "packed logits, taps and continuation", 0);
+    } else {
+      expected = result;
+      draws = sampled;
+    }
+  }
+}
+
 // Two KV heads expose a wrong head stride that a one-head kernel test cannot detect.
 static void TestGqa3SlotDispatch(bool exact) {
   auto g = kInkling2Tiny;
@@ -1913,6 +1983,18 @@ static void TestGqa3SlotDispatch(bool exact) {
     assert(exact ? std::isnan(peak) && std::isfinite(bias) : std::isfinite(peak) && std::isnan(bias));
     if (baseline) reference.insert(reference.end(), logits.begin(), logits.end());
     else AssertSameBits({reference.end() - logits.size(), reference.end()}, logits, "GQA-3 slot verify", 0);
+    if (!exact) {
+      va.source = vb.source = nullptr;
+      const PackedVerifyRows packed(std::array{3, 4});
+      assert(VerifySlotSplits(g, gu * sizeof(float), 2, packed, 4096) == parts);
+      auto shorter = tokens;
+      shorter.erase(shorter.begin() + 3);
+      ForwardVerifySlotBatchOnDevice(dw, shorter, slots, {&va, &vb}, packed, ws, true, nullptr);
+      std::vector<float> got(size_t(7 * g.unpadded_vocab));
+      HIP_OK(hipMemcpy(got.data(), ws.logits, got.size() * sizeof(float), hipMemcpyDeviceToHost));
+      logits.erase(logits.begin() + 3 * g.unpadded_vocab, logits.begin() + 4 * g.unpadded_vocab);
+      AssertSameBits(logits, got, "packed split GQA-3", 0);
+    }
     CommitVerifyPrefix(a, va, 2, nullptr);
     CommitVerifyPrefix(b, vb, 3, nullptr);
     HIP_OK(hipDeviceSynchronize());
@@ -2001,6 +2083,7 @@ int main() {
   for (bool exact : {!original, original}) {
     if (setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1) != 0) throw std::runtime_error("set CRUCIBLE_EXACT");
     TestGqa3SlotDispatch(exact);
+    if (!exact) TestPackedVerify();
   }
   TestFinalAttnResNorm();
   TestPackedKvParity();

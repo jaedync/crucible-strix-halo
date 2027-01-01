@@ -1090,9 +1090,9 @@ __global__ void __launch_bounds__(256) InklingAttnGatedSlotsKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Multi-slot causal verification kernels for batched DFlash2 (B = 2..8, kv_rows = 2..8)
+// Multi-slot causal verification kernels for batched DFlash2 (B = 2..8, 1..8 rows per slot)
 // ---------------------------------------------------------------------------
-template <class Kv = float>
+template <class Kv = float, class Rows>
 __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     const float* __restrict__ k_lin_base, const float* __restrict__ v_lin_base,
     const float* __restrict__ k_in_base, const float* __restrict__ v_in_base,
@@ -1101,13 +1101,14 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     SlotBatchPtrs8 conv_k_rings, SlotBatchPtrs8 conv_v_rings,
     SlotPointers<Kv> kv_k_dsts, SlotPointers<Kv> kv_v_dsts,
     SlotBatchPtrs8 stage_conv_k, SlotBatchPtrs8 stage_conv_v,
-    SlotBatchMeta8 meta, int n_slots, int kv_rows,
+    SlotBatchMeta8 meta, int n_slots, Rows kv_rows,
     int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
     float qk_l2_clip, float eps, bool bf16_act, QueryClip query) {
   const int h = blockIdx.x;
   const int row = blockIdx.y;
-  const int b = row / kv_rows;
-  const int t = row - b * kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int b = layout.Slot(row);
+  const int t = row - layout.Base(b);
   if (b >= n_slots) return;
 
   const int pos0 = meta.pos[b];
@@ -1116,7 +1117,7 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     return;
   }
   const int kv_dim = kv_heads * head_dim;
-  const int base_row = b * kv_rows;
+  const int base_row = layout.Base(b);
   const float* k_lin = k_lin_base + size_t(base_row) * size_t(kv_dim);
   const float* v_lin = v_lin_base + size_t(base_row) * size_t(kv_dim);
   const float* k_in = k_in_base + size_t(row) * size_t(hidden);
@@ -1209,19 +1210,20 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
   }
 }
 
-template <bool Mini, class Kv = float>
+template <bool Mini, class Kv = float, class Rows>
 __global__ void __launch_bounds__(256) InklingAttnGatedVerifySlotsKernel(
     const float* __restrict__ q, SlotPointers<Kv> kv_ks, SlotPointers<Kv> kv_vs,
     SlotPointers<Kv> stage_ks, SlotPointers<Kv> stage_vs,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
-    SlotBatchMeta8 meta, int n_slots, int kv_rows,
+    SlotBatchMeta8 meta, int n_slots, Rows kv_rows,
     int q_heads, int kv_heads, int head_dim, int rel_ext, int sliding_window,
     bool is_full, bool bf16_act, float* __restrict__ attn_gated_out) {
   const int h = blockIdx.x;
   const int row = blockIdx.y;
-  const int b = row / kv_rows;
-  const int t = row - b * kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int b = layout.Slot(row);
+  const int t = row - layout.Base(b);
   if (h >= q_heads || b >= n_slots) return;
 
   const int tid = threadIdx.x;

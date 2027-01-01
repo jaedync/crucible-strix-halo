@@ -27,6 +27,14 @@ pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Re
             }
         }
     }
+    if args.flag("dflash_ragged")
+        && (!family.supports_dflash_ragged()
+            || args.str("dflash").is_none()
+            || args.flag("dflash_tree")
+            || args.flag("dflash_adaptive"))
+    {
+        return Err("--dflash-ragged requires Inkling 2 with linear --dflash and without --dflash-adaptive".into());
+    }
     if args.flag("dflash_adaptive")
         && (!family.supports_dflash_adaptive() || args.str("dflash").is_none() || args.flag("dflash_tree"))
     {

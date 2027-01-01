@@ -471,10 +471,11 @@ int main() {
 
     // Batched commit of varying accepted row counts (1..7) per slot vs serial commits.
     const int keep_counts[kB] = {2, 5, 7, 1, 4, 6, 3, 5};
+    const PackedVerifyRows packed(std::array{3, 5, 8, 1, 4, 7, 3, 6});
     std::vector<DFlashBatchCommitReq> creqs;
     for (int b = 0; b < kB; ++b) {
-      creqs.push_back({st_b[b].get(), b * kKvRows, init_lens[b], keep_counts[b]});
-      CommitDFlashContextGpu(dw_b, d_btaps + size_t(b * kKvRows) * F, keep_counts[b], init_lens[b], *st_s[b], ws_ser, s);
+      creqs.push_back({st_b[b].get(), packed.Base(b), init_lens[b], keep_counts[b]});
+      CommitDFlashContextGpu(dw_b, d_btaps + size_t(packed.Base(b)) * F, keep_counts[b], init_lens[b], *st_s[b], ws_ser, s);
     }
     CommitDFlashContextBatchGpu(dw_b, d_btaps, creqs, ws_batch, s);
     HIP_OK(hipDeviceSynchronize());
@@ -507,7 +508,21 @@ int main() {
       }
       const auto batch_props = ProposeDFlashBatchGpu(dw_b, th, nullptr, preqs, ws_batch, s);
       CHECK(int(batch_props.size()) == sub_b);
+      DFlashConfidence confidence{};
+      CHECK(ProposeDFlashBatchGpu(dw_b, th, nullptr, preqs, ws_batch, s, &confidence) == batch_props);
+      const auto lattice = Down(ws_batch.lattice, size_t(sub_b * P * K * K));
+      const auto ranks = Down(ws_batch.path, size_t(sub_b * P));
+      const auto candidates = Down(ws_batch.cand, size_t(sub_b * P * K));
       for (int b = 0; b < sub_b; ++b) {
+        for (int t = 0; t < preqs[b].max_tokens; ++t) {
+          const int i = b * P + t, rank = ranks[i];
+          CHECK(candidates[i * K + rank] == batch_props[b][t]);
+          const float* row = lattice.data() + (i * K + (t ? ranks[i - 1] : 0)) * K;
+          const float temp = preqs[b].temperature > 0 ? preqs[b].temperature : 1.f;
+          double sum = 0;
+          for (int j = 0; j < K; ++j) sum += std::exp(double(row[j] - row[rank]) / temp);
+          CHECK(std::abs(confidence[i] - 1 / sum) < 1e-5);
+        }
         DFlashProposeOptions opt;
         opt.temperature = preqs[b].temperature;
         opt.seed = preqs[b].seed;

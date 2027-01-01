@@ -33,8 +33,8 @@ usage: crucible [-h] [--version] [--update-check] [--no-update-check] [--engine 
                 [--lookup 0..7] [--mtp FILE] [--mtp-window 0..262144] [--draft-capture DIR]
                 [--draft-capture-mode {counts,tokens}] [--draft-capture-max-gib 1..1024]
                 [--draft-blocks FILE] [--dflash DIR] [--dflash-tree] [--dflash-adaptive]
-                [--lora DIR] [--ablate PATH] [--ablate-mode request|all] [--trunk DIR]
-                [--draft-overlay PATH] [--draft-overlay-sha256 HEX] [--draft-stats]
+                [--dflash-ragged] [--lora DIR] [--ablate PATH] [--ablate-mode request|all]
+                [--trunk DIR] [--draft-overlay PATH] [--draft-overlay-sha256 HEX] [--draft-stats]
                 [--default-thinking {on,off}] [--systemd] [--watchdog-stall-seconds 10..600]
                 [--pd-config FILE]
                 checkpoint
@@ -378,6 +378,8 @@ options:
                         1), Muse-Glimmer (--streams 1..8), or NemoChonk.
   --dflash-adaptive     Adapt the verification width for filtered Muse-Glimmer requests in fast
                         mode. Requires --dflash without --dflash-tree.
+  --dflash-ragged       Experimental per-request verification widths for batched Inkling 2 Mini in
+                        fast mode. Requires linear --dflash without --dflash-adaptive.
   --lora DIR            Load a PEFT LoRA adapter for transformer layers or lm_head on Qwen4 MoE or
                         Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR
                         or DIR/peft.

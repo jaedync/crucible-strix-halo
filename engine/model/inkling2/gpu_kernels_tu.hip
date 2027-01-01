@@ -91,10 +91,14 @@ void RunInkling2SlotBatchOnDeviceTu(
 void RunInkling2VerifySlotBatchOnDeviceTu(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots,
-    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows, const PackedVerifyRows* packed,
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
-  ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stagings, kv_rows, ws, bf16_act_rounding, stream, capture, abl);
+  auto forward = [&](auto rows) {
+    ForwardVerifySlotBatchOnDevice(dw, tokens, slots, stagings, rows, ws, bf16_act_rounding, stream, capture, abl);
+  };
+  if (packed) forward(*packed);
+  else forward(kv_rows);
 }
 
 std::vector<int> SampleInkling2LogitsGpuTu(
@@ -146,8 +150,8 @@ std::vector<int> ProposeDFlashBlockTu(const Inkling2DFlashDeviceWeights& w, cons
 std::vector<std::vector<int>> ProposeDFlashBatchTu(
     const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
     Inkling2DeviceWorkspace* target_ws, const std::vector<DFlashBatchSlotReq>& reqs,
-    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
-  return ProposeDFlashBatchGpu(w, head, target_ws, reqs, ws, stream);
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream, DFlashConfidence* confidence) {
+  return ProposeDFlashBatchGpu(w, head, target_ws, reqs, ws, stream, confidence);
 }
 
 void CommitDFlashContextBatchTu(const Inkling2DFlashDeviceWeights& w, const float* d_taps,

@@ -89,19 +89,21 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualSlotsKernel(
   }
 }
 
+template <class Rows>
 __global__ void __launch_bounds__(256) InklingPostAttnConvResidualVerifySlotsKernel(
     const float* __restrict__ o_lin_base, const float* __restrict__ post_attn_conv,
     SlotBatchPtrs8 conv_attn_rings, SlotBatchPtrs8 stage_conv_attn,
     const float* __restrict__ block_residual,
-    int n_slots, int kv_rows, int hidden, int sconv_k, bool is_boundary,
+    int n_slots, Rows kv_rows, int hidden, int sconv_k, bool is_boundary,
     float* __restrict__ residual_out) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int row = blockIdx.y;
-  const int b = row / kv_rows;
-  const int t = row - b * kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int b = layout.Slot(row);
+  const int t = row - layout.Base(b);
   if (c >= hidden || b >= n_slots) return;
   const float* conv_attn_ring = conv_attn_rings.ptr[b];
-  const float* o_lin = o_lin_base + size_t(b * kv_rows) * size_t(hidden);
+  const float* o_lin = o_lin_base + size_t(layout.Base(b)) * size_t(hidden);
   const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
   const float inv_norm = rsqrtf(float(sconv_k + 1));
   const float* wc = post_attn_conv + size_t(c) * size_t(sconv_k);
@@ -453,20 +455,21 @@ __global__ void __launch_bounds__(256) InklingPostMlpConvResidualKernel(
   }
 }
 
-template<bool AddResidual = true>
+template <bool AddResidual = true, class Rows>
 __global__ void __launch_bounds__(256) InklingPostMlpConvResidualVerifySlotsKernel(
     const float* __restrict__ mlp_accum_base, const float* __restrict__ post_mlp_conv,
     SlotBatchPtrs8 conv_mlp_rings, SlotBatchPtrs8 stage_conv_mlp,
     const float* __restrict__ residual,
-    int n_slots, int kv_rows, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
+    int n_slots, Rows kv_rows, int hidden, int sconv_k, bool bf16_act, float* __restrict__ h_out,
     float* __restrict__ tap, int num_taps) {
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int row = blockIdx.y;
-  const int b = row / kv_rows;
-  const int t = row - b * kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int b = layout.Slot(row);
+  const int t = row - layout.Base(b);
   if (c >= hidden || b >= n_slots) return;
   const float* conv_mlp_ring = conv_mlp_rings.ptr[b];
-  const float* mlp_accum = mlp_accum_base + size_t(b * kv_rows) * size_t(hidden);
+  const float* mlp_accum = mlp_accum_base + size_t(layout.Base(b)) * size_t(hidden);
   const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
   const float inv_norm = rsqrtf(float(sconv_k + 1));
   const float* wc = post_mlp_conv + size_t(c) * size_t(sconv_k);
