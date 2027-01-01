@@ -1,7 +1,7 @@
 /// Connection admission, eviction, read deadlines and disconnect of the HTTP listener.
 ///
 /// One action is one locked step, or the steps of one thread between two stops. The places are in
-/// rust/crucible-server/src. README.md has the reasons for each merged step.
+/// rust/crucible-server/src, with the lines at the syncCommit of fv.json. README.md has the reasons for each merged step.
 module httpListenerConn {
   // Bounds.
   pure val N = 3 // connections, numbered in the order in which accept returns them
@@ -15,6 +15,7 @@ module httpListenerConn {
   // The fixes. false is the code before each one.
   pure val CLAIM_CUTS = true // the entry of a connection and its socket go under one lock
   pure val WAITERS_FIRST = true // the accept loop leaves a free slot to the line
+  pure val ROOM_LOCKED = true // the look for a slot and the choice of a victim go under the lock of the slots
   pure val SEES_HALF_CLOSE = true // POLLRDHUP shows a close behind unread bytes
 
   pure val CONNS = 1.to(N)
@@ -76,10 +77,11 @@ module httpListenerConn {
   action sameRest = all { due' = due, items' = items }
   action become(c: int, x: Conn): bool = conns' = conns.set(c, x)
 
-  // TcpConn::client_gone (conn.rs, client_gone). A shutdown by the server shows as POLLHUP.
+  // conn.rs:549-580 (TcpConn::client_gone). A shutdown by the server shows as POLLHUP.
   pure def gone(x: Conn): bool = x.cut or (not(x.here) and (SEES_HALF_CLOSE or not(x.extra)))
 
-  // The entry of x goes, and its socket with it: Unkeyed::add, Unkeyed::for_room, Deadlines::expire.
+  // listener.rs:295-298 (cut). The entry of x goes, and its socket with it: Unkeyed::add, Unkeyed::for_room,
+  // Deadlines::expire.
   pure def claimed(x: Conn, why: str): Conn = if (CLAIM_CUTS) { ...x, cut: true } else { ...x, claim: why }
 
   action init = all {
@@ -93,7 +95,8 @@ module httpListenerConn {
     asleep' = Set(),
   }
 
-  // The accept loop. Server::serve and dispatch_accepted_with.
+  // listener.rs:583-626 (dispatch_accepted_with, called by serve), listener.rs:162-169 (Slots::acquire),
+  // listener.rs:172-178 (Slots::join).
   action accept(spawned: bool): bool = {
     val c = due
     val x = conns.get(c)
@@ -120,7 +123,8 @@ module httpListenerConn {
     }
   }
 
-  // Unkeyed::for_room: the oldest of the address with the most entries, or the first one past the grace time.
+  // listener.rs:349-378 (Unkeyed::for_room): the oldest of the address with the most entries, or the first one past the
+  // grace time.
   def roomFor: int = {
     val first = items.foldl(0, (best, i) => {
       val a = conns.get(i).address
@@ -133,14 +137,17 @@ module httpListenerConn {
     if (crowd.length() >= 2) crowd[0] else if (aged.length() > 0) aged[0] else 0
   }
 
-  // A waiter takes a victim. acquire_slot_after_unkeyed_eviction.
+  // listener.rs:646-657 (acquire_slot_after_unkeyed_eviction), listener.rs:182-188 (Slots::unless_owned). A waiter
+  // takes a victim, unless a free slot is its own. Two locked steps without ROOM_LOCKED: between them, a slot can
+  // become free and an entry can become old.
   action evict(c: int): bool = {
     val x = conns.get(c)
     val served = mine(free, line, c)
-    val victim = if (served) 0 else roomFor
+    val splits = not(ROOM_LOCKED) and x.pc == "evict" and not(served)
+    val victim = if (splits or (served and x.pc == "evict")) 0 else roomFor
     all {
-      x.pc == "evict",
-      conns' = if (victim == 0) conns.set(c, { ...x, pc: "line" })
+      x.pc == "evict" or x.pc == "room",
+      conns' = if (victim == 0) conns.set(c, { ...x, pc: if (splits) "room" else "line" })
         else conns.set(c, { ...x, pc: "line", evicted: true, wasted: served }).setBy(victim, v => claimed(v, "evict")),
       items' = without(items, victim),
       due' = due,
@@ -148,7 +155,8 @@ module httpListenerConn {
     }
   }
 
-  // Slots::wait.
+  // listener.rs:191-213 (Slots::wait): take has a slot, giveUp is at the time limit, and doze is the sleep between two
+  // looks.
   action take(c: int): bool = {
     val x = conns.get(c)
     val ready = mine(free, line, c)
@@ -188,7 +196,8 @@ module httpListenerConn {
     places' = places,
     sameRest,
   }
-  // The drop of WaiterPermit. A waiter that unwinds in its eviction is still in the line.
+  // listener.rs:439-443 (WaiterPermit::drop), listener.rs:216-223 (Slots::leave). A waiter that unwinds in its eviction
+  // is still in the line.
   action leaveLine(c: int): bool = {
     val x = conns.get(c)
     val roused = if (line.has(c)) asleep else Set()
@@ -203,7 +212,8 @@ module httpListenerConn {
     }
   }
 
-  // connection_with_permit: Unkeyed::add, then Deadlines::watch.
+  // listener.rs:659-671 (connection_with_permit), listener.rs:323-346 (Unkeyed::add), then listener.rs:242-258
+  // (Deadlines::watch).
   action begin(c: int, address: int): bool = {
     val x = conns.get(c)
     val aged = items.select(i => conns.get(i).address == address and conns.get(i).old)
@@ -219,7 +229,8 @@ module httpListenerConn {
     }
   }
 
-  // read_head. Bytes that came before a shutdown or a close stay readable.
+  // listener.rs:677-765 (handle_with), conn.rs:186-279 (read_head). Bytes that came before a shutdown or a close stay
+  // readable.
   action readHead(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -232,7 +243,7 @@ module httpListenerConn {
     }
   }
 
-  // Handler::authorize and Unkeyed::keyed.
+  // handler.rs:357-365 (Handler::authorize), listener.rs:380-382 (Unkeyed::keyed).
   action auth(c: int, good: bool): bool = {
     val x = conns.get(c)
     all {
@@ -244,7 +255,8 @@ module httpListenerConn {
     }
   }
 
-  // Handler::read_body and Deadlines::done. A short body gives a 400.
+  // handler.rs:555-593 (Handler::read_body), conn.rs:586-598 (read_body_budgeted), listener.rs:272-274
+  // (Deadlines::done). A short body gives a 400.
   action readBody(c: int): bool = {
     val x = conns.get(c)
     val y = { ...x, timer: false }
@@ -257,7 +269,8 @@ module httpListenerConn {
     }
   }
 
-  // Backend::submit_checked asks gone_in_submit before it queues the job (sched/batch_backend.rs, check_submission).
+  // handler/waiting.rs:195-201 (gone_in_submit). The queue asks it before it takes the job:
+  // sched/batch_backend.rs:923-928 (check_submission), sched/batch_backend.rs:931-942 (enqueue_checked).
   action submit(c: int): bool = {
     val x = conns.get(c)
     val left = gone(x)
@@ -269,7 +282,8 @@ module httpListenerConn {
     }
   }
 
-  // Handler::idle and check_client (handler/waiting.rs).
+  // handler/waiting.rs:170-176 (Handler::idle), handler/waiting.rs:179-190 (check_client). The job stops in
+  // handler.rs:744-787 (do_post).
   action poll(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -279,7 +293,8 @@ module httpListenerConn {
       sameRest,
     }
   }
-  // The last event. check_client looks at the client once in POLL_SECONDS, so it does not look at each event.
+  // handler/waiting.rs:179-190. The last event. check_client looks at the client once in POLL_SECONDS, so it does not
+  // look at each event.
   action finish(c: int, looks: bool): bool = {
     val x = conns.get(c)
     all {
@@ -290,6 +305,8 @@ module httpListenerConn {
       sameRest,
     }
   }
+  // handler/requests.rs:61-70 (Tracked::drop) and active_requests.rs:192-195 (Registration::drop) stop the job of a
+  // handler that unwinds.
   action panic(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -301,7 +318,7 @@ module httpListenerConn {
     }
   }
 
-  // The drop of SlotPermit: the entries, then the slot.
+  // listener.rs:411-421 (SlotPermit::drop): the entries, then the slot with listener.rs:225-229 (Slots::release).
   action clean(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -324,7 +341,7 @@ module httpListenerConn {
     }
   }
 
-  // Deadlines::expire: the http-deadlines thread.
+  // listener.rs:262-270 (Deadlines::expire): the http-deadlines thread.
   action expire(c: int): bool = all {
     conns.get(c).timer,
     conns' = conns.setBy(c, x => claimed({ ...x, timer: false }, "timer")),
@@ -333,7 +350,8 @@ module httpListenerConn {
   }
   pure val CHECKED = Set("body", "submit", "wait") // the key check is over
   pure val COMPLETE = Set("submit", "wait") // the request is complete
-  // Before the fix, the shutdown was a step after the one that took the entry.
+  // Before the fix, the shutdown was a step after the one that took the entry. Now it is listener.rs:295-298 (cut),
+  // under the lock.
   action lateCut(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -344,6 +362,7 @@ module httpListenerConn {
       sameRest,
     }
   }
+  // The time passes unkeyed_grace_seconds: listener.rs:323-346 (Unkeyed::add), listener.rs:349-378 (Unkeyed::for_room).
   action age(c: int): bool = all {
     items.has(c),
     not(conns.get(c).old),
@@ -352,8 +371,9 @@ module httpListenerConn {
     sameRest,
   }
 
-  // The client. Nothing reads a byte or a close before read_head, so an earlier one is the same as one in "head".
-  // Bytes for a socket that the server shut down get a reset, and the handler never reads them.
+  // The client: send, more and hangUp. conn.rs:186-279 (read_head) and conn.rs:549-580 (client_gone) see it. Nothing
+  // reads a byte or a close before read_head, so an earlier one is the same as one in "head". Bytes for a socket that
+  // the server shut down get a reset, and the handler never reads them.
   pure val READING = Set("head", "auth", "body")
   action send(c: int, extra: bool): bool = {
     val x = conns.get(c)
@@ -409,8 +429,8 @@ module httpListenerConn {
       clean(c), release(c), lateCut(c),
     }
   }
-  // What disturbs a request. A random run takes each branch of step with the same chance, and this is one branch, so more
-  // of its requests get a job. The picks have the names of those in step, because the replay reads them.
+  // What disturbs a request. A random run takes each branch of step with the same chance, and this is one branch, so
+  // more of its requests get a job. The picks have the names of those in step, because the replay reads them.
   action trouble = {
     nondet c = CONNS.oneOf()
     nondet spawned = Set(false).oneOf()
@@ -454,8 +474,8 @@ module httpListenerConn {
   }).size() == CAP
   /// Each place of a waiter is free or belongs to one waiter, and the line has each waiter once, oldest first.
   val lineBalance = and {
-    places + at(Set("evict", "line", "leave")).size() == LINE,
-    line.indices().map(i => line[i]) == at(Set("evict", "line")),
+    places + at(Set("evict", "room", "line", "leave")).size() == LINE,
+    line.indices().map(i => line[i]) == at(Set("evict", "room", "line")),
     line.indices().forall(i => i == 0 or line[i - 1] < line[i]),
   }
   /// A free slot of a waiter stays its own until it takes it.

@@ -14,11 +14,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SERVER = Path('rust/crucible-server/src')
 LISTENER, CONN, WAITING = SERVER / 'listener.rs', SERVER / 'conn.rs', SERVER / 'handler/waiting.rs'
+HANDLER, REQUESTS, BATCH = SERVER / 'handler.rs', SERVER / 'handler/requests.rs', SERVER / 'sched/batch_backend.rs'
 REPLAY = 'the_listener_follows_the_connection_model'
 # The replay first: it ties the model to the code. The others see what one thread at a time cannot show.
 TESTS = [
     ('lib', ['--lib'], REPLAY),
-    ('lib', ['--lib'], 'listener::tests::'),
+    ('lib', ['--lib'], 'listener::'),
+    # The replay has its own backend, so the submission check of the real queue has its own tests.
+    ('lib', ['--lib'], 'cancelled_submission_'),
     ('accept_fd_limit', ['--test', 'accept_fd_limit'], ''),
 ]
 WAKE = 'self.cv.notify_all();'
@@ -34,10 +37,26 @@ CUT_LATER = '''if ON {
                 let ids: Vec<u64> = map.iter().filter(|(_, (d, _))| *d <= now).map(|(k, _)| *k).collect();
                 ids.into_iter().filter_map(|k| map.remove(&k).map(|(_, s)| s)).collect()
             };
-            late.iter().for_each(|s| drop(s.shutdown(Shutdown::Both)));
+            late.iter().for_each(|s| cut(s));
             return;
         }
         '''
+LIMIT_CUTS_LATER = '''if ON {
+            let late: Vec<Arc<TcpStream>> = items.iter().filter(|i| drop.contains(&i.0)).map(|i| i.3.clone()).collect();
+            items.retain(|i| !drop.contains(&i.0));
+            items.push((id, address, now, stream.clone()));
+            std::mem::drop(items);
+            late.iter().for_each(|s| cut(s));
+            return late;
+        }
+        '''
+SPLIT = '''
+        let state = if ON {
+            drop(state);
+            None
+        } else {
+            Some(state)
+        };'''
 
 # file, a context that the file has one time, the text in it, its replacement. ON is true in the process of this change.
 CHANGES = {
@@ -50,9 +69,8 @@ CHANGES = {
         LISTENER, 'does not know who is first.\n        ' + WAKE, WAKE,
         'if ON { self.cv.notify_one() } else { self.cv.notify_all() }'),
     'leave-without-wake': (LISTENER, 'if state.line.len() < before {', 'if ', 'if !ON && '),
-    'evict-with-slot': (
-        LISTENER, 'let evicted = !self.slots.owns(ticket) &&', '!self.slots.owns(ticket)',
-        '(ON || !self.slots.owns(ticket))'),
+    'evict-with-slot': (LISTENER, 'let victim = if owned {', 'if ', 'if !ON && '),
+    'split-check': (LISTENER, 'is_some_and(|place| state.free > place);', ';', ';' + SPLIT),
     'later-waiter-first': (
         LISTENER, 'state.line.push_back(ticket);', 'state.line.push_back(ticket);',
         'if ON { state.line.push_front(ticket) } else { state.line.push_back(ticket) }'),
@@ -68,15 +86,19 @@ CHANGES = {
         'if !ON { self.server.deadlines.done(id); }'),
     'head-keeps-first-deadline': (LISTENER, REARM, REARM, f'if !ON {{ {REARM} }}'),
     'deadline-without-cut': (LISTENER, 'if late {', 'late', 'late && !ON'),
+    'late-panic': (
+        LISTENER, 'let should_trim = me.connection_with_permit(stream, permit);', ';',
+        ';\n                if ON { panic!("after the release"); }'),
     'deadline-cuts-later': (
         LISTENER, 'self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(', 'self.map', CUT_LATER + 'self.map'),
     'expired-entry-stays': (LISTENER, '            !late\n', '!late', '!late || ON'),
     'victim-without-cut': (
-        LISTENER, 'let _ = victim.shutdown(Shutdown::Both);', 'let _ = victim.shutdown(Shutdown::Both);',
-        'if !ON { let _ = victim.shutdown(Shutdown::Both); }'),
+        LISTENER, 'cut(&victim);', 'cut(&victim);', 'if !ON { cut(&victim); }'),
+    'victim-cut-later': (
+        LISTENER, 'let victim = items.remove(index).3;', ';', ';\n        if ON { drop(items); }'),
     'address-limit-without-cut': (
-        LISTENER, 'let _ = s.shutdown(Shutdown::Both);\n                out', 'let _ = s.shutdown(Shutdown::Both);',
-        'if !ON { let _ = s.shutdown(Shutdown::Both); }'),
+        LISTENER, 'cut(s);', 'cut(s);', 'if !ON { cut(s); }'),
+    'address-limit-cuts-later': (LISTENER, 'let mut out = vec![];', 'let', LIMIT_CUTS_LATER + 'let'),
     'young-victim': (LISTENER, 'if busiest.1 >= 2 {', '2 {', '(if ON { 1 } else { 2 }) {'),
     'hidden-close': (
         CONN, 'let fd = std::os::fd::AsRawFd::as_raw_fd(&self.stream);', 'let fd',
@@ -90,11 +112,28 @@ CHANGES = {
     'deaf-finish': (
         WAITING, 'self.check_client()?;\n        // A busy queue', 'self.check_client()?;',
         'if !ON { self.check_client()?; }'),
-    'accept-error-ignored': (LISTENER, 'Err(err) if leaves_in_backlog(&err) =>', 'if ', 'if !ON && '),
+    'job-runs-on': (
+        HANDLER, 'for job in &self.wire.jobs {\n            job.cancel();', 'job.cancel();',
+        'if !ON { job.cancel(); }'),
+    # Registration::drop stops the job, and Tracked::drop does it again. This change leaves out both.
+    'panic-keeps-job': (
+        REQUESTS, 'drop(registration);', 'drop(registration);',
+        'if ON { std::mem::forget(registration); return; }\n            drop(registration);'),
+    'submit-unchecked': (
+        BATCH, 'fn check_submission(gone: bool) -> SchedResult<()> {\n    if gone {', 'if gone', 'if !ON && gone'),
+    'queue-unchecked': (BATCH, 'check_submission(ticket_closed || gone())', 'gone()', '(gone() && !ON)'),
+    'accept-error-ignored': (LISTENER, 'let waits = leaves_in_backlog(error);', 'leaves', '!ON && leaves'),
+    'accept-knows-one-error': (
+        LISTENER, 'let waits = leaves_in_backlog(error);', ';',
+        ' && (!ON || error.raw_os_error() == Some(libc::EMFILE));'),
+    'accept-silent-later': (
+        LISTENER, 'now + ACCEPT_LOG_SECONDS', 'ACCEPT_LOG_SECONDS',
+        'if ON { f64::INFINITY } else { ACCEPT_LOG_SECONDS }'),
     'accept-without-sleep': (LISTENER, SLEEP, SLEEP, f'if !ON {{ {SLEEP} }}'),
-    'accept-without-line': (LISTENER, 'if now >= next_log {', 'if ', 'if !ON && '),
+    'accept-without-line': (LISTENER, 'if waits && now >= self.next_log {', 'if ', 'if !ON && '),
     'accept-line-each-time': (
-        LISTENER, 'if now >= next_log {', 'next_log {', '(if ON { f64::NEG_INFINITY } else { next_log }) {'),
+        LISTENER, 'if waits && now >= self.next_log {', 'self.next_log {',
+        '(if ON { f64::NEG_INFINITY } else { self.next_log }) {'),
 }
 
 

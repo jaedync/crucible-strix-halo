@@ -1,7 +1,7 @@
 {
   "spec": "httpListenerConn.qnt",
   "quint": "0.33.1",
-  "syncCommit": "780fae14d0972bb62662fc4313a2514e7debd1f6",
+  "syncCommit": "36873e59420b4c112fcdb5e4de05c50f05234fc3",
   "invariants": [
     "slotsBalance",
     "lineBalance",
@@ -38,7 +38,15 @@
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",
-      "what": "check_submission: a caller that left gets no job"
+      "what": "check_submission and enqueue_checked: a caller that left gets no job"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "caller_gone, and the drop of Tracked, which stops the job of a handler that unwinds"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "The drop of Registration, which stops the jobs of a request that is still in the list"
     },
     {
       "path": "rust/crucible-server/src/tunables.rs",
@@ -183,7 +191,7 @@
     },
     {
       "name": "mutant-evict-with-slot",
-      "mirrors": "rust/crucible-server/src/listener.rs, acquire_slot_after_unkeyed_eviction without Slots::owns",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::unless_owned without its check",
       "why": "With one slot, a free slot means that no connection has an entry, so this change needs two.",
       "replace": [
         {
@@ -191,8 +199,26 @@
           "to": "pure val CAP = 2 //"
         },
         {
-          "from": "val victim = if (served) 0 else roomFor",
+          "from": "val victim = if (splits or (served and x.pc == \"evict\")) 0 else roomFor",
           "to": "val victim = roomFor"
+        }
+      ],
+      "expect": {
+        "violates": "noVainEviction"
+      }
+    },
+    {
+      "name": "mutant-split-check",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::unless_owned that unlocks between the check and the choice",
+      "why": "A connection ends after the check, and the waiter with its slot shuts down another one.",
+      "replace": [
+        {
+          "from": "pure val CAP = 1 //",
+          "to": "pure val CAP = 2 //"
+        },
+        {
+          "from": "pure val ROOM_LOCKED = true",
+          "to": "pure val ROOM_LOCKED = false"
         }
       ],
       "expect": {

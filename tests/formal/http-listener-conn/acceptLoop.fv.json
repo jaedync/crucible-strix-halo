@@ -1,7 +1,7 @@
 {
   "spec": "acceptLoop.qnt",
   "quint": "0.33.1",
-  "syncCommit": "780fae14d0972bb62662fc4313a2514e7debd1f6",
+  "syncCommit": "36873e59420b4c112fcdb5e4de05c50f05234fc3",
   "invariants": [
     "noSpin",
     "failureHasLine",
@@ -10,7 +10,7 @@
   "covers": [
     {
       "path": "rust/crucible-server/src/listener.rs",
-      "what": "Server::serve: poll, accept, the sleep and the log line of a failed accept"
+      "what": "Server::serve and AcceptFailures: poll, accept, the sleep and the log line of a failed accept"
     }
   ],
   "checks": [
@@ -34,7 +34,7 @@
     },
     {
       "name": "mutant-no-line",
-      "mirrors": "rust/crucible-server/src/listener.rs, serve without the log line",
+      "mirrors": "rust/crucible-server/src/listener.rs, AcceptFailures::must_wait without the log line",
       "replace": [
         {
           "from": "val logs = not(quiet)",
@@ -47,7 +47,7 @@
     },
     {
       "name": "mutant-line-each-time",
-      "mirrors": "rust/crucible-server/src/listener.rs, serve without the log interval",
+      "mirrors": "rust/crucible-server/src/listener.rs, AcceptFailures::must_wait without the log interval",
       "replace": [
         {
           "from": "val logs = not(quiet)",

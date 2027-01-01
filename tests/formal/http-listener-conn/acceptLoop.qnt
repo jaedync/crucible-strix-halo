@@ -1,4 +1,5 @@
-/// The accept loop of the HTTP listener at the limit of open files (rust/crucible-server/src/listener.rs, Server::serve).
+/// The accept loop of the HTTP listener at the limit of open files. The places are in rust/crucible-server/src, with the
+/// lines at the syncCommit of acceptLoop.fv.json.
 /// Linux takes the new file number before it takes the connection, so a failed accept leaves the connection in the
 /// backlog, and the next poll returns at once.
 module acceptLoop {
@@ -22,7 +23,8 @@ module acceptLoop {
   action world = all { clients' = clients, full' = full, outages' = outages }
   action ghosts = all { spins' = spins, said' = said, lines' = lines }
 
-  // poll() with a limit of POLL_MS. Without a connection, it ends at the limit and the loop starts again.
+  // listener.rs:550-573 (Server::serve): poll() with a limit of POLL_MS. Without a connection, it ends at the limit and
+  // the loop starts again.
   action poll = all {
     pc == "poll",
     pc' = if (backlog > 0) "accept" else "poll",
@@ -31,6 +33,8 @@ module acceptLoop {
     world,
     ghosts,
   }
+  // listener.rs:550-573 (Server::serve), listener.rs:479-481 (leaves_in_backlog), listener.rs:490-498
+  // (AcceptFailures::must_wait).
   action accept = {
     val logs = not(quiet)
     val after = "sleep"
@@ -55,6 +59,7 @@ module acceptLoop {
       },
     }
   }
+  // listener.rs:550-573 (Server::serve): the sleep of POLL_MS ends.
   action wake = all {
     pc == "sleep",
     pc' = "poll",
@@ -67,6 +72,7 @@ module acceptLoop {
   }
 
   action keepLoop = all { pc' = pc, ghosts }
+  // The clients and the other files of the process. No line of the server makes these three steps.
   action connect = all {
     clients > 0, clients' = clients - 1, backlog' = backlog + 1, full' = full, outages' = outages, quiet' = quiet, keepLoop,
   }
@@ -77,6 +83,7 @@ module acceptLoop {
   action drain = all {
     full, full' = false, clients' = clients, backlog' = backlog, outages' = outages, quiet' = quiet, keepLoop,
   }
+  // listener.rs:490-498 (AcceptFailures::must_wait): ACCEPT_LOG_SECONDS pass.
   action intervalEnds = all {
     quiet, quiet' = false, lines' = 0, pc' = pc, backlog' = backlog, spins' = spins, said' = said, world,
   }

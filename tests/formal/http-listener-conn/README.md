@@ -27,19 +27,19 @@ order. TLC gives all orders in the bounds.
 
 ## The model
 
-A connection goes through these segments. The names are the values of `pc`.
+A connection goes through these segments. The names are the values of `pc`. Each action in the two models names its lines in the code.
 
 | Segment | Code (`rust/crucible-server/src`) | What happens |
 | --- | --- | --- |
 | `new` | `listener.rs`, `dispatch_accepted_with` | Takes a free slot that no waiter has a claim to, or joins the line, or gives a 503. |
-| `evict` | `listener.rs`, `Unkeyed::for_room` | The waiter shuts down one connection without a key, unless a free slot is its own. |
+| `evict` | `listener.rs`, `Slots::unless_owned` and `Unkeyed::for_room` | The waiter shuts down one connection without a key, unless a free slot is its own. Without the lock of the slots, `room` is a second step. |
 | `line` | `listener.rs`, `Slots::wait` | Takes a slot when more slots are free than waiters are ahead, or gives up at its time limit. |
 | `leave` | `listener.rs`, `WaiterPermit::drop` | Gives back the place of the waiter. |
 | `begin` | `listener.rs`, `connection_with_permit` | Adds the entry in `Unkeyed` (and shuts down old ones of the same address) and the deadline. |
 | `head` | `listener.rs`, `handle_with`; `conn.rs`, `read_head` | Reads the head and starts the deadline of the body. |
 | `auth` | `handler.rs`, `authorize`; `listener.rs`, `Unkeyed::keyed` | Checks the key and removes the entry. |
 | `body` | `handler.rs`, `read_body`; `listener.rs`, `Deadlines::done` | Reads the body and removes the deadline. |
-| `submit` | `handler/waiting.rs`, `gone_in_submit`; `sched/batch_backend.rs`, `check_submission` | Looks at the client, then starts the job. |
+| `submit` | `handler/waiting.rs`, `gone_in_submit`; `sched/batch_backend.rs`, `check_submission` | Looks at the client, then starts the job. The queue looks again when it takes the job. |
 | `wait` | `handler/waiting.rs`, `idle` and `check_client`; `conn.rs`, `client_gone` | Polls the client while the job runs. An event looks at the client again only when `POLL_SECONDS` passed. |
 | `end`, `release` | `listener.rs`, `SlotPermit::drop` | Removes the entries, then gives back the slot. |
 
@@ -49,6 +49,8 @@ These steps of the code are one action, because no other thread can see a differ
 
 - `dispatch_accepted_with` takes three locks (the slots, the places, the line). Only the accept thread takes a slot without a
   ticket or joins the line, so a release between them is the same as a release after them.
+- A waiter looks for its slot and chooses a victim under the lock of the slots. A release, which needs this lock, is before or after
+  both. The entry also gets old before or after both: `for_room` reads the clock one time.
 - `connection_with_permit` adds the entry and then the deadline. Nothing reads both.
 - `SlotPermit::drop` removes the deadline and then the entry. An eviction between them is the same as one before them.
 - The body is read and then the deadline is removed. A deadline between them is the same as one before the read, because Linux
@@ -63,7 +65,7 @@ These steps of the code are one action, because no other thread can see a differ
 | `lineBalance` | Each place is free or has one waiter, and the line is in the order of arrival. | `place-kept`, `place-kept-without-thread`, `later-waiter-first` |
 | `ownedSlotStays` | A free slot that belongs to a waiter stays its own until it takes it. | `defect-later-connection-first`, `any-waiter-takes` |
 | `noVainRefusal` | A waiter gives up only without a slot of its own. | `time-before-slot` |
-| `noVainEviction` | A waiter with a slot of its own shuts down no connection. | `evict-with-slot` |
+| `noVainEviction` | A waiter with a slot of its own shuts down no connection. | `evict-with-slot`, `split-check` |
 | `noLostWake` | No waiter sleeps while a free slot is its own. | `wake-one`, `leave-without-wake` |
 | `validNeverCut` | No shutdown comes after the key check or the complete request that it did not wait for. | `defect-claim-before-cut` |
 | `cutRunsNoJob` | No job runs for a connection that the server shut down. | `defect-claim-before-cut-job`, `submit-unchecked` |
@@ -85,7 +87,8 @@ violation. A regression test failed on the old code and passes now.
 ### Finding 1: a shutdown hits a connection that is in time
 
 Checks: `defect-claim-before-cut`, `defect-claim-before-cut-job`. Tests:
-`an_expired_deadline_removes_the_entry_and_cuts_the_socket_in_one_step`, `a_connection_without_an_entry_is_cut_or_has_its_key`.
+`an_expired_deadline_removes_the_entry_and_cuts_the_socket_in_one_step`, `a_connection_without_an_entry_is_cut_or_has_its_key`,
+`a_deadline_cuts_the_socket_under_the_lock_of_its_entry`, and the replay for the two evictions.
 
 1. The deadline thread, or a waiter that made room, removed the entry of a connection under the lock. It shut down the socket later,
    without the lock.
@@ -108,13 +111,17 @@ Fix: `Slots` has a line. The accept thread puts a waiter in the line, and a free
 
 ### Finding 3: a waiter shuts down a connection although it has a slot
 
-Check: `mutant-evict-with-slot`. Test: `a_waiter_with_a_slot_shuts_down_no_connection`.
+Checks: `mutant-evict-with-slot`, `mutant-split-check`. Tests: `a_waiter_with_a_slot_shuts_down_no_connection`,
+`no_slot_becomes_free_between_the_check_and_the_choice_of_a_victim`.
 
 1. The accept thread finds no free slot and starts a waiter.
 2. A slot becomes free before the waiter looks for a victim.
 3. The waiter shuts down a connection that waits for nothing, and then takes the free slot.
 
-Fix: the waiter looks for a victim only without a slot of its own (`Slots::owns`).
+Fix: the waiter looks for a victim only without a slot of its own, and holds the lock of the slots from the look to the choice
+(`Slots::unless_owned`). With two separate locks, a slot can become free after the look. A connection can then pass the grace time, and
+the waiter shuts it down although it has a slot. The order of the locks is the slots, then the entries. The waiter gives back both before
+it waits.
 
 ### Finding 4: the accept loop spins without a free file
 
@@ -140,11 +147,11 @@ Test: `the_wire_holds_the_only_close_flag`. `TcpConn` and `Wire` each had a `clo
 
 ## Bounds and results
 
-Quint 0.33.1 and TLC. All 29 checks of the two records ran on 2026-12-31 and gave the expected result.
+Quint 0.33.1 and TLC. All 30 checks of the two records ran on 2027-01-01 and gave the expected result.
 
 | Check | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
-| `code` | 3 connections, 1 slot, 2 places in the line | 10,273 | 24 |
+| `code` | 3 connections, 1 slot, 2 places in the line | 10,273 | 23 |
 | `code-two-slots` | 3 connections, 2 slots, 1 place | 885,370 | 27 |
 | `code-four` | 4 connections, 1 slot, 2 places | 46,670 | 29 |
 | `code-wide` | 4 connections, 2 slots, 2 places | 6,970,339 | 33 |
@@ -162,6 +169,9 @@ Quint 0.33.1 and TLC. All 29 checks of the two records ran on 2026-12-31 and gav
 | `files-come-back` | `backlogEmpties` | holds | 271 |
 | `mutant-loop-ends` | `backlogEmpties` | counterexample | 184 |
 
+Two numbers changed between runs. `code` gave a depth of 23 and of 24. `defect-later-connection-first` gave 3,124 states in four runs and
+2,140 in one. The results were the same.
+
 The fairness rule covers the threads of the server. The client, the clock and the end of a job have none.
 
 `evictorGetsSlot` has one place in the line and no time limit. With more places, an earlier waiter takes the slot of the victim, and the
@@ -174,8 +184,9 @@ for each eviction. `witnessEvictorRefused` shows this case.
 traces and 13 witnesses, with up to 90 steps each, and 6,344 steps in all that are not idle. Each connection is a loopback socket with its
 own thread, and runs the real `dispatch_accepted_with`, `connection_waiting`, `connection_with_permit` and `Handler`. The thread stops at
 the `step` calls in `listener.rs` (empty functions outside the tests) and at its calls into the key gate, the backend and the job. The
-trace says when the thread goes on. The clock of a connection thread stands still, and only the trace moves it. After each step the test
-compares:
+trace says when the thread goes on. At the stop before a choice of a victim, the lock of the slots must be held. At the stop before the
+shutdown of a victim, the lock of the entries must be held. The clock of a connection thread stands still, and only the trace moves it.
+After each step the test compares:
 
 - the free slots, the line and the free places,
 - the answer of `Slots::acquire`, when each free slot belongs to a waiter,
@@ -184,24 +195,36 @@ compares:
 - the stop of each thread, and the phase of its job, and
 - the status line that the client got.
 
+At the end of a trace, each thread must end without a panic. Only a handler that the trace stops with a panic ends with this one.
+
 The test fails if an action of the model is not in the traces. The 13 witnesses add the rare cases: an evictor that gets a slot and one
 that does not, a line that moves, a later connection that stays behind a waiter with a slot, the address limit, a cut before the job
 starts, a cut before the request is complete, a close with and without unread bytes, a client that leaves before its job starts, a reply
 to the last connection, a short body, and a request without a key. The unread bytes are in the buffer of the handler or in the socket.
 
-`code_mutants.py` makes 30 changes in a private copy of the server. Each change fails the replay or a test of the listener:
+The replay has its own backend, with a copy of the rule of `check_submission`. It covers the question of the handler to the client
+(`gone_in_submit`) and the stop of the job (`do_post`, and `Registration::drop` or `Tracked::drop` for a handler with a panic).
+The two looks of the real queue have the tests `cancelled_submission_never_enters_the_local_queue` and
+`cancelled_submission_reports_a_disconnect_to_the_handler`.
+
+`code_mutants.py` makes 40 changes in a private copy of the server. Each change fails the replay or another test:
 
 | Change | What fails |
 | --- | --- |
 | `later-connection-first`, `any-waiter-takes`, `time-before-slot` | the replay: a slot goes to the wrong connection, or a waiter with a slot gives up |
 | `later-waiter-first`, `ticket-kept`, `place-kept`, `slot-kept` | the replay: the line, the free places or the free slots |
 | `key-keeps-entry`, `end-keeps-entry`, `young-victim`, `evict-with-slot` | the replay: the entries without a key |
+| `split-check`, `victim-cut-later`, `address-limit-cuts-later` | the replay: a lock that the thread gave back too early |
 | `read-keeps-deadline`, `end-keeps-deadline`, `expired-entry-stays`, `head-keeps-first-deadline` | the replay: the deadlines |
 | `deadline-without-cut`, `victim-without-cut`, `address-limit-without-cut` | the replay: a socket that stays open |
 | `hidden-close`, `hidden-close-in-socket`, `deaf-wait`, `deaf-submit`, `deaf-finish` | the replay: a handler or a job that goes on after the client left |
+| `job-runs-on`, `panic-keeps-job` | the replay: a job that runs after its handler ended |
+| `late-panic` | the replay: a thread that ends with a panic |
+| `submit-unchecked`, `queue-unchecked` | the two tests of the real queue |
 | `wake-one`, `leave-without-wake` | `each_release_serves_the_first_waiter`, `a_waiter_that_leaves_hands_its_slot_to_the_next` |
-| `deadline-cuts-later` | `an_expired_deadline_removes_the_entry_and_cuts_the_socket_in_one_step` |
-| `accept-error-ignored`, `accept-without-sleep`, `accept-without-line`, `accept-line-each-time` | `the_accept_loop_waits_for_a_file_without_a_spin` |
+| `deadline-cuts-later` | `a_deadline_cuts_the_socket_under_the_lock_of_its_entry` |
+| `accept-error-ignored`, `accept-knows-one-error`, `accept-without-line`, `accept-line-each-time`, `accept-silent-later` | `a_failed_accept_waits_and_writes_one_line_in_each_interval` |
+| `accept-without-sleep` | `the_accept_loop_waits_for_a_file_without_a_spin` |
 
 ## What the suite leaves out
 
@@ -213,7 +236,8 @@ to the last connection, a short body, and a request without a key. The unread by
 - **The serial backend.** The model has the batch scheduler. With `--serial`, the submit step does not look at the client, and a job that
   the engine started runs to its end. Its handler stops at the next poll.
 - **The accept loop.** `acceptLoop.qnt` has no replay. `rust/crucible-server/tests/accept_fd_limit.rs` runs the real loop at a real limit
-  of open files, and four code changes fail it.
+  of open files (`EMFILE`). A unit test gives all four errors and a different one to the code that selects the wait and the log line, with
+  a clock that the test moves.
 - **The time.** An entry becomes old and a deadline passes at any step. The model has no seconds.
 - **Two locks of one thread.** The replay runs one thread at a time. The unit tests run the lock of `Deadlines` and the wake-ups of
   `Slots` with threads that run at the same time.
@@ -221,12 +245,15 @@ to the last connection, a short body, and a request without a key. The unread by
 
 ## Platform rules
 
-The model depends on these rules of Linux:
+The model depends on these rules. The sources are Linux 6.12 and the Rust standard library.
 
-- `shutdown` of both directions shows as `POLLHUP`, and the thread can still read the bytes that came before it.
-- `poll` shows `POLLRDHUP` after the peer closed its side, also in front of unread bytes.
-- A failed `accept` with no free file leaves the connection in the backlog.
-- `notify_all` wakes each thread that waits on the condition variable. A thread can also wake without a call.
+| Rule | Source | Test |
+| --- | --- | --- |
+| A `shutdown` of both directions shows as `POLLHUP`. | `net/ipv4/tcp.c`, `tcp_poll` | the replay, and `an_expired_deadline_removes_the_entry_and_cuts_the_socket_in_one_step` |
+| After this `shutdown`, the thread can read the bytes that came before it. | `net/ipv4/tcp.c`, `tcp_recvmsg_locked`: the receive queue comes before `RCV_SHUTDOWN` | the replay, with the traces of `witnessCutThenChecked` |
+| `poll` shows `POLLRDHUP` after the peer closed its side, also in front of unread bytes. | `net/ipv4/tcp.c`, `tcp_poll` | `a_fin_is_visible_behind_pipelined_bytes`, and the replay |
+| An `accept` that gets no file leaves the connection in the backlog. | `net/socket.c`, `__sys_accept4_file` and `do_accept`: the file number and the file come before `ops->accept` | `the_accept_loop_waits_for_a_file_without_a_spin`, for `EMFILE`. `ENFILE`, `ENOBUFS` and `ENOMEM` from the kernel are unchecked. |
+| `notify_all` wakes each thread that waits. A thread can also wake without a call. | `std::sync::Condvar`, `notify_all` and `wait` | `each_release_serves_the_first_waiter`, for `notify_all`. A wake-up without a call is unchecked: the loop in `Slots::wait` looks again. |
 
 ## Run it
 
