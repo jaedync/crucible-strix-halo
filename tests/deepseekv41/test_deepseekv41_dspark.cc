@@ -1000,7 +1000,7 @@ static void RunGreedyDryCase() {
   CHECK(sampler.Draw(req, row, 2) == 3);
 }
 
-// CRU-H8: Dsv41FindSpecialTokenIds and Dsv41FindTokenizerJson must not hang on FIFOs or read >64 MiB.
+// CRU-H8: Dsv41FindSpecialTokenIds and FindTokenizerJson must not hang on FIFOs or read >64 MiB.
 static void RunBoundedTokenizerReadCase() {
   const fs::path dir = fs::temp_directory_path() / ("crucible_dsv41_tok_io_" + std::to_string(::getpid()));
   fs::remove_all(dir);
@@ -1016,12 +1016,12 @@ static void RunBoundedTokenizerReadCase() {
   int te = -1, ds = -1;
   crucible::ffi::deepseekv41::Dsv41FindSpecialTokenIds(tok.string(), 256, te, ds);
   CHECK(te == 3 && ds == 4);
-  CHECK(crucible::ffi::deepseekv41::Dsv41FindTokenizerJson(dir.string()) == tok.string());
+  CHECK(crucible::FindTokenizerJson(dir.string()) == tok.string());
   fs::remove(tok);
 
-  // FIFO must be surfaced by Dsv41FindTokenizerJson (so callers fail closed) and rejected immediately without hanging.
+  // FIFO must be surfaced by FindTokenizerJson (so callers fail closed) and rejected immediately without hanging.
   CHECK(::mkfifo(tok.c_str(), 0600) == 0);
-  CHECK(crucible::ffi::deepseekv41::Dsv41FindTokenizerJson(dir.string()) == tok.string());
+  CHECK(crucible::FindTokenizerJson(dir.string()) == tok.string());
   ::alarm(2);
   te = 99;
   ds = 99;

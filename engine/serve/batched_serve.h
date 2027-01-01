@@ -187,8 +187,8 @@ class BatchedServeLoop {
     // server that sends none pays nothing) and compiles in the helper process; an open of a spec that still compiles
     // is refused as constraint_pending, and the server opens it again.
     session.SetConstraintFactory(crucible::ServeConstraintFactory(crucible::StartConstraintService(
-        [path = checkpoint + "/tokenizer.json"] {
-          return crucible::LoadConstraintVocab(path, crucible::kVocab, 248046);
+        [checkpoint] {
+          return crucible::LoadConstraintVocab(crucible::FindTokenizerJson(checkpoint), crucible::kVocab, 248046);
         })));
     if (!ConfigurePassRows()) return 2;
     if (cache && settings.dflash.empty()) cache->SetMtp(spec_.get());

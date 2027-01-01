@@ -107,16 +107,6 @@ inline sampling::Options ValidateSampling(const OpenRequest& req, int vocab, int
   return base;
 }
 
-inline std::string Dsv41FindTokenizerJson(const std::string& checkpoint) {
-  const std::filesystem::path root(checkpoint);
-  for (const auto& candidate : {root / "tokenizer.json", root / "tokenizer-compat" / "tokenizer.json"}) {
-    std::error_code ec;
-    const auto st = std::filesystem::symlink_status(candidate, ec);
-    if (st.type() != std::filesystem::file_type::not_found) return candidate.string();
-  }
-  return {};
-}
-
 // Extracts </think> and ｜DSML｜ token IDs from tokenizer.json (added_tokens, with model.vocab fallback).
 inline void Dsv41FindSpecialTokenIds(const std::string& tok_path, int vocab, int& think_end_out, int& dsml_out) {
   think_end_out = -1;
@@ -205,7 +195,7 @@ struct Dsv41ConstraintBundle {
     if (cached != -2) return cached;
     int think_end = -1;
     int dsml = -1;
-    Dsv41FindSpecialTokenIds(Dsv41FindTokenizerJson(checkpoint), vocab, think_end, dsml);
+    Dsv41FindSpecialTokenIds(crucible::FindTokenizerJson(checkpoint), vocab, think_end, dsml);
     default_think_end->store(think_end, std::memory_order_release);
     return think_end;
   }
@@ -218,7 +208,7 @@ inline std::shared_ptr<Dsv41ConstraintBundle> MakeDsv41ConstraintBundle(
   bundle->vocab = cfg.geom.vocab_size;
   auto think_end_cell = bundle->default_think_end;
   bundle->service = crucible::StartConstraintService([checkpoint, cfg, think_end_cell]() {
-    const std::string tok_path = Dsv41FindTokenizerJson(checkpoint);
+    const std::string tok_path = crucible::FindTokenizerJson(checkpoint);
     if (tok_path.empty()) {
       throw crucible::ConstraintError("constraint_vocab: the tokenizer file does not open");
     }
@@ -318,7 +308,7 @@ inline uint64_t HashDsv41EngramTokenMap(std::span<const int> token_map) {
 // The map also enters the policy tenant of each page (Dsv41PolicyTenant).
 inline std::string Dsv41SpillIdentity(const std::string& checkpoint, int layers, bool dspark,
                                       std::string_view draft_overlay_sha256 = {}) {
-  const std::string tokenizer = Dsv41FindTokenizerJson(checkpoint);
+  const std::string tokenizer = crucible::FindTokenizerJson(checkpoint);
   std::string sha = "none";
   if (!tokenizer.empty()) {
     static constexpr size_t kMaxTokenizerBytes = size_t{64} << 20;
