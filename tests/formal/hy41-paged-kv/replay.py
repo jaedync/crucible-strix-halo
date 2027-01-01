@@ -113,7 +113,7 @@ def encode_store(st):
     return [
         format_list(grid), format_list(tail), format_list(labels[uid] for uid in st['useLru']),
         format_list(ranks), sum(e['charge'] for e in tails), len(grids),
-        format_list(sorted(st['upgradedCkpts'])),
+        format_list(sorted(st['upgradedCkpts'])), format_list(labels[uid] for uid in st['sharedLru']),
     ]
 
 
@@ -154,11 +154,14 @@ def encode_traces(traces_path):
                         picks['baseTenant'], picks['policy'], picks['imgMode'],
                         picks['cacheCtrl'], int(bool(picks['exactMode'])),
                         int(bool(picks['allowHit'])), int(bool(picks['injectRestoreFail'])),
+                        64 if picks['promptLen'] > 64 and not picks['imgMode'] else 0,
                     ]
                 elif action == 'prefillWrite':
                     args = [picks['slot'], picks['targetTokens'], int(bool(picks['doCanon']))]
                 elif action == 'captureCheckpoint':
-                    args = [picks['slot']]
+                    slot = picks['slot']
+                    n = unwrap(states[step_i - 1]['st']['slots'])[slot]['writtenTokens']
+                    args = [slot, n if n in (64, 66) else 0]
                 elif action == 'storeOptional':
                     k = unwrap(states[step_i - 1]['st'])['nodes'][picks['nid']]['key']
                     args = [*encode_key(k), int(bool(picks['keepTail']))]

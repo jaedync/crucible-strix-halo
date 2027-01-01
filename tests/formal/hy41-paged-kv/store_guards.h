@@ -64,6 +64,58 @@ struct StoreRig {
 
 inline void RunStoreGuardChecks() {
   g_where = "store-guards";
+  {  // A settings header with no full page saves too few tokens to justify the reserve.
+    StoreRig rig(400);
+    rig.SaveTail(StoreRig::Text(1, 12), 100, 1);
+    rig.store.MarkSharedOffGrid(rig.store.OffGrid().front());
+    CONF_CHECK(!rig.store.OffGrid().front().record.shared_use, "store guard: marked a short header");
+  }
+  {  // The same text and offset can name two unrelated states. A longer hit marks only its own path.
+    StoreRig rig(400);
+    const auto text = StoreRig::Text(1, 128);
+    const auto first = rig.SaveGrid(std::span(text).first(64));
+    auto other = kLocalTenant;
+    other[0] ^= 1;
+    CONF_CHECK(rig.pool.OpenSequence(++rig.seq, other, text, {}, {}, 2), "store guard: other tenant");
+    const auto second = rig.store.NextGridId();
+    CONF_CHECK(rig.pool.AttachGdpCheckpoint(rig.seq, 0, second, 100), "store guard: attach other tenant");
+    CONF_CHECK(rig.store.StoreGrid(second, {}, rig.NodeOf(64), 64), "store guard: second tenant");
+    rig.store.MarkSharedGridPrefix(rig.seq, 64, 63);
+    rig.store.MarkSharedGridPrefix(rig.seq, 65, 128);
+    CONF_CHECK(!rig.store.Grid().at(second).record.shared_use, "store guard: invalid boundary");
+    rig.store.MarkSharedGridPrefix(rig.seq, 64, 128);
+    CONF_CHECK(!rig.store.Grid().at(first).record.shared_use && rig.store.Grid().at(second).record.shared_use,
+               "store guard: shared hint changed another tenant");
+    rig.pool.ReleaseSequence(rig.seq, true);
+  }
+  {  // A hint can arrive after capture. A resume alone cannot change the order of the reserve.
+    StoreRig rig(400);
+    const auto a = rig.SaveGrid(StoreRig::Text(1, 64));
+    const auto b = rig.SaveGrid(StoreRig::Text(2, 64));
+    rig.store.MarkSharedGrid(a);
+    rig.store.MarkSharedGrid(b);
+    rig.store.MarkSharedGrid(a);
+    rig.store.TouchGrid(b);
+    const auto c = rig.SaveGrid(StoreRig::Text(3, 1024));
+    const auto d = rig.SaveGrid(StoreRig::Text(4, 1024));
+    const auto e = rig.SaveGrid(StoreRig::Text(5, 1024));
+    CONF_CHECK(rig.store.FindGrid(a) && !rig.store.FindGrid(b), "store guard: newest shared start");
+    const uint64_t pins[]{c, d, e};
+    rig.store.EvictFor(100, 400, {}, pins);
+    CONF_CHECK(!rig.store.FindGrid(a) && rig.store.TotalBytes() == 300, "store guard: reserve yields to pins");
+  }
+  {  // The distance from an earlier checkpoint stops at the marked one, not at its continuation.
+    StoreRig rig(400);
+    const auto text = StoreRig::Text(1, 2048);
+    const auto early = rig.SaveGrid(std::span(text).first(64));
+    rig.SaveTail(std::span(text).first(66), 100, 1);
+    rig.store.MarkSharedOffGrid(rig.store.OffGrid().front());
+    rig.SaveGrid(text);
+    ExpectEq("store guard: marked tail", size_t(2), rig.RankOf(early).to_end);
+    rig.SaveGrid(StoreRig::Text(2, 1024));
+    rig.SaveGrid(StoreRig::Text(3, 1024));
+    CONF_CHECK(rig.HasTail(1), "store guard: keep marked tail");
+  }
   {  // Bytes: 100 tokens in 300 bytes cost less than 100 tokens in 100 bytes, also with a newer use.
     StoreRig rig(400);
     rig.SaveTail(StoreRig::Text(1, 100), 100, 1);
