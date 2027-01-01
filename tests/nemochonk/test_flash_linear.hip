@@ -343,7 +343,9 @@ void Combined() {
       bundle.outputs[i]=out.p;
     }
     Device<uint32_t> scratch(std::vector<uint32_t>(size_t(4) * most * (in / 2)));
-    for (int n : {1,2,3,4,5,6,8,9,16,21,32}) {
+    for (int n : {1,2,3,4,5,6,8,9,12,13,15,16,21,28,32}) {
+      // The same inputs recur at each size. Old rows must not hide a missing store.
+      for (const auto& out : outputs) Check(hipMemset(out->p, 0xff, out->count * sizeof(float)));
       flash::linear_gpu::RunBundle(bundle,inputs.p,n,scratch.p);
       for (int i=0;i<4;i++) {
         const auto& m=bundle.views[i];
@@ -431,7 +433,7 @@ void PackedProjection() {
     constexpr int out=1536;
     const Matrix m(in,out,k,rng);
     const DeviceMatrix w(m);
-    for (int rows : {1,2,3,4,5,6,7,8,9,11,13,15,16,21,32}) {
+    for (int rows : {1,2,3,4,5,6,7,8,9,11,12,13,15,16,21,25,28,32}) {
       std::vector<float> values(rows*in);
       for (float& v:values) v=std::uniform_real_distribution<float>(-1,1)(rng);
       Device<float> x(values);

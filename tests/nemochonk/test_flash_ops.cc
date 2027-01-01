@@ -1,12 +1,52 @@
 #include "../../engine/model/nemochonk/flash_ops.h"
+#include "../../engine/ffi/nemochonk_screen.h"
 #include <cassert>
+#include <random>
 #include <numeric>
 #include "../../engine/ffi/nemochonk_memory.h"
 
 using namespace crucible::nemochonk;
 namespace f = crucible::nemochonk::flash;
 
+static void TestFlashDraw() {
+  using namespace crucible::sampling;
+  std::mt19937 rng(422);
+  std::vector<float> row(kVocab, -INFINITY);
+  PenaltyHistory history({}, 0, kVocab);
+  history.Add(0);
+  const auto check = [&](Options options = {}) {
+    const auto draw = [&](bool fast) -> std::string {
+      try {
+        return std::to_string(fast ? screen_cert::DrawFlash(row, options, history, 19)
+                                   : Draw(row, options, history, 19));
+      } catch (const std::invalid_argument& error) {
+        return error.what();
+      }
+    };
+    assert(draw(true) == draw(false));
+  };
+  check();
+  row.back() = -0.f;
+  check();
+  row[4095] = 0.f;
+  row[4096] = -0.f;
+  check();
+  row[0] = 1.f;
+  check({.presence_penalty = 2});
+  check({.temperature = 0.7, .seed = 42});
+  check({.top_k = -1});
+  for (float bad : {NAN, INFINITY}) {
+    row.back() = bad;
+    check();
+  }
+  for (int trial = 0; trial < 32; ++trial) {
+    for (float& v : row) v = float(int(rng() % 128) - 100);
+    check();
+  }
+}
+
 int main() {
+  TestFlashDraw();
   for (bool draft : {false,true}) {
     crucible::ffi::SessionConfig config;
     config.slots = 4;

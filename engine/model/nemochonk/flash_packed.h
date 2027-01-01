@@ -104,6 +104,97 @@ __device__ __forceinline__ void ProductBlock(
   for (int j = 0; j < 4; j++) y[(size_t(row_group) * Stride + wave) * out + col + 4 * lane + j] = v[j];
 }
 
+// Each wave owns one input phase across four output tiles. Consequently all
+// 32 lanes read the same Pack<8> words, and each dual dot can use an SGPR.
+using PhaseWords = uint32_t __attribute__((ext_vector_type(8)));
+using PhaseInput = const PhaseWords __attribute__((address_space(4)))*;
+
+template <int R>
+__device__ __forceinline__ void StorePhases(float* y, const uint16_t* sv, int out, int rows, int col,
+                                           int first, const float (&lo)[R][2], const float (&hi)[R][2]) {
+  // Four rows per exchange keep LDS at 8 KiB. Match the two XOR shuffles
+  // exactly: first add the low and high sums, then (q0 + q1) + (q2 + q3).
+  __shared__ float sums[4][4][128];
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int q = wave & 3, c = (wave / 4 * 4 + lane / 8) * 16 + (lane & 7);
+#pragma unroll
+  for (int s = 0; s < R; s += 4) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) sums[r][q][c + j * 8] = lo[s + r][j] + hi[s + r][j];
+    window::LocalBarrier();
+    const int row = first + s + q;
+    if (wave < 4 && row < rows) {
+      float v[4], t[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int n = 4 * lane + j;
+        t[j] = (sums[q][0][n] + sums[q][1][n]) + (sums[q][2][n] + sums[q][3][n]);
+      }
+      LinOutLane<false>(t, reinterpret_cast<const __half*>(sv + col + 4 * lane), v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) y[size_t(row) * out + col + 4 * lane + j] = v[j];
+    }
+    if (s + 4 < R) window::LocalBarrier();
+  }
+}
+
+template <int R>
+__device__ __forceinline__ void PhaseProduct(float* y, const uint32_t* x, const uint32_t* tiles,
+                                           const uint16_t* sv, int in, int out, int rows, int col, int group) {
+  static_assert(R == 12 || R == 16);
+  constexpr int K = 35, T = TileDwords(K), PF = 2;
+  const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int q = wave & 3, blocks = in / 16, b = col / 16 + (wave >> 2) * 4;
+  const LaneWindow<K> win((lane & 7) * 4 + q);
+  const auto rs = StreamRsrc(tiles + size_t(b) * blocks * T, uint32_t(4 * blocks * T * 4));
+  const uint32_t skip = uint32_t((lane >> 3) * blocks * T * 4);
+  uint32_t words[PF][3];
+  auto load = [&](int a, int f) {
+    // The other three waves reuse the cache lines. Include a in the bounded offset.
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+      words[f][j] = __builtin_amdgcn_raw_buffer_load_b32(
+          rs, skip + 4 * ((win.d0 + j) % T) + a * T * 4, 0, kCacheDefault);
+  };
+  const size_t stride = size_t(in / 2);
+  const auto* px = reinterpret_cast<PhaseInput>(reinterpret_cast<uintptr_t>(x + size_t(group) * 16 * stride));
+  PhaseWords xa[2], xb[2];
+  auto fetch = [&](int a) {
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      const auto* p = px + g * stride;
+      xa[g] = p[a * 8 + q];
+      xb[g] = p[a * 8 + q + 4];
+    }
+  };
+  float lo[R][2] = {}, hi[R][2] = {};
+#pragma unroll
+  for (int f = 0; f < PF; ++f) load(f, f);
+  fetch(0);
+  for (int base = 0; base < blocks; base += PF) {
+#pragma unroll
+    for (int f = 0; f < PF; ++f) {
+      const int a = base + f;
+      __half2 p[4];
+      DecodeLane<K, kMulMode>(words[f][0], words[f][1], words[f][2], win.shift, p);
+      load(a + PF, f);
+      const PhaseWords low[2] = {xa[0], xa[1]}, high[2] = {xb[0], xb[1]};
+      fetch(a + 1 < blocks ? a + 1 : a);
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const auto u = __builtin_bit_cast(__half2, uint32_t(low[r / 8][r % 8]));
+        const auto v = __builtin_bit_cast(__half2, uint32_t(high[r / 8][r % 8]));
+        lo[r][0] = Dot2(u, p[0], lo[r][0]); lo[r][1] = Dot2(u, p[2], lo[r][1]);
+        hi[r][0] = Dot2(v, p[1], hi[r][0]); hi[r][1] = Dot2(v, p[3], hi[r][1]);
+      }
+    }
+  }
+  StorePhases(y, sv, out, rows, col, group * 16, lo, hi);
+}
+
 // 16-row packed Product (reads 2 consecutive Pack<8> groups per weight stream,
 // halving DRAM weight reads for rows 9..16 and cutting by 1/3 for rows 17..32; 0-ULP bit-exact).
 template <int K>
@@ -212,10 +303,13 @@ static __global__ void __launch_bounds__(256) Product(
   ProductTile<K, R, Stride>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
 }
 
-template <int K>
+template <int K, int R>
 static __global__ void __launch_bounds__(256) Product16(
     float* y, const uint32_t* x, const uint32_t* tiles, const uint16_t* sv, int in, int out, int rows) {
-  ProductBlock16<K>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
+  if constexpr (K == 35)
+    PhaseProduct<R>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
+  else
+    ProductBlock16<K>(y, x, tiles, sv, in, out, rows, int(blockIdx.x) * 128, int(blockIdx.y));
 }
 
 // Use L1/MALL packed rows whenever LDS would overflow RowsPerGroup(in)
@@ -246,7 +340,10 @@ inline void LaunchPacked16(float* y, const float* x, const uint32_t* tiles, cons
   Pack<8><<<dim3(in / 128, blocks16 * 2), 8 * 32>>>(scratch, x, su, in, rows);
   HIP_OK(hipGetLastError());
   auto run = [&]<int K>() {
-    Product16<K><<<dim3(out / 128, blocks16), 256>>>(y, scratch, tiles, sv, in, out, rows);
+    if (K == 35 && rows <= 12)
+      Product16<35, 12><<<dim3(out / 128, blocks16), 256>>>(y, scratch, tiles, sv, in, out, rows);
+    else
+      Product16<K, 16><<<dim3(out / 128, blocks16), 256>>>(y, scratch, tiles, sv, in, out, rows);
     HIP_OK(hipGetLastError());
   };
   if (k == 35) run.template operator()<35>();
