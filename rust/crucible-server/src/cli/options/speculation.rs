@@ -129,6 +129,18 @@ pub(super) fn draft_actions() -> Vec<Action> {
             help: Some("Adapt the verification width for filtered Muse-Glimmer requests in fast mode. Requires --dflash without --dflash-tree.".into()),
             required: false,
         },
+        Action {
+            option_strings: vec!["--dflash-ragged".into()],
+            dest: "dflash_ragged".into(),
+            kind: Kind::StoreTrue,
+            convert: None,
+            choices: None,
+            default: Arg::Bool(false),
+            default_is_str: false,
+            metavar: None,
+            help: Some("Experimental per-request verification widths for batched Muse-Glimmer in fast mode. Requires linear --dflash without --dflash-adaptive.".into()),
+            required: false,
+        },
     ]
 }
 

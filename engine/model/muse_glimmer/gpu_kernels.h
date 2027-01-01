@@ -363,7 +363,7 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeKernel(
 
 // Multi-slot Q/K norm + RoPE + KV write for batched AR (rows_per_slot == 1), batched linear verify
 // (rows_per_slot <= 16), or batched tree verify (rows_per_slot <= 32, trees != nullptr).
-// Grid: (q_heads + kv_heads, B * rows_per_slot), Block: 64.
+// Grid: (q_heads + kv_heads, total_rows), Block: 64.
 template <class Kv>
 __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
     float* __restrict__ q, float* __restrict__ k, float* __restrict__ v,
@@ -375,13 +375,13 @@ __global__ void __launch_bounds__(64) MuseQkNormRopeSlotsKernel(
   __shared__ float smem[2];
   const int bh = int(blockIdx.x);
   const int r_glob = int(blockIdx.y);
-  const int b = r_glob / rows_per_slot;
-  const int r = r_glob - b * rows_per_slot;
+  const auto& layout = meta_dev ? *meta_dev : meta;
+  const int b = layout.Slot(r_glob, rows_per_slot);
+  const int r = r_glob - layout.Base(b, rows_per_slot);
   const int i = int(threadIdx.x);
   const int half = head_dim >> 1;
   const bool live = i < half;
-  const int pos0 = meta_dev ? meta_dev->pos[b] : meta.pos[b];
-  const int swa_cap = meta_dev ? meta_dev->swa_cap[b] : meta.swa_cap[b];
+  const int pos0 = layout.pos[b], swa_cap = layout.swa_cap[b];
   const int pos = pos0 + (trees ? int(trees[b].depth[r]) : r);
   const bool is_k = bh >= q_heads;
   if (!is_k) {
@@ -684,7 +684,7 @@ __global__ void __launch_bounds__(32) MuseAttnSplitKvReduceKernel(
 }
 
 // Multi-slot exact AR attention (rows_per_slot == 1) and multi-slot exact verify/tree attention.
-// Grid: (q_heads, B * rows_per_slot), Block: 32.
+// Grid: (q_heads, total_rows), Block: 32.
 template <class Kv>
 __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
@@ -695,14 +695,14 @@ __global__ void __launch_bounds__(32) MuseAttnSlotsExactKernel(
     const SlotMeta8* __restrict__ meta_dev = nullptr) {
   const int h = int(blockIdx.x);
   const int r_glob = int(blockIdx.y);
-  const int b = r_glob / rows_per_slot;
-  const int r = r_glob - b * rows_per_slot;
+  const auto& layout = meta_dev ? *meta_dev : meta;
+  const int b = layout.Slot(r_glob, rows_per_slot);
+  const int r = r_glob - layout.Base(b, rows_per_slot);
   const int lane = int(threadIdx.x);
   const int kvh = h / (q_heads / kv_heads);
   const int kv_dim = kv_heads * head_dim;
   const int per = head_dim >> 5;
-  const int pos0 = meta_dev ? meta_dev->pos[b] : meta.pos[b];
-  const int swa_cap = meta_dev ? meta_dev->swa_cap[b] : meta.swa_cap[b];
+  const int pos0 = layout.pos[b], swa_cap = layout.swa_cap[b];
   const dflash::TreePaths* tree = trees ? &trees[b] : nullptr;
   const int depth_r = tree ? int(tree->depth[r]) : r;
   const int row_pos = pos0 + depth_r;
@@ -1155,6 +1155,9 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   const int h = int(blockIdx.x);
   const int b = int(blockIdx.y);
   const int r_tile0 = int(blockIdx.z) * BQ;
+  const auto& layout = meta_dev ? *meta_dev : meta;
+  const int q_row0 = layout.Base(b, rows_per_slot) + r_tile0;
+  rows_per_slot = layout.Rows(b, rows_per_slot);
   if (h >= q_heads || r_tile0 >= rows_per_slot) return;
 
   const int tid = int(threadIdx.x);
@@ -1162,9 +1165,7 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsWmmaKernel(
   const int kvh = h / (q_heads / kv_heads);
   const int kv_dim = kv_heads * HD;
   const int n_q = min(BQ, rows_per_slot - r_tile0);
-  const int q_row0 = b * rows_per_slot + r_tile0;
-  const int pos0 = meta_dev ? meta_dev->pos[b] : meta.pos[b];
-  const int swa_cap = meta_dev ? meta_dev->swa_cap[b] : meta.swa_cap[b];
+  const int pos0 = layout.pos[b], swa_cap = layout.swa_cap[b];
   const auto cache = caches.slot[b];
   const dflash::TreePaths* tree = trees ? &trees[b] : nullptr;
 
@@ -2107,13 +2108,13 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
     const float* __restrict__ scores, const int* __restrict__ cand_ids,
     int proposals, int k, MuseDFlashBatchMeta8 meta,
     int* __restrict__ path, int* __restrict__ tokens, float* __restrict__ q,
-    const MuseDFlashBatchMeta8* __restrict__ meta_dev = nullptr) {
-  const int slot = int(blockIdx.x);
-  const int lane = int(threadIdx.x);
-  const float temperature = meta_dev ? meta_dev->temperature[slot] : meta.temperature[slot];
-  const uint64_t seed = meta_dev ? meta_dev->seed[slot] : meta.seed[slot];
+    float* __restrict__ confidence, const MuseDFlashBatchMeta8* __restrict__ meta_dev = nullptr) {
+  const auto& req = meta_dev ? *meta_dev : meta;
+  const int slot = int(blockIdx.x), lane = int(threadIdx.x);
+  const float temperature = req.temperature[slot];
+  const uint64_t seed = req.seed[slot];
   // Target verify row e evaluates the token at position r.state.pos + 1 + e (meta.pos[slot] == r.state.pos).
-  const uint64_t pos0 = uint64_t(meta_dev ? meta_dev->pos[slot] : meta.pos[slot]) + 1u;
+  const uint64_t pos0 = uint64_t(req.pos[slot]) + 1u;
   const size_t row_off = size_t(slot) * size_t(proposals);
 
   if (temperature > 0.0f) {
@@ -2123,9 +2124,7 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
       const int id = (lane < k) ? cand_ids[idx * k + lane] : INT_MAX;
       const double u = crucible::sampling::KeyedUniform(seed, pos0 + uint64_t(e), id);
       const float logit = (lane < k) ? scores[(idx * k + prev) * k + lane] : -INFINITY;
-      float mx = logit;
-      mx = MuseWaveMax32(mx);
-      const float weight = expf((logit - mx) / temperature);
+      const float weight = expf((logit - MuseWaveMax32(logit)) / temperature);
       float sum = weight;
       for (int d = 16; d; d >>= 1) sum += __shfl_xor(sum, d);
       if (lane < k) q[idx * k + lane] = weight / sum;
@@ -2140,6 +2139,7 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
           rank = r_o;
         }
       }
+      if (req.confidence && lane == rank) confidence[idx] = weight / sum;
       prev = rank;
       if (lane == 0) {
         path[idx] = rank;
@@ -2154,12 +2154,15 @@ __global__ void __launch_bounds__(32) MuseDFlashWalkKernel(
   for (int e = 0; e < proposals; ++e) {
     const size_t idx = row_off + e;
     const float* s = scores + (idx * k + prev) * k;
-    float* qe = q + idx * k;
     int best = 0;
-    for (int c = 1; c < k; ++c) {
-      if (s[c] > s[best]) best = c;
+    for (int c = 1; c < k; ++c) if (s[c] > s[best]) best = c;
+    for (int c = 0; c < k; ++c) q[idx * k + c] = (c == best) ? 1.0f : 0.0f;
+    if (req.confidence) {
+      // Greedy q is one-hot. Estimate confidence at unit temperature instead.
+      float sum = 0;
+      for (int c = 0; c < k; ++c) sum += expf(s[c] - s[best]);
+      confidence[idx] = 1.0f / sum;
     }
-    for (int c = 0; c < k; ++c) qe[c] = (c == best) ? 1.0f : 0.0f;
     path[idx] = best;
     tokens[idx] = cand_ids[idx * k + best];
     prev = best;

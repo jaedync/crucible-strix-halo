@@ -631,7 +631,7 @@ inline constexpr PluginServeCaps kMuseServeCaps{
                 .unsupported = kMuseUnsupportedFields},
     .unnamed_op = ""};
 
-enum class DraftMode { Linear, Tree, Adaptive };
+enum class DraftMode { Linear, Tree, Adaptive, Ragged };
 
 class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe> {
  public:
@@ -646,7 +646,7 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
                                         .max_short_streams = kMuseMaxServeStreams,
                                         .max_prefill = kMuseMaxPrefillRows};
     PluginServeStart start;
-    bool adaptive = false;
+    bool adaptive = false, ragged = false;
     start.load.checkpoint = config.checkpoint;
     start.load.prefill_rows = 0;
     start.session.cache_mib = 2048;
@@ -655,6 +655,8 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
       if (ParseCommonServeFlag(args, kLimits, start) || ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
       } else if (args.Is("--dflash-adaptive")) {
         adaptive = true;
+      } else if (args.Is("--dflash-ragged")) {
+        ragged = true;
       } else if (args.Is("--vision")) {
         start.load.vision = args.Switch();
       } else if (args.Is("--cache-mib") || args.Is("--conversation-cache-mib")) {
@@ -669,6 +671,9 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
         args.Refuse("unknown argument: " + args.Flag());
       }
     }
+    if (ragged && (start.draft_dir.empty() || start.draft_tree || adaptive)) {
+      args.Refuse("--dflash-ragged requires linear --dflash without --dflash-adaptive");
+    }
     if (adaptive && (start.draft_dir.empty() || start.draft_tree)) {
       args.Refuse("--dflash-adaptive requires --dflash without --dflash-tree");
     }
@@ -680,7 +685,9 @@ class MuseGlimmerHostServe final : public PluginBatchServe<MuseGlimmerHostServe>
     CheckPagedServeStart(kCaps.family, start.session);
     StartEngine(
         [&]() -> std::unique_ptr<EngineBackend> {
-          const auto mode = adaptive ? DraftMode::Adaptive : start.draft_tree ? DraftMode::Tree : DraftMode::Linear;
+          DraftMode mode = start.draft_tree ? DraftMode::Tree : DraftMode::Linear;
+          if (adaptive) mode = DraftMode::Adaptive;
+          if (ragged) mode = DraftMode::Ragged;
           if (factory) return factory(start.load, start.draft_dir, mode);
           return std::make_unique<MuseGlimmerHostEngine>(start.load);
         },

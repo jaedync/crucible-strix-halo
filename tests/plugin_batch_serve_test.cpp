@@ -638,8 +638,11 @@ void TestMuseDraftFlags() {
     return mode;
   };
   CHECK(parse({"--dflash", "draft"}) == DraftMode::Linear);
+  CHECK(parse({"--dflash-ragged", "--dflash", "draft"}) == DraftMode::Ragged);
   CHECK(parse({"--dflash-adaptive", "--dflash", "draft"}) == DraftMode::Adaptive);
   CHECK(parse({"--dflash", "draft", "--dflash-tree"}) == DraftMode::Tree);
+  CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-ragged", "--dflash-adaptive"}); }),
+             "muse_glimmer serve: --dflash-ragged requires linear --dflash without --dflash-adaptive");
   const char* error = "muse_glimmer serve: --dflash-adaptive requires --dflash without --dflash-tree";
   CHECK_TEXT(ErrorOf([&] { parse({"--dflash-adaptive"}); }), error);
   CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);

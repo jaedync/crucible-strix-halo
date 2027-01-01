@@ -22,7 +22,6 @@
 
 namespace crucible::muse_glimmer {
 
-inline constexpr int kMaxSlotBatch = 8;
 inline constexpr int kSampleChunks = 32;
 inline constexpr int kDFlashTopKChunks = 64;  // 202048 / 64 = 3157 -> 13 floats/thread (0 VGPR spills)
 inline constexpr int kSampleMaxRows = 256;  // supports C=8 x 32 tree rows!
@@ -31,10 +30,22 @@ inline constexpr int kSplitKvMaxSplits = 16;
 struct SlotMeta8 {
   int pos[kMaxSlotBatch] = {};
   int swa_cap[kMaxSlotBatch] = {};
-  int max_ctx[kMaxSlotBatch] = {};
+  // Packed linear verify uses stride zero. Upload fresh offsets on each replay.
+  int offset[kMaxSlotBatch + 1] = {};
+
+  __device__ int Slot(int row, int stride) const {
+    if (stride) return row / stride;
+    int b = 0;
+    while (row >= offset[b + 1]) ++b;
+    return b;
+  }
+
+  __device__ int Base(int b, int stride) const { return stride ? b * stride : offset[b]; }
+  __device__ int Rows(int b, int stride) const { return stride ? stride : offset[b + 1] - offset[b]; }
 };
 
 struct MuseDFlashBatchMeta8 {
+  bool confidence = false;
   int pos[kMaxSlotBatch] = {};
   int ctx_rows[kMaxSlotBatch] = {};
   int anchor[kMaxSlotBatch] = {};

@@ -139,14 +139,15 @@ __global__ void __launch_bounds__(128) MuseAttnSpecSlotsGqa4Kernel(
   using namespace spec_gqa4;
   __shared__ Tiles t;
   const int slot = blockIdx.y, tile = blockIdx.z * kQueries;
-  const int pos = meta_dev ? meta_dev->pos[slot] : meta.pos[slot];
-  const int cap = meta_dev ? meta_dev->swa_cap[slot] : meta.swa_cap[slot];
+  const auto& layout = meta_dev ? *meta_dev : meta;
+  const int pos = layout.pos[slot], cap = layout.swa_cap[slot];
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
   const int h = blockIdx.x * kGroupHeads + wave;
   const int kv = (blockIdx.x * kGroupHeads / (q_heads / kv_heads)) * kDim;
   const int stride = kv_heads * kDim;
+  const int row0 = layout.Base(slot, rows_per_slot) + tile;
+  rows_per_slot = layout.Rows(slot, rows_per_slot);
   const int live = min(kQueries, rows_per_slot - tile);
-  const int row0 = slot * rows_per_slot + tile;
   if (tid < kKeys) {
     const uint32_t path = trees ? trees[slot].mask[tid] : (0xffffffffu >> (31 - tid));
     // Shorter batched trees pad with root copies and a zero mask.

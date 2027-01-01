@@ -33,6 +33,7 @@ struct MuseForwardGraphKey {
   bool is_slots = false;
   int n_slots = 1;
   int rows_per_slot = 1;
+  int packed_rows = 0;  // Graph grid depends on the sum, offsets live in SlotMeta8.
   int logits_mode = 0;
   bool bf16_act = false;
   int kv_elem_bytes = 2;

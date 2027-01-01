@@ -4,8 +4,10 @@
 #include "geometry.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <span>
 
 namespace crucible::muse_glimmer {
 
@@ -93,6 +95,67 @@ struct MuseDraftWidth {
       }
     }
     return best;
+  }
+};
+
+// Learn conditional matches per request. A mismatch censors all subsequent drafts.
+struct MuseDraftCalibration {
+  struct Bin { int hits = 0, trials = 0; };
+  Bin bins[4]{};
+
+  static int Bucket(float q) noexcept { return q >= .75f ? 3 : q >= .5f ? 2 : q >= .25f ? 1 : 0; }
+
+  double Predict(float q) const noexcept {
+    const auto& bin = bins[Bucket(q)];
+    // Start with eight pseudo-observations, shrinking extreme selector scores.
+    return (bin.hits + 1 + 6 * q) / (bin.trials + 8);
+  }
+
+  void Observe(std::span<const float> confidence, int accepted) noexcept {
+    for (int i = 0; i < int(confidence.size()) && i <= accepted; ++i) {
+      auto& bin = bins[Bucket(confidence[i])];
+      ++bin.trials;
+      bin.hits += i < accepted;
+    }
+  }
+};
+
+struct MusePackedPlan {
+  using Widths = std::array<int, kMaxSlotBatch>;
+  double prefix[kMaxSlotBatch][kMaxSpecDrafts + 1]{};
+
+  void Include(int b, const MuseDraftCalibration& history, std::span<const float> confidence) {
+    double p = 1;
+    for (size_t i = 0; i < confidence.size(); ++i) {
+      // An invalid selector score ends only this lane's eligible prefix.
+      if (!(confidence[i] >= 0 && confidence[i] <= 1)) break;
+      p *= history.Predict(confidence[i]);
+      prefix[b][i] = p;
+    }
+  }
+
+  Widths Choose(int batch) const {
+    // Strix Halo EXL3 cycle prior in ms. C4 measured ~116/141/198 at 16/32/64 rows.
+    // One correction per lane is guaranteed, even at zero draft width.
+    auto cost = [batch](int rows) { return 70 + 5 * batch + 26 * ((rows + 15) / 16); };
+    Widths widths{}, best{};
+    double expected = batch, rate = expected / cost(batch);
+    // Prefix probabilities decrease within a lane. Taking the largest next
+    // marginal therefore maximizes expected output at every total row count.
+    for (int rows = batch + 1;; ++rows) {
+      int lane = 0;
+      for (int b = 1; b < batch; ++b) {
+        if (prefix[b][widths[b]] > prefix[lane][widths[lane]]) lane = b;
+      }
+      const double gain = prefix[lane][widths[lane]];
+      if (!(gain > 0)) return best;
+      ++widths[lane];
+      expected += gain;
+      if (expected / cost(rows) > rate) {
+        rate = expected / cost(rows);
+        best = widths;
+      }
+    }
   }
 };
 
