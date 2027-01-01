@@ -18,6 +18,7 @@ pub mod error;
 pub mod handler;
 pub mod hosts;
 pub mod identity;
+pub mod kimi_k3;
 pub mod lenient;
 pub mod listener;
 pub mod looped;
