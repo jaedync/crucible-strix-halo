@@ -355,6 +355,11 @@ pub trait Conn: Send {
     fn write(&mut self, data: &[u8]) -> Result<(), Fail>;
     /// Handler.client_gone(): the client closed its side.
     fn client_gone(&mut self) -> bool;
+    /// No reply can reach the client: the server cut the connection, or the client reset it. It is false for a client
+    /// that closed only its write side. Only a socket can be cut.
+    fn cut(&self) -> bool {
+        false
+    }
     /// rfile.read(n): up to n bytes (fewer at the end of the stream).
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail>;
     /// In-memory transports return the whole body at once. Sockets charge each allocation as data arrives.
@@ -577,6 +582,15 @@ impl Conn for TcpConn {
             return !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
         }
         false
+    }
+
+    fn cut(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // POLLHUP means that both directions are closed. The end of the client input alone does not set it.
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
 
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {

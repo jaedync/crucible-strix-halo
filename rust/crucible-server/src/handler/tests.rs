@@ -11,6 +11,7 @@ use std::sync::Mutex;
 mod api_contracts;
 mod choices;
 mod client_history;
+mod cut_connection;
 mod drifted_calls;
 mod guard_torture;
 mod held;

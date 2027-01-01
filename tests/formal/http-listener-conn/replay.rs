@@ -380,8 +380,9 @@ impl<'t> Replay<'t> {
                 set_time(&server, run.id, f64::INFINITY);
             }
             "auth" => {
-                // post_body and read_body each check the key (handler.rs).
-                if run.pad.go(Go::On) == "body" {
+                // post_body and read_body each check the key (handler.rs). A connection that the server cut ends before
+                // the second check.
+                if run.pad.go(Go::On) == "body" && !is_cut(&run.side) {
                     assert_eq!((run.pad.go(Go::On), run.pad.go(Go::On)), ("auth", "body"));
                 }
             }
