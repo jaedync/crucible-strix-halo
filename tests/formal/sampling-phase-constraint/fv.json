@@ -1,0 +1,549 @@
+{
+  "spec": "samplingPhaseConstraint.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "phaseFollowsOutput",
+    "historyFollowsOutput",
+    "constraintFollowsOutput",
+    "rollbackRestores",
+    "countsFollowOutput",
+    "oneLegalSet",
+    "maskIsExact",
+    "draftsChangeNoToken",
+    "planIsCausal",
+    "passFitsLimit",
+    "passHasOneRouter",
+    "freeRefusesNothing",
+    "optionsFollowConstraint"
+  ],
+  "syncCommit": "2f6e4da",
+  "covers": [
+    {
+      "path": "engine/runtime/sampling.h",
+      "what": "Phases: NextDelimiter, AdvanceMatch, Step, Active, CompletesDelimiter and LimitDrafts"
+    },
+    {
+      "path": "engine/runtime/sampling_penalty.h",
+      "what": "PenaltyHistory, DRY, ProvisionalTokens, MatchAccept and MatchAcceptPhased"
+    },
+    {
+      "path": "engine/runtime/constraint.h",
+      "what": "Constraint, ChooseGreedy, ChooseKeyed, ChoosePenalized, CutDrafts and AcceptRows"
+    },
+    {
+      "path": "engine/runtime/constraint_forced.h",
+      "what": "LegalRow, PlanConstraint, DrawLegal and the packet draws"
+    },
+    {
+      "path": "engine/runtime/head_support.h",
+      "what": "MatchHeadRows and TryHeadDraw"
+    },
+    {
+      "path": "engine/runtime/draft_stop.h",
+      "what": "TrimDrafts and DraftRoom"
+    },
+    {
+      "path": "engine/serve/batch_spec_propose.h",
+      "what": "PlanTargetsWithContext: the order of the limits"
+    },
+    {
+      "path": "engine/serve/batch_spec_accept.h",
+      "what": "AcceptConstrained: the draw of a planned row"
+    },
+    {
+      "path": "engine/serve/batch_spec_decoder.h",
+      "what": "Emit"
+    },
+    {
+      "path": "engine/ffi/deepseekv41_sampling.h",
+      "what": "Dsv41Sampler: the draw of a row without a plan, and Commit"
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "Append: the penalties of a longer prompt"
+    },
+    {
+      "path": "engine/serve/batch_session_validate.h",
+      "what": "OpenConstraint: the replay of the output so far"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code with both fixes. Every property holds in all ten configurations.",
+      "expect": "pass"
+    },
+    {
+      "name": "before-fix",
+      "why": "Finding F1 at commit 2c66375: FillMask and Allows refuse the call start in a thought with a mandatory answer, and Accept takes it.",
+      "replace": [
+        {
+          "from": "pure val FIX_CALL_START = true",
+          "to": "pure val FIX_CALL_START = false"
+        }
+      ],
+      "expect": {
+        "violates": "oneLegalSet"
+      }
+    },
+    {
+      "name": "before-fix-text",
+      "base": "before-fix",
+      "why": "Finding F1, the effect on the text: a row without a plan takes the call start in a thought, and a row with a plan refuses it.",
+      "expect": {
+        "violates": "draftsChangeNoToken"
+      }
+    },
+    {
+      "name": "before-fix-call",
+      "why": "Finding F2 at commit a960ec7: the grammar of an implicit constraint has no calls. FillMask and Allows permit the call start in a thought, and Accept refuses it.",
+      "replace": [
+        {
+          "from": "pure val FIX_CALL_TEXT = true",
+          "to": "pure val FIX_CALL_TEXT = false"
+        }
+      ],
+      "expect": {
+        "violates": "oneLegalSet"
+      }
+    },
+    {
+      "name": "before-fix-call-end",
+      "base": "before-fix-call",
+      "why": "Finding F2, the effect on the request: the masked choice takes the call start again, and the request ends as a dead end.",
+      "expect": {
+        "violates": "draftsChangeNoToken"
+      }
+    },
+    {
+      "name": "mutant-no-shorter-match",
+      "mirrors": "engine/runtime/sampling.h:127-137 without the shorter match",
+      "replace": [
+        {
+          "from": "        shorter(d, n)",
+          "to": "        0"
+        }
+      ],
+      "expect": {
+        "violates": "phaseFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-think-end-in-call",
+      "mirrors": "engine/runtime/sampling.h:144 without `(in_tool && think_end_closes_tool)`",
+      "replace": [
+        {
+          "from": "if (t == TE and (s.p == \"thinking\" or (s.p == \"call\" and k.thinkEnds)))",
+          "to": "if (t == TE and s.p == \"thinking\")"
+        }
+      ],
+      "expect": {
+        "violates": "phaseFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-draft-stays",
+      "mirrors": "engine/runtime/sampling_penalty.h:568-571 without the loop that removes the tokens",
+      "replace": [
+        {
+          "from": "seq: history.seq.slice(0, history.seq.length() - pass.row) },",
+          "to": "seq: history.seq },"
+        }
+      ],
+      "expect": {
+        "violates": "historyFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-output-stays",
+      "mirrors": "engine/runtime/sampling_penalty.h:68-76 without `seq_.clear()`",
+      "replace": [
+        {
+          "from": "s.union(Set(t)))), seq: [] },\n      c' = fresh",
+          "to": "s.union(Set(t)))), seq: history.seq },\n      c' = fresh"
+        }
+      ],
+      "expect": {
+        "violates": "historyFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-close-boundary",
+      "mirrors": "engine/runtime/sampling_penalty.h:314 with `ids.size()` in place of `penalty_prompt`",
+      "replace": [
+        {
+          "from": "{ prompt: history.prompt, seq: old }",
+          "to": "{ prompt: history.prompt.union(old.foldl(Set(), (s, t) => s.union(Set(t)))), seq: [] }"
+        }
+      ],
+      "expect": {
+        "violates": "historyFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-undo-arm",
+      "mirrors": "engine/runtime/constraint.h:187 without `phase_ = Phase::kInThink`",
+      "replace": [
+        {
+          "from": "else if (kind == \"arm\") { ...u, c: { ...h, ph: \"think\" } }",
+          "to": "else if (kind == \"arm\") { ...u, c: h }"
+        }
+      ],
+      "expect": {
+        "violates": "constraintFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-plan-keeps-tokens",
+      "mirrors": "engine/runtime/constraint_forced.h:57 without `c.Rollback(accepted)`",
+      "replace": [
+        {
+          "from": "{ ...s, c: rollback(s.c, s.accepted) }",
+          "to": "s"
+        }
+      ],
+      "expect": {
+        "violates": "constraintFollowsOutput"
+      }
+    },
+    {
+      "name": "mutant-undo-first-token",
+      "mirrors": "engine/runtime/constraint.h:185 without `phase_ = Phase::kPendingThink`",
+      "replace": [
+        {
+          "from": "ph: if (kind == \"enterGrammar\") \"pending\" else c.ph,",
+          "to": "ph: c.ph,"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestores"
+      }
+    },
+    {
+      "name": "mutant-undo-reopen",
+      "mirrors": "engine/runtime/constraint.h:191 without `phase_ = Phase::kArmed`",
+      "replace": [
+        {
+          "from": "else if (kind == \"reopen\") { ...u, c: { ...h, ph: \"armed\" } }",
+          "to": "else if (kind == \"reopen\") { ...u, c: h }"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestores"
+      }
+    },
+    {
+      "name": "mutant-undo-drop",
+      "mirrors": "engine/runtime/constraint.h:193 without `phase_ = Phase::kThoughtCall`",
+      "replace": [
+        {
+          "from": "else if (kind == \"dropCall\") { ...u, c: { ...h, ph: \"call\" } }",
+          "to": "else if (kind == \"dropCall\") { ...u, c: h }"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestores"
+      }
+    },
+    {
+      "name": "mutant-undo-older-call",
+      "mirrors": "engine/runtime/constraint.h:199 without `thought_call = 0`",
+      "replace": [
+        {
+          "from": "      call: 0,\n",
+          "to": "      call: u.call,\n"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestores"
+      }
+    },
+    {
+      "name": "mutant-undo-first-call",
+      "mirrors": "engine/runtime/constraint.h:184 without `--call_tokens_`",
+      "replace": [
+        {
+          "from": "opened: if (c.opened > 0) c.opened - 1 else 0,",
+          "to": "opened: c.opened,"
+        }
+      ],
+      "expect": {
+        "violates": "rollbackRestores"
+      }
+    },
+    {
+      "name": "mutant-undo-count",
+      "mirrors": "engine/runtime/constraint.h:196 without `--counts.tokens`",
+      "replace": [
+        {
+          "from": "call: u.call + 1, c: { ...h, tokens: c.tokens - 1 } }",
+          "to": "call: u.call + 1, c: h }"
+        }
+      ],
+      "expect": {
+        "violates": "countsFollowOutput"
+      }
+    },
+    {
+      "name": "mutant-mask-stop",
+      "mirrors": "engine/runtime/constraint.h:249 without the stop bit",
+      "replace": [
+        {
+          "from": "else words.filter(t => k.text.contains(t) or t == EOS)",
+          "to": "else words.filter(t => k.text.contains(t))"
+        }
+      ],
+      "expect": {
+        "violates": "maskIsExact"
+      }
+    },
+    {
+      "name": "mutant-mask-think-end",
+      "mirrors": "engine/runtime/constraint.h:223 without the think end bit",
+      "replace": [
+        {
+          "from": "k.text.union(Set(TE))",
+          "to": "k.text"
+        }
+      ],
+      "expect": {
+        "violates": "maskIsExact"
+      }
+    },
+    {
+      "name": "mutant-ended-call",
+      "mirrors": "engine/runtime/constraint.h:238 without the test of the terminated call",
+      "replace": [
+        {
+          "from": "      if (last(lastCall(c)) == DONE) Set()\n      else grammarMask(k.grammar, last(lastCall(c))).union(Set(TE))",
+          "to": "      grammarMask(k.grammar, last(lastCall(c))).union(Set(TE))"
+        }
+      ],
+      "expect": {
+        "violates": "maskIsExact"
+      }
+    },
+    {
+      "name": "mutant-late-reopen",
+      "mirrors": "engine/runtime/constraint.h:272 without `call_tokens_ == 0`",
+      "replace": [
+        {
+          "from": "c.ph == \"armed\" and c.opened == 0 and",
+          "to": "c.ph == \"armed\" and"
+        }
+      ],
+      "expect": {
+        "violates": "maskIsExact"
+      }
+    },
+    {
+      "name": "mutant-mask-hidden",
+      "mirrors": "engine/runtime/constraint.h:262 without the text mask",
+      "replace": [
+        {
+          "from": "    if (hidden) { ok: false, c: c }\n    else if (taken",
+          "to": "    if (hidden and k.text == Set()) { ok: false, c: c }\n    else if (taken"
+        }
+      ],
+      "expect": {
+        "violates": "oneLegalSet"
+      }
+    },
+    {
+      "name": "mutant-phase-of-pass",
+      "mirrors": "engine/runtime/sampling_penalty.h:777 and engine/runtime/constraint.h:611 with the phase of the first row",
+      "replace": [
+        {
+          "from": "val o = active(k, pass.phase.p)",
+          "to": "val o = active(k, cursor.p)"
+        }
+      ],
+      "expect": {
+        "violates": "draftsChangeNoToken"
+      }
+    },
+    {
+      "name": "mutant-call-options",
+      "mirrors": "engine/runtime/sampling.h:155 without the tool options",
+      "replace": [
+        {
+          "from": "    else if (p == \"call\") k.call\n    else k.output",
+          "to": "    else k.output"
+        }
+      ],
+      "expect": {
+        "violates": "draftsChangeNoToken"
+      }
+    },
+    {
+      "name": "mutant-no-dead-end",
+      "mirrors": "engine/runtime/constraint.h:334 without `c.MarkDeadEnd()`",
+      "replace": [
+        {
+          "from": "c: { ...x, dead: true } }",
+          "to": "c: x }"
+        }
+      ],
+      "expect": {
+        "violates": "draftsChangeNoToken"
+      }
+    },
+    {
+      "name": "mutant-plan-stop",
+      "mirrors": "engine/runtime/constraint_forced.h:66-68 without the stop tests",
+      "replace": [
+        {
+          "from": "    else if (token == EOS) { ...s, rows: rows, go: false }\n",
+          "to": ""
+        },
+        {
+          "from": "    else if (terminated(r.c)) { ...s, c: r.c, rows: rows, accepted: s.accepted + 1, go: false }\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "planIsCausal"
+      }
+    },
+    {
+      "name": "mutant-plan-stop-text",
+      "mirrors": "engine/runtime/constraint_forced.h:66 without the stop tests. A thought that a draft opens again holds the stop token as text, and the grammar is not terminated",
+      "replace": [
+        {
+          "from": "    else if (token == EOS) { ...s, rows: rows, go: false }\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "planIsCausal"
+      }
+    },
+    {
+      "name": "mutant-plan-room",
+      "mirrors": "engine/runtime/constraint_forced.h:62 without `restore.accepted == cap`",
+      "replace": [
+        {
+          "from": "if (s.accepted == cap or terminated(s.c))",
+          "to": "if (terminated(s.c))"
+        }
+      ],
+      "expect": {
+        "violates": "passFitsLimit"
+      }
+    },
+    {
+      "name": "mutant-route-split-delimiter",
+      "mirrors": "engine/runtime/sampling.h:179 with the drafts only",
+      "replace": [
+        {
+          "from": "val seen = if (i + 1 < d.length()) i + 1 else d.length()",
+          "to": "val seen = if (i + 1 < d.length()) 0 else d.length()"
+        }
+      ],
+      "expect": {
+        "violates": "passHasOneRouter"
+      }
+    },
+    {
+      "name": "mutant-route-think-end",
+      "mirrors": "engine/runtime/sampling.h:188 without `drafts[keep] != think_end_id`",
+      "replace": [
+        {
+          "from": "(drafts[i] == TE or completes(d, drafts, i))",
+          "to": "completes(d, drafts, i)"
+        }
+      ],
+      "expect": {
+        "violates": "passHasOneRouter"
+      }
+    },
+    {
+      "name": "mutant-free-text",
+      "mirrors": "engine/runtime/constraint.h:104 without `!text_mask_`",
+      "replace": [
+        {
+          "from": "(k.calls or k.first <= 0) and k.text == Set()",
+          "to": "(k.calls or k.first <= 0)"
+        }
+      ],
+      "expect": {
+        "violates": "freeRefusesNothing"
+      }
+    },
+    {
+      "name": "mutant-free-control",
+      "mirrors": "engine/runtime/constraint.h:104 without `think_min_token_ <= 0`",
+      "replace": [
+        {
+          "from": "c.ph == \"think\" and (k.calls or k.first <= 0) and",
+          "to": "c.ph == \"think\" and"
+        }
+      ],
+      "expect": {
+        "violates": "freeRefusesNothing"
+      }
+    },
+    {
+      "name": "mutant-call-in-thought",
+      "mirrors": "engine/runtime/sampling.h:113 without `tool_start_closes_thinking`",
+      "replace": [
+        {
+          "from": "    else if (if (p == \"thinking\") k.openEnds else k.tool)",
+          "to": "    else if (if (p == \"thinking\") false else k.tool)"
+        }
+      ],
+      "expect": {
+        "violates": "optionsFollowConstraint"
+      }
+    },
+    {
+      "name": "survivor-limit-again",
+      "why": "The first LimitDrafts already cuts a draft that ends the thought, and a thought always has two legal tokens or more. So no forced token can end the thought, and the second LimitDrafts has no effect.",
+      "replace": [
+        {
+          "from": "limitDrafts(k, planned.prefix, cursor.p)",
+          "to": "planned.prefix"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-plan-masks",
+      "why": "PlanTargetsWithContext cuts the masks to the drafts after the second LimitDrafts (engine/serve/batch_spec_propose.h:20). A plan has one row more than its inputs, and the second LimitDrafts cuts nothing in these configurations, so this cut has no effect.",
+      "replace": [
+        {
+          "from": "masks: planned.rows.slice(0, rows) }",
+          "to": "masks: planned.rows }"
+        }
+      ],
+      "expect": "pass"
+    }
+  ],
+  "traces": {
+    "check": "code",
+    "out": "traces.itf.jsonl.gz",
+    "n": 300,
+    "steps": 40,
+    "seed": "0x5a3b1e",
+    "witnesses": [
+      "witnessRejected",
+      "witnessForcedRun",
+      "witnessPhaseInPass",
+      "witnessCallInPass",
+      "witnessDeadEnd",
+      "witnessDropCall",
+      "witnessReopen",
+      "witnessCloseThought",
+      "witnessLongDelimiter",
+      "witnessOverlap",
+      "witnessDry",
+      "witnessAnswer",
+      "witnessBoth",
+      "witnessTwoCalls",
+      "witnessCountedThought",
+      "witnessCountedDry",
+      "witnessEndedCall",
+      "witnessCallText"
+    ]
+  }
+}
