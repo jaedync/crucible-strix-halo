@@ -2913,7 +2913,7 @@ __global__ void __launch_bounds__(256) HcQ8MixKernel(const uint8_t* __restrict__
   }
 }
 
-// Generalized 36/40-WG resident R=1..8 INT8 HC kernel (CRUCIBLE_PERSISTENT_DECODE=1, opt-in):
+// Generalized 36/40-WG resident R=1..8 INT8 HC kernel (automatic for eligible single rows):
 // Fuses HcQ8DotsKernel<R_MAX> + PersistentGridBarrier::Sync + HcQ8MixKernel<R_MAX> into one resident launch
 // (36 WGs when lookahead=4, 40 WGs when lookahead=0, 32 WGs when lookahead=8), cutting 81 kernel launch
 // boundaries/step across all 81 HC sites, publishing fnq/upq progress to the lookahead helper, skipping

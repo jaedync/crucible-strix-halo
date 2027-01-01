@@ -660,7 +660,7 @@ void MoeSgStageModeLaunch(int mode, const MoeSgStageArgs& a, int grid_cap = 0) {
   constexpr int kW = MoeSgStageWaves(R, KR, s.waves);
   const auto kernel = MoeSgStageKernel<R, kD, kDs, 4, MUT, kW, 1, s.cbd, s.np | s.opt << 4, KR, KS, DynK>;
   const int grid = MoeSgStageModeGrid<R, MUT, KR, KS, DynK>();
-  const int cap = grid_cap > 0 ? grid_cap : MoeSgGridCap(mode, R);
+  const int cap = grid_cap > 0 ? grid_cap : MoeSgStageGridCap(mode, R, KR, KS, DynK);
   hipLaunchKernelGGL(kernel, dim3(cap > 0 ? std::min(grid, cap) : grid), dim3(256), 0, 0, a);
 }
 

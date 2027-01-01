@@ -155,7 +155,7 @@ inline constexpr bool MoeSgCtlNeeded(int mode) {
 // 3: D2, bodies for 1, 2, 4 and R rows at two call sites. 12 and 13 (moe-r35b / MoeSgStage): D2 on both Qwen4
 // and Flash-Next, 6 waves per SIMD, OPT with shared down units last, mid loads first, LookaheadHold between ramp and
 // tail, late claim lead 16 (Qwen4) or 20 (Flash-Next), and a grid cap of 50 blocks for passes of 2..8 rows
-// (40 blocks at R = 1 on Qwen4, 60 blocks for packed passes of 9..32 rows).
+// (40 blocks at R = 1 except the Qwen4 K4/K6 stage, 60 blocks for packed passes of 9..32 rows).
 struct MoeSgShape {
   int depth, np, waves = 0, opt = 0, grid = 0, cbd = 1, packed_grid = 0;
 };
@@ -179,7 +179,7 @@ inline constexpr bool MoeSgHoldsLookahead(int mode) {
   return MoeSgCtlNeeded(mode) && (MoeSgModeShape(mode).opt & 8) != 0;
 }
 
-// The grid cap of a mode for a pass (0: none). Decode/verify passes (2..8 rows) use `grid` (40 at R = 1 on Qwen4);
+// Base grid cap (0: none). The stage can override it. Decode/verify passes (2..8 rows) use `grid`;
 // packed passes (9..32 rows) use `packed_grid` (60 blocks on both Qwen4 and Flash-Next).
 inline constexpr int MoeSgGridCap(int mode, int pass_rows) {
   const MoeSgShape s = MoeSgModeShape(mode);
@@ -187,6 +187,15 @@ inline constexpr int MoeSgGridCap(int mode, int pass_rows) {
   if (pass_rows == 1 && (mode == kMoeB128Hold || mode == kMoeB128Stage)) return 40;
 #endif
   return pass_rows <= 8 ? s.grid : s.packed_grid;
+}
+
+// More resident blocks hide weight latency on the single-row K4/K6 stage.
+// Keep the other grids: the dynamic route and multi-row schedules have different work per block.
+inline constexpr int MoeSgStageGridCap(int mode, int rows, int kr, int ks, bool dynamic) {
+#ifdef QWEN4_MODEL_TARGET
+  if (mode == kMoeB128Stage && rows == 1 && kr == 4 && ks == 6 && !dynamic) return 52;
+#endif
+  return MoeSgGridCap(mode, rows);
 }
 
 // The grid of the stream-grid launch (moe_sg.h): `cap` persistent blocks, or fewer if not all are resident (`per`

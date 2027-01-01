@@ -319,6 +319,9 @@ class Engine {
     qsa_sync_ = Zeros<unsigned>(4);
     hcw_ = HcW2Alloc();
     hcw_.hi_only = hc_mix_hi_;
+#ifdef QWEN4_MODEL_TARGET
+    if (hc_wmma_ && !m_.native_fp8_bf16) hc_resident_blocks_ = AutoHcCapacity();
+#endif
     gdn_split_ = GdnSplitAlloc();
     LoadAblation(capacity);
     if (prefill_rows_) InitPrefill();
@@ -3805,6 +3808,25 @@ class Engine {
       HcMixKernel<R><<<kHidden / 16, 256>>>(hc.up, hc.w1, dots, hc.M, ss, h, x, post);
   }
 
+#ifdef QWEN4_MODEL_TARGET
+  static int AutoHcCapacity() {
+#if defined(__clang_major__) && __clang_major__ >= 24
+    const char* setting = crucible::SwitchText("CRUCIBLE_PERSISTENT_DECODE");
+    if (NumericsExact() || (setting && *setting)) return 0;
+    int device = 0, per = 0;
+    hipDeviceProp_t props{};
+    HIP_OK(hipGetDevice(&device));
+    HIP_OK(hipGetDeviceProperties(&props, device));
+    if (!std::string_view(props.gcnArchName).starts_with("gfx1151")) return 0;
+    HIP_OK(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        &per, reinterpret_cast<const void*>(qwen4::PersistentHcQ8Kernel<1>), 256, 0));
+    return per * props.multiProcessorCount;
+#else
+    return 0;
+#endif
+  }
+#endif
+
   // Bulk consumers can use only the half copy because HC rounds x to fp16.
   // shape_rows: the row count that picks the bulk kernels (default R), so a row range of a chunk runs the
   // same kernels as the whole chunk.
@@ -3852,8 +3874,9 @@ class Engine {
       // Above 16 rows (packed verify R = 17..32), HcW2Launch (16-row int8 WMMA) avoids the RDNA 3.5 VALU ceiling.
       if (hc.q8.fn && (R <= kHcWRowsMax || NumericsExact())) {
         const int lookahead_blocks = lookahead_.ActiveBlocks();
-        if (crucible::persistent_decode::PersistentHcQ8Eligible(
-                use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
+        const bool single = crucible::persistent_decode::AutoHcQ8(R, lookahead_blocks, hc_resident_blocks_, overlap_active_);
+        if (single || crucible::persistent_decode::PersistentHcQ8Eligible(
+                          use_pdecode_, R, true, lookahead_blocks, 40, overlap_active_)) {
           if (!pdecode_bar_) pdecode_bar_ = Zeros<uint32_t>(3);
           const int grid_wgs = crucible::persistent_decode::PersistentHcQ8GridWgs(lookahead_blocks, 40);
           const crucible::persistent_decode::PersistentGridBarrier bar{
@@ -4513,7 +4536,8 @@ class Engine {
   crucible::LookupTokenClasses token_classes_;
   // The persistent R=1 path has the VALU HC arithmetic, so it is a numerics switch.
   bool use_pgdn_ = NumericsOn("CRUCIBLE_PERSISTENT_GDN");
-  // Opt-in persistent 32-WG Qwen4 R=1 int8 HC fusion (CRUCIBLE_PERSISTENT_DECODE=1, bitwise equal).
+  // An explicit switch overrides automatic single-row selection, including an explicit zero.
+  int hc_resident_blocks_ = 0;
   const bool use_pdecode_ = [] {
     try {
       return crucible::PersistentDecodeSwitchOn();

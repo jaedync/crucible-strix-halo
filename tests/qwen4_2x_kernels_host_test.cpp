@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../engine/layers/gdn_verify_switch.h"
+#include "../engine/layers/persistent_decode.h"
 #include "../engine/runtime/draft_quant_host.h"
 #include "../engine/runtime/qwen4_dflash2_quant.h"
 #include "../engine/runtime/spec_span.h"
@@ -441,6 +442,12 @@ void TestDFlashSlidingAttnGqaMath() {
 }  // namespace
 
 int main() {
+  using crucible::persistent_decode::AutoHcQ8;
+  static_assert(AutoHcQ8(1, 4, 40, false));
+  static_assert(!AutoHcQ8(1, 4, 39, false));
+  static_assert(!AutoHcQ8(1, 4, 40, true));
+  static_assert(!AutoHcQ8(1, 0, 40, false));
+  static_assert(!AutoHcQ8(2, 4, 40, false));
   TestHcHiLoSplitPrecision();
   TestDFlashQ4TileMajorBijection();
   TestDraftQ2TilePairBijection();
