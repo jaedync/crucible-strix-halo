@@ -996,10 +996,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
       if (dspark_) chosen->dspark_state.Reset();
     }
 
-    chosen->resident_valid = false;
-    chosen->resident_history.clear();
-    chosen->resident_cache_key.clear();
-    chosen->resident_images.clear();
+    ClearTurn(*chosen);
     chosen->active = true;
     chosen->request_id = id;
     chosen->generation = ++next_gen_;
@@ -1011,16 +1008,7 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     chosen->cached_tokens = restored_tokens;
     chosen->decoder_contiguous_rows = dec_rows;
     chosen->mtp_contiguous_rows = mtp_rows;
-    chosen->last_token = -1;
-    chosen->emitted = 0;
-    chosen->prefill_s = 0.0;
-    chosen->decode_s = 0.0;
     chosen->restore_s = restore_s;
-    chosen->capture_s = 0.0;
-    chosen->has_draft = false;
-    chosen->draft_proposed = 0;
-    chosen->draft_accepted = 0;
-    chosen->draft_steps = 0;
     chosen->history = std::move(restored_hist);
     chosen->cache_key = std::move(restored_cache_key);
     chosen->full_cache_key = std::move(req_cache_key);
@@ -1028,7 +1016,6 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     chosen->staged_images = std::move(staged_images);
     chosen->encoded_spans = std::move(encoded_spans);
     chosen->encoded_image_flags = std::move(encoded_image_flags);
-    chosen->pending_logits.clear();
     chosen->sampler = std::move(sampler);
     chosen->grammar = std::move(grammar);
 
@@ -1609,6 +1596,19 @@ class DeepseekV41HostSession final : public DeepseekV41Session {
     });
   }
 
+  // What a slot keeps of its last turn: the resident state, the output and the counters.
+  static void ClearTurn(Slot& sl) noexcept {
+    sl.resident_valid = false;
+    sl.resident_history.clear();
+    sl.resident_cache_key.clear();
+    sl.resident_images.clear();
+    sl.pending_logits.clear();
+    sl.last_token = -1;
+    sl.emitted = 0;
+    sl.prefill_s = sl.decode_s = sl.capture_s = 0.0;
+    sl.has_draft = false;
+    sl.draft_proposed = sl.draft_accepted = sl.draft_steps = 0;
+  }
   void FinalizeCompletedSlot(Slot& sl) {
     last_completed_logits_ = sl.pending_logits;
     sl.staged_images.clear();
