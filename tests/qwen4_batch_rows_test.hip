@@ -7,6 +7,7 @@
 #endif
 #include "../engine/layers/hc_int8.h"
 #include "../engine/layers/hc_wmma.h"
+#include "../engine/layers/prefill_hc.h"
 #include "../engine/layers/qwen4_kernels.h"
 #include "../engine/layers/ops.h"
 #include "../engine/runtime/batch_spec_contract.h"
@@ -412,6 +413,35 @@ void HcCase() {
   CheckRows("HcQ8 read post", post, kStreams, kStreams, reset, launch);
 }
 
+// The loader can split a row across more lanes, but the FP32 sum tree and WMMA order must stay fixed.
+void PrefillHcCase() {
+  constexpr int stride = kWide + 64, max_rows = 1798;
+  Dev<__half> h(size_t(max_rows) * stride);
+  h.Fill(2, 67, 2.f);
+  const auto* input = reinterpret_cast<const float*>(h.p);
+  for (int m : {kRank, kRank + kStreams}) {
+    Dev<__half> fn(m * kWide), fnf(((m + 15) / 16) * 16 * kWide);
+    fn.Fill(2, 68, .02f);
+    LaunchHcFragFn(fn.p, m, fnf.p);
+    for (int rows : {17, 1023, 1024, max_rows}) {
+      const int shape = rows == 17 ? max_rows : rows;
+      Dev<float> dots(rows * m * kStreams), ss(rows * kStreams);
+      PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, true, true>
+          <<<kStreams * ((rows + 63) / 64), (kHcWsCompute + 2) * 32>>>(fnf.p, m, input, dots.p, ss.p, rows, stride);
+      CK(hipGetLastError());
+      const auto ref_dots = dots.Get(), ref_ss = ss.Get();
+      CK(hipMemset(dots.p, 0xff, dots.n * sizeof(float)));
+      CK(hipMemset(ss.p, 0xff, ss.n * sizeof(float)));
+      LaunchPrefillHcDots(false, false, shape, fn.p, fnf.p, m, input, dots.p, ss.p, rows, stride, true);
+      CK(hipGetLastError());
+      const auto got_dots = dots.Get(), got_ss = ss.Get();
+      Expect(!std::memcmp(got_dots.data(), ref_dots.data(), dots.n * sizeof(float)) &&
+                 !std::memcmp(got_ss.data(), ref_ss.data(), ss.n * sizeof(float)),
+             "FP16 HC dots and sum of squares, rows=" + std::to_string(rows) + " M=" + std::to_string(m));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -420,6 +450,7 @@ int main() {
   ProjCases();
   MoeCase();
   HcCase();
+  PrefillHcCase();
   std::printf("qwen4_batch_rows_test: %s (%d failed)\n", g_fails ? "FAIL" : "PASS", g_fails);
   return g_fails ? 1 : 0;
 }

@@ -821,6 +821,15 @@ void LaunchPrefillHcDots(bool fused, bool pf_split, int S, const __half* fn, con
 ) {
   if (h_fp16) {
     if (fused || pf_split) std::abort();
+#if defined(QWEN4_MODEL_TARGET) && defined(__clang_major__) && __clang_major__ >= 24
+    // Use half as many columns per LDS tile. Four loader waves reduce pairs of groups
+    // across lanes in the same order. Use S for slices of a larger launch.
+    if (S >= 1024 && fnf) {
+      PrefillHcDotsWsKernel<32, 0, true, 4, 2, false, 4, true, true>
+          <<<kStreams * ((R + 63) / 64), (kHcWsCompute + 4) * 32>>>(fnf, M, H, dots, ss, R, ldh);
+      return;
+    }
+#endif
     if (S >= 512 && fnf) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, true, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
         fnf, M, H, dots, ss, R, ldh);
     else if (S >= 512) PrefillHcDotsWsKernel<64, 0, true, 2, 2, false, 4, false, true><<<kStreams * ((R + 63) / 64), (kHcWsCompute + 2) * 32>>>(
