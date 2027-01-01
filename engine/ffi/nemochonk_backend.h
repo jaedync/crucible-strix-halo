@@ -1260,6 +1260,7 @@ class NemoSession final : public ffi::SessionBackend {
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
     if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
+    if (layout_.flash) return screen_cert::DrawFlash(model_.Logits(row),active,s.history,position);
     return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
   void Emit(Slot& s, Events& out, int row) {
@@ -1854,6 +1855,7 @@ class NemoSession final : public ffi::SessionBackend {
         model_.RestoreGdpCheckpoint(s.index, Checkpoints().Grid().at(found.full_cid).data.data());
         Checkpoints().TouchGrid(found.full_cid);
       }
+      Checkpoints().MarkSharedGridPrefix(s.pool_seq_id, r.shared_prefix_tokens, match);
       if (s.cache.live) {
         s.cache.ids.assign(r.ids.begin(), r.ids.begin() + static_cast<std::ptrdiff_t>(match));
         s.cache.images = ExtractCachedImageMeta(s.images, match);
@@ -2031,6 +2033,7 @@ class NemoSession final : public ffi::SessionBackend {
         if (visible && c.tenant == tenant && c.ids.size() == ids.size() && PrefixMatches(c.ids, ids) &&
             CachedImageMetaEqualPrefix(c.images, meta, ids.size())) {
           c.branch_point = true;
+          if (prefix == r.shared_prefix_tokens) Checkpoints().MarkSharedOffGrid(c);
         }
       }
     }
@@ -2119,6 +2122,7 @@ class NemoSession final : public ffi::SessionBackend {
     if (ClampCachedTokens(int(ids.size()), imgs) != int(ids.size())) return;
     auto meta = ExtractCachedImageMeta(imgs, ids.size());
     const size_t n = ids.size();
+    const bool shared = n == size_t(s.request.shared_prefix_tokens);
     const int rem = int(n % kKvPageTokens);
     kv_->PruneOrphans();
     RememberRoutes(routes);
@@ -2136,7 +2140,10 @@ class NemoSession final : public ffi::SessionBackend {
       // Full 64-token boundary: attach O(1) GDP checkpoint directly to the prefix-tree node (zero KV copy!).
       const size_t block_idx = n / kKvPageTokens - 1;
       const auto existing = kv_pool_->GetGdpCheckpoint(s.pool_seq_id, block_idx);
-      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) return;
+      if (existing.has_value() && !refresh && Checkpoints().FindGrid(existing->checkpoint_id)) {
+        if (shared) Checkpoints().MarkSharedGrid(existing->checkpoint_id);
+        return;
+      }
       std::vector<uint8_t> gdp = Checkpoints().TakeCheckpointBuffer();
       extract_gdp(gdp.data());
       // First, so that the new checkpoint takes the room of its own conversation and not of another one.
@@ -2145,6 +2152,7 @@ class NemoSession final : public ffi::SessionBackend {
       if (kv_pool_->AttachGdpCheckpoint(s.pool_seq_id, block_idx, cid, layout_.Checkpoint())) {
         if (existing.has_value()) Checkpoints().EraseGrid(existing->checkpoint_id);
         Checkpoints().StoreGrid(cid, std::move(gdp), kv_pool_->SequenceBlockNode(s.pool_seq_id, block_idx), n);
+        if (shared) Checkpoints().MarkSharedGrid(cid);
       }
       return;
     }
@@ -2157,7 +2165,7 @@ class NemoSession final : public ffi::SessionBackend {
     for (auto it = OffGrid().begin(); it != OffGrid().end(); ++it) {
       if (it->tenant == s.pool_tenant && it->routes == routes && it->ids.size() == n && PrefixMatches(it->ids, ids) &&
           CachedImageMetaEqualPrefix(it->images, meta, n)) {
-        Checkpoints().TouchOffGrid(it);
+        Checkpoints().TouchOffGrid(it, shared);
         it->branch_point = it->branch_point || branch_point;
         if (!it->last_full_key.has_value() && n >= kKvPageTokens) {
           it->last_full_key = kv_pool_->SequenceBlockKey(s.pool_seq_id, n / kKvPageTokens - 1);
@@ -2184,7 +2192,7 @@ class NemoSession final : public ffi::SessionBackend {
     ckpt.charge = charge;
     extract_gdp(ckpt.gdp_bytes.data());
     model_.TransferPartialTail(s.index, page_idx, rem, ckpt.tail_bytes.data(), /*restore=*/false, draft_);
-    Checkpoints().InsertOffGrid(std::move(ckpt));
+    Checkpoints().InsertOffGrid(std::move(ckpt), shared);
   }
   bool AllTailPagesPrivate(uint64_t seq_id, size_t prompt_len) const {
     const auto view = kv_pool_->GetPageTableView(seq_id);

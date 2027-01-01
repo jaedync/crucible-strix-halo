@@ -199,8 +199,34 @@ void Ceiling(auto make) {
     refused = e.Status() == CRUCIBLE_E_REFUSED && std::string_view(e.what()).starts_with("kv_pool_busy");
   }
   assert(refused && !s->Poisoned());
-  auto done = s->Step({1});
-  assert(done.size() == 1 && done[0].kind == CRUCIBLE_EVENT_DONE && done[0].pool_limit);
+  // The stop pass needs a prompt whose first two tokens differ.
+  auto reference = make(Config());
+  int first = 2, expected = -1;
+  for (int before = -1; before == expected;) {
+    assert(++first < 34);
+    reference->Open(1, Prompt(64, first));
+    before = reference->Prefill(1, {}, 0, {}).at(0).token;
+    expected = reference->Step({1}).at(0).token;
+    reference->Close(1);
+  }
+  s->Close(1);
+  for (int pass = 0; pass < 5; ++pass) {
+    const bool length = pass == 3, stop = pass == 4;
+    auto req = Prompt(64, first);
+    if (length) req.max_tokens = 2;
+    if (stop) req.stop_ids = {expected};
+    s->Open(1, req);
+    s->Prefill(1, {}, 0, {});
+    const Events events = pass == 1 ? s->VerifyStep({1}) : pass == 2 ? s->SpecStep(1) : s->Step({1});
+    // Batch-v1 validates the completion against tokens in this command, not previous steps.
+    assert(events.size() == 2 && events[0].kind == CRUCIBLE_EVENT_TOKEN && events[0].token == expected);
+    const auto& done = events[1];
+    assert(done.kind == CRUCIBLE_EVENT_DONE && done.stopped == stop && done.pool_limit == (!length && !stop));
+    assert(events[0].request_id == 1 && done.request_id == 1 && done.slot_generation == events[0].slot_generation);
+    assert(done.prompt_tokens == 64 && done.completion_tokens == 2);
+    assert(!s->Poisoned() && !s->Paged().Pool().ActiveSequenceCount());
+    s->Paged().Pool().CheckInvariants();
+  }
   s->Open(2, Prompt(32, 12));
   s->Close(2);
   assert(!s->Paged().Pool().ActiveSequenceCount());
@@ -256,6 +282,39 @@ void DraftReuse(const fs::path& path) {
     const auto& tail = host.Paged().Checkpoints().OffGrid().front();
     assert(tail.tokens == size_t(n) && tail.draft_rows == n && !tail.draft.empty());
     session->Close(n);
+  }
+}
+
+// The ceiling has a row for one token and none for a guess, so the last pass of a request with a draft runs without it.
+void DraftCeiling(const crucible::inkling2::Inkling2Weights& model, const fs::path& path) {
+  st::Checkpoint ck(path.string());
+  const auto geometry = inkling2::TryReadInkling2MtpGeometry(ck, path.string(), crucible::inkling2::kInkling2Tiny);
+  auto draft = crucible::inkling2::LoadMtpFloatWeights(ck, *geometry, inkling2::ValidateInkling2Draft(ck, *geometry));
+  draft.geom.max_context = kContext;
+  std::vector<float> logits;
+  for (const bool spec : {false, true}) {
+    int expected = -1;
+    for (const bool tight : {false, true}) {
+      auto cfg = Config();
+      if (tight) cfg.kv_max_segments = cfg.kv_pages_per_segment = 1;
+      inkling2::Inkling2HostSession s(model, cfg.slots, kContext, &logits, &draft, cfg.cache_mib, 256, cfg);
+      auto r = Prompt(64, 4);
+      r.spec = 3;
+      s.Open(1, r);
+      s.Prefill(1, {}, 0, {});
+      const auto step = [&] { return spec ? s.SpecStep(1) : s.VerifyStep({1}); };
+      Events events = step();
+      assert(events.at(0).kind == CRUCIBLE_EVENT_TOKEN);
+      if (!tight) {
+        expected = events[0].token;
+        while (events.back().kind != CRUCIBLE_EVENT_DONE) events = step();
+        assert(events.back().draft_steps > 0 && !events.back().pool_limit);
+        continue;
+      }
+      assert(events.size() == 2 && events[0].token == expected && events[1].kind == CRUCIBLE_EVENT_DONE);
+      assert(events[1].pool_limit && events[1].draft_steps == 0 && events[1].completion_tokens == 2);
+      assert(!s.Poisoned() && !s.Paged().Pool().ActiveSequenceCount());
+    }
   }
 }
 
@@ -319,6 +378,7 @@ int main() {
   auto ink = crucible::inkling2::LoadDenseWeights(ck, crucible::inkling2::kInkling2Tiny);
   ink.geom.max_context = kContext;
   DraftReuse(scratch.root);
+  DraftCeiling(ink, scratch.root);
   std::vector<float> logits;
   auto muse = MuseWeights();
   ImageCheckpoint(MuseWeights(true), logits);

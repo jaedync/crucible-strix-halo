@@ -2,21 +2,17 @@
 // Shared byte-index and Level-1/Level-2 candidate-only indexer dispatch helpers for deepseek_v41.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "indexer_cand_topk.h"
 #include "indexer_iu4.h"
 #include "tiled_index.h"
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace crucible::deepseekv41::gpu_detail {
 
 inline void CheckIndexLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 gpu launch failed (") + op + "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 gpu launch failed", op);
 }
 
 inline size_t ByteIndexFloats(int rows, int keys) {
@@ -46,9 +42,8 @@ inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys,
   int* query_any = has_any_flags ? (key_any + 1) : nullptr;
   if (pack_keys) {
     if (has_any_flags) {
-      if (hipMemsetAsync(key_any, 0, 2u * sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 byte indexer hipMemsetAsync failed");
-      }
+      CheckHipDevice(hipMemsetAsync(key_any, 0, 2u * sizeof(int), stream),
+                     "deepseek_v41 byte indexer", "hipMemsetAsync");
       hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream,
                          q, keys, cols, codes, scales, fallback, 0, key_any);
       CheckIndexLaunch("PackIndexKeys");
@@ -62,9 +57,7 @@ inline void RunByteIndex(const float* q, const float* weights, Dsv41KvBank keys,
     }
   } else {
     if (has_any_flags) {
-      if (hipMemsetAsync(query_any, 0, sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 byte indexer hipMemsetAsync failed");
-      }
+      CheckHipDevice(hipMemsetAsync(query_any, 0, sizeof(int), stream), "deepseek_v41 byte indexer", "hipMemsetAsync");
     }
     hipLaunchKernelGGL(Dsv41PackIndexKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
                        q, keys, cols, codes, scales, fallback, blocks, query_any);

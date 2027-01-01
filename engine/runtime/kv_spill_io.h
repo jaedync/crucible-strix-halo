@@ -356,6 +356,19 @@ struct SpillStoreConfig {
   std::function<void()> after_root_check;       // tests: runs after first CheckStateRoot, before open
 };
 
+// The reason of a failed file operation, in the words of the state tier (StateIoReason). state_disk_types.h also needs the
+// device snapshots, which the pool tests do not have.
+inline std::string SpillIoReason(int error) {
+  return error == ENOSPC || error == EDQUOT ? "full" : "io errno=" + std::to_string(error);
+}
+
+// The failed writes of a store, pages and checkpoints together. last_error: the reason of the newest one, or empty. Its
+// words: full, io errno=N, budget (the file does not fit in max_disk_bytes), memory, fault (another exception).
+struct SpillWriteFailures {
+  uint64_t count = 0;
+  std::string last_error;
+};
+
 struct CompletedSpill {
   int32_t page_id = kInvalidPageId;
   bool is_gdp = false;
@@ -641,33 +654,11 @@ class KvPageSpillStore {
     std::optional<KvReadAhead> ahead_;  // last: its threads end before the other members
   };
 
+  // Reads and verifies a spilled checkpoint. A miss leaves `out` as it is.
   bool TryReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
-    const auto name = PageFileStem(key) + ".gdp";
-    // Above the fixed-read arena limit, read the payload into its final allocation. Keep the old
-    // output until the header, identity, key and digest all match, including on a short read.
-    constexpr size_t kLargeCheckpoint = 16u << 20;
-    if (expected_bytes < kLargeCheckpoint) {
-      const auto copy = [&](std::span<const uint8_t> payload) { out.assign(payload.begin(), payload.end()); };
-      return ReloadFile(name, kGdpMagic, key, expected_bytes, copy);
-    }
-    return ReloadIndexed(name, expected_bytes, [&] {
-      std::array<uint8_t, kHeaderBytes> header;
-      std::array<uint8_t, kDigestBytes> digest;
-      std::vector<uint8_t> bytes;
-      bytes.reserve(expected_bytes);
-      const auto read = [&](int fd) {
-        reload_.buffered.fetch_add(1, std::memory_order_relaxed);
-        return ReadAll(fd, header.data(), header.size()) && AppendAll(fd, bytes, expected_bytes) &&
-               ReadAll(fd, digest.data(), digest.size());
-      };
-      // The check reads the payload only after a full read, when the vector holds all of it in this same storage.
-      const auto state = ReadVerifiedFile(name, kGdpMagic, key, {header, {bytes.data(), expected_bytes}, digest}, read);
-      if (state == FileState::Good) {
-        TouchDiskEntry(name);
-        out = std::move(bytes);
-      }
-      return state;
-    });
+    if (!ReloadGdpCheckpoint(key, out, expected_bytes)) return false;
+    checkpoints_reloaded_.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   uint64_t DiskUsedBytes() {
@@ -699,6 +690,16 @@ class KvPageSpillStore {
     return pages_reloaded_.load(std::memory_order_relaxed);
   }
 
+  uint64_t CheckpointsReloadedTotal() const noexcept {
+    return checkpoints_reloaded_.load(std::memory_order_relaxed);
+  }
+
+  // A failed write counts here before its completion is visible.
+  SpillWriteFailures WriteFailures() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return write_failures_;
+  }
+
   double WriteRateMbPerSec() {
     std::lock_guard<std::mutex> lock(rate_mu_);
     const auto now = std::chrono::steady_clock::now();
@@ -710,6 +711,35 @@ class KvPageSpillStore {
   }
 
  private:
+  bool ReloadGdpCheckpoint(const PageKey& key, std::vector<uint8_t>& out, size_t expected_bytes) {
+    const auto name = PageFileStem(key) + ".gdp";
+    // Above the fixed-read arena limit, read the payload into its final allocation. Keep the old
+    // output until the header, identity, key and digest all match, including on a short read.
+    constexpr size_t kLargeCheckpoint = 16u << 20;
+    if (expected_bytes < kLargeCheckpoint) {
+      const auto copy = [&](std::span<const uint8_t> payload) { out.assign(payload.begin(), payload.end()); };
+      return ReloadFile(name, kGdpMagic, key, expected_bytes, copy);
+    }
+    return ReloadIndexed(name, expected_bytes, [&] {
+      std::array<uint8_t, kHeaderBytes> header;
+      std::array<uint8_t, kDigestBytes> digest;
+      std::vector<uint8_t> bytes;
+      bytes.reserve(expected_bytes);
+      const auto read = [&](int fd) {
+        reload_.buffered.fetch_add(1, std::memory_order_relaxed);
+        return ReadAll(fd, header.data(), header.size()) && AppendAll(fd, bytes, expected_bytes) &&
+               ReadAll(fd, digest.data(), digest.size());
+      };
+      // The check reads the payload only after a full read, when the vector holds all of it in this same storage.
+      const auto state = ReadVerifiedFile(name, kGdpMagic, key, {header, {bytes.data(), expected_bytes}, digest}, read);
+      if (state == FileState::Good) {
+        TouchDiskEntry(name);
+        out = std::move(bytes);
+      }
+      return state;
+    });
+  }
+
   static constexpr char kKvMagic[8] = {'C', 'R', 'K', 'V', 'P', '0', '0', '2'};
   static constexpr char kGdpMagic[8] = {'C', 'R', 'G', 'D', 'P', '0', '0', '2'};
   static constexpr size_t kHeaderBytes = 8 + 4 + 4 + 32 + 32 + 32 + 32;  // 144 bytes (includes runtime_identity)
@@ -763,6 +793,7 @@ class KvPageSpillStore {
     (Enabled() ? cv_ : done_cv_).notify_one();
   }
 
+  // false with errno.
   static bool WriteAll(int fd, const uint8_t* data, size_t bytes) {
     size_t off = 0;
     while (off < bytes) {
@@ -771,7 +802,10 @@ class KvPageSpillStore {
         if (errno == EINTR) continue;
         return false;
       }
-      if (n == 0) return false;
+      if (n == 0) {
+        errno = ENOSPC;
+        return false;
+      }
       off += static_cast<size_t>(n);
     }
     return true;
@@ -1072,14 +1106,16 @@ class KvPageSpillStore {
     });
   }
 
-  bool WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
-                         const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid,
-                         bool decoder_valid) {
+  // Returns "" when the file is on the disk and in the index, or the reason (SpillWriteFailures). After the rename it does
+  // not throw.
+  std::string WriteVerifiedFile(const std::string& name, const char magic[8], const PageKey& key,
+                                const uint8_t* payload, size_t payload_bytes, bool is_protected, bool mtp_valid,
+                                bool decoder_valid) {
     const uint64_t total_bytes = kHeaderBytes + payload_bytes + kDigestBytes;
-    if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return false;
+    if (total_bytes > cfg_.max_disk_bytes || payload_bytes > std::numeric_limits<uint32_t>::max()) return "budget";
     // The folders of other identities leave before any own page. Not under disk_mu_: a removal can take seconds.
     siblings_->Trim(DiskUsedBytes(), total_bytes, cfg_.max_disk_bytes, /*force=*/false);
-    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return false;  // they could not leave
+    if (StateBytesOver(cfg_.max_disk_bytes, 0, siblings_->Bytes(), total_bytes)) return "budget";  // they could not leave
 
     std::array<uint8_t, kHeaderBytes> hdr{};
     std::memcpy(hdr.data(), magic, 8);
@@ -1109,13 +1145,17 @@ class KvPageSpillStore {
     const std::string tmp_name = name + ".tmp." + std::to_string(seq);
     const int fd = ::openat(dir_fd_.Get(), tmp_name.c_str(),
                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) return SpillIoReason(errno);
     bool ok = WriteAll(fd, hdr.data(), hdr.size()) && WriteAll(fd, payload, payload_bytes) &&
               WriteAll(fd, digest.data(), digest.size());
-    if (::close(fd) != 0) ok = false;
+    int error = ok ? 0 : errno;  // the first error: close and unlinkat can set errno again
+    if (::close(fd) != 0 && ok) {
+      error = errno;
+      ok = false;
+    }
     if (!ok) {
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
-      return false;
+      return SpillIoReason(error);
     }
     std::lock_guard<std::mutex> lock(disk_mu_);
     try {
@@ -1134,11 +1174,12 @@ class KvPageSpillStore {
       throw;
     }
     if (::renameat(dir_fd_.Get(), tmp_name.c_str(), dir_fd_.Get(), name.c_str()) != 0) {
+      error = errno;
       ::unlinkat(dir_fd_.Get(), tmp_name.c_str(), 0);
-      return false;
+      return SpillIoReason(error);
     }
     RecordDiskEntryLocked(name, total_bytes, is_protected, staged_node, staged_map.extract(staged_map.begin()));
-    return true;
+    return {};
   }
 
   // Unread: an error of the system says nothing about the file.
@@ -1186,6 +1227,31 @@ class KvPageSpillStore {
                : FileState::GoneOrWrong;
   }
 
+  // The ledger and the rate of a write that is on the disk. An exception here (no memory, or a log that throws) must not
+  // turn the write into a failed one. The ledger adds its bytes before it can throw, so they wait for its next charge.
+  KvDayWrites CountWrite(uint64_t day_id, uint64_t bytes) noexcept {
+    KvDayWrites day_writes;
+    try {
+      day_writes = ledger_->Charge(day_id, bytes);
+      RecordWriteRateSample(bytes);
+    } catch (...) {
+      std::fprintf(stderr, "kv-pool: spill count failed after a good write\n");
+    }
+    return day_writes;
+  }
+
+  // One line for each run of failed writes: a full disk fails each page. Only the worker calls it.
+  void LogWriteResult(const std::string& failure) noexcept {
+    const bool first = !failure.empty() && !write_failing_;
+    write_failing_ = !failure.empty();
+    if (!first) return;
+    try {
+      cfg_.log("kv-pool: spill write failed reason=" + failure);
+    } catch (...) {
+      std::fprintf(stderr, "kv-pool: spill write failed reason=%s\n", failure.c_str());
+    }
+  }
+
   void WorkerLoop() {
     for (;;) {
       SpillJob job;
@@ -1201,8 +1267,7 @@ class KvPageSpillStore {
         writing_mtp_valid_ = job.mtp_valid;
         writing_decoder_valid_ = job.decoder_valid;
       }
-      bool ok = false;
-      KvDayWrites day_writes;
+      std::string failure;  // empty: the file is on the disk. Each reason fits in the string object.
       const auto& payload = job.checkpoint ? *job.checkpoint : job.page;
       const uint64_t payload_bytes = payload.size();
       try {
@@ -1212,19 +1277,24 @@ class KvPageSpillStore {
         const std::string ext = job.is_gdp ? ".gdp" : ".kvp";
         const char* magic = job.is_gdp ? kGdpMagic : kKvMagic;
         const std::string name = PageFileStem(job.key) + ext;
-        ok = WriteVerifiedFile(name, magic, job.key, payload.data(), payload_bytes, job.is_protected,
-                               job.mtp_valid, job.decoder_valid);
-        if (ok) {
-          day_writes = ledger_->Charge(job.day_id, payload_bytes);
-          RecordWriteRateSample(payload_bytes);
-        }
+        failure = WriteVerifiedFile(name, magic, job.key, payload.data(), payload_bytes, job.is_protected,
+                                    job.mtp_valid, job.decoder_valid);
+      } catch (const std::bad_alloc&) {
+        failure = "memory";
       } catch (...) {
-        ok = false;
+        failure = "fault";
       }
+      const bool ok = failure.empty();
+      const KvDayWrites day_writes = ok ? CountWrite(job.day_id, payload_bytes) : KvDayWrites{};
+      LogWriteResult(failure);
       // A controller that observes completion can immediately reuse the old buffer.
       job.checkpoint.reset();
       {
         std::lock_guard<std::mutex> lock(mu_);
+        if (!ok) {
+          ++write_failures_.count;
+          write_failures_.last_error = std::move(failure);
+        }
         completed_.push_back(
             CompletedSpill{job.page_id, job.is_gdp, job.aux_ticket, ok, ok ? payload_bytes : 0, day_writes});
         writing_ = false;
@@ -1270,6 +1340,7 @@ class KvPageSpillStore {
   uint64_t spilled_kv_pages_ = 0;
   uint64_t spilled_kv_bytes_ = 0;
   std::atomic<uint64_t> pages_reloaded_{0};
+  std::atomic<uint64_t> checkpoints_reloaded_{0};
 
   std::mutex rate_mu_;
   std::deque<WriteRateSample> recent_writes_;
@@ -1284,6 +1355,8 @@ class KvPageSpillStore {
   bool writing_mtp_valid_ = false;
   bool writing_decoder_valid_ = false;
   std::optional<PageKey> writing_key_;  // Guarded by mu_.
+  SpillWriteFailures write_failures_;   // Guarded by mu_.
+  bool write_failing_ = false;          // The last write failed. Only the worker uses it.
   bool paused_for_test_ = false;        // Guarded by mu_.
   bool stop_ = false;
   std::thread worker_;

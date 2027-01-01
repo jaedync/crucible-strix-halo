@@ -1033,7 +1033,9 @@ int main() {
   TestLoaderRejectsUnreadableSidecarId(pack);
 #ifdef QWEN4_MODEL_TARGET
   TestNativeFp8CheckpointKeepsExl3Tower();
-#endif
+  std::puts("PASS: qwen4_loader_raii_gpu_test");
+#else
   std::puts("PASS: flashnext_loader_raii_gpu_test");
+#endif
   return 0;
 }

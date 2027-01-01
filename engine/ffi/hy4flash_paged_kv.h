@@ -348,7 +348,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
   Hy4FlashPagedOpenResult OpenSequence(int slot, uint64_t request, uint64_t seq, const StateTenant& tenant,
                                        std::string_view policy, Tokens ids, Images images = {},
                                        std::string_view cache_control = "auto", bool allow_hit = true,
-                                       PrefixUse use = PrefixUse::Prompt) {
+                                       PrefixUse use = PrefixUse::Prompt, size_t shared_start = 0) {
     Hy4FlashPagedOpenResult out;
     if (!BeginOpen(slot, seq, out.error)) return out;
     if (ids.empty() || ids.size() > h4::kMaxContext) {
@@ -371,6 +371,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
     out.admitted = AdmitAndBind(slot, request, seq, out.effective_tenant, ids, images, out.matched_tokens, out.error,
                                 [&] { return Restore(slot, match); }, use);
     if (!out.admitted) out.matched_tokens = 0;
+    checkpoints_.MarkSharedGridPrefix(seq, shared_start, out.matched_tokens);
     return out;
   }
 
@@ -390,7 +391,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
   // The caller has settled rollback and advanced host state through the written inputs.
   // pos_dev still names the first row of the last pass, not the committed boundary.
   bool CaptureCheckpoint(int slot, uint64_t seq, const StateTenant& tenant, Tokens ids, Images images = {},
-                         bool refresh = false) {
+                         bool refresh = false, size_t shared_prefix_tokens = 0) {
     const auto view = pool_.GetSequenceView(seq);
     const size_t n = ids.size(), blocks = n / kKvPageTokens;
     const Prefix prefix{tenant, ids, images};
@@ -399,9 +400,13 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
     const auto key = blocks ? pool_.SequenceBlockKey(seq, blocks - 1) : std::nullopt;
     if (blocks && !key) return false;
     PruneOrphans();
-    if (n % kKvPageTokens) return CaptureTail(slot, prefix, key, refresh);
+    const bool shared = n == shared_prefix_tokens;
+    if (n % kKvPageTokens) return CaptureTail(slot, prefix, key, refresh, shared);
     const auto previous = pool_.GetGdpCheckpoint(seq, blocks - 1);
-    if (!refresh && previous && checkpoints_.FindGrid(previous->checkpoint_id)) return true;
+    if (!refresh && previous && checkpoints_.FindGrid(previous->checkpoint_id)) {
+      if (shared) checkpoints_.MarkSharedGrid(previous->checkpoint_id);
+      return true;
+    }
     const auto id = checkpoints_.NextGridId();
     auto bytes = device_.ExtractTurnCheckpoint(slot);
     checkpoints_.StoreGrid(id, std::move(bytes), pool_.SequenceBlockNode(seq, blocks - 1), n);
@@ -410,6 +415,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
       return false;
     }
     if (previous) checkpoints_.EraseGrid(previous->checkpoint_id);
+    if (shared) checkpoints_.MarkSharedGrid(id);
     if (refresh && SpillStore()) checkpoints_.Upgraded().insert(id);
     return true;
   }
@@ -446,14 +452,14 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
   static bool CanHit(Tokens ids, std::string_view control) {
     return ids.size() > 1 && ids.size() <= h4::kMaxContext && control != "bypass" && control != "refresh";
   }
-  bool CaptureTail(int slot, const Prefix& p, const std::optional<PageKey>& key, bool refresh) {
+  bool CaptureTail(int slot, const Prefix& p, const std::optional<PageKey>& key, bool refresh, bool shared) {
     const size_t n = p.ids.size();
     const int rem = int(n % kKvPageTokens);
     const auto hash = p.TailHash(n, key ? key->prefix_block_hash : BlockDigest{});
     auto& tails = checkpoints_.OffGrid();
     auto prior = std::ranges::find(tails, hash, &OffGridEntry::suffix_hash);
     if (prior != tails.end() && !refresh) {
-      checkpoints_.TouchOffGrid(prior);
+      checkpoints_.TouchOffGrid(prior, shared);
       return true;
     }
     const size_t tail_bytes = Geom().PartialTailBytes(rem);
@@ -464,7 +470,7 @@ class Hy4FlashPagedKvManager : public PagedKvCoordinator<Hy4FlashPagedKvPolicy> 
     device_.TransferPartialTail(slot, n / kKvPageTokens, rem, entry.rows.data(), false);
     if (prior != tails.end()) checkpoints_.EraseOffGrid(prior);
     checkpoints_.EvictForOffGrid(charge, key, p.ids);
-    checkpoints_.InsertOffGrid(std::move(entry));
+    checkpoints_.InsertOffGrid(std::move(entry), shared);
     return true;
   }
   void Reload(const Prefix& p) {

@@ -56,14 +56,11 @@
       }
     },
     "cpp-empty-catch": {
-      "count": 10,
+      "count": 7,
       "files": {
         "engine/exl3/safetensors.h": 1,
-        "engine/ffi/crucible_c_api.cc": 1,
         "engine/ffi/deepseekv41_backend.h": 1,
-        "engine/ffi/glm5next_ffi.hip": 1,
         "engine/model/deepseekv41/expert_store.h": 1,
-        "engine/runtime/kv_write_ledger.h": 1,
         "engine/runtime/paged_kv_coordinator.h": 1,
         "engine/runtime/snapshot_bytes.h": 2,
         "engine/serve/batch_session.h": 1
@@ -84,25 +81,8 @@
       }
     },
     "cpp-unchecked-hip-call": {
-      "count": 56,
-      "files": {
-        "engine/ffi/inkling2_ffi.hip": 4,
-        "engine/ffi/muse_glimmer_ffi.hip": 3,
-        "engine/layers/ablation_inplace_device.h": 1,
-        "engine/model/deepseekv41/expert_store.h": 2,
-        "engine/model/glm5next/gpu_model.h": 14,
-        "engine/model/glm5next/gpu_state.h": 12,
-        "engine/model/inkling2/gpu_arena.h": 1,
-        "engine/model/inkling2/gpu_dflash_runtime.h": 2,
-        "engine/model/inkling2/gpu_forward_graph.h": 2,
-        "engine/model/inkling2/gpu_moe_kernels.h": 1,
-        "engine/model/inkling2/gpu_slot_batch.h": 1,
-        "engine/model/muse_glimmer/gpu_arena.h": 1,
-        "engine/model/muse_glimmer/gpu_forward.h": 1,
-        "engine/model/nemochonk/dflash2_gpu.h": 8,
-        "engine/runtime/qwen4_dflash2.h": 1,
-        "engine/runtime/qwen4_draft_quant.h": 2
-      }
+      "count": 0,
+      "files": {}
     },
     "py-elapsed-time-bound": {
       "count": 14,

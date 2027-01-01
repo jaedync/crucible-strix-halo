@@ -131,19 +131,27 @@ __device__ __forceinline__ prefill::H16 UnpackGlm5Q2(uint32_t w, _Float16 sc) {
   return out;
 }
 
-// Lane pairs share consecutive 64-value groups for one token.
+// Lane pairs share consecutive 64-value groups for one token. A wave owns the same tile of two consecutive blocks, and
+// both read one copy of the input rows from LDS. Grid: ceil(V / 256).
 __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
     const uint4* __restrict__ words_t, const __half* __restrict__ scales_t,
     const __half* __restrict__ xh, int n, int V, float* __restrict__ maxima, float* __restrict__ draft) {
   constexpr int H = 4096, L = H / 64;
-  constexpr int kChunks = L / 8;
+  constexpr int kChunks = L / 8, kCols = 2;
   static_assert(L % 8 == 0);
   __shared__ __align__(16) _Float16 xs[16][512];  // exact 16 KiB LDS
 
   const int t = static_cast<int>(threadIdx.x);
   const int wave = t >> 5, lane = t & 31, half = lane >> 4, row = lane & 15;
-  const int tile = static_cast<int>(blockIdx.x) * 8 + wave;
   const size_t n_tiles = static_cast<size_t>(V >> 4);
+  int block[kCols];
+  size_t tile[kCols];
+#pragma unroll
+  for (int c = 0; c < kCols; ++c) {
+    // With an odd block count, each wave of the last workgroup repeats its tile and stores it twice.
+    block[c] = min(static_cast<int>(blockIdx.x) * kCols + c, (V >> 7) - 1);
+    tile[c] = static_cast<size_t>(block[c] * 8 + wave);
+  }
   const int r_sw = row & 7;
   const bool live_a = row < n;
   typedef unsigned U4 __attribute__((ext_vector_type(4)));
@@ -162,13 +170,22 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
     sb = half ? s : peer;
   };
 
-  prefill::F8 acc = {};
+  auto load = [&](int gp, uint4 (&q)[kCols], _Float16 (&sc)[kCols]) {
+#pragma unroll
+    for (int c = 0; c < kCols; ++c) {
+      const size_t i = (static_cast<size_t>(gp) * n_tiles + tile[c]) * 32u + lane;
+      q[c] = LoadNT(words_t + i);
+      sc[c] = static_cast<_Float16>(scales_t[i]);
+    }
+  };
+
+  prefill::F8 acc[kCols] = {};
 #pragma unroll 1
   for (int ch = 0; ch < kChunks; ++ch) {
     const int gp0 = ch * 4;
-    const size_t idx0 = (static_cast<size_t>(gp0) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
-    uint4 q_cur = LoadNT(words_t + idx0);
-    _Float16 s_cur = static_cast<_Float16>(scales_t[idx0]);
+    uint4 q_cur[kCols];
+    _Float16 s_cur[kCols];
+    load(gp0, q_cur, s_cur);
 
     if (ch > 0) __syncthreads();
     const int c8 = t >> 2;
@@ -182,23 +199,27 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
 
 #pragma unroll 1
     for (int p = 0; p < 4; ++p) {
-      uint4 q_nxt = make_uint4(0u, 0u, 0u, 0u);
-      _Float16 s_nxt = static_cast<_Float16>(0.0f);
-      if (p + 1 < 4) {
-        const size_t inxt = (static_cast<size_t>(gp0 + p + 1) * n_tiles + static_cast<size_t>(tile)) * 32u + lane;
-        q_nxt = LoadNT(words_t + inxt);
-        s_nxt = static_cast<_Float16>(scales_t[inxt]);
+      uint4 q_nxt[kCols] = {};
+      _Float16 s_nxt[kCols] = {};
+      if (p + 1 < 4) load(gp0 + p + 1, q_nxt, s_nxt);
+      uint32_t words[kCols][8];
+      _Float16 sa[kCols], sb[kCols];
+#pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        uint4 wa, wb;
+        split_pair(q_cur[c], wa, wb);
+        split_scale(s_cur[c], sa[c], sb[c]);
+        const uint32_t w8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) words[c][i] = w8[i];
       }
-      uint4 wa, wb;
-      _Float16 sa, sb;
-      split_pair(q_cur, wa, wb);
-      split_scale(s_cur, sa, sb);
-      const uint32_t words8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
       for (int idx = 0; idx < 8; ++idx) {
         const int gl = p * 2 + (idx >> 2);
         const int wi = idx & 3;
-        const prefill::H16 bw = UnpackGlm5Q2(words8[idx], idx < 4 ? sa : sb);
+        prefill::H16 bw[kCols];
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) bw[c] = UnpackGlm5Q2(words[c][idx], idx < 4 ? sa[c] : sb[c]);
         prefill::H16 af = {};
         if (live_a) {
           const int c0 = gl * 8 + wi * 2;
@@ -206,35 +227,47 @@ __global__ void __launch_bounds__(256) Glm5NextHeadQ2WmmaKernel(
           ap[0] = *reinterpret_cast<const U4*>(&xs[row][(c0 ^ r_sw) * 8]);
           ap[1] = *reinterpret_cast<const U4*>(&xs[row][((c0 + 1) ^ r_sw) * 8]);
         }
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw, acc);
-        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bw[c], acc[c]);
+          __builtin_amdgcn_sched_barrier(0);
+        }
       }
-      q_cur = q_nxt;
-      s_cur = s_nxt;
+#pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        q_cur[c] = q_nxt[c];
+        s_cur[c] = s_nxt[c];
+      }
     }
   }
 
   __syncthreads();
   float* wave_max = reinterpret_cast<float*>(&xs[0][0]);
 #pragma unroll
-  for (int z = 0; z < 8; ++z) {
-    const int r = prefill::FragmentRow(z);
-    if (r < n) {
-      if (draft) draft[size_t(r) * V + tile * 16 + row] = acc[z];
-      float mx = acc[z];
-      mx = fmaxf(mx, LaneXor<1>(mx));
-      mx = fmaxf(mx, LaneXor<2>(mx));
-      mx = fmaxf(mx, LaneXor<4>(mx));
-      mx = fmaxf(mx, LaneXor<8>(mx));
-      if (row == 0) wave_max[wave * 16 + r] = mx;
+  for (int c = 0; c < kCols; ++c) {
+#pragma unroll
+    for (int z = 0; z < 8; ++z) {
+      const int r = prefill::FragmentRow(z);
+      if (r < n) {
+        if (draft) draft[size_t(r) * V + tile[c] * 16 + row] = acc[c][z];
+        float mx = acc[c][z];
+        mx = fmaxf(mx, LaneXor<1>(mx));
+        mx = fmaxf(mx, LaneXor<2>(mx));
+        mx = fmaxf(mx, LaneXor<4>(mx));
+        mx = fmaxf(mx, LaneXor<8>(mx));
+        if (row == 0) wave_max[(c * 8 + wave) * 16 + r] = mx;
+      }
     }
   }
   __syncthreads();
   if (t < n) {
-    float m = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) m = fmaxf(m, wave_max[w * 16 + t]);
-    maxima[static_cast<size_t>(t) * static_cast<size_t>(V >> 7) + blockIdx.x] = m;
+    for (int c = 0; c < kCols; ++c) {
+      float m = -INFINITY;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) m = fmaxf(m, wave_max[(c * 8 + w) * 16 + t]);
+      maxima[static_cast<size_t>(t) * static_cast<size_t>(V >> 7) + block[c]] = m;
+    }
   }
 }
 
@@ -260,7 +293,7 @@ inline void LaunchFrontHeadQ2(const uint4* words, const __half* scales, const __
     hipLaunchKernelGGL((Glm5NextHeadQ2VecKernel<4096, 2>), grid, dim3(256), 0, stream,
                        words, scales, xh, rows, vocab, maxima, tail);
   } else {
-    hipLaunchKernelGGL(Glm5NextHeadQ2WmmaKernel, grid, dim3(256), 0, stream,
+    hipLaunchKernelGGL(Glm5NextHeadQ2WmmaKernel, dim3((vocab / 128 + 1) / 2), dim3(256), 0, stream,
                        words, scales, xh, rows, vocab, maxima, tail);
   }
 }
@@ -298,7 +331,7 @@ inline bool LaunchGlm5NextHeadQ2(const Glm5NextDeviceWeights& dw, const float* i
       case 4: gemv.template operator()<4>(); break;
     }
   }
-  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(rows), dim3(32), 0, stream, maxima, groups, chosen, blocks);
+  hipLaunchKernelGGL(Glm5NextDraftQ2TopKBlocksKernel, dim3(rows), dim3(256), 0, stream, maxima, groups, chosen, blocks);
   if (!draft) {
     const int count = rows * vocab;
     hipLaunchKernelGGL(Glm5NextMaskTargetKernel, dim3((count + 255) / 256), dim3(256), 0, stream, logits, count);

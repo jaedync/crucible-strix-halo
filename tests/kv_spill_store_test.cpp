@@ -1343,6 +1343,108 @@ void WriteVerifiedFilePreallocatesBeforeRename() {
   }
 }
 
+// A full disk fails each page, so a run of failed writes gives one line, with the reason of its first failure. A good write
+// ends the run. The store keeps the count and the newest reason.
+void FailedWritesLogOncePerRun() {
+  auto config = Config(NewRoot("write-failures"), "engine", 20);
+  std::vector<std::string> lines;  // the worker adds a line before Flush() returns
+  config.log = [&](const std::string& line) { lines.push_back(line); };
+  KvPageSpillStore store(std::move(config));
+  const fs::path folder = store.PageDirectory();
+  assert(store.WriteFailures().count == 0 && store.WriteFailures().last_error.empty());
+
+  uint32_t tag = 0;
+  uint64_t failures = 0;
+  const auto fails = [&](FileType type, const std::string& reason) {
+    assert(!type.Write(store, ++tag) && !type.Has(store, tag));
+    const auto status = store.WriteFailures();
+    assert(status.count == ++failures && status.last_error == reason);
+    assert(TmpFilesIn(folder) == 0);
+  };
+  const auto run_ends = [&](const std::string& reason) {
+    assert(lines == std::vector<std::string>{"kv-pool: spill write failed reason=" + reason});
+    assert(kPage.Write(store, ++tag) && kPage.Reload(store, tag) && lines.size() == 1);
+    assert(store.WriteFailures().count == failures && !store.WriteFailures().last_error.empty());
+    lines.clear();
+  };
+
+  const std::pair<ssize_t, std::string> writes[] = {
+      {-EIO, "io errno=5"}, {-ENOSPC, "full"}, {-EDQUOT, "full"}, {0, "full"}};
+  for (const auto& [result, reason] : writes) {
+    before_write = [&](size_t) { return result; };
+    for (const FileType type : {kPage, kCheckpoint}) fails(type, reason);
+    before_write = nullptr;
+    run_ends(reason);
+  }
+
+  before_openat = [](std::string_view name, int) { return name.find(".tmp.") != name.npos ? EACCES : 0; };
+  fails(kPage, "io errno=13");
+  before_openat = nullptr;
+  before_write = [](size_t) { return -EIO; };
+  fails(kPage, "io errno=5");  // another reason in the same run
+  before_write = nullptr;
+  run_ends("io errno=13");
+
+  const fs::path in_the_way = kPage.Path(store, tag + 1);
+  fs::create_directory(in_the_way);
+  fails(kPage, "io errno=21");  // the rename
+  fs::remove(in_the_way);
+  run_ends("io errno=21");
+
+  before_openat = [](std::string_view, int) -> int { throw std::bad_alloc(); };
+  fails(kPage, "memory");
+  before_openat = nullptr;
+  run_ends("memory");
+
+  before_openat = [](std::string_view, int) -> int { throw std::runtime_error("open"); };
+  fails(kPage, "fault");
+  before_openat = nullptr;
+  run_ends("fault");
+
+  store.EnqueueSpill(0, Key(++tag), std::vector<uint8_t>(20 * kFile));
+  store.Flush();
+  const auto done = store.DrainCompleted();
+  assert(done.size() == 1 && !done[0].succeeded && store.WriteFailures().count == ++failures);
+  run_ends("budget");
+  assert(store.WriteFailures().last_error == "budget");
+}
+
+// The file is in place before the store counts it, so a fault in the count (no memory, or a log that throws) leaves a good
+// write. The bytes wait for the next charge. A log that throws on a failed write does not stop the worker.
+void GoodWriteSurvivesItsCount() {
+  const fs::path root = NewRoot("write-count-fault");
+  auto config = Config(root, "engine", 10);
+  std::atomic<bool> refuse{false};
+  config.log = [&](const std::string&) { if (refuse) throw std::runtime_error("log"); };
+  KvPageSpillStore store(std::move(config));
+  refuse = true;
+  before_openat = [](std::string_view name, int) { return name == "write-ledger" ? EMFILE : 0; };
+  for (const FileType type : {kPage, kCheckpoint}) assert(type.Write(store, 1, 1) && type.Reload(store, 1));
+  before_openat = nullptr;
+  assert(Ledger(root).empty());
+  assert(kPage.Write(store, 2, 1) && Ledger(root) == Line(1, 3));
+
+  for (long after = 0; after <= 8; ++after) {
+    const uint64_t epoch = g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    after_renameat = [&](std::string_view name) {
+      if (!name.ends_with(kPage.Extension())) return;
+      allocations_epoch = epoch;
+      allocations_one_shot = true;
+      allocations_left = after;
+    };
+    const bool ok = kPage.Write(store, 3, 1);
+    g_worker_oom_epoch.fetch_add(1, std::memory_order_acq_rel);
+    after_renameat = nullptr;
+    assert(ok && kPage.Reload(store, 3));
+  }
+  assert(kPage.Write(store, 4, 1) && Ledger(root) == Line(1, 13));
+
+  before_write = [](size_t) { return -EIO; };
+  assert(!kPage.Write(store, 5, 1) && !kPage.Write(store, 6, 1));
+  before_write = nullptr;
+  assert(kPage.Write(store, 5, 1) && Ledger(root) == Line(1, 14));
+}
+
 }  // namespace
 
 // kv_spill_store_test NAME: one test alone.
@@ -1359,7 +1461,7 @@ int main(int argc, char** argv) {
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),
       TEST(StartScanKeepsTheWalkOrder),
       TEST(Rsc08GpuMemHasRoomSaturatesOverflow), TEST(TouchAndDemoteSurviveOomWithoutUaf),
-      TEST(WriteVerifiedFilePreallocatesBeforeRename)};
+      TEST(WriteVerifiedFilePreallocatesBeforeRename), TEST(FailedWritesLogOncePerRun), TEST(GoodWriteSurvivesItsCount)};
 #undef TEST
   bool found = false;
   for (const auto& [name, test] : tests) {

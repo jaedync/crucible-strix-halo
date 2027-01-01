@@ -22,6 +22,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -410,6 +411,9 @@ void TestThermalSafeSsdSpillAndReload() {
     CHECK(slab.ReadPage(reloaded[1]) == saved_p1);
     ctrl.RestoreSlotRecurrentCheckpoint(0);
     CHECK(slab.ReadGdn(0) == saved_gdn);
+    CHECK(ctrl.KvPoolStatusJson().find(R"("pages_reloaded_total":2,"checkpoints_reloaded_total":1,)"
+                                       R"("write_failures_total":0,"last_write_error":null,"pages_dropped_total":0,)") !=
+          std::string::npos);
     ctrl.ReleaseSlot(0, 128, /*keep_in_cache=*/true);
 
     // Thermal gate at >= 75.0 C MUST fail closed (O(1) DropThermal, zero disk writes)!
@@ -977,9 +981,10 @@ void TestC2ExactMultiplePromptMatchNeverCrashesPrefill() {
   CHECK(!first1.empty() && first1[0].token.has_value());
   session.Close(1);
 
-  // Reopen the EXACT SAME 128-token prompt -> MUST clamp match to 64 so 64 tokens remain to prefill!
+  // Exact mode omits the intermediate checkpoint. Otherwise leave one page for prediction.
   auto open2 = session.Open(2, req, /*deferred=*/true);
-  CHECK(open2.size() == 1 && open2[0].cached_tokens == 64);
+  CHECK(open2.size() == 1 && open2[0].cached_tokens == (NumericsExact() ? 0u : 64u));
+  if (NumericsExact()) CHECK(session.Prefill(2).empty());
   auto first2 = session.Prefill(2);
   CHECK(!first2.empty() && first2[0].token.has_value());
   CHECK(*first2[0].token == *first1[0].token);
@@ -2932,6 +2937,14 @@ static void TestPrefillCheckpointsBreakpointsPeriodicAndExactMode() {
     try { session.SetPrefillCheckpointInterval(128); } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
     session.SetPrefillCheckpointInterval(0);
+    auto held = Request(0, 4);
+    held.ids = MakeTokens(10, 60);
+    held.pause_at = 3;
+    bool refused = false;
+    try { session.Open(29, held, true); } catch (const RecoverableOpenError& error) {
+      refused = std::string(error.what()) == "pause_at needs the default numerics";
+    }
+    CHECK(refused);
 
     // Large prefill window: cache_breakpoints produces zero forced splits.
     ServeRequest exact_wide;
@@ -4071,6 +4084,18 @@ static void TestDefaultDecodeCheckpointStrideSkipsIntermediatePages() {
   std::printf("PASS TestDefaultDecodeCheckpointStrideSkipsIntermediatePages\n");
 }
 
+// Some fixtures exercise features that exact mode rejects. Restore the caller's mode
+// even when a fixture changes it to test both checkpoint policies.
+static void WithDefaultNumerics(void (*test)()) {
+  const bool exact = NumericsExact();
+  const bool configured = SwitchText("CRUCIBLE_EXACT") != nullptr;
+  if (exact) CHECK(setenv("CRUCIBLE_EXACT", "0", 1) == 0);
+  test();
+  if (configured) CHECK(setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1) == 0);
+  else CHECK(unsetenv("CRUCIBLE_EXACT") == 0);
+  CHECK(NumericsExact() == exact);
+}
+
 int main() {
   TestRestoreFailureRollsBack();
   TestPartialDiskSnapshot();
@@ -4088,8 +4113,8 @@ int main() {
   TestLifoPauseSingleSessionCeilingAndOverflowPromotion();
   TestKvPoolStatusJsonSchemaAndSanitization();
   TestBatchSessionAndCommandLoopUnifiedKv();
-  TestAppendGrowsTheHeldSlot();
-  TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate();
+  WithDefaultNumerics(TestAppendGrowsTheHeldSlot);
+  WithDefaultNumerics(TestTheAnswerOfARoutedThoughtKeepsItsPagesPrivate);
   TestC1MidPrefillLifoPauseNeverCanonicalizesUnwrittenPages();
   TestC2ExactMultiplePromptMatchNeverCrashesPrefill();
   TestC3SpeculativeReplaySkipsRecurrentCheckpointSave();
@@ -4116,13 +4141,13 @@ int main() {
   TestReleaseFailurePoisonsSession();
   TestSsdReloadExpandsBeforeEvicting();
   TestBackoffSuppressesLowWaterProbesWithZeroColdPages();
-  TestPagedPrefillCutAndNearEndReuse();
-  TestPagedCutInsideTheLaunch();
-  TestCompactedChatKeepsSharedPrefixCheckpoint();
+  WithDefaultNumerics(TestPagedPrefillCutAndNearEndReuse);
+  WithDefaultNumerics(TestPagedCutInsideTheLaunch);
+  WithDefaultNumerics(TestCompactedChatKeepsSharedPrefixCheckpoint);
   TestPdAdmissionAndPromotePrefixReuse();
-  TestPrefillCheckpointsBreakpointsPeriodicAndExactMode();
+  WithDefaultNumerics(TestPrefillCheckpointsBreakpointsPeriodicAndExactMode);
   TestResidentCheckpointLruPromotionUnderBurst();
-  TestSingleStreamShortTurnTailCutAndMultiTurnReuse();
+  WithDefaultNumerics(TestSingleStreamShortTurnTailCutAndMultiTurnReuse);
   TestFullCheckpointStoreReusesEvictedBuffers();
   // A host with FMA3 and AVX2 uses the vector path. The plain path calls libm for each element: 475 ms for 7 rows of a
   // full slab in place of 42 ms, in the middle of a decode step.
@@ -4134,8 +4159,8 @@ int main() {
   CHECK(!GdnHostFold::Vectorized());
   TestFixedSlabPendingGdnHostFoldParity();
   GdnHostFold::UseVector() = true;
-  TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse();
-  TestDefaultDecodeCheckpointStrideSkipsIntermediatePages();
+  WithDefaultNumerics(TestSpeculativeDecodeBoundaryAndTurnEndCheckpointReuse);
+  WithDefaultNumerics(TestDefaultDecodeCheckpointStrideSkipsIntermediatePages);
   std::printf("ALL qwen4_unified_kv_test PASSED\n");
   return 0;
 }

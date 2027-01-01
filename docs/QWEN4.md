@@ -62,6 +62,43 @@ build/crucible serve ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
 Use `--serial` instead of `--streams 4` for single-request execution.
 The target model verifies all proposals in both modes.
 
+### Image input with native FP8 weights
+
+The engine runs the vision tower only as EXL3.
+The EXL3 packs above include that tower, so image input works without more steps.
+The FP8 checkpoint stores its tower as BF16: the server starts without image input, and `--vision` stops with an error.
+
+To use images, put an EXL3 tower in the model folder as `vision_k6.safetensors`.
+The tower of Qwen3.8-Flash-Next does not fit: its output width is 2560, and Qwen4-35B-A3B needs 2048.
+These commands download one `3.7 GB` file of the `4.08 bpw` pack and copy its 6-bit tower:
+
+```sh
+hf download heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq model-00003-of-00003.safetensors \
+  --revision dcb026fade48763e2fa70eb56e6fb477589dee81 --local-dir ~/models/qwen4-tower
+python3 - ~/models/qwen4-tower/model-00003-of-00003.safetensors \
+  ~/models/Qwen4-35B-A3B-FP8/vision_k6.safetensors <<'PY'
+import json, struct, sys
+with open(sys.argv[1], "rb") as pack:
+    size = struct.unpack("<Q", pack.read(8))[0]
+    tower, data = {}, bytearray()
+    for name, info in json.loads(pack.read(size)).items():
+        if name.startswith("model.visual."):
+            start, end = info["data_offsets"]
+            tower[name] = {**info, "data_offsets": [len(data), len(data) + end - start]}
+            pack.seek(8 + size + start)
+            data += pack.read(end - start)
+header = json.dumps(tower).encode()
+header += b" " * (-len(header) % 8)
+with open(sys.argv[2], "wb") as out:
+    out.write(struct.pack("<Q", len(header)) + header + data)
+PY
+sha256sum ~/models/Qwen4-35B-A3B-FP8/vision_k6.safetensors
+```
+
+The result has `559,625,976` bytes and the SHA-256 `d028cd811b7acd0e11f0e225a9ae37c005d192c0763c04b7ea2d746203f398ff`.
+Start the server again, and image input is on when the tower fits in memory.
+Use this file only with the original Qwen4-35B-A3B tower weights: the engine does not compare the two towers.
+
 ### DFlash2 runtime behavior
 
 - **Block size and packing:** The default block has eight rows (one anchor and seven proposals).

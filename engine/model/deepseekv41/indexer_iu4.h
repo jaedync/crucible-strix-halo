@@ -82,9 +82,7 @@ DSV41_IU4_HD inline uint16_t Iu4Quantize4(const float rot[4], float inv_scale) {
 
 #if defined(__HIPCC__)
 
-#include <stdexcept>
-#include <string>
-
+#include "../../gfx1151/hip_checks.h"
 #include "tiled_index.h"
 
 namespace crucible::deepseekv41 {
@@ -620,16 +618,11 @@ inline void RunIu4CandIndex(const float* q, const float* weights, Dsv41KvBank ke
   auto* query_bad = key_bad + max_u_blocks;
 
   auto check = [](const char* op) {
-    const hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-      throw std::runtime_error(std::string("deepseek_v41 iu4 cand indexer launch failed (") + op +
-                               "): " + hipGetErrorString(err));
-    }
+    CheckHipDevice(hipGetLastError(), "deepseek_v41 iu4 cand indexer launch failed", op);
   };
 
-  if (hipMemsetAsync(blk_present, 0, static_cast<size_t>(num_blocks), stream) != hipSuccess) {
-    throw std::runtime_error("deepseek_v41 iu4 cand indexer hipMemsetAsync failed");
-  }
+  CheckHipDevice(hipMemsetAsync(blk_present, 0, static_cast<size_t>(num_blocks), stream),
+                 "deepseek_v41 iu4 cand indexer", "hipMemsetAsync");
   hipLaunchKernelGGL(Dsv41MarkCandBlocksKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
                      cand_blocks, cand_counts, cand_stride, r0, rows, num_blocks, blk_present);
   check("MarkCandBlocks");
@@ -672,18 +665,12 @@ inline void RunIu4Index(const float* q, const float* weights, Dsv41KvBank keys, 
   int* query_any = has_any_flags ? (key_any + 1) : nullptr;
 
   auto check = [](const char* op) {
-    const hipError_t err = hipGetLastError();
-    if (err != hipSuccess) {
-      throw std::runtime_error(std::string("deepseek_v41 iu4 indexer launch failed (") + op +
-                               "): " + hipGetErrorString(err));
-    }
+    CheckHipDevice(hipGetLastError(), "deepseek_v41 iu4 indexer launch failed", op);
   };
 
   if (pack_keys) {
     if (has_any_flags) {
-      if (hipMemsetAsync(key_any, 0, 2u * sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 iu4 indexer hipMemsetAsync failed");
-      }
+      CheckHipDevice(hipMemsetAsync(key_any, 0, 2u * sizeof(int), stream), "deepseek_v41 iu4 indexer", "hipMemsetAsync");
       hipLaunchKernelGGL(Dsv41PackIu4IndexKernel, dim3(static_cast<unsigned>(key_blocks)), dim3(256), 0, stream,
                          q, keys, cols, codes, scales, fallback, 0, key_any);
       check("PackIu4IndexKeys");
@@ -697,9 +684,7 @@ inline void RunIu4Index(const float* q, const float* weights, Dsv41KvBank keys, 
     }
   } else {
     if (has_any_flags) {
-      if (hipMemsetAsync(query_any, 0, sizeof(int), stream) != hipSuccess) {
-        throw std::runtime_error("deepseek_v41 iu4 indexer hipMemsetAsync failed");
-      }
+      CheckHipDevice(hipMemsetAsync(query_any, 0, sizeof(int), stream), "deepseek_v41 iu4 indexer", "hipMemsetAsync");
     }
     hipLaunchKernelGGL(Dsv41PackIu4IndexKernel, dim3(static_cast<unsigned>(rows)), dim3(256), 0, stream,
                        q, keys, cols, codes, scales, fallback, key_blocks, query_any);

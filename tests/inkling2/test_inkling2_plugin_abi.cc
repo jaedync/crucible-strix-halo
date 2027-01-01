@@ -373,6 +373,8 @@ int main(int argc, char** argv) {
         {"--streams", "2", "--short-streams", "2", "--short-ctx", "16", "--ctx", "32"},
         {"--streams", "2", "--short-streams", "0", "--short-ctx", "16", "--ctx", "32"},
         {"--streams", "2", "--short-streams", "1", "--short-ctx", "32", "--ctx", "32"},
+        {"--streams", "2", "--stream", "1"},
+        {"--streams", "2", "--dflash-adaptive"},
     };
     for (const auto& a : bad_args_cases) {
       crucible_serve_cfg_t scfg{};
@@ -720,6 +722,10 @@ int main(int argc, char** argv) {
     const std::string shut = R"({"op":"shutdown"})";
     CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_OK);
     CHECK(lines.size() == before_shut + 1 && lines[before_shut].find("\"op\":\"shutdown\"") != std::string::npos);
+    // The loop has ended: a later command is refused, not run without a line. A malformed one gets the same status.
+    CHECK(p.serve_command(srv, "{\n}", 3) == CRUCIBLE_E_POISONED);
+    CHECK(p.serve_command(srv, shut.data(), shut.size()) == CRUCIBLE_E_POISONED);
+    CHECK(lines.size() == before_shut + 1);
 
     int32_t stop_code = -1;
     CHECK(p.serve_stop(srv, &stop_code) == CRUCIBLE_OK);

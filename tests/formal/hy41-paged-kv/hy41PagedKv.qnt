@@ -70,12 +70,14 @@ module hy41PagedKv {
 
   // The bytes of a grid payload and of a tail. The TLC checks use small weights, because TLC has 32-bit numbers. The traces
   // use the exact bytes of the code (EXACT_BYTES), so the replay can compare byte counts.
+  // The shared-start configuration has two tenants and the same token sequence.
+  pure val SHARED_HINTS = TRACK_WITNESSES
   pure val EXACT_BYTES = TRACK_WITNESSES
   pure val GRID_BYTES: int = if (EXACT_BYTES) 17713176 else 2   // Hy4TurnCheckpointBytes(false) (arena_plan.h:39-42)
   pure val TAIL_BYTES = 3
-  pure val TAIL_ENTRY_BYTES = 256                               // sizeof(Hy4FlashTailCheckpoint) (hy4flash_paged_kv.h:275-284)
+  pure val TAIL_ENTRY_BYTES = 264                               // sizeof(Hy4FlashTailCheckpoint) (hy4flash_paged_kv.h:275-284)
   pure val MAX_TAIL_ROWS = 16                                   // the longest tail in the last page of a trace
-  pure val HALF_COST_TOKENS = 2048                              // host_checkpoint_store.h:235 kHalfCostTokens
+  pure val HALF_COST_TOKENS = 2048                              // host_checkpoint_store.h:259 kHalfCostTokens
 
   // ---- Derived bounds per CONFIG ----
   pure val STORE_CONFIG: bool = CONFIG == "ckpt-cap" or CONFIG == "ckpt-cost" or CONFIG == "ckpt-disk" or CONFIG == "ckpt-image"
@@ -109,7 +111,7 @@ module hy41PagedKv {
     else if (CONFIG == "ckpt-disk") (if (ONE_TEXT) Set(6) else Set(7))
     else if (CONFIG == "ckpt-image") Set(7)
     else Set(100)
-  // A store with a small budget still holds 4 grid payloads (host_checkpoint_store.h:140) or 2 tails (:169). ckpt-cap has a
+  // A store with a small budget still holds 4 grid payloads (host_checkpoint_store.h:156) or 2 tails (:192). ckpt-cap has a
   // smaller floor: with the floor of the code, two pinned payloads always leave room, so no optional payload is refused.
   // ckpt-disk-tail has the same floor: then a payload from the disk needs the room of a matched tail in few steps.
   pure val GRID_BUDGET_FLOOR: int = if (CONFIG == "ckpt-cap" or ONE_TEXT) 4 else 4 * GRID_BYTES
@@ -196,7 +198,7 @@ module hy41PagedKv {
     exactMode: bool,
     tokenPos: int,
     version: int,    // incremented on refresh
-    node: int,       // GridEntry::node (host_checkpoint_store.h:62)
+    node: int,       // GridEntry::node (host_checkpoint_store.h:64)
     before: int,     // CheckpointRecord::before: the checkpoint before it in its text at the last save. 0: none
     age: int,        // the saves since the last use
   }
@@ -305,10 +307,11 @@ module hy41PagedKv {
     diskPages: BlockKey -> DiskPage,
     diskCkpts: BlockKey -> DiskCkpt,
     gridCkpts: int -> GridCkpt,
+    sharedLru: List[int],    // explicit hints only, newest first (host_checkpoint_store.h:98-104)
     useLru: List[int],       // both kinds, the oldest use first (CheckpointUse::order, host_checkpoint_store.h:33-36)
-    cacheBudget: int,        // cache_budget_bytes_ (host_checkpoint_store.h:394)
+    cacheBudget: int,        // cache_budget_bytes_ (host_checkpoint_store.h:433)
     upgradedCkpts: Set[int],
-    tailCkpts: List[TailCkpt], // most recently used first (host_checkpoint_store.h:66)
+    tailCkpts: List[TailCkpt], // most recently used first (host_checkpoint_store.h:68)
     evictedSincePrune: bool,
     pruneRecheck: bool,
     nextCkptId: int,
@@ -339,6 +342,7 @@ module hy41PagedKv {
     badCowOnDecode: bool,
     badReloadLeak: bool,
     badFreeOrder: bool,
+    badShared: bool,         // the byte reserve or the priority of a marked checkpoint was wrong
     badPinned: bool,         // a pinned or protected checkpoint left
     badBudget: bool,         // a checkpoint left while the new one had room, or a new one went over the budget
     badEvictOrder: bool,     // a checkpoint left while another one that may leave costs less
@@ -382,7 +386,7 @@ module hy41PagedKv {
       else acc.append(overflowGpuPageId(slot))
     )
 
-  // PolicyTenant(base, policy) with exact_mode in identity_ (hy4flash_paged_kv.h:438-444)
+  // PolicyTenant(base, policy) with exact_mode in identity_ (hy4flash_paged_kv.h:445-451)
   pure def policyTenant(baseTenant: int, policy: int, exactMode: bool): int =
     baseTenant * 4 + policy * 2 + (if (exactMode) 1 else 0)
 
@@ -546,21 +550,21 @@ module hy41PagedKv {
   pure val TAIL_UID = 1000
   pure def tailUid(tid: int): int = TAIL_UID + tid
 
-  // CheckpointPlace (:25-30). The branch, the image mode and tokens % 64 give the tokens after the last full page.
+  // CheckpointPlace (:26-31). The branch, the image mode and tokens % 64 give the tokens after the last full page.
   type Place = { node: int, tokens: int, branch: int, imgMode: int }
   pure val NO_PLACE: Place = { node: -1, tokens: 0, branch: 0, imgMode: 0 }
 
-  // HostCheckpointStore::Ranked (:212-226). age is the number of saves since the last use, and -1 for the incoming one.
+  // HostCheckpointStore::Ranked (:241-256). age is the number of saves since the last use, and -1 for the incoming one.
   type Ranked = { at: Place, stored: int, age: int, bytes: int, before: int, toEnd: int }
 
-  // The charge of a tail with rem rows in its last page (hy4flash_paged_kv.h:458-460).
+  // The charge of a tail with rem rows in its last page (hy4flash_paged_kv.h:464-467).
   pure def tailCharge(rem: int): int =
     if (EXACT_BYTES) TAIL_ENTRY_BYTES + GRID_BYTES + rem * (12 * 1152 + 4) + (rem / 4) * (12 * 512) else TAIL_BYTES
 
   pure def tailBytesTotal(tails: List[TailCkpt]): int =
     tails.foldl(0, (acc, t) => acc + t.charge)
 
-  // TotalBytes (:78)
+  // TotalBytes (:80)
   pure def storeTotalBytes(s: State): int =
     s.gridCkpts.keys().size() * GRID_BYTES + tailBytesTotal(s.tailCkpts)
 
@@ -570,10 +574,11 @@ module hy41PagedKv {
   pure def tailUids(s: State): Set[int] = s.tailCkpts.foldl(Set(), (acc, e) => acc.union(Set(tailUid(e.id))))
   pure def storedUids(s: State): Set[int] = s.gridCkpts.keys().union(tailUids(s))
 
-  // PassLinkOn (:274-280): the checkpoints after the one that leaves link to the one before it.
+  // PassLinkOn (:304-310): the checkpoints after the one that leaves link to the one before it.
   // known is the same checkpoint, found in the texts (knownBefore).
   pure def passLinkOn(s: State, gone: int, before: int, known: int): State = {
     ...s,
+    sharedLru: listRemove(s.sharedLru, gone),
     gridCkpts: s.gridCkpts.keys().mapBy(cid => {
       val g = s.gridCkpts.get(cid)
       { ...g, before: if (FIX_PASS_LINK and g.before == gone) before else g.before }
@@ -588,7 +593,7 @@ module hy41PagedKv {
       s.tailCkpts.indices().exists(i => s.tailCkpts.nth(i).before == gone))),
   }
 
-  // EraseGrid (:115-125)
+  // EraseGrid (:134-144)
   pure def eraseGridCkpt(s: State, cid: int): State = {
     val s0 = { ...s, upgradedCkpts: s.upgradedCkpts.exclude(Set(cid)) }
     if (not(s0.gridCkpts.keys().contains(cid))) s0
@@ -598,14 +603,14 @@ module hy41PagedKv {
     }
   }
 
-  // EraseOffGrid (:178-185), and the drop of PruneOrphans (:252-255)
+  // EraseOffGrid (:202-209), and the drop of PruneOrphans (:282-285)
   pure def eraseTailCkpt(s: State, tid: int): State = {
     val gone = s.tailCkpts.foldl(0, (acc, e) => if (e.id == tid) e.before else acc)
     val s1 = { ...s, tailCkpts: removeTailById(s.tailCkpts, tid), useLru: listRemove(s.useLru, tailUid(tid)) }
     passLinkOn(s1, tailUid(tid), gone, knownBefore(s, tailUid(tid)))
   }
 
-  // TouchGrid (:89-91)
+  // TouchGrid (:94-96)
   pure def touchGridCkpt(s: State, cid: int): State =
     if (s.gridCkpts.keys().contains(cid)) {
       ...s,
@@ -613,7 +618,7 @@ module hy41PagedKv {
       useLru: listRemove(s.useLru, cid).append(cid),
     } else s
 
-  // TouchOffGrid (:159-162)
+  // TouchOffGrid (:181-185)
   pure def touchTailCkpt(s: State, tid: int): State = {
     val found = s.tailCkpts.foldl([], (acc, e) => if (e.id == tid) acc.append({ ...e, age: 0 }) else acc)
     if (found.length() == 0) s
@@ -637,7 +642,7 @@ module hy41PagedKv {
     else img1 == 0 and img2 == 0 and tag1 == tag2
   }
 
-  // GridPlace (:293-300): no place when the page names another checkpoint, or when the incoming one replaces this one.
+  // GridPlace (:323-330): no place when the page names another checkpoint, or when the incoming one replaces this one.
   pure def gridPlace(s: State, cid: int, incoming: Place): Place = {
     val g = s.gridCkpts.get(cid)
     val n = s.nodes.get(g.node)
@@ -646,11 +651,11 @@ module hy41PagedKv {
     else { node: g.node, tokens: n.ckptPos, branch: g.branch, imgMode: g.imgMode }
   }
 
-  // PlaceAfter (:163-166, 289-292)
+  // PlaceAfter (:187-189, 319-322)
   pure def tailPlace(s: State, e: TailCkpt): Place =
     { node: if (e.hasParentKey) findNode(s, e.parentKey) else -1, tokens: e.tokens, branch: e.branch, imgMode: e.imgMode }
 
-  // Collect (:301-315)
+  // Collect (:331-345)
   pure def collectRanked(s: State, uid: int, incoming: Place): int -> Ranked = {
     val grids = s.gridCkpts.keys().mapBy(cid => {
       val g = s.gridCkpts.get(cid)
@@ -662,7 +667,7 @@ module hy41PagedKv {
     else ranked.put(uid, { at: incoming, stored: 0, age: -1, bytes: 1, before: 0, toEnd: 0 })
   }
 
-  // last_in (:325-335): the last checkpoint after `node` whose tokens start the page with `tag` and `img`.
+  // last_in (:355-365): the last checkpoint after `node` whose tokens start the page with `tag` and `img`.
   pure def lastIn(ranked: int -> Ranked, node: int, tag: int, img: int, limit: int): int =
     ranked.keys().fold(0, (last, u) => {
       val at = ranked.get(u).at
@@ -673,7 +678,7 @@ module hy41PagedKv {
       else last
     })
 
-  // LinkToNearest (:317-358): the nearest checkpoint on the path from the page to the root of the tree.
+  // LinkToNearest (:350-388): the nearest checkpoint on the path from the page to the root of the tree.
   pure def linkToNearest(s: State, ranked: int -> Ranked): int -> Ranked =
     ranked.keys().mapBy(u => {
       val c = ranked.get(u)
@@ -691,7 +696,7 @@ module hy41PagedKv {
       }
     })
 
-  // LinkWithoutPages (:359-373): a tail whose page is not in the tree keeps the link of the last save.
+  // LinkWithoutPages (:390-403): a tail whose page is not in the tree keeps the link of the last save.
   pure def linkWithoutPages(ranked: int -> Ranked): int -> Ranked =
     ranked.keys().mapBy(u => {
       val c = ranked.get(u)
@@ -704,14 +709,15 @@ module hy41PagedKv {
     })
 
   pure def continuedBy(ranked: int -> Ranked, u: int): int = ranked.keys().filter(k => ranked.get(k).before == u).size()
-  pure def isTextEnd(ranked: int -> Ranked, u: int): bool = continuedBy(ranked, u) != 1
+  pure def isTextEnd(ranked: int -> Ranked, shared: List[int], u: int): bool =
+    continuedBy(ranked, u) != 1 or listContains(shared, u)
 
-  // MeasureEnds (:375-384): an end is a checkpoint that no other one continues, or that two or more continue.
-  pure def measureEnds(ranked: int -> Ranked): int -> Ranked =
-    ranked.keys().filter(u => isTextEnd(ranked, u)).fold(ranked, (m, e) =>
+  // MeasureEnds (:421-429): a client may also return to a marked start with one continuation.
+  pure def measureEnds(ranked: int -> Ranked, shared: List[int]): int -> Ranked =
+    ranked.keys().filter(u => isTextEnd(ranked, shared, u)).fold(ranked, (m, e) =>
       range(0, ranked.keys().size()).foldl({ at: ranked.get(e).before, rk: m }, (acc, _) =>
         if (acc.at == 0) acc
-        else if (isTextEnd(ranked, acc.at)) { ...acc, at: 0 }
+        else if (isTextEnd(ranked, shared, acc.at)) { ...acc, at: 0 }
         else {
           val c = acc.rk.get(acc.at)
           { at: c.before, rk: acc.rk.set(acc.at, { ...c, toEnd: ranked.get(e).at.tokens - c.at.tokens }) }
@@ -719,16 +725,16 @@ module hy41PagedKv {
       ).rk
     )
 
-  // Rank (:234-248)
+  // Rank (:264-278)
   pure def rankCkpts(s: State, uid: int, incoming: Place): int -> Ranked =
-    measureEnds(linkWithoutPages(linkToNearest(s, collectRanked(s, uid, incoming))))
+    measureEnds(linkWithoutPages(linkToNearest(s, collectRanked(s, uid, incoming))), s.sharedLru)
 
   pure def savedTokens(ranked: int -> Ranked, u: int): int = {
     val c = ranked.get(u)
     c.at.tokens - (if (c.before == 0) 0 else ranked.get(c.before).at.tokens)
   }
 
-  // The cost (:243-245) is saved * 2048 / (2048 + toEnd) / (age + 2) / bytes. This compares whole numbers.
+  // The cost (:273-275) is saved * 2048 / (2048 + toEnd) / (age + 2) / bytes. This compares whole numbers.
   pure def costLess(ranked: int -> Ranked, a: int, b: int): bool = {
     val ca = ranked.get(a)
     val cb = ranked.get(b)
@@ -737,14 +743,25 @@ module hy41PagedKv {
     sideA < sideB
   }
 
-  // The victim of EvictFor (:197-205): the cheapest one, and of equal ones the one with the oldest use.
-  pure def cheapestVictim(s: State, ranked: int -> Ranked, pinned: Set[int], protectedUid: int): int =
-    s.useLru.foldl(0, (best, u) => {
+  // ReserveSharedStarts (:407-418): skip replaced payloads and tails too large for the remaining bytes.
+  pure def sharedReserve(s: State, ranked: int -> Ranked, budget: int): Set[int] =
+    s.sharedLru.foldl({ room: budget / 4, keep: Set() }, (acc, u) => {
+      val c = ranked.get(u)
+      if (c.at.tokens == 0 or c.bytes > acc.room) acc
+      else { room: acc.room - c.bytes, keep: acc.keep.union(Set(u)) }
+    }).keep
+
+  // EvictFor (:217-238): the cheapest unreserved entry first. A mark is not a pin.
+  pure def cheapestVictim(s: State, ranked: int -> Ranked, pinned: Set[int], protectedUid: int, reserved: Set[int]): int = {
+    def cheapest(skip) = s.useLru.foldl(0, (best, u) => {
       val keeps = pinned.contains(u) or u == protectedUid
-      if (keeps) best
+      if (keeps or skip.contains(u)) best
       else if (best == 0 or costLess(ranked, u, best)) u
       else best
     })
+    val ordinary = cheapest(reserved)
+    if (ordinary == 0) cheapest(Set()) else ordinary
+  }
 
   // The victim before #491: the kind that held more than half of the budget gave way first, and in it the oldest use. A grid
   // payload preferred to push out a tail, and a tail preferred to push out a grid payload.
@@ -811,10 +828,10 @@ module hy41PagedKv {
     ).uid
 
   type TextCost = { saved: int, toEnd: int, age: int, bytes: int }
-  pure def textCost(links: int -> int, tokens: int -> int, c: Text): TextCost = {
+  pure def textCost(links: int -> int, tokens: int -> int, shared: List[int], c: Text): TextCost = {
     val end = range(0, links.keys().size()).foldl(c.uid, (at, _) => {
       val after = links.keys().filter(k => links.get(k) == at)
-      if (after.size() == 1) after.fold(at, (_, k) => k) else at
+      if (after.size() == 1 and not(listContains(shared, at))) after.fold(at, (_, k) => k) else at
     })
     {
       saved: c.tokens - (if (links.get(c.uid) == 0) 0 else tokens.get(links.get(c.uid))),
@@ -835,7 +852,7 @@ module hy41PagedKv {
     def older(a, b) = s.useLru.indices().exists(i => s.useLru.nth(i) == a and
       s.useLru.indices().exists(j => i < j and s.useLru.nth(j) == b))
     val cost = links.keys().mapBy(u => texts.fold({ saved: 0, toEnd: 0, age: 0, bytes: 1 }, (x, c) =>
-      if (c.uid == u) textCost(links, tokens, c) else x))
+      if (c.uid == u) textCost(links, tokens, s.sharedLru, c) else x))
     if (gone != Set()) gone.contains(victim)
     else may.forall(u => u == victim or textCostLess(cost.get(victim), cost.get(u)) or
       (not(textCostLess(cost.get(u), cost.get(victim))) and older(victim, u)))
@@ -844,16 +861,33 @@ module hy41PagedKv {
   // What a caller gives to EvictFor besides the store: the number, the text and the place of the incoming checkpoint.
   type Incoming = { text: Text, place: Place, forGrid: bool }
 
-  // One turn of the loop in EvictFor (:195-209)
+  // Independent check over whole texts, not ranks. Each marked live entry fits exactly when
+  // it and the newer reserved entries together cost at most one quarter of the budget.
+  pure def reserveSound(s: State, inc: Incoming, budget: int, reserved: Set[int]): bool = {
+    val texts = storedTexts(s, inc.text.uid, inc.place)
+    val sizes = texts.map(c => c.uid).mapBy(u => texts.fold(0, (b, c) => if (c.uid == u) c.bytes else b))
+    reserved.forall(u => sizes.keys().contains(u) and listContains(s.sharedLru, u)) and
+    s.sharedLru.indices().forall(i => {
+      val u = s.sharedLru.nth(i)
+      val newer = s.sharedLru.indices().filter(j => j < i).map(j => s.sharedLru.nth(j))
+      val used = newer.intersect(reserved).fold(0, (b, v) => b + sizes.get(v))
+      not(sizes.keys().contains(u)) or reserved.contains(u) == (4 * (used + sizes.get(u)) <= budget)
+    })
+  }
+
+  // One turn of the loop in EvictFor (:217-238)
   pure def evictForOneStep(s: State, bytes: int, budget: int, inc: Incoming, pinned: Set[int], protectedUid: int): State = {
     if (storeTotalBytes(s) + bytes <= budget) s
     else {
       val ranked = rankCkpts(s, inc.text.uid, inc.place)
       val split = splitLruVictim(s, budget, inc.forGrid, pinned, protectedUid)
-      val victim = if (FIX_COST_RANKED) cheapestVictim(s, ranked, pinned, protectedUid) else split
-      if (victim == 0) s
+      val reserved = sharedReserve(s, ranked, budget)
+      val victim = if (FIX_COST_RANKED) cheapestVictim(s, ranked, pinned, protectedUid, reserved) else split
+      val may = storedUids(s).filter(u => not(pinned.contains(u)) and u != protectedUid)
+      val ordinary = may.exclude(reserved)
+      val eligible = if (ordinary == Set()) may else ordinary
+      if (victim == 0) { ...s, badBudget: s.badBudget or may != Set() }
       else {
-        val may = storedUids(s).filter(u => not(pinned.contains(u)) and u != protectedUid)
         val w1 = noteWit(s.wit, "evicted-against-split-lru", victim != split)
         val w2 = noteWit(w1, "evicted-tail-by-cost", victim > TAIL_UID and victim != split)
         val w3 = noteWit(w2, "evict-reads-disk-link", s.tailCkpts.indices().exists(i => {
@@ -864,12 +898,14 @@ module hy41PagedKv {
           val u = s.useLru.nth(i)
           not(may.contains(u)) and costLess(ranked, u, victim) }))
         val sFlag = {
-          ...s, wit: w5,
+          ...s, wit: noteWit(w5, "shared-reserve", reserved != Set() and ordinary != Set()),
+          badShared: s.badShared or (reserved.contains(victim) and ordinary != Set()) or
+            (SHARED_HINTS and not(reserveSound(s, inc, budget, reserved))),
           badPinned: s.badPinned or not(may.contains(victim)),
           // The whole budget is for both kinds, and a small one still has room for 4 grid payloads or 2 tails.
           badBudget: s.badBudget or
             storeTotalBytes(s) + inc.text.bytes <= maxInt(s.cacheBudget, if (inc.forGrid) GRID_BUDGET_FLOOR else 2 * inc.text.bytes),
-          badEvictOrder: s.badEvictOrder or (may.contains(victim) and not(victimIsCheapest(s, inc.text, inc.place, may, victim))),
+          badEvictOrder: s.badEvictOrder or (eligible.contains(victim) and not(victimIsCheapest(s, inc.text, inc.place, eligible, victim))),
         }
         if (victim < TAIL_UID) eraseGridCkpt(sFlag, victim) else eraseTailCkpt(sFlag, victim - TAIL_UID)
       }
@@ -879,7 +915,7 @@ module hy41PagedKv {
   pure def evictFor(s: State, bytes: int, budget: int, inc: Incoming, pinned: Set[int], protectedUid: int): State =
     range(0, MAX_EVICTIONS).foldl(s, (cur, _) => evictForOneStep(cur, bytes, budget, inc, pinned, protectedUid))
 
-  // NewRecord and EndSave (:260-273). The caller has put the new checkpoint `uid` into the store. Each checkpoint with a
+  // NewRecord and EndSave (:291-303). The caller has put the new checkpoint `uid` into the store. Each checkpoint with a
   // place gets its new link, and each other one is one save older.
   pure def endSave(s: State, ranked: int -> Ranked, uid: int): State = {
     def older(age) = if (TRACK_AGES) age + 1 else 0
@@ -902,7 +938,7 @@ module hy41PagedKv {
     }
   }
 
-  // StoreGrid (:133-145). ok is false only for an optional payload that does not fit next to the ones that must stay.
+  // StoreGrid (:152-164). ok is false only for an optional payload that does not fit next to the ones that must stay.
   pure def storeGridCkpt(s: State, cid: int, ckpt: GridCkpt, optional: bool, pinned: Set[int], protectedUid: int): { st: State, ok: bool } = {
     val s0 = eraseGridCkpt(s, cid)
     val budget = maxInt(s.cacheBudget, GRID_BUDGET_FLOOR)
@@ -918,7 +954,7 @@ module hy41PagedKv {
     }
   }
 
-  // EvictForOffGrid and InsertOffGrid (:167-177)
+  // EvictForOffGrid and InsertOffGrid (:191-201)
   pure def insertTailCkpt(s: State, entry: TailCkpt): State = {
     val uid = tailUid(entry.id)
     val budget = maxInt(s.cacheBudget, 2 * entry.charge)
@@ -1898,6 +1934,7 @@ module hy41PagedKv {
       diskPages: Map(),
       diskCkpts: Map(),
       gridCkpts: if (CONFIG == "admit-partial") Map(1 -> ADMIT_PARTIAL_GRID1) else Map(),
+      sharedLru: [],
       useLru: if (CONFIG == "admit-partial") [1, tailUid(1)] else if (CONFIG == "admit-wait") [tailUid(1)] else [],
       cacheBudget: cacheBudget,
       upgradedCkpts: Set(),
@@ -1931,6 +1968,7 @@ module hy41PagedKv {
       badCowOnDecode: false,
       badReloadLeak: false,
       badFreeOrder: false,
+      badShared: false,
       badPinned: false,
       badBudget: false,
       badEvictOrder: false,
@@ -2165,8 +2203,16 @@ module hy41PagedKv {
                   restoredImgMode: restoredMeta.im,
                   overflowWritten: 0,
                 }
+                // A longer hit skips capture at the hinted page (hy4flash_paged_kv.h:374).
+                // Only a resident checkpoint on this sequence can receive the hint.
+                val hinted = if (SHARED_HINTS and finalMatched >= PAGE_TOKENS and promptLen > PAGE_TOKENS and imgMode == 0)
+                  sRestored.nodes.get(sRestored.pages.get(allPids.nth(0)).node).ckptId else 0
+                val resident = sRestored.gridCkpts.keys().contains(hinted)
+                val promoted = if (resident) markShared(sRestored, hinted, PAGE_TOKENS) else sRestored
                 {
-                  ...sRestored,
+                  ...promoted,
+                  badShared: sRestored.badShared or (resident and (promoted.sharedLru.length() == 0 or
+                    promoted.sharedLru.nth(0) != hinted or sRestored.gridCkpts.get(hinted).tenant != effTenant)),
                   admitSeq: newOrder,
                   slots: sRestored.slots.set(slot, slNew),
                   badTenantRead: sRestored.badTenantRead or (finalMatched > 0 and (badFullPages or restoredMeta.ten != effTenant)),
@@ -2216,6 +2262,13 @@ module hy41PagedKv {
     }),
   }
 
+  // MarkSharedGrid and MarkSharedOffGrid (host_checkpoint_store.h:98-104). The traces supply
+  // a hint at 64 or 66 tokens. Capture selects the tenant-specific payload before marking it.
+  // Only grid hints apply at Hy4.1 open. The tail hint exercises the other families' store path.
+  pure def markShared(s: State, u: int, n: int): State =
+    if (SHARED_HINTS and (n == 64 or n == 66)) { ...s, sharedLru: [u].concat(listRemove(s.sharedLru, u)) }
+    else s
+
   // Action 3: Hy4FlashPagedKvManager::CaptureCheckpoint (hy4flash_paged_kv.h:391-414, 448-468)
   action captureCheckpoint(slot: int): bool = all {
     st.slots.get(slot).active,
@@ -2249,7 +2302,7 @@ module hy41PagedKv {
           )
           if (priorList.length() > 0 and refresh and priorList.nth(0).version >= MAX_VERSION) s0
           else if (priorList.length() > 0 and not(refresh)) {
-            touchTailCkpt(sPruned, priorList.nth(0).id)
+            markShared(touchTailCkpt(sPruned, priorList.nth(0).id), tailUid(priorList.nth(0).id), n)
           } else {
             val sRmPrior = if (priorList.length() > 0) eraseTailCkpt(sPruned, priorList.nth(0).id) else sPruned
             val tid = sRmPrior.nextTailId + 1
@@ -2271,7 +2324,7 @@ module hy41PagedKv {
               before: 0, age: 0, late: Set(),
             }
             val sIns = insertTailCkpt({ ...sRmPrior, nextTailId: tid }, newTail)
-            { ...sIns, wit: noteWit(sIns.wit, "captured-tail-ckpt", true) }
+            markShared({ ...sIns, wit: noteWit(sIns.wit, "captured-tail-ckpt", true) }, tailUid(tid), n)
           }
         } else {
           // Grid checkpoint at block boundary (hy4flash_paged_kv.h:402-413)
@@ -2280,7 +2333,7 @@ module hy41PagedKv {
           val prevCid = node.ckptId
           if (prevCid > 0 and sPruned.gridCkpts.keys().contains(prevCid) and
               (not(refresh) or sPruned.gridCkpts.get(prevCid).version >= MAX_VERSION)) {
-            sPruned
+            markShared(sPruned, prevCid, n)
           } else {
             val newCid = sPruned.nextCkptId + 1
             val payload: GridCkpt = {
@@ -2294,7 +2347,7 @@ module hy41PagedKv {
             }
             val sEr = if (prevCid > 0) eraseGridCkpt(sAtt, prevCid) else sAtt
             val sUpg = if (refresh and s0.disk) { ...sEr, upgradedCkpts: sEr.upgradedCkpts.union(Set(newCid)) } else sEr
-            { ...sUpg, wit: noteWit(sUpg.wit, if (refresh) "captured-grid-refresh" else "captured-grid-ckpt", true) }
+            markShared({ ...sUpg, wit: noteWit(sUpg.wit, if (refresh) "captured-grid-refresh" else "captured-grid-ckpt", true) }, newCid, n)
           }
         }
       }
@@ -3175,6 +3228,11 @@ module hy41PagedKv {
   //     and a stored payload never goes over it, also not until the payload that it replaces leaves.
   val budgetIsShared: bool = not(st.badBudget)
 
+  val sharedReserveSound: bool = not(st.badShared) and st.sharedLru.indices().forall(i => {
+    val u = st.sharedLru.nth(i)
+    storedUids(st).contains(u) and st.sharedLru.indices().forall(j => i == j or u != st.sharedLru.nth(j))
+  })
+
   // 8c. The checkpoint that leaves costs least of the ones that may leave. Of equal ones the one with the oldest use leaves.
   //     The cost comes from whole texts here (victimIsCheapest), and from the tree and the links in the store.
   val cheapestCheckpointLeaves: bool = not(st.badEvictOrder)
@@ -3201,7 +3259,7 @@ module hy41PagedKv {
     val links = texts.map(c => c.uid).mapBy(u => texts.fold(0, (b, c) => if (c.uid == u) textBefore(texts, c) else b))
     val tokens = links.keys().mapBy(u => texts.fold(0, (t, c) => if (c.uid == u) c.tokens else t))
     ranked.keys() == links.keys() and
-    texts.forall(c => ranked.get(c.uid).before == links.get(c.uid) and ranked.get(c.uid).toEnd == textCost(links, tokens, c).toEnd)
+    texts.forall(c => ranked.get(c.uid).before == links.get(c.uid) and ranked.get(c.uid).toEnd == textCost(links, tokens, st.sharedLru, c).toEnd)
   }
 
   // 9. Spill & retiring segment soundness:
@@ -3285,6 +3343,7 @@ module hy41PagedKv {
   // ---- Witness invariants (must be violated by quint run --mbt to generate rich traces) ----
   val witnessRestoredGrid = not(st.wit.contains("restored-grid-ckpt"))
   val witnessRestoredTail = not(st.wit.contains("restored-tail-ckpt"))
+  val witnessSharedReserve = not(st.wit.contains("shared-reserve"))
   val witnessCapturedTail = not(st.wit.contains("captured-tail-ckpt"))
   val witnessCapturedRefresh = not(st.wit.contains("captured-grid-refresh"))
   val witnessCkptRefusedUnsafe = not(st.wit.contains("ckpt-refused-unsafe"))

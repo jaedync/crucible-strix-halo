@@ -183,6 +183,7 @@ class Model {
   virtual void DecodeBatchWide(std::span<const DecodeRow> rows, const AcceptWideRows& accept) {
     DecodeBatch(rows, [&](int idx, int offset, std::span<const int> input, TreeFork fork) {
       DFlashTreeFork wide{};
+      wide.branched = fork.branched;
       for (int i = 0; i < kTreeMaxRows; ++i) wide.parent[i] = fork.parent[i];
       return accept(idx, offset, input, wide);
     });

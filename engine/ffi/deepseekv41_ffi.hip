@@ -563,7 +563,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
       chosen.dev_state.Reset(stream_->handle);
       res = kv_mgr_->OpenSequence(slot_idx, id, seq_id, policy.tenant, policy_key, req_cache_key, images, needs_mtp,
                                   request.cache_control, /*allow_hit=*/true,
-                                  ClassifyPrefix(request.penalty_prompt, request.ids.size()));
+                                  ClassifyPrefix(request.penalty_prompt, request.ids.size()), request.shared_prefix_tokens);
     } catch (...) {
       poisoned_ = true;
       throw;
@@ -1508,7 +1508,7 @@ class DeepseekV41GpuSession final : public DeepseekV41Session {
     const double t0 = SteadyNowSeconds();
     (void)kv_mgr_->CaptureCheckpoint(SlotIndex(sl), sl.pool_seq_id, sl.pool_tenant, sl.cache_key, sl.images,
                                      PagedCheckpointState(sl, dec_valid, mtp_valid, think_top_k),
-                                     sl.req.cache_control == "refresh");
+                                     sl.req.cache_control == "refresh", sl.req.shared_prefix_tokens);
     sl.capture_s += std::max(0.0, SteadyNowSeconds() - t0);
   }
 

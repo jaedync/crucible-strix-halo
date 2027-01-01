@@ -1020,7 +1020,13 @@ struct TraceRunner {
     const std::array<uint64_t, 2> pinned{keep_tail ? 0 : best, resident};
     const size_t tokens = size_t(model_key[1] + 1) * kKvPageTokens;
     const uint64_t id = store.NextGridId();
-    if (!store.StoreGrid(id, Bytes(store.GridEntryBytes()), node, tokens, pinned, /*optional=*/true, keep)) return;
+    // A later capture checks the two preceding tokens, even when this optional load
+    // supplied the resume state. Use the actual canonical page, not a zero history.
+    Bytes payload(store.GridEntryBytes());
+    hy::Hy4EngramHistory history{};
+    for (int token : mgr->Pool().NodeTokens(node)) history.Advance(token);
+    std::memcpy(payload.data() + payload.size() - sizeof(hy::Hy4RotaryState) - sizeof(history), &history, sizeof(history));
+    if (!store.StoreGrid(id, std::move(payload), node, tokens, pinned, /*optional=*/true, keep)) return;
     CONF_CHECK(mgr->Pool().AttachGdpCheckpointByKey(key, uint32_t(tokens), id, store.GridEntryBytes()), "attach failed");
     if (resident) store.EraseGrid(resident);
   }
@@ -1048,16 +1054,19 @@ struct TraceRunner {
     };
     std::vector<std::string> grid, tails, uses, ranks;
     std::map<uint64_t, std::string> by_use;
+    std::map<uint64_t, std::string, std::greater<>> by_hint;
     for (const auto& [cid, record_id] : grid_ids) {
       const auto& entry = store.Grid().at(cid);
       const auto meta = mgr->Pool().GetNodeGdpCheckpoint(entry.node);
       const size_t place = meta && meta->checkpoint_id == cid ? meta->token_pos : 0;
       grid.push_back(std::to_string(cid) + ":" + std::to_string(place) + ":" + link(entry.record));
       by_use[entry.record.use.order] = name(record_id);
+      if (entry.record.shared_use) by_hint[entry.record.shared_use] = name(record_id);
     }
     for (const auto& entry : store.OffGrid()) {
       tails.push_back(std::to_string(entry.tokens) + ":" + std::to_string(entry.charge) + ":" + link(entry.record));
       by_use[entry.record.use.order] = name(entry.record.id);
+      if (entry.record.shared_use) by_hint[entry.record.shared_use] = name(entry.record.id);
     }
     for (const auto& [order, who] : by_use) uses.push_back(who);
     const auto ranked = store.Rank();
@@ -1077,6 +1086,9 @@ struct TraceRunner {
     std::vector<std::string> replaced;
     for (const uint64_t cid : upgraded) replaced.push_back(std::to_string(cid));
     ExpectEq("store.upgraded", exp[6], join(replaced));
+    std::vector<std::string> shared;
+    for (const auto& [order, who] : by_hint) shared.push_back(who);
+    ExpectEq("store.shared", exp[7], join(shared));
   }
 
   void Step(const std::string& action, const std::vector<std::string>& args) {
@@ -1107,7 +1119,8 @@ struct TraceRunner {
       bool threw = false;
       hf::Hy4FlashPagedOpenResult res;
       try {
-        res = mgr->OpenSequence(slot, seq, seq, base, pol, ids, images, ctrl, allow_hit);
+        res = mgr->OpenSequence(slot, seq, seq, base, pol, ids, images, ctrl, allow_hit, PrefixUse::Prompt,
+                                std::stoull(args[10]));
       } catch (const std::runtime_error&) {
         threw = true;
       }
@@ -1129,6 +1142,7 @@ struct TraceRunner {
         slot_model_tenant[size_t(slot)] = (ctrl == "bypass") ? -1 : (base_tenant * 4 + policy * 2);
         if (res.matched_tokens > 0) {
           CheckWrittenRows(slot);
+          CONF_CHECK(storage->HistoryMatches(slot, std::span(ids).first(s.written)), "restored history mismatch");
           CONF_CHECK(slots[size_t(slot)]->position == int(res.matched_tokens), "restored pos_dev mismatch");
         }
         RecordModelKeys(slot, slot_model_tenant[size_t(slot)]);
@@ -1152,7 +1166,8 @@ struct TraceRunner {
       auto& s = sh[size_t(slot)];
       CONF_CHECK(s.active, "captureCheckpoint on inactive slot");
       const bool refresh = s.cache_ctrl == "refresh";
-      (void)mgr->CaptureCheckpoint(slot, s.seq_id, s.eff_tenant, std::span(s.tokens).first(s.written), s.images, refresh);
+      (void)mgr->CaptureCheckpoint(slot, s.seq_id, s.eff_tenant, std::span(s.tokens).first(s.written), s.images,
+                                   refresh, std::stoull(args[1]));
     } else if (action == "storeOptional") {
       StoreOptional(ParseModelKey(args), std::stoi(args[5]) != 0);
     } else if (action == "decodeStep") {

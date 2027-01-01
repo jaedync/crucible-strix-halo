@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -40,6 +41,13 @@ struct PluginServeCaps {
   throw Failure(CRUCIBLE_E_INVALID_ARGUMENT, std::string(label) + std::string(text));
 }
 
+// The answer of a session to an ID that it does not run. The serve loop trusts only this type: a close that fails for
+// another reason can leave the request in the session, whatever its status is.
+class UnknownRequest final : public Failure {
+ public:
+  explicit UnknownRequest(const std::string& message) : Failure(CRUCIBLE_E_INVALID_ARGUMENT, message) {}
+};
+
 // ---- Startup flags ------------------------------------------------------------------------------------------
 
 [[noreturn]] inline void RefuseServeStart(std::string_view family, const std::string& text) {
@@ -68,8 +76,9 @@ class ServeArgs {
   }
   const std::string& Flag() const { return flag_; }
   bool Is(std::string_view flag) const { return flag_ == flag; }
+  // No value starts with two dashes: a flag in its place means that the value is missing. A path can start with "./".
   std::string_view Value() {
-    if (next_ == args_.size()) Refuse("missing value for " + flag_);
+    if (next_ == args_.size() || args_[next_].starts_with("--")) Refuse("missing value for " + flag_);
     return args_[next_++];
   }
   int Int(int low, int high) { return ParseStrictServeInt(family_, Value(), low, high, flag_); }
@@ -155,11 +164,19 @@ inline bool ParseDraftServeFlag(ServeArgs& args, std::string_view family, bool g
   if (!args.Is("--dflash")) return false;
   const auto dir = args.Value();
   const bool control = std::ranges::any_of(dir, [](unsigned char c) { return c < 32 || c == 127; });
-  if (!gpu_plugin || !start.draft_dir.empty() || dir.empty() || dir.starts_with("--") || dir.size() > 4096 || control)
+  if (!gpu_plugin || !start.draft_dir.empty() || dir.empty() || dir.size() > 4096 || control)
     throw ServeEnded(CRUCIBLE_E_INVALID_ARGUMENT, 2,
                      std::string(family) + ": --dflash requires one draft directory and the GPU plugin");
   start.draft_dir = std::string(dir);
   return true;
+}
+
+// The last step of a flag chain. The host passes the flags of this list to every family, each with a value, and an
+// engine without a use for one skips it. Any other flag is a mistake that must not start the engine with a default.
+inline void SkipOrRefuseServeFlag(ServeArgs& args) {
+  constexpr std::string_view kSkipped[] = {"--profile", "--admission-reserve-mib", "--fit", "--kv-cache-dtype"};
+  if (std::ranges::find(kSkipped, args.Flag()) == std::end(kSkipped)) args.Refuse("unknown argument: " + args.Flag());
+  (void)args.Value();
 }
 
 inline void CheckShortStreams(std::string_view family, const PluginServeStart& start, const char* bound) {
@@ -423,7 +440,7 @@ template <class Family, class Envelope = BatchEnvelope>
 class PluginBatchServe : public ServeBackend {
  public:
   std::optional<int> Command(std::string_view line) final {
-    if (ended_) return std::nullopt;
+    if (ended_) return ExitStatus();
     const double start = SteadyNowSeconds();
     Envelope cmd;
     prefill_restored_ = 0;
@@ -437,20 +454,27 @@ class PluginBatchServe : public ServeBackend {
       Self().ParseCommand(line, cmd);
       if (RunControl(cmd)) {
         end();
+        if (ended_) return ExitStatus();
         return std::nullopt;
       }
-      EmitEvents(Dispatch(cmd, cursor));
+      const Events events = Dispatch(cmd, cursor);
+      try {
+        EmitEvents(events);
+      } catch (...) {
+        // The client gets an error for this open, so it never closes the request.
+        if (cmd.op == "open" && std::ranges::none_of(events, EndsRequest)) DropFailedOpen(cmd.id, /*taken=*/true);
+        throw;
+      }
     } catch (const FatalError&) {
       throw;
     } catch (const std::exception& e) {
       // A request that failed to parse before the op field still gets the boundary of an open.
       if (cmd.op.empty() && cmd.has_request) cmd.op = "open";
-      Emit(FormatCommandErrorJson(e.what(), cmd.op == "open" && !session_->Poisoned()));
+      Emit(FormatCommandErrorJson(e.what(), cmd.op == "open" && !Broken()));
     }
     end();
-    if (!session_->Poisoned()) return std::nullopt;
-    ended_ = true;
-    return 1;
+    ended_ = ended_ || Broken();  // A shutdown stays one when its own reply failed.
+    return ended_ ? std::optional<int>(ExitStatus()) : std::nullopt;
   }
 
   int Finish() override {
@@ -462,7 +486,8 @@ class PluginBatchServe : public ServeBackend {
   explicit PluginBatchServe(LineSink sink) : sink_(std::move(sink)) {}
 
   Family& Self() { return static_cast<Family&>(*this); }
-  int ExitStatus() const { return session_ && session_->Poisoned() ? 1 : 0; }
+  bool Broken() const { return lost_request_ || (session_ && session_->Poisoned()); }
+  int ExitStatus() const { return Broken() ? 1 : 0; }
   void Emit(const std::string& line) {
     if (sink_) sink_(line);
   }
@@ -496,10 +521,33 @@ class PluginBatchServe : public ServeBackend {
                     std::string(label) + "no free slot fits the requested prompt and max_tokens");
     request.slot_context = slots_.Context(slot);
     Self().ValidateOpen(request);
-    const size_t prompt = request.ids.size();
-    Events events = Self().OpenSession(cmd.id, open);
-    slots_.Bind(cmd.id, slot, prompt);
-    return events;
+    // Before the session opens: a lease that cannot be made must not leave a request without one.
+    slots_.Bind(cmd.id, slot, request.ids.size());
+    try {
+      return Self().OpenSession(cmd.id, open);
+    } catch (const FatalError&) {
+      throw;  // The loop ends, and the device may be lost: no more calls.
+    } catch (...) {
+      DropFailedOpen(cmd.id, /*taken=*/false);
+      throw;
+    }
+  }
+  // A session can take the request and then fail to make its events. The client gets an error and never closes it, so
+  // the loop does. The lease goes last: a slot is free only after the session gave it back.
+  // taken: the open returned, so the session has the request, and only a close that succeeds gives the slot back.
+  void DropFailedOpen(uint64_t id, bool taken) {
+    if (Broken()) return;
+    try {
+      session_->Close(id);
+    } catch (const FatalError&) {
+      throw;
+    } catch (const UnknownRequest&) {
+      lost_request_ = taken;
+    } catch (const std::exception&) {
+      // No command can reach a request that stays in the session, so the error of the open must not promise a recovery.
+      lost_request_ = true;
+    }
+    slots_.Release(id);
   }
   struct PlainOpen {
     OpenRequest request;
@@ -532,6 +580,7 @@ class PluginBatchServe : public ServeBackend {
   // A late cache hit advances the cursor without computing these rows in this command.
   size_t prefill_restored_ = 0;
   bool ended_ = false;
+  bool lost_request_ = false;  // The session can hold a request that the client was told is gone.
   EngineInfo info_;
   std::unique_ptr<EngineBackend> engine_;
   std::unique_ptr<SessionBackend> session_;
@@ -562,12 +611,15 @@ class PluginBatchServe : public ServeBackend {
     return {};
   }
 
+  static bool EndsRequest(const Event& e) {
+    return e.kind == CRUCIBLE_EVENT_DONE || e.kind == CRUCIBLE_EVENT_ERROR || e.kind == kEventPaused;
+  }
+
   void EmitEvents(const Events& events) {
     for (const Event& e : events) {
       const auto* lease = slots_.Find(e.request_id);
       Emit(FormatPluginEventJson(e, lease ? lease->context : e.slot_context));
-      if (e.kind == CRUCIBLE_EVENT_DONE || e.kind == CRUCIBLE_EVENT_ERROR || e.kind == kEventPaused)
-        slots_.Release(e.request_id);
+      if (EndsRequest(e)) slots_.Release(e.request_id);
     }
   }
 };

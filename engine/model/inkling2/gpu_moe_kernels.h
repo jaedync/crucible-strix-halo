@@ -3,6 +3,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/hip_checks.h"
 #include "../../layers/keyed_noise.h"
 #include "gpu_kernels.h"
 #include "gpu_packed_experts.h"
@@ -25,7 +26,9 @@ __global__ void __launch_bounds__(256) InklingPostAttnConvResidualKernel(
     const float* __restrict__ o_lin, const float* __restrict__ post_attn_conv,
     float* __restrict__ conv_attn_ring, const float* __restrict__ block_residual,
     int n_tokens, int hidden, int sconv_k, bool is_boundary,
-    float* __restrict__ residual_out, float* __restrict__ stage_conv_attn = nullptr, Rows rows = {}) {
+    float* __restrict__ residual_out, float* __restrict__ stage_conv_attn = nullptr, Rows rows = {},
+    InklingLookaheadMark mark = {}) {
+  mark.Publish();
   const int c = blockIdx.x * 256 + threadIdx.x;
   const int t = blockIdx.y;
   if (c >= hidden || t >= n_tokens) return;
@@ -163,13 +166,53 @@ __global__ void __launch_bounds__(64) InklingRouterScoresKernel(
   }
 }
 
+// Consecutive IDs within each lane let the first set bit break ties across lanes.
+__device__ __forceinline__ bool RouteEight(const float* scores, const float* bias, float scale,
+                                           int* ids, float* weights) {
+  const int lane = threadIdx.x & 31;
+  float raw[4], key[4];
+  bool ordered = true;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    raw[i] = scores[4 * lane + i];
+    key[i] = raw[i] + bias[4 * lane + i];
+    ordered &= isfinite(key[i]);
+  }
+  if (__ballot(!ordered)) return false;
+  float sum = 0;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float best = fmaxf(fmaxf(key[0], key[1]), fmaxf(key[2], key[3]));
+    float peak = best;
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) peak = fmaxf(peak, __shfl_xor(peak, step));
+    const int winner = __ffs(unsigned(__ballot(best == peak))) - 1;
+    const int i = key[0] == best ? 0 : key[1] == best ? 1 : key[2] == best ? 2 : 3;
+    const int id = 4 * winner + __shfl(i, winner);
+    const float score = __shfl(raw[i], winner);
+    if (lane == winner) key[i] = -INFINITY;
+    if (lane == 0) {
+      ids[k] = id;
+      weights[k] = score;
+      sum += score;
+    }
+  }
+  if (lane == 0) {
+    const float factor = scale / (sum + 1e-20f);
+    for (int k = 0; k < 8; ++k) weights[k] *= factor;
+  }
+  return true;
+}
+
 // One wave per token. Compare biased scores but sum unmodified scores in selection order.
-__global__ void __launch_bounds__(32) InklingRouterTopKKernel(
+__device__ __forceinline__ void RouterSelect(
     const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights,
-    int native_top_k = 0, int alpha_norm = 0) {
-  const int lane = threadIdx.x;
-  const size_t base = size_t(blockIdx.x) * top_k;
-  scores += size_t(blockIdx.x) * experts;
+    int native_top_k, int alpha_norm, int row) {
+  const int lane = threadIdx.x & 31;
+  const size_t base = size_t(row) * top_k;
+  scores += size_t(row) * experts;
+  if (experts == 128 && top_k == 8 && (!alpha_norm || native_top_k == top_k) &&
+      RouteEight(scores, bias, scale, ids + base, weights + base)) return;
   const int denom_k = (alpha_norm && native_top_k > 0) ? native_top_k : top_k;
   const int sel_k = top_k > denom_k ? top_k : denom_k;
   constexpr int stripes = kMaxMoeExperts / 32;
@@ -223,10 +266,18 @@ __global__ void __launch_bounds__(32) InklingRouterTopKKernel(
   }
 }
 
-// High-occupancy 4-wave split-K BF16 router scores (1 block/expert, zero __shfl, off under CRUCIBLE_EXACT=1).
-template <int Rows, bool NT = true>
+__global__ void __launch_bounds__(32) InklingRouterTopKKernel(
+    const float* scores, const float* bias, int experts, int top_k, float scale, int* ids, float* weights,
+    int native_top_k = 0, int alpha_norm = 0) {
+  RouterSelect(scores, bias, experts, top_k, scale, ids, weights, native_top_k, alpha_norm, blockIdx.x);
+}
+
+// Four waves per expert preserve the BF16 split-K reduction.
+template <int Rows, bool NT = true, bool Finish = false>
 __global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
-    const float* __restrict__ x, const uint16_t* __restrict__ w, int n, int d, int experts, float* __restrict__ scores) {
+    const float* __restrict__ x, const uint16_t* __restrict__ w, int n, int d, int experts, float* __restrict__ scores,
+    unsigned* arrived = nullptr, const float* bias = nullptr, int* ids = nullptr, float* weights = nullptr,
+    float scale = 0) {
   const int tid = threadIdx.x;
   const int wave = tid >> 5, lane = tid & 31;
   const int e = blockIdx.x, first = blockIdx.y * Rows;
@@ -265,12 +316,33 @@ __global__ void __launch_bounds__(128) InklingRouterScoresFastBf16Kernel(
     const float logit = (s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]);
     scores[size_t(first + tid) * experts + e] = DevSigmoid(logit);
   }
+  if constexpr (Finish) {
+    static_assert(Rows == 1);
+    // Only the final workgroup reads peer scores. Release/acquire chains their writes without a spin barrier.
+    __shared__ bool last;
+    if (tid == 0) {
+      last = __hip_atomic_fetch_add(arrived, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == unsigned(experts - 1);
+      if (last) __hip_atomic_store(arrived, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (last && wave == 0) {
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+      RouterSelect(scores, bias, 128, 8, scale, ids, weights, 8, 0, 0);
+    }
+  }
 }
 
 inline void LaunchInklingRouter(const InklingAttnPrepParams& p, const DeviceLayerWeights& lw,
-                                const Inkling2Geometry& g, int* ids, float* weights, hipStream_t stream) {
+                                const Inkling2Geometry& g, int* ids, float* weights, hipStream_t stream,
+                                unsigned* arrived = nullptr) {
   if (!crucible::NumericsExact() && lw.router_w.type == PrepType::kBf16 && (p.hidden % 4 == 0)) {
     const auto* w = static_cast<const uint16_t*>(lw.router_w.data);
+    if (arrived && p.n_tokens == 1 && g.n_experts == 128 && g.top_k == 8 && g.NativeTopK() == 8) {
+      InklingRouterScoresFastBf16Kernel<1, true, true><<<128, 128, 0, stream>>>(
+          p.out[0], w, 1, p.hidden, 128, p.scratch, arrived, lw.router_bias, ids, weights, g.route_scale);
+      HIP_OK(hipGetLastError());
+      return;
+    }
     if (p.n_tokens == 1) {
       InklingRouterScoresFastBf16Kernel<1><<<g.n_experts, 128, 0, stream>>>(
           p.out[0], w, 1, p.hidden, g.n_experts, p.scratch);
@@ -552,13 +624,12 @@ __global__ void __launch_bounds__(256) InklingFinalAttnResNormKernel(
   if (t >= n_tokens) return;
   const int tid = threadIdx.x;
 
-  extern __shared__ float s_h[];
-  __shared__ float s_red[8];
+  extern __shared__ __align__(16) float s_h[];  // DevAttnResMixFused stores float4.
+  __shared__ float s_red[kMaxAttnResBlocks * 16];
   __shared__ float s_inv[kMaxAttnResBlocks];
   __shared__ float s_p[kMaxAttnResBlocks];
 
-  DevComputeSrcInvRms(blocks, n_blocks, h_cur, t, n_tokens, hidden, eps, s_inv, s_red);
-  DevAttnResMixSingle(blocks, n_blocks, h_cur, s_inv, output_query, t, n_tokens, hidden, s_p, s_red, s_h);
+  DevAttnResMixFused(blocks, n_blocks, h_cur, output_query, t, n_tokens, hidden, eps, s_inv, s_p, s_red, s_h);
 
   float sq = 0.0f;
   for (int i = tid; i < hidden; i += 256) {
@@ -985,13 +1056,9 @@ inline std::vector<int> SampleLogitsOnGpu(
   if (n_rows <= 0 || n_rows > Inkling2DeviceWorkspace::kSampleMaxRows || vocab <= 0 || stride < vocab) {
     throw std::invalid_argument("inkling2: invalid GPU sampling dimensions");
   }
-  struct SampleSyncGuard {
-    hipStream_t s;
-    bool active = true;
-    ~SampleSyncGuard() {
-      if (active) (void)hipStreamSynchronize(s);
-    }
-  } guard{stream};
+  std::vector<int> out;
+  HipStreamSyncGuard guard{stream};
+  out.resize(static_cast<size_t>(n_rows));
   InklingLogitMaxChunkKernel<<<dim3(Inkling2DeviceWorkspace::kSampleChunks, n_rows), 256, 0, stream>>>(
       ws.logits, stride, vocab, ws.sample_chunk_ids, ws.sample_chunk_vals);
   InklingLogitMaxMergeKernel<<<n_rows, 32, 0, stream>>>(
@@ -1008,10 +1075,9 @@ inline std::vector<int> SampleLogitsOnGpu(
         ws.sample_chunk_ids, ws.sample_chunk_rates, ws.sample_temps, ws.sample_out_ids);
   }
   HIP_OK(hipGetLastError());
-  std::vector<int> out(static_cast<size_t>(n_rows));
   HIP_OK(hipMemcpyAsync(out.data(), ws.sample_out_ids, size_t(n_rows) * sizeof(int), hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 

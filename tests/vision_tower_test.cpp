@@ -97,8 +97,8 @@ void WriteIndex(const fs::path& dir, const std::vector<Tensor>& ts, const std::s
   std::ofstream(dir / "model.safetensors.index.json") << index << "}}";
 }
 
-// The EXL3 tower at uniform width K (all F16 small tensors).
-std::vector<Tensor> ExlTower(int K = 3) {
+// The EXL3 tower at uniform width K (all F16 small tensors). out is the hidden size of the text model.
+std::vector<Tensor> ExlTower(int K = 3, int64_t out = kHidden) {
   std::vector<Tensor> ts;
   ts.push_back({P + "patch_embed.proj.weight", "F16", {1152, 3, 2, 16, 16}});
   ts.push_back({P + "patch_embed.proj.bias", "F16", {1152}});
@@ -118,7 +118,7 @@ std::vector<Tensor> ExlTower(int K = 3) {
     for (const char* n : {"norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"}) ts.push_back({B + n, "BF16", {1152}});
   }
   lin(P + "merger.linear_fc1", 4608, 4608);
-  lin(P + "merger.linear_fc2", 4608, kHidden);
+  lin(P + "merger.linear_fc2", 4608, out);
   ts.push_back({P + "merger.norm.weight", "F16", {1152}});
   ts.push_back({P + "merger.norm.bias", "F16", {1152}});
   return ts;
@@ -190,16 +190,30 @@ void OpenLikeLoader(st::Checkpoint& ck, const fs::path& dir) {
   if (fs::exists(dir / "vision_k6.safetensors")) ck.AddFile("vision_k6.safetensors", /*wins=*/true);
 }
 
+// The parts of the message that tell the user where the tower file of this build's model comes from.
+#ifdef QWEN4_MODEL_TARGET
+const std::vector<std::string> kRemedy = {"docs/QWEN4.md", "Qwen4-35B-A3B", "The Qwen3.8-Flash-Next tower does not fit"};
+#else
+const std::vector<std::string> kRemedy = {
+    "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 --local-dir"};
+#endif
+
+void CheckMissingText(const std::string& text) {
+  std::vector<std::string> parts = kRemedy;
+  parts.push_back("vision_k6.safetensors");
+  parts.push_back("only when the weights of the HF tower are the stock weights");
+  for (const std::string& part : parts) {
+    if (!Has(text, part)) std::fprintf(stderr, "missing in message: %s\nmessage: %s\n", part.c_str(), text.c_str());
+    CHECK(Has(text, part));
+  }
+#ifdef QWEN4_MODEL_TARGET
+  CHECK(!Has(text, "hf download"));  // The Flash-Next file has the wrong output width.
+#endif
+}
+
 void MissingFile() {
   const fs::path dir = Make(false, false);
-  const std::string fault = VisionTowerFault(dir.string());
-  CHECK(!fault.empty());
-  for (const char* part : {"vision_k6.safetensors", "turboderp/Qwen3.8-Flash-Next-exl3", "4.05bpw_h6_ng6",
-                           "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6 --local-dir",
-                           "only when the weights of the HF tower are the stock weights"}) {
-    if (!Has(fault, part)) std::fprintf(stderr, "missing in message: %s\nmessage: %s\n", part, fault.c_str());
-    CHECK(Has(fault, part));
-  }
+  CheckMissingText(VisionTowerFault(dir.string()));
   // The load stops with the same text; the old dtype error does not come first.
   std::string err;
   const int rc = Child([&] {
@@ -208,9 +222,25 @@ void MissingFile() {
   }, &err);
   if (rc != 1) std::fprintf(stderr, "rc %d: %s\n", rc, err.c_str());
   CHECK(rc == 1);
-  CHECK(Has(err, "vision_k6.safetensors"));
-  CHECK(Has(err, "hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors --revision 4.05bpw_h6_ng6"));
+  CheckMissingText(err);
   CHECK(!Has(err, "expected dtype"));
+  fs::remove_all(dir);
+}
+
+// The Qwen4-35B-A3B and Flash-Next towers differ only in the output width of the merger. The other model's file must stop
+// the load.
+void OtherModelFile() {
+  constexpr int64_t other = kHidden == 2048 ? 2560 : 2048;
+  const fs::path dir = Make(false, false);
+  WriteShard(dir / "vision_k6.safetensors", ExlTower(3, other));
+  std::string err;
+  const int rc = Child([&] {
+    st::Checkpoint ck(dir.string());
+    OpenLikeLoader(ck, dir);
+    ValidateVision(ck, P);
+  }, &err);
+  CHECK(rc == 1);
+  CHECK(Has(err, "merger.linear_fc2.trellis"));
   fs::remove_all(dir);
 }
 
@@ -371,8 +401,13 @@ void VisionWidths() {
 
 int main() {
   MissingFile();
+  OtherModelFile();
   WithFile();
   PleNorms();
   VisionWidths();
+#ifdef QWEN4_MODEL_TARGET
+  std::puts("Qwen4 vision tower test passed");
+#else
   std::puts("vision tower test passed");
+#endif
 }

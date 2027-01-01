@@ -175,27 +175,9 @@ __global__ void __launch_bounds__(256) InklingDenseEmbedNormKernel(
 // ---------------------------------------------------------------------------
 // Device helpers for AttnRes and FP32 MessageGate (shared by Kernels 2, 7, 9)
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ void DevComputeSrcInvRms(
-    const float* blocks, int n_blocks, const float* cur, int t, int n_tokens, int hidden,
-    float eps, float* s_inv, float* s_red) {
-  const int tid = threadIdx.x;
-  for (int s = 0; s <= n_blocks; ++s) {
-    const float* sp = (s < n_blocks)
-                          ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                          : (cur + size_t(t) * size_t(hidden));
-    float sq = 0.0f;
-    for (int i = tid; i < hidden; i += 256) {
-      const float v = sp[i];
-      sq += v * v;
-    }
-    const float total_sq = crucible::BlockSum<256>(sq, s_red);
-    if (tid == 0) s_inv[s] = rsqrtf(total_sq / float(hidden) + eps);
-    __syncthreads();
-  }
-}
 
-// Fuses DevComputeSrcInvRms + DevAttnResMixSingle dot loops in one pass over blocks/cur
-// (exact same per-lane FP32 accumulation order, half the reads and half the barriers).
+// Attention residual mix: softmax over the query dot of each RMS-normalized source, then the weighted sum.
+// One pass over blocks/cur gives both the mean square and the dot of every source.
 __device__ __forceinline__ void DevAttnResMixFused(
     const float* blocks, int n_blocks, const float* cur, const float* query, int t, int n_tokens,
     int hidden, float eps, float* s_inv, float* s_p, float* s_red, float* dst) {
@@ -301,48 +283,6 @@ __device__ __forceinline__ void DevAttnResMixFused(
   __syncthreads();
 }
 
-__device__ __forceinline__ void DevAttnResMixSingle(
-    const float* blocks, int n_blocks, const float* cur, const float* s_inv,
-    const float* query, int t, int n_tokens, int hidden,
-    float* s_p, float* s_red, float* dst) {
-  const int tid = threadIdx.x;
-  const int n_src = n_blocks + 1;
-  const float scale = rsqrtf(float(hidden));
-  for (int s = 0; s < n_src; ++s) {
-    const float* sp = (s < n_blocks)
-                          ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                          : (cur + size_t(t) * size_t(hidden));
-    float dot = 0.0f;
-    for (int i = tid; i < hidden; i += 256) dot += query[i] * sp[i];
-    const float total_dot = crucible::BlockSum<256>(dot, s_red);
-    if (tid == 0) s_p[s] = total_dot * s_inv[s] * scale;
-    __syncthreads();
-  }
-  if (tid == 0) {
-    float max_s = s_p[0];
-    for (int s = 1; s < n_src; ++s) max_s = fmaxf(max_s, s_p[s]);
-    float sum_e = 0.0f;
-    for (int s = 0; s < n_src; ++s) {
-      s_p[s] = expf(s_p[s] - max_s);
-      sum_e += s_p[s];
-    }
-    const float inv_sum = 1.0f / sum_e;
-    for (int s = 0; s < n_src; ++s) s_p[s] = (s_p[s] * inv_sum) * s_inv[s];
-  }
-  __syncthreads();
-  for (int i = tid; i < hidden; i += 256) {
-    float acc = 0.0f;
-    for (int s = 0; s < n_src; ++s) {
-      const float* sp = (s < n_blocks)
-                            ? (blocks + (size_t(s) * size_t(n_tokens) + size_t(t)) * size_t(hidden))
-                            : (cur + size_t(t) * size_t(hidden));
-      acc += s_p[s] * sp[i];
-    }
-    dst[i] = acc;
-  }
-  __syncthreads();
-}
-
 __device__ __forceinline__ void NormalizePrep(const InklingAttnPrepParams& p, int b, int t,
                                               const float* h, float* red) {
   const int d = p.hidden;
@@ -381,7 +321,7 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   const int hidden = p->hidden;
   const float eps = p->eps;
 
-  extern __shared__ float smem[];
+  extern __shared__ __align__(16) float smem[];  // DevAttnResMixFused stores float4.
   float* s_h = smem;
   float* s_m = smem + hidden;
 
@@ -429,7 +369,51 @@ __global__ void __launch_bounds__(256) InklingAttnPrepKernel(const InklingAttnPr
   NormalizePrep(*p, b, t, s_h, s_red);
 }
 
+// Publish all columns before the election. Only the last producer reads the
+// complete row. Other groups exit, so progress never depends on grid residency.
+template <int Rows>
+__global__ void __launch_bounds__(256) InklingMiniGateApplyNormKernel(InklingAttnPrepParams p) {
+  constexpr int d = kInkling2Mini.hidden;
+  const int tid = threadIdx.x, b = blockIdx.y;
+  ApplyGateFastBf16<Rows, true, true>(p);
+  __shared__ unsigned last;
+  __threadfence();
+  __syncthreads();
+  if (!tid) {
+    last = __hip_atomic_fetch_add(MiniGateDone(p, b), 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1;
+  }
+  __syncthreads();
+  if (!last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+  // Keep the same square accumulation, BlockSum and rounding as the split kernel.
+  __shared__ float red[8];
+#pragma unroll 1
+  for (int t = 0; t < Rows; ++t) NormalizePrep(p, b, t, p.out[b] + t * d, red);
+}
+
+template <int Rows>
+inline void LaunchMiniGate(const InklingAttnPrepParams& p, hipStream_t stream) {
+  static_assert(Rows == 1 || Rows == 4);
+  constexpr int rank = kInkling2Mini.loop_gate_rank, d = kInkling2Mini.hidden;
+  constexpr int tiles = Rows == 1 ? rank / 4 : 1;
+  const int gates = p.mlp ? 1 : 3;
+  const dim3 grid(gates * tiles + !p.mlp, Rows);
+  InklingMiniGatePrepKernel<Rows == 1><<<grid, 512, 0, stream>>>(p);
+  HIP_OK(hipGetLastError());
+  if constexpr (Rows > 1) {
+    InklingMsgGateDownFastBf16Kernel<Rows, true><<<dim3(rank, gates), 128, 0, stream>>>(p);
+    HIP_OK(hipGetLastError());
+  }
+  InklingMiniGateApplyNormKernel<Rows><<<dim3(d / 128, gates), 256, 0, stream>>>(p);
+  HIP_OK(hipGetLastError());
+}
+
 inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t stream) {
+  if (UseFusedMiniGate(p)) {
+    if (p.n_tokens == 1) return LaunchMiniGate<1>(p, stream);
+    return LaunchMiniGate<4>(p, stream);
+  }
   const unsigned branches = p.mlp ? 1 : p.has_msg ? 4 : p.is_full ? 3 : 1;
   const size_t bytes = (p.has_msg && !p.mlp ? 2 : 1) * size_t(p.hidden) * sizeof(float);
   InklingAttnPrepKernel<<<dim3(p.n_tokens, branches), 256, bytes, stream>>>(p);
@@ -443,6 +427,18 @@ inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t st
   HIP_OK(hipGetLastError());
 }
 
+// One thread publishes the next logical matrix after each group of projections.
+// Only the helper reads this hint. The graph never waits for a publication.
+struct InklingLookaheadMark {
+  unsigned* progress = nullptr;
+  unsigned next = 0;
+  __device__ void Publish() const {
+    if (progress && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+      __hip_atomic_store(progress, next, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Kernel 3a: InklingKvConvClipKernel (Static/Dynamic ShortConv + K L2Clip + V RMSNorm + KV Write)
 // ---------------------------------------------------------------------------
@@ -451,7 +447,19 @@ inline void LaunchInklingAttnPrep(const InklingAttnPrepParams& p, hipStream_t st
 // For R > 1, caller launches InklingUpdateConvRingKernel right after (race-free).
 // For SWA multi-token batches (write_linear_chunk == true), writes post-conv K/V to
 // workspace chunk buffers [n_tokens, kv_dim] instead of overwriting the KV ring in place.
-template <class Kv = float, class Rows = SerialRows>
+struct QueryClip {
+  float* q_lin;
+  const float *rel_lin, *q_in, *q_clip_s, *rel_clip_s, *rel_proj, *sink_proj;
+  int q_heads, d_rel, rel_ext;
+  float rel_l2_clip, n_floor, alpha;
+  float *bias_table, *sinks, *rel_out;
+
+  template <bool ComputeSink>
+  __device__ __forceinline__ void Run(int h, int t, int pos, int head_dim, int hidden, bool is_full,
+                                     float qk_l2_clip, bool bf16_act) const;
+};
+
+template <class Kv = float, class Rows = SerialRows, class Query = std::nullptr_t>
 __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     const float* __restrict__ k_lin, const float* __restrict__ v_lin,
     const float* __restrict__ k_in, const float* __restrict__ v_in,
@@ -462,11 +470,20 @@ __global__ void __launch_bounds__(256) InklingKvConvClipKernel(
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int kv_heads, int head_dim, int hidden, int sconv_k,
     int kv_cap, bool is_full, bool write_linear_chunk, float qk_l2_clip, float eps, bool bf16_act,
     float* __restrict__ stage_conv_k = nullptr, float* __restrict__ stage_conv_v = nullptr,
-    int chunk_pitch = 0, Rows rows = {}, KvPages pages = {}) {
+    int chunk_pitch = 0, Rows rows = {}, KvPages pages = {}, Query query = {}, InklingLookaheadMark mark = {}) {
+  mark.Publish();
   const int pos0 = DevicePosition(pos_arg, pos_dev);
   const int h = blockIdx.x;
   const int t = blockIdx.y;
-  if (h >= kv_heads || t >= n_tokens) return;
+  if (t >= n_tokens) return;
+  // Query heads and KV heads consume disjoint projection outputs. Neither needs a grid barrier.
+  if (h >= kv_heads) {
+    if constexpr (std::is_same_v<Query, QueryClip>) {
+      query.template Run<true>(h - kv_heads, t, pos0 + rows.Depth(t), head_dim, hidden, is_full,
+                               qk_l2_clip, bf16_act);
+    }
+    return;
+  }
   const int tid = threadIdx.x;
   const int kv_dim = kv_heads * head_dim;
   const int hist_len = sconv_k > 1 ? (sconv_k - 1) : 0;
@@ -612,22 +629,26 @@ __global__ void __launch_bounds__(256) InklingUpdateConvRingKernel(
 // ---------------------------------------------------------------------------
 // Kernel 4: InklingQRelClipKernel (Q ScaledL2Clip+LogScale, Rel+rel_proj, sink_proj)
 // ---------------------------------------------------------------------------
-// Grid: (q_heads, R), Block: 256. With rel_out, writes the clipped rel [R, q_heads, d_rel] instead of bias_table.
+// Only the sink needs 256 lanes. A compact prefill row has at most 128 query channels.
 template<class Rows = SerialRows, bool ComputeSink = true>
-__global__ void __launch_bounds__(256) InklingQRelClipKernel(
+__global__ void __launch_bounds__(ComputeSink ? 256 : kMaxHeadDim) InklingQRelClipKernel(
     float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
     const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
     const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
     int n_tokens, int pos_arg, const int* __restrict__ pos_dev, int q_heads, int head_dim, int d_rel, int rel_ext,
     int hidden, bool is_full, float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
     float* __restrict__ bias_table, float* __restrict__ sinks, float* __restrict__ rel_out = nullptr, Rows rows = {}) {
-  const int pos0 = DevicePosition(pos_arg, pos_dev);
-  const int h = blockIdx.x;
-  const int t = blockIdx.y;
-  if (h >= q_heads || t >= n_tokens) return;
-  const int tid = threadIdx.x;
+  if (blockIdx.x >= q_heads || blockIdx.y >= n_tokens) return;
+  const QueryClip clip{q_lin, rel_lin, q_in, q_clip_s, rel_clip_s, rel_proj, sink_proj, q_heads, d_rel, rel_ext,
+                       rel_l2_clip, n_floor, alpha, bias_table, sinks, rel_out};
+  const int pos = DevicePosition(pos_arg, pos_dev) + rows.Depth(blockIdx.y);
+  clip.Run<ComputeSink>(blockIdx.x, blockIdx.y, pos, head_dim, hidden, is_full, qk_l2_clip, bf16_act);
+}
 
-  const int pos = pos0 + rows.Depth(t);
+template <bool ComputeSink>
+__device__ __forceinline__ void QueryClip::Run(int h, int t, int pos, int head_dim, int hidden, bool is_full,
+                                              float qk_l2_clip, bool bf16_act) const {
+  const int tid = threadIdx.x;
   const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
 
   __shared__ float s_red[8];
@@ -638,7 +659,8 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   const float* qsh = q_clip_s + size_t(h) * size_t(head_dim);
   float qv = 0.0f;
   if (tid < head_dim) qv = qh[tid] * qsh[tid];
-  const float q_sq = crucible::BlockSum<256>(tid < head_dim ? qv * qv : 0.0f, s_red);
+  constexpr int threads = ComputeSink ? 256 : kMaxHeadDim;
+  const float q_sq = crucible::BlockSum<threads>(tid < head_dim ? qv * qv : 0.0f, s_red);
   if (tid < head_dim) {
     const float q_mult = fminf(1.0f, qk_l2_clip / (sqrtf(q_sq) + 1e-6f)) * tau;
     qh[tid] = DevMaybeBf16(qv * q_mult, bf16_act);
@@ -647,22 +669,28 @@ __global__ void __launch_bounds__(256) InklingQRelClipKernel(
   // 2. Rel scaled L2 clip + log-scale -> bias_table = rel @ rel_proj.
   const float* rh = rel_lin + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(d_rel);
   const float* rsh = rel_clip_s + size_t(h) * size_t(d_rel);
+  // Keep the reference square and block reduction. A wave-local replacement changes clipped rows by one ULP.
   float rv = 0.0f;
   if (tid < d_rel) rv = rh[tid] * rsh[tid];
-  const float r_sq = crucible::BlockSum<256>(tid < d_rel ? rv * rv : 0.0f, s_red);
+  const float r_sq = crucible::BlockSum<threads>(tid < d_rel ? rv * rv : 0.0f, s_red);
   if (tid < d_rel) {
     const float r_mult = fminf(1.0f, rel_l2_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
     s_rel[tid] = rv * r_mult;
-    // Flash attention computes rel @ rel_proj itself and does not need the bias table.
-    if (rel_out) rel_out[(size_t(t) * size_t(q_heads) + size_t(h)) * size_t(d_rel) + size_t(tid)] = s_rel[tid];
+    if (rel_out) rel_out[(size_t(t) * q_heads + h) * d_rel + tid] = s_rel[tid];
   }
+  if (!ComputeSink && rel_out) return;
   __syncthreads();
 
-  float* bt = bias_table + (size_t(t) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
   // Causal attention cannot read a bias for keys before position zero.
-  for (int dist = tid; !rel_out && dist < rel_ext && dist <= pos; dist += 256) {
+  for (int dist = tid; !rel_out && dist < rel_ext && dist <= pos; dist += threads) {
+    float* bt = bias_table + (size_t(t) * q_heads + h) * rel_ext;
     float acc = 0.0f;
-    for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
+    if (d_rel == kInkling2Mini.d_rel) {
+#pragma unroll
+      for (int r = 0; r < kInkling2Mini.d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * rel_ext + dist];
+    } else {
+      for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * rel_ext + dist];
+    }
     bt[dist] = acc;
   }
 
@@ -842,11 +870,15 @@ __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
     SlotPointers<Kv> kv_k_dsts, SlotPointers<Kv> kv_v_dsts,
     SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
     int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
-    float qk_l2_clip, float eps, bool bf16_act) {
+    float qk_l2_clip, float eps, bool bf16_act, QueryClip query) {
   const int h = blockIdx.x;
   const int b = blockIdx.y;
-  if (h >= kv_heads || b >= n_slots) return;
+  if (b >= n_slots) return;
   const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
+  if (h >= kv_heads) {
+    query.Run<true>(h - kv_heads, b, pos, head_dim, hidden, is_full, qk_l2_clip, bf16_act);
+    return;
+  }
   const int kv_cap = meta.kv_cap[b];
   const int kv_dim = kv_heads * head_dim;
   const float* k_lin = k_lin_base + size_t(b) * size_t(kv_dim);
@@ -938,60 +970,6 @@ __global__ void __launch_bounds__(256) InklingKvConvClipSlotsKernel(
     StoreKv(dst.k + c, kval * k_mult, bf16_act);
     StoreKv(dst.v + c, vval * v_inv, bf16_act);
   }
-}
-
-__global__ void __launch_bounds__(256) InklingQRelClipSlotsKernel(
-    float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
-    const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
-    const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
-    SlotBatchMeta8 meta, const int* __restrict__ pos_dev, int n_slots,
-    int q_heads, int head_dim, int d_rel, int rel_ext, int hidden, bool is_full,
-    float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks) {
-  const int h = blockIdx.x;
-  const int b = blockIdx.y;
-  if (h >= q_heads || b >= n_slots) return;
-  const int tid = threadIdx.x;
-  const int pos = pos_dev ? pos_dev[b] : meta.pos[b];
-  const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
-
-  __shared__ float s_red[8];
-  __shared__ float s_rel[32];
-
-  float* qh = q_lin + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(head_dim);
-  const float* qsh = q_clip_s + size_t(h) * size_t(head_dim);
-  float qv = 0.0f;
-  if (tid < head_dim) qv = qh[tid] * qsh[tid];
-  const float q_sq = crucible::BlockSum<256>(tid < head_dim ? qv * qv : 0.0f, s_red);
-  if (tid < head_dim) {
-    const float q_mult = fminf(1.0f, qk_l2_clip / (sqrtf(q_sq) + 1e-6f)) * tau;
-    qh[tid] = DevMaybeBf16(qv * q_mult, bf16_act);
-  }
-
-  const float* rh = rel_lin + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(d_rel);
-  const float* rsh = rel_clip_s + size_t(h) * size_t(d_rel);
-  float rv = 0.0f;
-  if (tid < d_rel) rv = rh[tid] * rsh[tid];
-  const float r_sq = crucible::BlockSum<256>(tid < d_rel ? rv * rv : 0.0f, s_red);
-  if (tid < d_rel) {
-    const float r_mult = fminf(1.0f, rel_l2_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
-    s_rel[tid] = rv * r_mult;
-  }
-  __syncthreads();
-
-  float* bt = bias_table + (size_t(b) * size_t(q_heads) + size_t(h)) * size_t(rel_ext);
-  for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
-    float acc = 0.0f;
-    for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
-    bt[dist] = acc;
-  }
-
-  const float* qin_t = q_in + size_t(b) * size_t(hidden);
-  const float* sw = sink_proj + size_t(h) * size_t(hidden);
-  float sink_dot = 0.0f;
-  for (int i = tid; i < hidden; i += 256) sink_dot += qin_t[i] * sw[i];
-  const float sink_val = crucible::BlockSum<256>(sink_dot, s_red);
-  if (tid == 0) sinks[size_t(b) * size_t(q_heads) + size_t(h)] = sink_val;
 }
 
 template <bool Mini, class Kv = float>
@@ -1125,14 +1103,18 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     SlotBatchPtrs8 stage_conv_k, SlotBatchPtrs8 stage_conv_v,
     SlotBatchMeta8 meta, int n_slots, int kv_rows,
     int kv_heads, int head_dim, int hidden, int sconv_k, bool is_full,
-    float qk_l2_clip, float eps, bool bf16_act) {
+    float qk_l2_clip, float eps, bool bf16_act, QueryClip query) {
   const int h = blockIdx.x;
   const int row = blockIdx.y;
   const int b = row / kv_rows;
   const int t = row - b * kv_rows;
-  if (h >= kv_heads || b >= n_slots) return;
+  if (b >= n_slots) return;
 
   const int pos0 = meta.pos[b];
+  if (h >= kv_heads) {
+    query.Run<true>(h - kv_heads, row, pos0 + t, head_dim, hidden, is_full, qk_l2_clip, bf16_act);
+    return;
+  }
   const int kv_dim = kv_heads * head_dim;
   const int base_row = b * kv_rows;
   const float* k_lin = k_lin_base + size_t(base_row) * size_t(kv_dim);
@@ -1225,67 +1207,6 @@ __global__ void __launch_bounds__(256) InklingKvConvClipVerifySlotsKernel(
     StoreKv(dst.k + c, kval * k_mult, bf16_act);
     StoreKv(dst.v + c, vval * v_inv, bf16_act);
   }
-}
-
-__global__ void __launch_bounds__(256) InklingQRelClipVerifySlotsKernel(
-    float* __restrict__ q_lin, const float* __restrict__ rel_lin, const float* __restrict__ q_in,
-    const float* __restrict__ q_clip_s, const float* __restrict__ rel_clip_s,
-    const float* __restrict__ rel_proj, const float* __restrict__ sink_proj,
-    SlotBatchMeta8 meta, int n_slots, int kv_rows,
-    int q_heads, int head_dim, int d_rel, int rel_ext, int hidden, bool is_full,
-    float qk_l2_clip, float rel_l2_clip, float n_floor, float alpha, bool bf16_act,
-    float* __restrict__ bias_table, float* __restrict__ sinks, bool compact_rel = false) {
-  const int h = blockIdx.x;
-  const int row = blockIdx.y;
-  const int b = row / kv_rows;
-  const int t = row - b * kv_rows;
-  if (h >= q_heads || b >= n_slots) return;
-  const int tid = threadIdx.x;
-  const int pos = meta.pos[b] + t;
-  const float tau = is_full ? (1.0f + alpha * logf(fmaxf(1.0f, float(pos + 1) / n_floor))) : 1.0f;
-
-  __shared__ float s_red[8];
-  __shared__ float s_rel[32];
-
-  float* qh = q_lin + (size_t(row) * size_t(q_heads) + size_t(h)) * size_t(head_dim);
-  const float* qsh = q_clip_s + size_t(h) * size_t(head_dim);
-  float qv = 0.0f;
-  if (tid < head_dim) qv = qh[tid] * qsh[tid];
-  const float q_sq = crucible::BlockSum<256>(tid < head_dim ? qv * qv : 0.0f, s_red);
-  if (tid < head_dim) {
-    const float q_mult = fminf(1.0f, qk_l2_clip / (sqrtf(q_sq) + 1e-6f)) * tau;
-    qh[tid] = DevMaybeBf16(qv * q_mult, bf16_act);
-  }
-
-  const float* rh = rel_lin + (size_t(row) * size_t(q_heads) + size_t(h)) * size_t(d_rel);
-  const float* rsh = rel_clip_s + size_t(h) * size_t(d_rel);
-  float rv = 0.0f;
-  if (tid < d_rel) rv = rh[tid] * rsh[tid];
-  const float r_sq = crucible::BlockSum<256>(tid < d_rel ? rv * rv : 0.0f, s_red);
-  if (tid < d_rel) {
-    const float r_mult = fminf(1.0f, rel_l2_clip / (sqrtf(r_sq) + 1e-6f)) * tau;
-    s_rel[tid] = rv * r_mult;
-  }
-  __syncthreads();
-
-  const size_t row_head = size_t(row) * q_heads + h;
-  if (compact_rel) {
-    if (tid < d_rel) bias_table[row_head * d_rel + tid] = s_rel[tid];
-  } else {
-    float* bt = bias_table + row_head * rel_ext;
-    for (int dist = tid; dist < rel_ext && dist <= pos; dist += 256) {
-      float acc = 0.0f;
-      for (int r = 0; r < d_rel; ++r) acc += s_rel[r] * rel_proj[size_t(r) * size_t(rel_ext) + size_t(dist)];
-      bt[dist] = acc;
-    }
-  }
-
-  const float* qin_t = q_in + size_t(row) * size_t(hidden);
-  const float* sw = sink_proj + size_t(h) * size_t(hidden);
-  float sink_dot = 0.0f;
-  for (int i = tid; i < hidden; i += 256) sink_dot += qin_t[i] * sw[i];
-  const float sink_val = crucible::BlockSum<256>(sink_dot, s_red);
-  if (tid == 0) sinks[size_t(row) * size_t(q_heads) + size_t(h)] = sink_val;
 }
 
 template <bool Mini, class Kv = float>

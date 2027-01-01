@@ -259,6 +259,10 @@ void TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp() {
   ctrl.SpillStore()->Flush();
   ctrl.DrainSpillCompletions();
   assert(ctrl.SpillStore()->HasPage(key) && ctrl.SpillStore()->HasGdpCheckpoint(key));
+  const auto reports = [&](const std::string& counts) {
+    return ctrl.StatusJson({}, {}, 0).find(counts) != std::string::npos;
+  };
+  assert(reports(R"("checkpoints_reloaded_total":0,"write_failures_total":0,"last_write_error":null,)"));
 
   // Refresh replaces the node's checkpoint with 0x22 and marks it Upgraded().
   const std::vector<uint8_t> refreshed_payload(kCkptBytes, 0x22);
@@ -281,6 +285,7 @@ void TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp() {
   assert(ctrl.Checkpoints().Upgraded().contains(cid_new));
   std::vector<uint8_t> disk_bytes;
   assert(ctrl.SpillStore()->TryReloadGdpCheckpoint(key, disk_bytes, kCkptBytes) && disk_bytes == old_payload);
+  assert(reports(R"("checkpoints_reloaded_total":1,"write_failures_total":1,"last_write_error":"io errno=13",)"));
 
   // Directory writable again -> next Proven pass overwrites stale .gdp with 0x22.
   ctrl.Pool().QueueShutdownWriteThroughs(/*include_probation=*/false);
@@ -290,6 +295,9 @@ void TestSegmentControllerRestoresUpgradedOnFailedWriteAndOverwritesStaleGdp() {
 
   assert(!ctrl.Checkpoints().Upgraded().contains(cid_new));
   assert(ctrl.SpillStore()->TryReloadGdpCheckpoint(key, disk_bytes, kCkptBytes) && disk_bytes == refreshed_payload);
+  // A miss does not count. The last error stays after a good write.
+  assert(!ctrl.SpillStore()->TryReloadGdpCheckpoint(PageKey{}, disk_bytes, kCkptBytes));
+  assert(reports(R"("checkpoints_reloaded_total":2,"write_failures_total":1,"last_write_error":"io errno=13",)"));
 
   // Subsequent Proven pass sees Upgraded() is empty and disk already has .gdp -> queues nothing.
   ctrl.Pool().QueueShutdownWriteThroughs(/*include_probation=*/false);

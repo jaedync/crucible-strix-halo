@@ -120,6 +120,20 @@ With a positive temperature limit, the pool resolves the backing storage of `--s
 In `GET /v1/crucible/kv-pool`, `spill.pages_dropped_total` sums `dropped_thermal`, `dropped_write_cap`, `dropped_queue_full`, and `dropped_rate_limited`, including checkpoint writes and retries.
 Each pool logs cumulative counts to stderr on a rejection at most once every 30 seconds.
 
+An accepted write can still fail on the disk. `spill.write_failures_total` counts the failed page and checkpoint writes, and `spill.last_write_error` gives the reason of the newest one.
+The reason stays after later writes succeed, and is `null` before the first failure:
+
+| Reason | Cause |
+|---|---|
+| `full` | The disk or the disk quota has no space. |
+| `io errno=N` | The system refused to open, write, close, or rename the file. `13` means no permission, and `5` means an I/O error. |
+| `budget` | The file does not fit in `--state-disk-gib`, next to the files that the store cannot remove. |
+| `memory` | The server had no memory for the write. |
+| `fault` | Another error in the server. |
+
+The server logs `kv-pool: spill write failed reason=...` once for each run of failed writes. The next good write ends the run.
+`spill.pages_reloaded_total` counts the pages that the pool read back from the disk, and `spill.checkpoints_reloaded_total` counts the checkpoints.
+
 Accepted spills issue a `SpillTicket` bound to `(budget_id, ticket_id)`; `Complete` rejects duplicate or cross-budget tickets.
 Background eviction calls `EvictOneColdLeaf(clock, true)`. When guards allow the write, the page moves from `ColdCached` to `Spilling`; otherwise it drops directly to `Free` in O(1).
 Urgent allocation (`AllocateUrgentPages`) evicts only the exact deficit directly to `Free` (`allow_spill = false`).
@@ -294,6 +308,9 @@ On pooled backends, the route returns sanitized numeric metrics and opaque reque
     "pending_bytes": 0,
     "pages_spilled_total": 0,
     "pages_reloaded_total": 0,
+    "checkpoints_reloaded_total": 0,
+    "write_failures_total": 0,
+    "last_write_error": null,
     "pages_dropped_total": 0,
     "dropped_thermal": 0,
     "dropped_write_cap": 0,

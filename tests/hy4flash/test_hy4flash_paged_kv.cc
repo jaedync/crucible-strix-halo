@@ -215,7 +215,7 @@ void TestCheckpoints() {
   CHECK(opened.admitted && !opened.matched_tokens);
   const auto& tenant = opened.effective_tenant;
   auto capture = [&](size_t n) {
-    return m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(n), images);
+    return m.CaptureCheckpoint(0, 1, tenant, std::span(ids).first(n), images, false, n);
   };
   const auto key = std::span(ids);
   CHECK(!capture(64));
@@ -232,6 +232,7 @@ void TestCheckpoints() {
   const hy::Hy4RotaryState partial{{60, 61, 61}, 63};
   first.Commit(key.first(66), partial, 35);
   CHECK(capture(66) && capture(66));
+  CHECK(m.Checkpoints().OffGrid().front().record.shared_use == 2);
   CHECK(m.Checkpoints().OffGridCount() == 1);
   auto changed = images;
   changed[0].digest[0]++;
@@ -243,6 +244,7 @@ void TestCheckpoints() {
   m.CanonicalizeCompletedBlocks(0, 1, 2);
   first.Commit(key.first(128), grid, 61);
   CHECK(!capture(66) && capture(128));
+  CHECK(m.Checkpoints().Grid().begin()->second.record.shared_use == 3);
   CHECK(!m.CaptureCheckpoint(1, 1, tenant, key.first(128), images));
   CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images) == 128);
   CHECK(m.PeekMatchTokens(kLocalTenant, "fast", ids, images, "bypass") == 0);
@@ -263,7 +265,15 @@ void TestCheckpoints() {
   CHECK(Prefix(m.Geom(), restored, 2) == Prefix(m.Geom(), page, 2));
   m.ReleaseSequence(1, 2, true);
   m.ReleaseSequence(0, 1, true);
-  auto hit = m.OpenSequence(1, 13, 3, kLocalTenant, "fast", ids, images);
+  crucible::ffi::OpenRequest request;
+  request.ids = ids;
+  request.shared_prefix_tokens = 131;
+  f::Turn turn(13, 3, 1, 256, request, false, {});
+  turn.images.assign(images.begin(), images.end());
+  CHECK(turn.SharedStart() == 128);
+  auto hit = m.OpenSequence(1, 13, 3, kLocalTenant, "fast", ids, images, "auto", true,
+                            crucible::PrefixUse::Prompt, turn.SharedStart());
+  CHECK(m.Checkpoints().Grid().begin()->second.record.shared_use == 4);
   CHECK(hit.admitted && hit.matched_tokens == 128 && m.WrittenTokens(3) == 128);
   second.CheckRestore(key.first(128), grid, 61);
   m.ReleaseSequence(1, 3, true);
@@ -773,6 +783,13 @@ void TestSession() {
     (void)session.Open(12, req);
     CHECK(false);
   } catch (const crucible::ffi::Failure& e) {
+    CHECK(e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && !session.Poisoned());
+  }
+  // The serve loop closes a request whose open failed. This answer tells it that the session did not take the request.
+  try {
+    session.Close(12);
+    CHECK(false);
+  } catch (const crucible::ffi::UnknownRequest& e) {
     CHECK(e.Status() == CRUCIBLE_E_INVALID_ARGUMENT && !session.Poisoned());
   }
   req.images[0].digest = sha.HexDigest();

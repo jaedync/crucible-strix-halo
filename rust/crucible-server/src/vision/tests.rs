@@ -290,6 +290,17 @@ fn tower_fault_reads_the_index() {
     let index = r#"{"weight_map": {"model.visual.blocks.0.attn.qkv.weight": "a"}}"#;
     std::fs::write(root.join("model.safetensors.index.json"), index).expect("write the index");
     assert_eq!(tower_fault(&root), Some(TOWER_MISSING));
+    // Only Flash-Next can use the Flash-Next tower file. The MoE and dense Qwen4 models have another output width.
+    for (config, text) in [
+        (r#"{"model_type": "qwen4_exp", "hidden_size": 2560}"#, TOWER_MISSING),
+        (r#"{"model_type": "qwen4_moe", "hidden_size": 2048}"#, QWEN4_TOWER_MISSING),
+        (r#"{"model_type": "qwen4", "hidden_size": 4096}"#, QWEN4_TOWER_MISSING),
+    ] {
+        std::fs::write(root.join("config.json"), config).expect("write the config");
+        assert_eq!(tower_fault(&root), Some(text), "{config}");
+    }
+    assert!(TOWER_MISSING.contains("hf download turboderp/Qwen3.8-Flash-Next-exl3 vision_k6.safetensors"));
+    assert!(QWEN4_TOWER_MISSING.contains("docs/QWEN4.md") && !QWEN4_TOWER_MISSING.contains("hf download"));
     std::fs::write(root.join("vision_k6.safetensors"), b"").expect("write the tower");
     assert_eq!(tower_fault(&root), None);
     std::fs::write(root.join("config.json"), r#"{"model_type": "hy_v4_flash"}"#).expect("write the config");

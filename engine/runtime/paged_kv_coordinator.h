@@ -3,11 +3,14 @@
 // and matching. Pure host code without virtual calls of its own.
 #pragma once
 
+#include "fatal.h"
 #include "kv_segment_controller.h"
 
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -464,12 +467,28 @@ class PagedKvCoordinator : public KvSegmentController<SlotMappedStorage<Policy>,
     uint64_t seq_id;
     ~OpenRollback() {
       if (!owner) return;
+      // A failed page release must not leave the slot bound to a sequence that never opened.
+      RunStep("release the pages", [&] { owner->ReleasePages(seq_id, /*keep_in_cache=*/false); });
+      RunStep("prune the checkpoints", [&] { owner->PruneOrphans(); });
+      RunStep("forget the sequence", [&] { owner->ForgetSequence(slot, seq_id); });
+    }
+
+   private:
+    template <class Step>
+    static void RunStep(const char* name, Step&& step) noexcept {
       try {
-        owner->ReleasePages(seq_id, /*keep_in_cache=*/false);
-        owner->PruneOrphans();
-        owner->ForgetSequence(slot, seq_id);
-      } catch (...) {  // The first error is the one to report.
+        step();
+      } catch (const std::exception& e) {
+        RecordFault(name, e.what());
+      } catch (...) {
+        RecordFault(name, "unknown error");
       }
+    }
+    // The caller reports the first error, and a session can survive that one. But after a fault here the pool can hold
+    // half of a release, so count the fault as a device failure: the C layer then poisons the session.
+    static void RecordFault(const char* name, const char* error) noexcept {
+      std::fprintf(stderr, "paged KV open rollback: %s: %s\n", name, error);
+      RecordDeviceFailures(1);
     }
   };
 

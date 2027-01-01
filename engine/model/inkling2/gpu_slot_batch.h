@@ -12,6 +12,7 @@
 //   position. GQA-3 shares each KV load across three sibling query heads.
 #pragma once
 
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_forward_graph.h"
 #include "gpu_slot_attention.h"
 
@@ -22,15 +23,6 @@
 namespace crucible::inkling2 {
 
 inline constexpr int kInkling2MaxDecodeSlots = 8;
-
-// Synchronizes stream if an exception leaves after async H2D copies from host stack buffers.
-struct SlotStreamSyncGuard {
-  hipStream_t stream = nullptr;
-  bool active = true;
-  ~SlotStreamSyncGuard() {
-    if (active) (void)hipStreamSynchronize(stream);
-  }
-};
 
 inline void ValidateSlotBatchWeights(const Inkling2DeviceWeights& dw, const Inkling2DeviceWorkspace& ws) {
   const auto& g = dw.geom;
@@ -140,7 +132,6 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
   const int r_dim = g.q_heads * g.d_rel;
-  const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
   if (dw.quant_embed) {
     InklingQuantEmbedNormKernel<<<n, 256, 0, stream>>>(
@@ -159,39 +150,14 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   }
 
   const auto sched = g.BuildSchedule();
-  int n_blocks = 0, n_pre_blocks = 0, n_prev_blocks = 0;
+  int n_blocks = 0;
   for (const AppStep& step : sched) {
-    if (step.phys == g.loop_start && step.pass == 0) {
-      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_pre_blocks = n_blocks;
-      if (n_pre_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    } else if (step.is_restart) {
-      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
-      if (n_prev_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.prev_blocks, ws.blocks + size_t(n_pre_blocks + 1) * size_t(n) * size_t(d),
-                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      }
-      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_blocks = n_pre_blocks;
-      if (n_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
-
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int cache = step.cache_slot;
 
     // AttnRes + message gate + input norms (shared rows).
     InklingAttnPrepParams prep{};
-    prep.h_in = ws.h_cur;
-    prep.blocks = ws.blocks;
-    prep.prev_blocks = ws.prev_blocks;
-    prep.prev_h = ws.prev_h;
+    PrepareLoopInputs(g, step, ws, n, n_blocks, prep, stream);
     prep.attn_query = lw.attn_query;
     prep.msg_queries = step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
     prep.ctrl[0] = lw.ctrl_q;
@@ -200,14 +166,11 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
     prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
-    prep.block_write_dst = step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n) * size_t(d)) : nullptr;
     prep.msg_mlp_out = ws.msg_mlp;
     prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
-    prep.n_blocks = n_blocks;
-    prep.n_prev_blocks = n_prev_blocks;
     prep.n_tokens = n;
     prep.hidden = d;
     prep.rank = g.loop_gate_rank;
@@ -266,19 +229,17 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
         kv_k_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template K<Kv>();
         kv_v_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template V<Kv>();
       }
-      InklingKvConvClipSlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+      const int query_heads = any_split ? 0 : g.q_heads;
+      const QueryClip query{ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+                            g.q_heads, g.d_rel, rel_ext, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha,
+                            ws.bias_table, ws.sinks, nullptr};
+      InklingKvConvClipSlotsKernel<Kv><<<dim3(g.kv_heads + query_heads, n), 256, 0, stream>>>(
           ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
           lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
           conv_k_ptrs, conv_v_ptrs, kv_k_ptrs, kv_v_ptrs,
           slot_meta, positions, n, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding, query);
       if (!any_split) {
-        InklingQRelClipSlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-            ws.q_lin, ws.rel_lin, ws.q_in,
-            lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-            slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-            ws.bias_table, ws.sinks);
         if constexpr (std::is_same_v<Kv, uint16_t>) {
           if (n > 1 && !crucible::NumericsExact() && Gqa3FlashShape(g)) {
             LaunchGatedSlotsGqa3(ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
@@ -520,11 +481,11 @@ inline std::vector<float> ForwardSlotBatchGpu(
     return ForwardTokensGpu(dw, tokens, *slots[0], ws, bf16_act_rounding, nullptr, stream, logits_mode, 0, nullptr,
                             nullptr, capture, abl);
   }
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
   EnqueueSlotBatch(dw, slots, ws, bf16_act_rounding, stream, logits_mode, nullptr, capture, abl);
   auto out = FinishSlotBatch(dw, slots, ws, stream, logits_mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 
@@ -553,14 +514,14 @@ inline std::vector<float> Inkling2ForwardGraphs::ForwardSlots(
     EnqueueSlotBatch(dw, slots, ws, bf16, stream, mode, pos_dev_, capture, abl);
   });
   // Guard declared after positions so unwind drains async H2D copies before positions leaves scope.
-  SlotStreamSyncGuard guard{stream};
+  HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(ws.tokens, tokens.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipMemcpyAsync(pos_dev_, positions.data(), n * sizeof(int), hipMemcpyHostToDevice, stream));
   HIP_OK(hipGraphLaunch(entry->handle, stream));
   ws.h_cur = entry->extra.h_cur;
   ws.h_next = entry->extra.h_next;
   auto out = FinishSlotBatch(dw, slots, ws, stream, mode);
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 
@@ -675,7 +636,6 @@ inline void ForwardVerifySlotBatchOnDevice(
   const int r_dim = g.q_heads * g.d_rel;
   const int hist_len = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
   const bool exact = crucible::NumericsExact();
-  const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
   const size_t gu_bytes = CheckedMul3(ws.expert_slots, size_t(2 * g.moe_inter), sizeof(float));
   const bool slot_flash = !exact && bf16_act_rounding && Gqa3FlashShape(g) && kv_rows <= kSplitVerifyMaxRows;
@@ -701,40 +661,15 @@ inline void ForwardVerifySlotBatchOnDevice(
   }
 
   const auto sched = g.BuildSchedule();
-  int n_blocks = 0, n_pre_blocks = 0, n_prev_blocks = 0;
+  int n_blocks = 0;
   const int d_blocks = (d + 255) / 256;
   for (const AppStep& step : sched) {
-    if (step.phys == g.loop_start && step.pass == 0) {
-      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_pre_blocks = n_blocks;
-      if (n_pre_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    } else if (step.is_restart) {
-      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
-      if (n_prev_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.prev_blocks, ws.blocks + size_t(n_pre_blocks + 1) * size_t(n) * size_t(d),
-                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      }
-      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_blocks = n_pre_blocks;
-      if (n_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
-
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int cache = step.cache_slot;
 
     // AttnPrep (N shared rows).
     InklingAttnPrepParams prep{};
-    prep.h_in = ws.h_cur;
-    prep.blocks = ws.blocks;
-    prep.prev_blocks = ws.prev_blocks;
-    prep.prev_h = ws.prev_h;
+    PrepareLoopInputs(g, step, ws, n, n_blocks, prep, stream);
     prep.attn_query = lw.attn_query;
     prep.msg_queries = step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
     prep.ctrl[0] = lw.ctrl_q;
@@ -743,14 +678,11 @@ inline void ForwardVerifySlotBatchOnDevice(
     prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
     prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
-    prep.block_write_dst = step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n) * size_t(d)) : nullptr;
     prep.msg_mlp_out = ws.msg_mlp;
     prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
-    prep.n_blocks = n_blocks;
-    prep.n_prev_blocks = n_prev_blocks;
     prep.n_tokens = n;
     prep.hidden = d;
     prep.rank = g.loop_gate_rank;
@@ -762,7 +694,7 @@ inline void ForwardVerifySlotBatchOnDevice(
     prep.bf16_act = bf16_act_rounding ? 1 : 0;
     LaunchInklingAttnPrep(prep, stream);
 
-    // Attention projections (N rows: Wmma128 reads weights ONCE for N > 32, Wmma32 for 16..32).
+    // Attention projections (N rows: the packed WMMA path reads the weights ONCE for N >= 16).
     if (lw.wq.IsExl3()) {
       Exl3ProjectionBatch batch;
       batch.Add(lw.wq, ws.q_in, ws.q_lin, d, q_dim);
@@ -770,13 +702,8 @@ inline void ForwardVerifySlotBatchOnDevice(
       batch.Add(lw.wv, ws.v_in, ws.v_lin, d, kv_dim);
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
-      const size_t xh_need = CheckedMul3(size_t(batch.count), size_t(n), size_t(d) * sizeof(__half));
-      if (!exact && n > 32 && n <= 64 && xh_need <= gu_bytes) {
-        LaunchExl3Wmma64Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-      } else if (!exact && n > 64 && xh_need <= gu_bytes) {
-        LaunchExl3Wmma128Projections(batch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-      } else if (!exact && n >= 16) {
-        LaunchExl3Wmma32Projections(batch, n, stream);
+      if (!exact && n >= 16) {
+        LaunchExl3WmmaProjections(batch, n, ws.expert_gu, gu_bytes, stream);
       } else {
         LaunchExl3Projections(batch, n, stream);
       }
@@ -826,19 +753,16 @@ inline void ForwardVerifySlotBatchOnDevice(
         kv_k_dsts.ptr[b] = lw.is_full ? kv_k_ptrs.ptr[b] : stage_swa_k.ptr[b];
         kv_v_dsts.ptr[b] = lw.is_full ? kv_v_ptrs.ptr[b] : stage_swa_v.ptr[b];
       }
-      InklingKvConvClipVerifySlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+      const bool flash = slot_flash && rel_ext >= g.d_rel;
+      const QueryClip query{ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+                            g.q_heads, g.d_rel, rel_ext, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha,
+                            ws.bias_table, ws.sinks, flash ? ws.bias_table : nullptr};
+      InklingKvConvClipVerifySlotsKernel<Kv><<<dim3(g.kv_heads + g.q_heads, n), 256, 0, stream>>>(
           ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
           lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
           conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
           slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
-      const bool flash = slot_flash && rel_ext >= g.d_rel;
-      InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-          ws.q_lin, ws.rel_lin, ws.q_in,
-          lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-          slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks, flash);
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding, query);
       if (flash) {
         LaunchVerifySlotsFlash(ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
                                ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, slot_meta, n_slots,
@@ -867,16 +791,11 @@ inline void ForwardVerifySlotBatchOnDevice(
     WithKvElement(slots.front()->kv_format, attention);
     HIP_OK(hipGetLastError());
 
-    // o_proj (N rows): Wmma32 launches 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for N <= 64.
-    const size_t xh_need_o = CheckedMul3(size_t(n), size_t(q_dim), sizeof(__half));
-    if (!exact && n > 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 && xh_need_o <= gu_bytes) {
+    // o_proj (N rows): 32-row tiles launch 36 WGs for wo (18 blocks x 2 y-tiles) across 40 CUs for 32 < N <= 64.
+    if (!exact && n >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma128Projections(obatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-    } else if (!exact && n >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
-      Exl3ProjectionBatch obatch;
-      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma32Projections(obatch, n, stream);
+      LaunchExl3WmmaProjections(obatch, n, ws.expert_gu, gu_bytes, stream, n > 64 ? 128 : 32);
     } else {
       RunInkling2Linear(lw.wo, ws.attn_gated, n, d, ws.o_lin, ws, stream);
     }
@@ -989,21 +908,10 @@ inline void ForwardVerifySlotBatchOnDevice(
   HIP_OK(hipGetLastError());
 
   const int unembed_stride = dw.unembed.IsExl3() ? dw.unembed.out_dim : g.unpadded_vocab;
-  const size_t xh_need_u = CheckedMul3(size_t(n), size_t(d), sizeof(__half));
-  if (!exact && n > 32 && n <= 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
-      xh_need_u <= gu_bytes) {
+  if (!exact && n >= 16 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0) {
     Exl3ProjectionBatch ubatch;
     ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma64Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-  } else if (!exact && n > 64 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0 &&
-             xh_need_u <= gu_bytes) {
-    Exl3ProjectionBatch ubatch;
-    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma128Projections(ubatch, n, reinterpret_cast<__half*>(ws.expert_gu), stream);
-  } else if (!exact && n >= 16 && dw.unembed.IsExl3() && (d % 128) == 0 && (unembed_stride % 128) == 0) {
-    Exl3ProjectionBatch ubatch;
-    ubatch.Add(dw.unembed, ws.h_next, ws.logits, d, unembed_stride);
-    LaunchExl3Wmma32Projections(ubatch, n, stream);
+    LaunchExl3WmmaUnembed(ubatch, n, ws.expert_gu, gu_bytes, stream);
   } else {
     RunInkling2Linear(dw.unembed, ws.h_next, n, unembed_stride, ws.logits, ws, stream);
   }

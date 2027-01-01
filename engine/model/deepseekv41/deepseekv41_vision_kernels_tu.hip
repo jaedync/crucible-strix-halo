@@ -8,6 +8,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../gfx1151/hip_checks.h"
 #include "vision_gpu.h"
 
 #include <hip/hip_fp16.h>
@@ -27,11 +28,7 @@ namespace {
 inline constexpr int kDsv41VisionMaxHeadDim = 128;
 
 inline void CheckVisionLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 vision hip launch failed (") + op +
-                             "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 vision hip launch failed", op);
 }
 
 __device__ __forceinline__ float Dsv41VisRoundBf16(float x) {
@@ -290,6 +287,18 @@ constexpr int kVisKeys = 32;
 constexpr int kVisFragments = kVisHead / 16;
 constexpr float kVisScale = 1.4426950408889634f / 8.f;  // log2(e) / sqrt(64)
 
+// One 16-value LDS row. Lanes of a wave read 16 consecutive rows. With the pad, the eight rows of one LDS clock use
+// different banks.
+struct alignas(16) VisRow {
+  short v[24];
+};
+__device__ __forceinline__ VisTile LoadVisRow(const VisRow& row) {
+  VisTile t;
+  __builtin_memcpy(&t, row.v, sizeof(t));
+  return t;
+}
+__device__ __forceinline__ void StoreVisRow(VisRow& row, VisTile t) { __builtin_memcpy(row.v, &t, sizeof(t)); }
+
 template <bool Bf16>
 __device__ __forceinline__ short VisElement(float v) {
   if constexpr (Bf16) return static_cast<short>(__float_as_uint(Dsv41VisRoundBf16(v)) >> 16);
@@ -343,7 +352,7 @@ __global__ void __launch_bounds__(128) Dsv41VisionPackKvKernel(
 // In exact mode Q, K and V already carry the model's BF16 values. Decompose each FP32 probability
 // into three BF16 terms so the value product retains FP32 precision instead of rounding P to BF16.
 template <bool Exact>
-__device__ __forceinline__ void VisAccumulatePanel(VisAcc score, float peak, const VisTile* v, int col, int odd,
+__device__ __forceinline__ void VisAccumulatePanel(VisAcc score, float peak, const VisRow* v, int col, int odd,
                                                    VisAcc* value, float& mass) {
   VisTile p[Exact ? 3 : 1];
 #pragma unroll
@@ -364,7 +373,7 @@ __device__ __forceinline__ void VisAccumulatePanel(VisAcc score, float peak, con
   }
 #pragma unroll
   for (int t = 0; t < kVisFragments; ++t) {
-    const VisTile vt = v[t * 16 + col];
+    const VisTile vt = LoadVisRow(v[t * 16 + col]);
 #pragma unroll
     for (int j = 0; j < (Exact ? 3 : 1); ++j) value[t] = VisMma<Exact>(vt, p[j], value[t]);
     __builtin_amdgcn_sched_barrier(0);
@@ -378,7 +387,13 @@ __global__ void __launch_bounds__(256) Dsv41VisionFlashKernel(
   if (wide && static_cast<bool>(wide[blockIdx.y]) != Exact) return;
   constexpr int panel = 16 * kVisFragments;
   constexpr int tiles = kVisKeys * kVisFragments;
-  __shared__ VisTile k[tiles], v[tiles];
+  // Each panel has two buffers, so one barrier per step is enough. The output reuses their space.
+  __shared__ union {
+    struct {
+      VisRow k[2][tiles], v[2][tiles];
+    } panels;
+    float rows[8][16][kVisHead];
+  } lds;
   const int tid = threadIdx.x, col = tid & 15, odd = (tid >> 4) & 1;
   const int r = blockIdx.x * kVisQueries + (tid >> 5) * 16 + col;
   const size_t idx = (static_cast<size_t>(r) * gridDim.y + blockIdx.y) * kVisHead;
@@ -396,8 +411,10 @@ __global__ void __launch_bounds__(256) Dsv41VisionFlashKernel(
   const VisTile* panel_src = head + (tid < tiles ? 0 : plane) + slot;
   VisTile pending = *panel_src;
   for (int first = 0; first < rows; first += kVisKeys) {
-    if (tid < tiles) k[(slot >> 2) + (slot & 3) * kVisKeys] = pending;
-    else v[slot] = pending;
+    const int s = (first / kVisKeys) & 1;
+    const VisRow *k = lds.panels.k[s], *v = lds.panels.v[s];
+    if (tid < tiles) StoreVisRow(lds.panels.k[s][(slot >> 2) + (slot & 3) * kVisKeys], pending);
+    else StoreVisRow(lds.panels.v[s][slot], pending);
     __syncthreads();
     if (first + kVisKeys < rows) pending = panel_src[(first + kVisKeys) * kVisFragments];
     __builtin_amdgcn_sched_barrier(0);
@@ -407,7 +424,7 @@ __global__ void __launch_bounds__(256) Dsv41VisionFlashKernel(
     for (int b = 0; b < 2; ++b) {
 #pragma unroll
       for (int t = 0; t < kVisFragments; ++t) {
-        scores[b] = VisMma<Exact>(k[t * kVisKeys + b * 16 + col], query[t], scores[b]);
+        scores[b] = VisMma<Exact>(LoadVisRow(k[t * kVisKeys + b * 16 + col]), query[t], scores[b]);
         __builtin_amdgcn_sched_barrier(0);
       }
 #pragma unroll
@@ -426,14 +443,23 @@ __global__ void __launch_bounds__(256) Dsv41VisionFlashKernel(
 #pragma unroll
     for (int b = 0; b < 2; ++b) VisAccumulatePanel<Exact>(scores[b], peak, v + b * panel, col, odd, value, mass);
     denom = denom * alpha + (mass + __shfl_xor(mass, 16));
-    __syncthreads();
   }
-  if (r >= rows) return;
+  // The two lanes of a query hold alternate channels. Join them in LDS, then write whole rows.
+  __syncthreads();
   const float inv = 1.f / denom;
+  const int wave = tid >> 5;
 #pragma unroll
   for (int d = 0; d < kVisHead / 2; ++d) {
     const float y = value[d / 8][d % 8] * inv;
-    out[idx + 2 * d + odd] = round_bf16 ? Dsv41VisRoundBf16(y) : y;
+    lds.rows[wave][col][2 * d + odd] = round_bf16 ? Dsv41VisRoundBf16(y) : y;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = tid & 31; i < 16 * (kVisHead / 4); i += 32) {
+    const int row = i / (kVisHead / 4), dest = blockIdx.x * kVisQueries + wave * 16 + row;
+    if (dest >= rows) break;
+    auto* dst = reinterpret_cast<float4*>(out + (static_cast<size_t>(dest) * gridDim.y + blockIdx.y) * kVisHead);
+    dst[i % (kVisHead / 4)] = reinterpret_cast<const float4*>(lds.rows[wave][row])[i % (kVisHead / 4)];
   }
 }
 

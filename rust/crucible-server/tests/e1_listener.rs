@@ -9,6 +9,7 @@ use crucible_server::{tunables, Dict, Value};
 #[allow(unused_imports)]
 use e1_common::*;
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +58,34 @@ impl Conns {
 
 fn sleep(seconds: f64) {
     std::thread::sleep(Duration::from_secs_f64(seconds));
+}
+
+/// Both directions of the socket are shut down.
+fn is_cut(stream: &TcpStream) -> bool {
+    let mut item = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: one valid pollfd for a live socket.
+    unsafe { libc::poll(&mut item, 1, 0) };
+    item.revents & libc::POLLHUP != 0
+}
+
+/// The thread of a victim can pass the key check after its entry went. Its socket must be cut by then, or the late
+/// shutdown ends a request with a good key.
+#[test]
+fn a_connection_without_an_entry_is_cut_or_has_its_key() {
+    let _guard = patched(1, 0.0);
+    let (mut conns, u) = (Conns::new(), Unkeyed::default());
+    let [old, new, keyed] = ["old", "new", "keyed"].map(|name| conns.open(name));
+    assert!(u.add(1, &old, Some("192.0.2.1")).is_empty());
+    let dropped = u.add(2, &new, Some("192.0.2.1"));
+    assert_eq!(conns.names(&dropped), ["old"]);
+    assert!(is_cut(&old), "the address limit takes the entry and cuts the socket in one step");
+    assert!(u.add(3, &keyed, Some("192.0.2.2")).is_empty());
+    u.keyed(3);
+    assert!(!is_cut(&new));
+    assert_eq!(u.for_room().map(|s| conns.name(&s)).as_deref(), Some("new"));
+    assert!(is_cut(&new), "an eviction takes the entry and cuts the socket in one step");
+    assert!(u.for_room().is_none() && !is_cut(&keyed), "a connection with its key is no victim");
+    restore();
 }
 
 /// tests/test_sec_delta_server.py::RoomTest::test_an_ipv6_64_is_one_address

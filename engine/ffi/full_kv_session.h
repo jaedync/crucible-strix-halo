@@ -260,6 +260,7 @@ class FullKvSession : public Base {
     if (!r.lease.cache || poisoned_ || r.kv_tokens.size() <= r.lease.captured ||
         r.kv_tokens.size() != size_t(r.state.pos)) return;
     const auto start = SteadyNowSeconds();
+    if (r.kv_tokens.size() != paged_->WrittenTokens(r.slot_generation)) return;  // Private overflow row.
     if (r.kv_tokens.size() % kKvPageTokens) FlushPendingDraft(r);
     paged_->Save(r.slot_generation, r.lease, r.kv_tokens, r.req.cache_control == "refresh", FullKvView<Request>{r});
     r.lease.captured = r.kv_tokens.size();
@@ -293,7 +294,8 @@ class FullKvSession : public Base {
     CopyDraftCounts(ev, r);
     Release(r, true, &ev);
   }
-  void Reserve(Ids& ids, Pass& pass, Events& events) {
+  Ids Reserve(Ids& ids, Pass& pass, Events& events) {
+    Ids limited;
     auto order = ids;
     std::ranges::sort(order, {}, [&](auto id) { return requests_.at(id).slot_generation; });
     uint32_t reserved = 0, desired = 0;
@@ -304,10 +306,10 @@ class FullKvSession : public Base {
       const auto result = paged_->EnsureCapacityForStep(seq, 1, true, [&](auto victim) { Pause(victim, events); }, reserved);
       if (result == PagedCommitOutcome::SelfPaused) continue;
       if (result == PagedCommitOutcome::SingleSessionCeiling) {
-        auto& ev = events.emplace_back(DoneEvent(r, false, r.state.max_ctx));
-        ev.pool_limit = true;
-        CopyDraftCounts(ev, r);
-        Release(r, false, &ev);
+        // Batch-v1 requires a token before done. The slot has a private overflow
+        // page for this last row, but no pool page to commit it to.
+        limited.push_back(id);
+        pass = Pass::Decode;
         continue;
       }
       reserved += paged_->PagesNeededToAppend(seq, 1);
@@ -319,6 +321,7 @@ class FullKvSession : public Base {
       paged_->TryExpandForSpeculativePages(desired);
       if (desired > paged_->AllocatableAndEvictablePages()) pass = Pass::Decode;
     }
+    return limited;
   }
   Events Decode(Ids ids, Pass pass) {
     if (poisoned_) throw Failure(CRUCIBLE_E_POISONED, "KV session failed, reload the engine");
@@ -332,12 +335,21 @@ class FullKvSession : public Base {
     }
     return Mutate([&] {
       Events events;
-      Reserve(ids, pass, events);
+      const auto limited = Reserve(ids, pass, events);
       if (ids.empty()) return events;
       auto output = pass == Pass::Decode ? RunStep(ids) : pass == Pass::Verify ? RunVerifyStep(ids) : RunSpecStep(ids.front());
       // Commit every peer before any release can contract the pool or start a spill.
       for (auto id : ids) {
         auto& r = requests_.at(id);
+        if (std::ranges::find(limited, id) != limited.end()) {
+          // Preserve a natural stop or token limit, including its finish reason.
+          if (std::ranges::none_of(output, [id](const Event& e) {
+                return e.request_id == id && e.kind == CRUCIBLE_EVENT_DONE;
+              })) {
+            output.emplace_back(DoneEvent(r, false, r.state.max_ctx)).pool_limit = true;
+          }
+          continue;
+        }
         const auto seq = r.slot_generation;
         const auto rows = std::span(r.kv_tokens).subspan(paged_->WrittenTokens(seq));
         const auto result = paged_->CommitDecodeTokens(r.lease.slot, seq, rows, r.lease.cache, false, [](auto) {});

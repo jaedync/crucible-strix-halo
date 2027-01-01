@@ -5,12 +5,37 @@
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <optional>
 #include <vector>
 
 namespace crucible::nemochonk::screen_cert {
+
+// Only committed, unpenalized Flash rows need this scan. Keep the first block
+// with the maximum so that ties, including signed zeros, use the lowest ID.
+inline int DrawFlash(std::span<const float> logits, const sampling::Options& active,
+                     const sampling::PenaltyHistory& history, uint64_t position) {
+  constexpr size_t kBlock = 4096;
+  static_assert(kVocab % kBlock == 0);
+  if (active.temperature == 0 && !active.Penalized() && logits.size() == kVocab &&
+      active.Error(std::numeric_limits<int>::max()).empty()) {
+    float peak = -std::numeric_limits<float>::infinity();
+    size_t first = 0;
+    for (size_t i = 0; i < logits.size(); i += kBlock) {
+      const float before = peak;
+      if (!sampling::RaisePeak(logits.subspan(i, kBlock), peak))
+        return sampling::Draw(logits, active, history, position);
+      if (peak > before) first = i;
+    }
+    if (std::isfinite(peak)) {
+      const auto block = logits.subspan(first, kBlock);
+      return int(first + (std::find(block.begin(), block.end(), peak) - block.begin()));
+    }
+  }
+  return sampling::Draw(logits, active, history, position);
+}
 
 inline bool EligiblePenalties(const sampling::Options& o) {
   return !o.BasePenalized() && o.dry_multiplier >= 0;

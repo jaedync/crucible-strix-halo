@@ -355,6 +355,11 @@ pub trait Conn: Send {
     fn write(&mut self, data: &[u8]) -> Result<(), Fail>;
     /// Handler.client_gone(): the client closed its side.
     fn client_gone(&mut self) -> bool;
+    /// No reply can reach the client: the server cut the connection, or the client reset it. It is false for a client
+    /// that closed only its write side. Only a socket can be cut.
+    fn cut(&self) -> bool {
+        false
+    }
     /// rfile.read(n): up to n bytes (fewer at the end of the stream).
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail>;
     /// In-memory transports return the whole body at once. Sockets charge each allocation as data arrives.
@@ -406,7 +411,6 @@ pub struct TcpConn {
     head_buffer: Vec<u8>,
     /// The request's version ("" or "HTTP/0.9" change the head output).
     pub request_version: String,
-    pub close_connection: bool,
     /// True when an authorized POST request asked for `Expect: 100-continue` and no final response was sent yet.
     pub pending_continue: bool,
     pub log_line: Box<dyn Fn(&str) + Send>,
@@ -430,7 +434,6 @@ impl TcpConn {
             port,
             head_buffer: vec![],
             request_version: "HTTP/0.9".into(),
-            close_connection: true,
             pending_continue: false,
             log_line,
             log_parts: (None, None, None),
@@ -534,13 +537,6 @@ impl Conn for TcpConn {
             // latin-1 strict: the server only sends ASCII names and values.
             self.head_buffer.extend(format!("{name}: {value}\r\n").chars().map(|c| c as u32 as u8));
         }
-        if name.eq_ignore_ascii_case("connection") {
-            if value.eq_ignore_ascii_case("close") {
-                self.close_connection = true;
-            } else if value.eq_ignore_ascii_case("keep-alive") {
-                self.close_connection = false;
-            }
-        }
     }
 
     fn end_headers(&mut self) -> Result<(), Fail> {
@@ -586,6 +582,15 @@ impl Conn for TcpConn {
             return !matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
         }
         false
+    }
+
+    fn cut(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // POLLHUP means that both directions are closed. The end of the client input alone does not set it.
+        let mut poll = libc::pollfd { fd: self.stream.as_raw_fd(), events: 0, revents: 0 };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+        ready > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
     }
 
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {

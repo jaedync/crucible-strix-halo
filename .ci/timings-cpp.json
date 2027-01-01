@@ -183,6 +183,7 @@
     "build/tests/qwen4_prefill_fast_test": 56.81,
     "build/tests/qwen4_qsa_merge_test": 20.0,
     "build/tests/qwen4_unified_kv_test": 220.0,
+    "build/tests/qwen4_vision_tower_test": 17.0,
     "build/tests/raii_cleanup_test": 4.0,
     "build/tests/reserved_frontiers_test": 20.84,
     "build/tests/retained_prefix_test": 2.47,

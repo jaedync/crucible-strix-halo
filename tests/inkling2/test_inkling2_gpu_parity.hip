@@ -624,6 +624,13 @@ static void TestEdgeGeometriesGpuParity() {
     g.loop_passes = 1;
     run_case("loop_passes=1", g);
   }
+  // The first block of the loop is the restart input, not a previous-pass message.
+  for (int blocks : {1, 3}) {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.loop_end = g.loop_start + blocks * g.attn_res_block;
+    g.loop_passes = 4;
+    run_case(blocks == 1 ? "empty message history" : "two previous blocks", g);
+  }
   {
     Inkling2Geometry g = kInkling2Tiny;
     g.sconv_kernel = 1;
@@ -1270,6 +1277,41 @@ static void TestForwardGraphReplay() {
   std::puts("PASS: forward graph replay matches eager bit for bit for shapes 1..8 (AR, chunk, verify)");
 }
 
+static void TestRouterFinish() {
+  constexpr int d = 2304, experts = 128, k = 8;
+  DeviceArena arena(4 << 20);
+  std::mt19937 rng(561);
+  std::vector<uint16_t> w(experts * d);
+  for (auto& value : w) value = uint16_t(0x3a00 + rng() % 256);
+  auto* weight = arena.UploadVector(w);
+  auto* counter = arena.UploadVector(std::vector<unsigned>{0});
+  auto* scores = reinterpret_cast<float*>(arena.AllocBytes(experts * sizeof(float)));
+  auto* fused = reinterpret_cast<float*>(arena.AllocBytes(experts * sizeof(float)));
+  auto* ids = reinterpret_cast<int*>(arena.AllocBytes(2 * k * sizeof(int)));
+  auto* weights = reinterpret_cast<float*>(arena.AllocBytes(2 * k * sizeof(float)));
+  for (int rep = 0; rep < 16; ++rep) {
+    std::vector<float> input(d), bias(experts);
+    for (auto& v : input) v = rep == 0 ? 0.f : float(int(rng() % 1024) - 512) / 127.f;
+    for (auto& v : bias) v = rep == 0 ? 0.f : float(rng() % 16) / 128.f;
+    if (rep == 3) bias[0] = NAN;
+    auto* x = arena.UploadVector(input);
+    auto* b = arena.UploadVector(bias);
+    InklingRouterScoresFastBf16Kernel<1><<<experts, 128>>>(x, weight, 1, d, experts, scores);
+    // An unspecified native count with alpha normalization selects the generic reference with denominator k.
+    InklingRouterTopKKernel<<<1, 32>>>(scores, b, experts, k, 8, ids, weights, 0, 1);
+    HIP_OK(hipMemset(fused, 0xff, experts * sizeof(float)));
+    InklingRouterScoresFastBf16Kernel<1, true, true><<<experts, 128>>>(
+        x, weight, 1, d, experts, fused, counter, b, ids + k, weights + k, 8);
+    HIP_OK(hipGetLastError());
+    int result[2 * k];
+    float got[2 * k];
+    HIP_OK(hipMemcpy(result, ids, sizeof(result), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(got, weights, sizeof(got), hipMemcpyDeviceToHost));
+    assert(std::memcmp(result, result + k, k * sizeof(int)) == 0);
+    assert(std::memcmp(got, got + k, k * sizeof(float)) == 0);
+  }
+}
+
 static void TestRouterOrdering() {
   // A NaN on the last remaining lane must not expose the empty-lane sentinel as an ID.
   {
@@ -1879,18 +1921,95 @@ static void TestGqa3SlotDispatch(bool exact) {
   std::printf("PASS: two KV heads, AR and staged verify across position 4096 (exact=%d)\n", int(exact));
 }
 
+// Two-pass reference of the final norm: one sum for each mean square and one for each query dot.
+static __global__ void __launch_bounds__(256) FinalAttnResNormReference(
+    const float* cur, const float* blocks, int n_blocks, const float* query, const float* norm, int n_tokens,
+    int hidden, float eps, float* out) {
+  const int t = blockIdx.x, tid = threadIdx.x, n_src = n_blocks + 1;
+  extern __shared__ float mixed[];
+  __shared__ float red[8], inv[kMaxAttnResBlocks], p[kMaxAttnResBlocks];
+  auto source = [&](int s) { return (s < n_blocks ? blocks + size_t(s) * n_tokens * hidden : cur) + size_t(t) * hidden; };
+  auto total = [&](auto term) {
+    float sum = 0.0f;
+    for (int i = tid; i < hidden; i += 256) sum += term(i);
+    return crucible::BlockSum<256>(sum, red);
+  };
+  for (int s = 0; s < n_src; ++s) {
+    const float* x = source(s);
+    const float sq = total([&](int i) { return x[i] * x[i]; });
+    const float dot = total([&](int i) { return query[i] * x[i]; });
+    if (!tid) {
+      inv[s] = rsqrtf(sq / float(hidden) + eps);
+      p[s] = dot * inv[s] * rsqrtf(float(hidden));
+    }
+    __syncthreads();
+  }
+  if (!tid) {
+    float peak = p[0], sum = 0.0f;
+    for (int s = 1; s < n_src; ++s) peak = fmaxf(peak, p[s]);
+    for (int s = 0; s < n_src; ++s) sum += p[s] = expf(p[s] - peak);
+    const float inv_sum = 1.0f / sum;
+    for (int s = 0; s < n_src; ++s) p[s] = (p[s] * inv_sum) * inv[s];
+  }
+  __syncthreads();
+  for (int i = tid; i < hidden; i += 256) {
+    float acc = 0.0f;
+    for (int s = 0; s < n_src; ++s) acc += p[s] * source(s)[i];
+    mixed[i] = acc;
+  }
+  __syncthreads();
+  const float rms = rsqrtf(total([&](int i) { return mixed[i] * mixed[i]; }) / float(hidden) + eps);
+  for (int i = tid; i < hidden; i += 256) out[size_t(t) * hidden + i] = DevMaybeBf16(mixed[i] * rms * norm[i], false);
+}
+
+static void TestFinalAttnResNorm() {
+  constexpr int kTokens = 3;
+  constexpr float kEps = 1e-6f;
+  std::mt19937 rng(2929);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  auto values = [&](size_t n) {
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+  // Widths: the register path, the direct path, and a width that is not a multiple of four.
+  for (int hidden : {256, 322, 2304, 3328}) for (int blocks : {0, 1, kMaxAttnResBlocks - 1}) {
+    DeviceArena arena(size_t(blocks + 4) * kTokens * hidden * sizeof(float) + 4096);
+    auto upload = [&](const std::vector<float>& v) {
+      return reinterpret_cast<float*>(arena.UploadRaw(v.data(), v.size() * sizeof(float)));
+    };
+    const size_t n = size_t(kTokens) * hidden;
+    float* cur = upload(values(n));
+    float* history = blocks ? upload(values(size_t(blocks) * n)) : nullptr;
+    float *query = upload(values(hidden)), *norm = upload(values(hidden));
+    std::vector<float> want(n), got(n);
+    float *a = upload(want), *b = upload(got);
+    FinalAttnResNormReference<<<kTokens, 256, hidden * sizeof(float), nullptr>>>(
+        cur, history, blocks, query, norm, kTokens, hidden, kEps, a);
+    InklingFinalAttnResNormKernel<<<kTokens, 256, hidden * sizeof(float), nullptr>>>(
+        cur, history, blocks, query, norm, kTokens, hidden, kEps, false, b);
+    HIP_OK(hipMemcpy(want.data(), a, n * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(got.data(), b, n * sizeof(float), hipMemcpyDeviceToHost));
+    for (float x : want) assert(std::isfinite(x) && x != 0.0f);
+    AssertSameBits(want, got, "final AttnRes norm", hidden);
+  }
+  std::printf("PASS: final AttnRes norm matches the two-pass reference bit for bit\n");
+}
+
 int main() {
   const bool original = crucible::NumericsExact();
   for (bool exact : {!original, original}) {
     if (setenv("CRUCIBLE_EXACT", exact ? "1" : "0", 1) != 0) throw std::runtime_error("set CRUCIBLE_EXACT");
     TestGqa3SlotDispatch(exact);
   }
+  TestFinalAttnResNorm();
   TestPackedKvParity();
   TestInkling2Rank2AblationParity();
   TestInkling2GatedPostConvParity();
   TestSlotBatchDecodeParity();
   TestAttentionPipeline();
   TestRouterOrdering();
+  TestRouterFinish();
   TestExpertGroups();
   TestVerifyPrefix();
   TestTreeCommit(false);

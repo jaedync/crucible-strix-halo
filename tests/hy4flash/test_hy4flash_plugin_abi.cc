@@ -105,9 +105,13 @@ static void Abi(const char* library, const char* model) {
   int32_t status = -1;
   assert(p.serve_start(&start, Collect, &lines, &serve, &status) == CRUCIBLE_OK && status == 0);
   assert(lines.front().find(R"("family":"hy4flash")") != std::string::npos);
-  for (auto command : {R"({"op":"ping"})", R"({"op":"shutdown"})"})
+  // The inspector refuses each open and takes no request, so the loop goes on.
+  for (auto command : {R"({"op":"open","request_id":1,"request":{"ids":[3],"max_tokens":1}})", R"({"op":"ping"})",
+                       R"({"op":"shutdown"})"})
     assert(p.serve_command(serve, command, std::strlen(command)) == CRUCIBLE_OK);
-  assert(lines.size() == 3 && p.serve_stop(serve, &status) == 0 && status == 0);
+  assert(lines.size() == 5 && lines[1].find("requires the GPU plugin") != std::string::npos);
+  assert(lines[1].ends_with(R"("recoverable":true})"));
+  assert(p.serve_stop(serve, &status) == 0 && status == 0);
   EmbeddedDraft(p, model);
   setenv("CRUCIBLE_EXACT", "oops", 1);
   assert(p.serve_start(&start, Collect, &lines, &serve, &status) == CRUCIBLE_E_CONFIG && !serve);

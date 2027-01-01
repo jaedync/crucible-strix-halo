@@ -404,12 +404,16 @@ static void TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill() {
     std::memset(storage.slot_ckpt[0].data(), 0x77, storage.geom.checkpoint_bytes);
     mgr.MarkWrittenTokens(1, 128);
     mgr.CanonicalizeCompletedBlocks(0, 1, 2);
-    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false));
+    CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, shared, kNoImages, Coherent(128), false, 128));
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > 0);
 
     // Same tenant and policy: share both full pages with zero copies and restore the O(1) checkpoint.
     auto shared2 = shared;
     shared2.push_back(42);
-    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true);
+    const auto first_hint = mgr.Checkpoints().Grid().begin()->second.record.shared_use;
+    auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "exact=0", shared2, kNoImages, false, "auto", true,
+                               PrefixUse::Prompt, 128);
+    CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > first_hint);
     CHECK(r2.admitted && r2.matched_tokens == 128);
     CHECK(storage.slot_ckpt[1][0] == 0x77 && storage.slot_ckpt[1].back() == 0x77);
     auto p2 = Pages(mgr, 2);
@@ -511,6 +515,29 @@ static void TestSecondCaptureOfTailEvictsNothing() {
   CHECK(store.GridCount() == grids && store.OffGridCount() == 1);
 }
 
+static void TestLongerHitPromotesShortTail() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1, /*mtp=*/true));
+  const auto prompt = Seq(165, 9);
+  auto opened = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, true, "auto", true);
+  CHECK(opened.admitted);
+  for (size_t n : {100, 164}) {
+    mgr.MarkWrittenTokens(1, n);
+    mgr.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    CHECK(mgr.CaptureCheckpoint(0, 1, opened.effective_tenant, std::span(prompt).first(n), kNoImages,
+                                Coherent(n, true), false, n));
+  }
+  mgr.ReleaseSequence(0, 1, true);
+  const auto& tails = mgr.Checkpoints().OffGrid();
+  CHECK(tails.size() == 2 && tails.front().record.shared_use > tails.back().record.shared_use);
+  const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "", prompt, kNoImages, true, "auto", true,
+                                    PrefixUse::Prompt, 100);
+  CHECK(hit.admitted && hit.matched_tokens == 164);
+  CHECK(tails.front().TokenCount() == 164 && tails.back().record.shared_use > tails.front().record.shared_use);
+  mgr.ReleaseSequence(0, 2, true);
+}
+
 static void TestOffGridCheckpointPartialTailAndMtp() {
   const auto tiny = MakeTinyConfig();
   FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
@@ -527,14 +554,19 @@ static void TestOffGridCheckpointPartialTailAndMtp() {
   std::memset(storage.slot_ckpt[0].data(), 0x42, storage.geom.checkpoint_bytes);
   mgr.MarkWrittenTokens(1, 100);
   mgr.CanonicalizeCompletedBlocks(0, 1, 1);
-  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false));
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 99));
+  CHECK(!mgr.Checkpoints().OffGrid().front().record.shared_use);
+  CHECK(mgr.CaptureCheckpoint(0, 1, r1.effective_tenant, p, kNoImages, Coherent(100, true), false, 100));
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > 0);
   mgr.ReleaseSequence(0, 1, true);
 
   auto p2 = p;
   p2.push_back(11);
   p2.push_back(12);
-  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true);
+  const auto tail_hint = mgr.Checkpoints().OffGrid().front().record.shared_use;
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, "", p2, kNoImages, true, "auto", true, PrefixUse::Prompt, 100);
   CHECK(r2.admitted && r2.matched_tokens == 100u && r2.matched_mtp_valid);
+  CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > tail_hint);
   CHECK(storage.slot_ckpt[1][0] == 0x42);
   auto s2 = Pages(mgr, 2);
   CHECK(s2.size() == 2u && s2[0] == s1[0]);
@@ -3334,6 +3366,7 @@ int main() {
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill();
   TestSecondCaptureOfTailEvictsNothing();
+  TestLongerHitPromotesShortTail();
   TestOffGridCheckpointPartialTailAndMtp();
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestDecodeHotPathAndOverflowPromotion();

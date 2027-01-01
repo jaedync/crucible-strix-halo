@@ -267,10 +267,9 @@ struct Inkling2DeviceWorkspace {
   int* tokens = nullptr;        // [R]
   float* h_cur = nullptr;       // [R, D]
   float* h_next = nullptr;      // [R, D]
-  float* pre_h = nullptr;       // [R, D]
+  unsigned* router_arrived = nullptr;
   float* prev_h = nullptr;      // [R, D]
   float* blocks = nullptr;      // [MaxBlockStates, R, D]
-  float* pre_blocks = nullptr;  // [PreLoopBlocks, R, D]
   float* prev_blocks = nullptr; // [PrevPassBlocks, R, D]
   float* prep_scratch = nullptr;
   float* msg_mlp = nullptr;     // [R, D]
@@ -348,10 +347,13 @@ struct Inkling2DeviceWorkspace {
     tokens = reinterpret_cast<int*>(alloc(CheckedMulBytes(r, sizeof(int))));
     h_cur = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     h_next = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
-    pre_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    // Keep the pool layout shared with the Rust fit model. The former loop snapshot
+    // is now scratch in the graph-keyed pool, not a separately allocated counter.
+    router_arrived = reinterpret_cast<unsigned*>(alloc(CheckedMul3(r, d, sizeof(float))));
+    HIP_OK(hipMemset(router_arrived, 0, sizeof(unsigned)));
     prev_h = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
     blocks = reinterpret_cast<float*>(alloc(CheckedMul4(max_blocks, r, d, sizeof(float))));
-    pre_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(pre_b, r, d, sizeof(float))));
+    alloc(CheckedMul4(pre_b, r, d, sizeof(float)));  // Reserved prefix space in the same layout.
     prev_blocks = reinterpret_cast<float*>(alloc(CheckedMul4(prev_b, r, d, sizeof(float))));
     msg_mlp = reinterpret_cast<float*>(alloc(CheckedMul3(r, d, sizeof(float))));
 

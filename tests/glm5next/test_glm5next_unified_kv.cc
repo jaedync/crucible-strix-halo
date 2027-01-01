@@ -415,11 +415,16 @@ static void TestPrefixSharingTenantIsolationAndSsdSpill() {
   mgr.MarkWrittenTokens(1, 128);
   mgr.CanonicalizeCompletedBlocks(0, 1, 2);
   mgr.CaptureCheckpoint(0, 1, kLocalTenant, shared, {}, false);
+  CHECK(!mgr.Checkpoints().Grid().begin()->second.record.shared_use);
+  mgr.CaptureCheckpoint(0, 1, kLocalTenant, shared, {}, false, shared.size());
+  CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > 0);
 
   // Request 2 (same tenant) opens concurrently and shares the 2 full prefix pages with zero copies!
   std::vector<int> shared2 = shared;
   shared2.push_back(42);
-  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, shared2, {}, 16, "auto", true);
+  const auto first_hint = mgr.Checkpoints().Grid().begin()->second.record.shared_use;
+  auto r2 = mgr.OpenSequence(1, 2, 2, kLocalTenant, shared2, {}, 16, "auto", true, PrefixUse::Prompt, 128);
+  CHECK(mgr.Checkpoints().Grid().begin()->second.record.shared_use > first_hint);
   CHECK(r2.admitted && r2.matched_tokens == 128);
   CHECK(storage.slot_kda[1][0] == 0x77);
   auto p2 = mgr.PageSpan(2);
@@ -1937,6 +1942,22 @@ static void TestRoutedThoughtSharesNoAnswerRows() {
 
 // G5: a hit on a full-grid checkpoint is a use. Every request resumes from the shared prefix, and each one also stores
 // a new checkpoint; the prefix must outlive them at the four-entry budget.
+static void TestLongerHitPromotesShortTail() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 8, 1, 1, 2);
+  Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(8, 32ULL << 20));
+  CacheTurn(mgr, 1, Tokens(100, 9));
+  CacheTurn(mgr, 2, Tokens(164, 9));
+  const auto& tails = mgr.Checkpoints().OffGrid();
+  CHECK(tails.size() == 2 && !tails.back().record.shared_use);
+  const auto hit = mgr.OpenSequence(0, 3, 3, kLocalTenant, Tokens(165, 9), {}, 1, "auto", true,
+                                    PrefixUse::Prompt, 100);
+  CHECK(hit.admitted && hit.matched_tokens == 164);
+  CHECK(tails.front().TokenCount() == 164 && !tails.front().record.shared_use);
+  CHECK(tails.back().TokenCount() == 100 && tails.back().record.shared_use);
+  mgr.ReleaseSequence(0, 3, true);
+}
+
 static void TestSharedPrefixCheckpointSurvivesBurst() {
   const auto tiny = MakeTinyConfig();
   FakePagedStorage storage(tiny, 64, 1, 1, 2);
@@ -2749,8 +2770,10 @@ static void TestCruH11ReloadOrderingAndReopenAtomicity() {
       const auto meta_before = mgr.Pool().GetNodeGdpCheckpoint(b2_node);
       CHECK(!meta_before || !mgr.Checkpoints().FindGrid(meta_before->checkpoint_id));
 
-      auto opened = mgr.OpenSequence(0, 3, 3, kLocalTenant, p193, {}, 16, "auto", true);
+      CHECK(!mgr.Checkpoints().OffGrid().front().record.shared_use);
+      auto opened = mgr.OpenSequence(0, 3, 3, kLocalTenant, p193, {}, 16, "auto", true, PrefixUse::Prompt, 127);
       CHECK(opened.admitted);
+      CHECK(mgr.Checkpoints().OffGrid().front().record.shared_use > 0);
       // Reload must not evict best.off_grid when optional StoreGrid rejects the reload over budget,
       // and must not attach a dangling pool checkpoint ID to block 2.
       CHECK(mgr.OffGridCheckpointCountForTest() == 1u);
@@ -2955,6 +2978,7 @@ int main() {
   TestIsm01SessionHardeningAndOlatGuard();
   TestRoutedThoughtSharesNoAnswerRows();
   TestSharedPrefixCheckpointSurvivesBurst();
+  TestLongerHitPromotesShortTail();
   TestOrphanedOffGridCheckpointPruning();
   TestPrefillCheckpointsAndOrphanReleasePrune();
   TestFullPoolReload();

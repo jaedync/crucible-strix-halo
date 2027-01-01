@@ -17,11 +17,14 @@
 #include <fstream>
 #include <new>
 #include <random>
+#include <set>
 #include <unistd.h>
 
 static std::atomic<size_t> g_allocations{0};
+static thread_local long g_fail_in = -1;  // The allocations before the one that fails. Negative: none fails.
 [[gnu::noinline]] void* operator new(std::size_t size) {
   ++g_allocations;
+  if (g_fail_in >= 0 && g_fail_in-- == 0) throw std::bad_alloc();
   if (void* p = std::malloc(size ? size : 1)) return p;
   throw std::bad_alloc();
 }
@@ -249,7 +252,7 @@ void TestEnvelope() {
       .label = "fam serve: ", .max_ids = 3, .max_every = 4, .every_text = "bad every", .kv_pool = true};
   const auto strict = [&](std::string_view line) { return crucible::ParseStrictBatchEnvelope(line, limits); };
   CHECK(strict(R"({"op":"open","request_id":1,"request":{}})").id == 1);
-  CHECK(strict(R"({"cmd":"ping"})").op == "ping" && strict(R"({"op":"kv_pool_status"})").op == "kv_pool_status");
+  CHECK(strict(R"({"op":"ping"})").op == "ping" && strict(R"({"op":"kv_pool_status"})").op == "kv_pool_status");
   CHECK(strict(R"({"op":"kv_pool_release","target_segments":2})").target_segments == 2);
   CHECK(strict(R"({"op":"prefill","request_id":1,"request_ids":[2],"every":4})").every == 4);
   struct Case {
@@ -258,6 +261,8 @@ void TestEnvelope() {
   const Case cases[] = {
       {R"({"op":"ping","op":"ping"})", "duplicate batch command field"},
       {R"({"op":"ping","x":1})", "unknown batch command field: x"},
+      {R"({"cmd":"ping"})", "unknown batch command field: cmd"},
+      {R"({"cmd":"close","request_id":1})", "unknown batch command field: cmd"},
       {R"({"op":"ping","request_id":1})", "ping takes no extra fields"},
       {R"({"op":"open","request_id":0,"request":{}})", "open requires a positive request_id and request object"},
       {R"({"op":"open","request_id":1})", "open requires a positive request_id and request object"},
@@ -389,6 +394,13 @@ void TestServeFlags() {
   start.short_streams = 0;
   CHECK_TEXT(ErrorOf([&] { ffi::CheckShortStreams("fam", start, "< --streams"); }),
              "fam serve: --short-ctx requires --short-streams > 0");
+  // A path that starts with two dashes needs a "./" before it.
+  const std::vector<std::string> paths{"--state-dir", "--cache", "--state-dir", "./--cache"};
+  ffi::ServeArgs dashes("fam", paths);
+  CHECK(dashes.Next());
+  CHECK_TEXT(ErrorOf([&] { ffi::ParsePagedServeFlag(dashes, start); }), "fam serve: missing value for --state-dir");
+  CHECK(dashes.Next() && dashes.Is("--cache") && dashes.Next() && ffi::ParsePagedServeFlag(dashes, start));
+  CHECK_TEXT(start.session.state_dir, "./--cache");
   const std::vector<std::string> cut{"--ctx"};
   ffi::ServeArgs missing("fam", cut);
   CHECK(missing.Next());
@@ -450,7 +462,13 @@ struct Mock {
   ffi::OpenRequest opened;
   ffi::Events reply;           // The events of the next step.
   bool poisoned = false, poison_open = false, refuse_open = false, poison_step = false, fatal_step = false, refuse_load = false;
+  bool early_open = false;  // The open fails before the session took the request.
+  bool late_open = false;   // The open fails after the session took the request.
+  bool lose_opened = false;  // The line of the OPENED event does not reach the client.
+  bool strict_close = false;  // The session refuses an ID that it does not run, as Hy4.1 does.
+  void (*fail_close)() = nullptr;  // The close throws this, and the session keeps the request.
   int settles = 0, closes = 0, slots = 0, ticks = 0;
+  std::set<uint64_t> live;  // The requests that the session opened and did not close.
 };
 Mock g_mock;
 
@@ -479,7 +497,11 @@ class MockSession : public Base {
     e.request_id = id;
     e.slot_generation = id;
     e.slot_context = request.slot_context ? request.slot_context : g_mock.info.context;
-    return {e};
+    if (g_mock.early_open) throw std::bad_alloc();
+    ffi::Events out{e};
+    g_mock.live.insert(id);
+    if (g_mock.late_open) throw std::bad_alloc();
+    return out;
   }
   ffi::Events Step(const std::vector<uint64_t>& ids) override {
     if (g_mock.fatal_step) throw crucible::FatalError(crucible::FatalKind::kDevice, 3, "device lost");
@@ -496,7 +518,11 @@ class MockSession : public Base {
   ffi::Events SpecStep(uint64_t id) override { return Step({id}); }
   void Settle() override { ++g_mock.settles; }
   void TickMaintenance() override { ++g_mock.ticks; }
-  void Close(uint64_t) override { ++g_mock.closes; }
+  void Close(uint64_t id) override {
+    ++g_mock.closes;
+    if (g_mock.fail_close) g_mock.fail_close();
+    if (!g_mock.live.erase(id) && g_mock.strict_close) throw ffi::UnknownRequest("unknown request ID");
+  }
 };
 
 struct PlainSession final : MockSession<ffi::SessionBackend> {
@@ -525,6 +551,7 @@ struct DeepseekSession final : MockSession<ffi::deepseekv41::DeepseekV41Session>
   bool HasVisionLoaded() const noexcept override { return false; }
   uint64_t VisionImagesEncoded() const noexcept override { return 0; }
   bool UsesUnifiedKv() const noexcept override { return false; }
+  bool OpenCommitsLast() const noexcept override { return !g_mock.late_open; }
   void SetEngramTokenMap(std::vector<int>) override {}
   ffi::Events OpenWithImages(uint64_t id, const ffi::OpenRequest& r,
                              std::vector<crucible::deepseekv41::Dsv41ImageInput>) override {
@@ -567,7 +594,10 @@ std::unique_ptr<Run> Start(Family family, const std::string& checkpoint) {
   g_mock = {};
   g_mock.info = {.vocab = 128, .context = 64, .prefill_rows = 16, .eos = 2, .layers = 2, .hidden = 64, .ablate_request = true};
   auto run = std::make_unique<Run>();
-  const ffi::LineSink sink = [lines = &run->lines](std::string_view line) { lines->emplace_back(line); };
+  const ffi::LineSink sink = [lines = &run->lines](std::string_view line) {
+    if (g_mock.lose_opened && line.starts_with(R"({"event":"opened")")) throw std::bad_alloc();
+    lines->emplace_back(line);
+  };
   ffi::ServeConfig config{checkpoint, {"--ctx", "64", "--streams", "2"}};
   if (family == Family::kInkling2) {
     const auto& g = crucible::inkling2::kInkling2Tiny;
@@ -613,6 +643,30 @@ void TestMuseDraftFlags() {
   const char* error = "muse_glimmer serve: --dflash-adaptive requires --dflash without --dflash-tree";
   CHECK_TEXT(ErrorOf([&] { parse({"--dflash-adaptive"}); }), error);
   CHECK_TEXT(ErrorOf([&] { parse({"--dflash", "draft", "--dflash-tree", "--dflash-adaptive"}); }), error);
+}
+
+// A mistyped flag must stop the start, not change the run without a word.
+void TestInkling2Flags() {
+  using namespace ffi::inkling2;
+  const auto start = [](std::vector<std::string> args) {
+    g_mock = {};
+    const auto& g = crucible::inkling2::kInkling2Tiny;
+    g_mock.info = {.vocab = 128, .context = 64, .prefill_rows = 16, .eos = 2, .layers = g.layers, .hidden = g.hidden};
+    Inkling2HostServe serve({"model", args}, [](std::string_view) {},
+                            [](const ffi::LoadConfig&, const std::string&, bool) {
+                              return std::make_unique<MockEngine<Family::kInkling2>>();
+                            });
+  };
+  for (const char* flag : {"--stream", "--dflash-adaptive", "64"})
+    CHECK_TEXT(ErrorOf([&] { start({"--ctx", "64", flag}); }), "inkling2 serve: unknown argument: " + std::string(flag));
+  // The host sends these to every family.
+  start({"--profile", "balanced", "--admission-reserve-mib", "4096", "--fit", "off", "--kv-cache-dtype", "fp16", "--streams", "2"});
+  CHECK(g_mock.slots == 2);
+  CHECK_TEXT(ErrorOf([&] { start({"--fit"}); }), "inkling2 serve: missing value for --fit");
+  // A skipped flag must not take the next flag as its value: that flag would have no effect and no error.
+  CHECK_TEXT(ErrorOf([&] { start({"--fit", "--dflash-adaptive"}); }), "inkling2 serve: missing value for --fit");
+  CHECK_TEXT(ErrorOf([&] { start({"--streams", "2", "--state-dir", "--dflash-adaptive"}); }),
+             "inkling2 serve: missing value for --state-dir");
 }
 
 struct Checkpoints {
@@ -710,6 +764,46 @@ void TestLoopContract(const Checkpoints& checkpoints) {
   }
 }
 
+// A command after the shutdown must not look like a command that ran and printed nothing.
+void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
+  for (const Family family : kFamilies) {
+    auto run = Start(family, checkpoints.For(family));
+    // The command reports the end itself: no later line has to find it.
+    CHECK(run->Send(R"({"op":"shutdown"})") == 0 && run->lines.size() == 1);
+    CHECK(run->lines[0].starts_with(R"({"event":"batch_end","op":"shutdown",)"));
+    CHECK(run->Send(R"({"op":"ping"})") == 0);
+    if (family == Family::kNemo) CHECK(run->lines.size() == 2 && Has(run->lines[0], "has ended"));
+    else CHECK(run->lines.empty());
+    CHECK(run->serve->Finish() == 0);
+
+    // A poisoned loop keeps its own status.
+    if (family == Family::kNemo) continue;
+    run = Start(family, checkpoints.For(family));
+    g_mock.poisoned = true;
+    CHECK(run->Send(R"({"op":"step","request_ids":[1]})") == 1);
+    CHECK(run->Send(R"({"op":"ping"})") == 1 && run->lines.empty());
+  }
+}
+
+// A shutdown that runs out of memory either did not happen or ended the loop, and its own status says which.
+void TestShutdownOutOfMemory(const Checkpoints& checkpoints) {
+  int ended = 0;
+  for (long allocations = 0;; ++allocations) {
+    auto run = Start(Family::kInkling2, checkpoints.For(Family::kInkling2));
+    run->lines.reserve(8);
+    g_fail_in = allocations;
+    const auto exit = run->Send(R"({"op":"shutdown"})");
+    const bool failed = g_fail_in < 0;
+    g_fail_in = -1;
+    CHECK(!exit || exit == 0);
+    CHECK(Has(run->lines.back(), "\"batch_end\""));
+    ended += failed && exit;
+    CHECK(run->Send(R"({"op":"ping"})") == exit && run->lines.size() == (exit ? 0 : 1));
+    if (!failed) break;
+  }
+  CHECK(ended > 0);
+}
+
 // DeepSeek-V4.1 reads the request in place, so a bad request can come before the op. The reply is still that of an open.
 void TestRequestBeforeOp(const Checkpoints& checkpoints) {
   auto run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
@@ -799,6 +893,154 @@ void TestSlotRelease(const Checkpoints& checkpoints) {
   }
 }
 
+// An open can fail before the session takes the request, after it, or when its OPENED event goes to the client. The
+// error promises a recovery only when the session holds no request afterwards, and then each slot is free again.
+void TestOpenRollback(const Checkpoints& checkpoints) {
+  const auto open = [](int id) {
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
+  };
+  bool Mock::*const fails[] = {&Mock::refuse_open, &Mock::early_open, &Mock::late_open, &Mock::lose_opened};
+  void (*const closes[])() = {[] { throw std::bad_alloc(); },
+                              [] { throw ffi::Failure(CRUCIBLE_E_REFUSED, "no inference"); },
+                              [] { throw ffi::Failure(CRUCIBLE_E_INVALID_ARGUMENT, "invalid slot state"); },
+                              [] { throw std::invalid_argument("invalid slot state"); }};
+  const auto goes_on = [&](Run& run) {
+    CHECK(!run.Send(open(1)) && run.lines.size() == 2);
+    CHECK(run.lines[0].starts_with(R"({"event":"error")") && run.lines[0].ends_with(R"("recoverable":true})"));
+    CHECK(g_mock.live.empty());
+    g_mock.refuse_open = g_mock.early_open = g_mock.late_open = g_mock.lose_opened = false;
+    for (const int id : {1, 2}) {
+      run.Send(open(id));
+      CHECK(Has(run.lines.at(0), "\"opened\""));
+    }
+    CHECK(g_mock.live.size() == 2);
+  };
+  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm}) {
+    for (const auto fail : fails) {
+      for (const bool strict : {false, true}) {
+        auto run = Start(family, checkpoints.For(family));
+        g_mock.*fail = true;
+        g_mock.strict_close = strict;
+        goes_on(*run);
+      }
+      // No other answer to the close says that the session has no request, so the slot can be lost.
+      for (const auto close : closes) {
+        auto run = Start(family, checkpoints.For(family));
+        g_mock.*fail = true;
+        g_mock.fail_close = close;
+        CHECK(run->Send(open(1)) == 1 && run->lines.size() == 2);
+        CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
+        CHECK(run->Send(open(2)) == 1 && run->lines.empty());
+        CHECK(run->serve->Finish() == 1);
+      }
+    }
+  }
+
+  // The session of DeepSeek-V4.1 owns the slots, and the mock takes its slot first, as the GPU session does.
+  auto run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
+  g_mock.late_open = true;
+  CHECK(run->Send(open(1)) == 1 && run->lines.size() == 2);
+  CHECK(run->lines[0].starts_with(R"({"event":"error")") && run->lines[0].ends_with(R"("recoverable":false})"));
+
+  run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
+  g_mock.lose_opened = true;
+  goes_on(*run);
+  for (const auto close : closes) {
+    run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
+    g_mock.lose_opened = true;
+    g_mock.fail_close = close;
+    CHECK(run->Send(open(1)) == 1 && run->lines.at(0).ends_with(R"("recoverable":false})"));
+  }
+}
+
+// The real CPU session of DeepSeek-V4.1, which owns its slots: an error that a client may recover from leaves the one
+// slot free.
+void TestDeepseekOpenOutOfMemory(const Checkpoints& checkpoints) {
+  using namespace ffi::deepseekv41;
+  struct HostEngine final : ffi::EngineBackend {
+    crucible::deepseekv41::DeepseekV41Config config;
+    explicit HostEngine(const std::string& dir) : config(LoadValidatedConfig(dir)) {}
+    ffi::EngineInfo Info() const override { return g_mock.info; }
+    std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& session) override {
+      return std::make_unique<DeepseekV41HostSession>(config, nullptr, nullptr, g_mock.info.context, session, 16);
+    }
+    void CopyLogits(int, int, float*) override {}
+    int LogitRows() const override { return 0; }
+  };
+  const std::string dir = checkpoints.For(Family::kDeepseek);
+  const auto open = [](int id) {
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
+  };
+  const std::string first = open(1);
+  int refused = 0;
+  for (long allocations = 0;; ++allocations) {
+    g_mock = {};
+    g_mock.info = {.vocab = 256, .context = 64, .prefill_rows = 16, .eos = 2, .layers = 6, .hidden = 64};
+    std::vector<std::string> lines;
+    lines.reserve(8);
+    DeepseekV41HostServe serve({dir, {"--ctx", "64", "--streams", "1"}},
+                               [&](std::string_view line) { lines.emplace_back(line); },
+                               [&](const ffi::LoadConfig&, bool) { return std::make_unique<HostEngine>(dir); });
+    lines.clear();
+    bool ended = false;
+    g_fail_in = allocations;
+    try {
+      CHECK(!serve.Command(first));
+    } catch (const std::bad_alloc&) {
+      ended = true;  // The batch_end line itself: the C layer ends the loop.
+    }
+    const bool failed = g_fail_in < 0;
+    g_fail_in = -1;
+    if (!failed) break;
+    if (ended || !lines.at(0).ends_with(R"("recoverable":true})")) continue;
+    ++refused;
+    lines.clear();
+    CHECK(!serve.Command(open(2)));
+    if (!Has(lines.at(0), "\"opened\"")) std::fprintf(stderr, "after %ld allocations: %s\n", allocations, lines[0].c_str());
+    CHECK(Has(lines.at(0), "\"opened\""));
+  }
+  CHECK(refused > 5);
+}
+
+// An allocation can fail at each point of an open. The host closes no request after an error reply, so the session must
+// not keep one.
+void TestOpenOutOfMemory(const Checkpoints& checkpoints) {
+  const auto open = [](int id) {
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
+  };
+  const std::string first = open(1);
+  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm, Family::kDeepseek}) {
+    int refused = 0;
+    for (long allocations = 0;; ++allocations) {
+      auto run = Start(family, checkpoints.For(family));
+      run->lines.reserve(4);
+      bool ended = false;
+      g_fail_in = allocations;
+      try {
+        CHECK(!run->Send(first));
+      } catch (const std::bad_alloc&) {
+        ended = true;  // The batch_end line itself: the C layer ends the loop.
+      }
+      const bool failed = g_fail_in < 0;
+      g_fail_in = -1;
+      if (!failed) break;
+      if (ended) continue;
+      if (Has(run->lines.at(0), "\"opened\"")) {
+        CHECK(g_mock.live.contains(1));
+      } else {
+        ++refused;
+        CHECK(run->lines.at(0).starts_with(R"({"event":"error")"));
+        CHECK(g_mock.live.empty());
+        run->Send(open(2));
+        CHECK(Has(run->lines.at(0), "\"opened\""));
+      }
+      run->Send(open(3));
+      CHECK(Has(run->lines.at(0), "\"opened\"") && g_mock.live.size() == 2);
+    }
+    CHECK(refused > 10);
+  }
+}
+
 // The idle operations drive the maintenance of the session.
 void TestMaintenance(const Checkpoints& checkpoints) {
   for (const Family family : {Family::kGlm, Family::kDeepseek, Family::kNemo}) {
@@ -858,14 +1100,20 @@ int main() {
   TestEventLines();
   TestServeFlags();
   TestMuseDraftFlags();
+  TestInkling2Flags();
   TestSlotTable();
   const Checkpoints checkpoints;
   TestTenantBoundary(checkpoints);
   TestLoopContract(checkpoints);
+  TestCommandAfterShutdown(checkpoints);
+  TestShutdownOutOfMemory(checkpoints);
   TestRequestBeforeOp(checkpoints);
   TestPoisonAndFatal(checkpoints);
   TestSlotPolicy(checkpoints);
   TestSlotRelease(checkpoints);
+  TestOpenRollback(checkpoints);
+  TestDeepseekOpenOutOfMemory(checkpoints);
+  TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);
   TestNemoKeepsItsVerifier(checkpoints);
   std::puts("plugin_batch_serve_test: pass");

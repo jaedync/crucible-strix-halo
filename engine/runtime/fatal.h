@@ -4,12 +4,15 @@
 // maps FatalError to a status and poisons the session after a device failure.
 // No HIP include: the CPU fake backend and the C++ tests use this header too.
 #pragma once
+#include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace crucible {
 
@@ -37,6 +40,20 @@ class FatalError : public std::runtime_error {
 namespace fatal_detail {
 inline thread_local FatalMode mode = FatalMode::kExit;
 inline thread_local unsigned long recorded = 0;  // device failures that did not throw (kRecord, or during unwinding)
+// The counts of BackgroundDeviceFailures are static: a worker can outlive its owner thread, and an owner can still run at
+// process exit. The owner threads take them in turn. A new owner reads from the value that it finds, so two owners share a
+// count only if the older one, or its worker, still runs after 64 newer binds. A failure then also poisons the other engine.
+inline constinit std::array<std::atomic_ulong, 64> background_counts{};
+inline constinit std::atomic_uint background_owners = 0;
+struct BackgroundOwner {
+  std::atomic_ulong* count = nullptr;
+  unsigned long start = 0;
+};
+inline constinit thread_local BackgroundOwner background{};
+// A thread_local with a destructor calls __cxa_thread_atexit, and glibc then keeps a plugin mapped after dlclose until the
+// thread ends.
+static_assert(std::is_trivially_destructible_v<BackgroundOwner>);
+static_assert(std::is_trivially_destructible_v<decltype(background_counts)>);  // read at process exit
 }  // namespace fatal_detail
 
 // Sets the mode of this thread for its lifetime and restores the earlier mode after.
@@ -52,7 +69,37 @@ class FatalScope {
 };
 
 inline FatalMode CurrentFatalMode() noexcept { return fatal_detail::mode; }
-inline unsigned long RecordedDeviceFailures() noexcept { return fatal_detail::recorded; }
+inline unsigned long RecordedDeviceFailures() noexcept {
+  const auto& own = fatal_detail::background;
+  return fatal_detail::recorded + (own.count ? own.count->load(std::memory_order_relaxed) - own.start : 0);
+}
+
+// Bind an asynchronous release to its owner at setup. The worker can outlive the owner's last
+// explicit drain, so it needs a counter that stays valid even if the owner thread ends.
+inline std::atomic_ulong* BackgroundDeviceFailures() noexcept {
+  auto& own = fatal_detail::background;
+  if (!own.count) {
+    auto& counts = fatal_detail::background_counts;
+    own.count = &counts[fatal_detail::background_owners.fetch_add(1, std::memory_order_relaxed) % counts.size()];
+    own.start = own.count->load(std::memory_order_relaxed);
+  }
+  return own.count;
+}
+
+// Transfer a helper's failures to the thread that returns the C ABI status.
+inline void RecordDeviceFailures(unsigned long count) noexcept { fatal_detail::recorded += count; }
+
+// Like HipFailed, retain the count if formatting the device error runs out of memory.
+[[noreturn]] [[gnu::cold]] inline void ThrowHipError(const char* context, const char* operation, const char* error) {
+  // The CLI serve guard maps ordinary errors to status 2 and rethrows C ABI errors.
+  const auto message = [&] { return std::string(context) + ": " + operation + ": " + error; };
+  if (CurrentFatalMode() == FatalMode::kExit) throw std::runtime_error(message());
+  ++fatal_detail::recorded;
+  std::fprintf(stderr, "%s: %s: %s\n", context, operation, error);
+  FatalError failure(FatalKind::kDevice, 1, message());
+  --fatal_detail::recorded;
+  throw failure;
+}
 
 // Prints message and a newline, then exits with exit_code or throws. A throw during stack unwinding would end the
 // process (std::terminate), so then it exits as before.

@@ -52,8 +52,8 @@ void CheckLatentProjections(int rows, int dim) {
   Device<float> dq(q), v_got(size_t(rows) * kHeads * dim), v_ref(v_got.n);
   Device<__half> dw(w), d_o(o);
   Device<uint16_t> got(size_t(rows) * kHeads * kRank), ref(got.n);
-  hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<Cap>, dim3(kHeads, 2), dim3(256), 0, nullptr, dq.p, dw.p, rows,
-                     kHeads, dim, got.p);
+  hipLaunchKernelGGL(Glm5NextMlaAbsorbQDecodeBf16Kernel<Cap>, dim3(kHeads, 2), dim3(kGlm5AbsorbQThreads<Cap>), 0,
+                     nullptr, dq.p, dw.p, rows, kHeads, dim, got.p);
   hipLaunchKernelGGL(Glm5NextMlaUnabsorbVDecodeF16Kernel<Cap>, dim3(kHeads, 2), dim3(256), 0, nullptr, d_o.p, dw.p,
                      rows, kHeads, dim, v_got.p);
   HIP_OK(hipGetLastError());

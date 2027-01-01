@@ -262,7 +262,7 @@ fn has_runnable_vision_tower_covers_all_families_and_faults() {
     )
     .unwrap();
     assert!(!has_runnable_vision_tower(&q4));
-    assert_eq!(tower_fault(&q4), Some(TOWER_MISSING));
+    assert_eq!(tower_fault(&q4), Some(crate::vision::QWEN4_TOWER_MISSING));
     std::fs::write(
         q4.join("model.safetensors.index.json"),
         r#"{"weight_map":{"model.visual.patch_embed.proj.weight":"s.safetensors","model.visual.blocks.0.attn.q_proj.trellis":"s.safetensors"}}"#,
@@ -275,6 +275,13 @@ fn has_runnable_vision_tower_covers_all_families_and_faults() {
     let fn_dir = folder("vis-fn");
     std::fs::write(fn_dir.join("config.json"), r#"{"model_type":"qwen4_exp","hidden_size":2560}"#).unwrap();
     assert!(!has_runnable_vision_tower(&fn_dir));
+    std::fs::write(
+        fn_dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"model.visual.blocks.0.attn.qkv.weight":"s.safetensors"}}"#,
+    )
+    .unwrap();
+    assert!(!has_runnable_vision_tower(&fn_dir));
+    assert_eq!(tower_fault(&fn_dir), Some(crate::vision::TOWER_MISSING));
     std::fs::write(fn_dir.join("vision_k6.safetensors"), b"tower").unwrap();
     assert!(has_runnable_vision_tower(&fn_dir));
     assert_eq!(tower_fault(&fn_dir), None);

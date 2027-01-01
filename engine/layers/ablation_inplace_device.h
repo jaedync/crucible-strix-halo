@@ -305,7 +305,7 @@ struct FamilyDeviceAblation {
 
   void Release() noexcept {
     if (arena) {
-      (void)hipFree(arena);
+      HIP_OK_CLEANUP(hipFree(arena));
       arena = nullptr;
     }
     arena_bytes = 0;

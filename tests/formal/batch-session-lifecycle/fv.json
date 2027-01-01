@@ -1,0 +1,535 @@
+{
+  "spec": "batchSessionLifecycle.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "3900fe5795c32fc29e9ec540120ecf32b6b136e8",
+  "invariants": [
+    "rowsMatch",
+    "pointsArePrefixes",
+    "coldIsClean",
+    "tailOfFreeSlot",
+    "oneOrigin",
+    "outputsCoverPrompt",
+    "firstTokenIsOwn",
+    "promptEndOnce",
+    "holdAtPause",
+    "frontierKept",
+    "peerUntouched",
+    "refusalChangesNothing",
+    "leaseIsFree",
+    "launchHasRows",
+    "settledBeforeWork",
+    "oneCopyAttempt",
+    "appendKeepsRows",
+    "floorCoversSlots",
+    "stageOnlyForLocal",
+    "poisonIsFinal"
+  ],
+  "covers": [
+    {
+      "path": "engine/serve/batch_session.h",
+      "what": "The Request fields, SettlePrompt, RequireHealthy, DeviceUpdate and the run from a tail."
+    },
+    {
+      "path": "engine/serve/batch_session_hooks.h",
+      "what": "The contract of the restore, tail, point, copy, handover, PD and stage hooks."
+    },
+    {
+      "path": "engine/serve/batch_session_open.h",
+      "what": "Open, PlanResume, LeaveSlotState, RestoreFromTiers, ConfirmRestore, ReleaseHold and Append."
+    },
+    {
+      "path": "engine/serve/batch_session_slots.h",
+      "what": "Stage, FreeSlot, Affinity, Resumable, BestPoint, SaveCheckpoint, KeepFrontier and GuardFrontiers."
+    },
+    {
+      "path": "engine/serve/batch_session_copies.h",
+      "what": "SharedFrontierCopy, TwinCopy, HeaderCopy and their donors."
+    },
+    {
+      "path": "engine/serve/batch_session_launch.h",
+      "what": "The launch rows and the Pre point of exact resume."
+    },
+    {
+      "path": "engine/serve/batch_session_prefill.h",
+      "what": "Prefill, PrefillBatch, FinishLaunch, ResumeEnd, FinishPrompt and the PD export."
+    },
+    {
+      "path": "engine/serve/batch_session_decode.h",
+      "what": "Step: the settled prompt ends, the refusals and one token for each request."
+    },
+    {
+      "path": "engine/serve/batch_session_publish.h",
+      "what": "Publish, the hold, the end of a request, Close and SaveTails."
+    },
+    {
+      "path": "engine/serve/batch_session_validate.h",
+      "what": "The refusals of step and verify commands."
+    },
+    {
+      "path": "engine/serve/batch_prefix_hooks.h",
+      "what": "Which hooks a server installs for a slot resume, a PD receiver and a PD sender."
+    },
+    {
+      "path": "engine/runtime/slot_checkpoints.h",
+      "what": "Store, Best and Keep, as far as a request sees them."
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "All properties hold for two slots and two opens in every command order, with device failures, refused commands and disk-stage reads.",
+      "expect": "pass"
+    },
+    {
+      "name": "four-opens",
+      "why": "All properties hold for four opens in every command order.",
+      "replace": [
+        {
+          "from": "OPENS = 2",
+          "to": "OPENS = 4"
+        },
+        {
+          "from": "PROBES = true",
+          "to": "PROBES = false"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "before-sent-prompt-guard",
+      "why": "The engine before this suite: a PD sender took a second prefill for a sent prompt, and the launch had no row.",
+      "replace": [
+        {
+          "from": "      else if (s.req.cursor >= len(s.req.kind) and s.req.endOut == \"\") { w: w, out: \"refused\", n: 0 }\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "launchHasRows"
+      },
+      "mirrors": "code_mutants.py sent-prompt-again (engine/serve/batch_session_prefill.h)"
+    },
+    {
+      "name": "mutant-tail-of-another-prompt",
+      "why": "Resumable compares only the lengths, not the tokens.",
+      "replace": [
+        {
+          "from": "and { auto(q), s.res.n > 0, s.res.n < len(q), canon(q, s.res.n) == s.res.k }",
+          "to": "and { auto(q), s.res.n > 0, s.res.n < len(q) }"
+        }
+      ],
+      "expect": {
+        "violates": "rowsMatch"
+      },
+      "mirrors": "code_mutants.py tail-of-another-prompt (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-point-of-another-prompt",
+      "why": "SlotCheckpoints::Best skips the key and the tenant of a point.",
+      "replace": [
+        {
+          "from": "p.n < len(q) or whole(p), canon(q, p.n) == p.k, accept(p) }",
+          "to": "p.n < len(q) or whole(p), accept(p) }"
+        }
+      ],
+      "expect": {
+        "violates": "rowsMatch"
+      },
+      "mirrors": "code_mutants.py point-of-another-prompt (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-keep-longer-points",
+      "why": "An open does not drop the points above its restore point.",
+      "replace": [
+        {
+          "from": "if (s.pts.get(i).n > floor) EMPTY else",
+          "to": "if (false) EMPTY else"
+        }
+      ],
+      "expect": {
+        "violates": "pointsArePrefixes"
+      },
+      "mirrors": "code_mutants.py keep-longer-points (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-tail-run-is-cold",
+      "why": "A request that goes on from a tail calls its state cold, so a twin copies it.",
+      "replace": [
+        {
+          "from": "      else not(asTail) and (not(copied) or gift.cold)",
+          "to": "      else true"
+        }
+      ],
+      "expect": {
+        "violates": "coldIsClean"
+      },
+      "mirrors": "code_mutants.py tail-run-is-cold (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-twin-takes-any-point",
+      "why": "The twin copy does not ask for a cold point.",
+      "replace": [
+        {
+          "from": "p => and { p.cold, p.kind == \"End\" or p.kind == \"Pre\", pointFits(q, p) })",
+          "to": "p => and { p.kind == \"End\" or p.kind == \"Pre\", pointFits(q, p) })"
+        }
+      ],
+      "expect": {
+        "violates": "coldIsClean"
+      },
+      "mirrors": "code_mutants.py twin-takes-any-point (engine/serve/batch_session_copies.h)"
+    },
+    {
+      "name": "mutant-open-keeps-tail",
+      "why": "The open of a slot leaves its resident tail in place.",
+      "replace": [
+        {
+          "from": "clean: clean }, res: NOROWS, pts: pts, req: r,",
+          "to": "clean: clean }, res: s.res, pts: pts, req: r,"
+        }
+      ],
+      "expect": {
+        "violates": "tailOfFreeSlot"
+      },
+      "mirrors": "code_mutants.py open-keeps-tail (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-refused-copy-keeps-flag",
+      "why": "A copy hook that gives no rows still marks the request as a frontier copy.",
+      "replace": [
+        {
+          "from": "fcopy: copied, grid",
+          "to": "fcopy: from >= 0, grid"
+        }
+      ],
+      "expect": {
+        "violates": "oneOrigin"
+      },
+      "mirrors": "code_mutants.py refused-copy-keeps-flag (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-tail-covers-prompt",
+      "why": "A tail as long as the prompt resumes, and no row is left for the first token.",
+      "replace": [
+        {
+          "from": "and { auto(q), s.res.n > 0, s.res.n < len(q),",
+          "to": "and { auto(q), s.res.n > 0, s.res.n <= len(q),"
+        }
+      ],
+      "expect": {
+        "violates": "outputsCoverPrompt"
+      },
+      "mirrors": "code_mutants.py tail-covers-prompt (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-outputs-of-another-tenant",
+      "why": "A prompt resumes from the End point of another tenant and sends the first token of that prompt.",
+      "replace": [
+        {
+          "from": "p.n < len(q) or whole(p), canon(q, p.n) == p.k, accept(p) }",
+          "to": "p.n < len(q) or whole(p), canon(q, p.n) == p.k or (q == \"T\" and p.k == \"A\"), accept(p) }"
+        }
+      ],
+      "expect": {
+        "violates": "firstTokenIsOwn"
+      },
+      "mirrors": "code_mutants.py outputs-of-another-tenant (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-twin-of-another-tenant",
+      "why": "The twin copy inside a prefill command takes the End point of another tenant.",
+      "replace": [
+        {
+          "from": "else best(w.slots.get(1 - id), q, p => and { p.cold,",
+          "to": "else best(w.slots.get(1 - id), if (q == \"T\") \"A\" else q, p => and { p.cold,"
+        }
+      ],
+      "expect": {
+        "violates": "firstTokenIsOwn"
+      },
+      "mirrors": "code_mutants.py twin-of-another-tenant (engine/serve/batch_session_copies.h)"
+    },
+    {
+      "name": "mutant-prompt-end-twice",
+      "why": "SettlePrompt does not take the entry from its queue.",
+      "replace": [
+        {
+          "from": "req: { ...s.req, due: false, ends: s.req.ends + 1 } }, \"End\", out)",
+          "to": "req: { ...s.req, ends: s.req.ends + 1 } }, \"End\", out)"
+        }
+      ],
+      "expect": {
+        "violates": "promptEndOnce"
+      },
+      "mirrors": "code_mutants.py prompt-end-twice (engine/serve/batch_session_prefill.h)"
+    },
+    {
+      "name": "mutant-one-token-without-prompt-end",
+      "why": "A request whose first token is its last one leaves without its prompt end.",
+      "replace": [
+        {
+          "from": "publish(m, finish(m, ran, canon(r.kind, n)))",
+          "to": "publish(m, ran)"
+        }
+      ],
+      "expect": {
+        "violates": "promptEndOnce"
+      },
+      "mirrors": "code_mutants.py one-token-without-prompt-end (engine/serve/batch_session_prefill.h)"
+    },
+    {
+      "name": "mutant-no-hold",
+      "why": "A request at pause_at goes on without a hold.",
+      "replace": [
+        {
+          "from": "count: count, held: r.life == \"pause\" } }",
+          "to": "count: count, held: false } }"
+        }
+      ],
+      "expect": {
+        "violates": "holdAtPause"
+      },
+      "mirrors": "code_mutants.py no-hold (engine/serve/batch_session_publish.h)"
+    },
+    {
+      "name": "mutant-drop-frontier",
+      "why": "An open overwrites the longer Frontier points without the handover to the host.",
+      "replace": [
+        {
+          "from": "fronts: w.fronts.union(handed), tails",
+          "to": "fronts: w.fronts, tails"
+        }
+      ],
+      "expect": {
+        "violates": "frontierKept"
+      },
+      "mirrors": "code_mutants.py drop-frontier (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-handover-skips-peer-copy",
+      "why": "An open drops a Frontier point without the handover, because another slot holds the same point.",
+      "replace": [
+        {
+          "from": "OPENS = 2",
+          "to": "OPENS = 3"
+        },
+        {
+          "from": "PROBES = true",
+          "to": "PROBES = false"
+        },
+        {
+          "from": "fronts: w.fronts.union(handed), tails",
+          "to": "fronts: w.fronts.union(handed.filter(k => not(BANKS.exists(j => w.slots.get(1 - id).pts.get(j).kind == \"Frontier\" and w.slots.get(1 - id).pts.get(j).k == k)))), tails"
+        }
+      ],
+      "expect": {
+        "violates": "frontierKept"
+      },
+      "mirrors": "code_mutants.py handover-skips-peer-copy (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-host-tail-drops-frontier",
+      "why": "The open takes a longer host tail and resets the slot, and its Frontier points count as kept.",
+      "replace": [
+        {
+          "from": "OPENS = 2",
+          "to": "OPENS = 3"
+        },
+        {
+          "from": "PROBES = true",
+          "to": "PROBES = false"
+        },
+        {
+          "from": "val keep = if (live) 999 else p.n",
+          "to": "val keep = if (held) 999 else p.n"
+        }
+      ],
+      "expect": {
+        "violates": "frontierKept"
+      },
+      "mirrors": "code_mutants.py host-tail-drops-frontier (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-copy-moves-point",
+      "why": "A copy takes the point from the slot of the donor.",
+      "replace": [
+        {
+          "from": "{ w: { ...host, slots: w.slots.set(id, started),",
+          "to": "{ w: { ...host, slots: (if (copied) w.slots.set(1 - id, { ...w.slots.get(1 - id), pts: w.slots.get(1 - id).pts.set(from, EMPTY) }) else w.slots).set(id, started),"
+        }
+      ],
+      "expect": {
+        "violates": "peerUntouched"
+      },
+      "mirrors": "code_mutants.py copy-moves-point (engine/serve/batch_session_copies.h)"
+    },
+    {
+      "name": "mutant-refused-append-releases",
+      "why": "A refused append ends the hold of the request.",
+      "replace": [
+        {
+          "from": "    else { w: w, out: \"refused\", n: 0 }\n  }",
+          "to": "    else { w: if (c.op == \"append-other\") place(w, c.slot, { ...s, req: { ...s.req, held: false, life: \"run\" } }) else w, out: \"refused\", n: 0 }\n  }"
+        }
+      ],
+      "expect": {
+        "violates": "refusalChangesNothing"
+      },
+      "mirrors": "code_mutants.py refused-append-releases (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-busy-slot",
+      "why": "FreeSlot ranks a busy slot too.",
+      "replace": [
+        {
+          "from": "    if (w.slots.get(0).req.on) 1 else if (w.slots.get(1).req.on) 0\n    else if",
+          "to": "    if"
+        }
+      ],
+      "expect": {
+        "violates": "leaseIsFree"
+      },
+      "mirrors": "code_mutants.py busy-slot (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-step-before-settle",
+      "why": "A step runs before the queued prompt end.",
+      "replace": [
+        {
+          "from": "    val w = settle(m, old)\n    val s = w.slots.get(c.slot)\n    if (c.op == \"open\")",
+          "to": "    val w = if (c.op == \"step\") old else settle(m, old)\n    val s = w.slots.get(c.slot)\n    if (c.op == \"open\")"
+        }
+      ],
+      "expect": {
+        "violates": "settledBeforeWork"
+      },
+      "mirrors": "code_mutants.py step-before-settle (engine/serve/batch_session_decode.h)"
+    },
+    {
+      "name": "mutant-copy-again",
+      "why": "A later prefill command of the request looks for a donor again.",
+      "replace": [
+        {
+          "from": "    if (s.req.tried or s.req.cursor != 0) s\n",
+          "to": "    if (false) s\n"
+        }
+      ],
+      "expect": {
+        "violates": "oneCopyAttempt"
+      },
+      "mirrors": "code_mutants.py copy-again (engine/serve/batch_session_prefill.h)"
+    },
+    {
+      "name": "mutant-append-keeps-owner",
+      "why": "An appended turn keeps the owner of the points, so its End save can evict its own resume point.",
+      "replace": [
+        {
+          "from": "    place(w, id, { ...s, pts: forget(s), req: r, did:",
+          "to": "    place(w, id, { ...s, req: r, did:"
+        }
+      ],
+      "expect": {
+        "violates": "appendKeepsRows"
+      },
+      "mirrors": "code_mutants.py append-keeps-owner (engine/serve/batch_session_open.h)"
+    },
+    {
+      "name": "mutant-floor-without-tails",
+      "why": "The disk floor leaves the resident tails out.",
+      "replace": [
+        {
+          "from": "top(a, top(if (resumable(s, q)) s.res.n else 0, rowsOf(",
+          "to": "top(a, top(0, rowsOf("
+        }
+      ],
+      "expect": {
+        "violates": "floorCoversSlots"
+      },
+      "mirrors": "code_mutants.py floor-without-tails (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-floor-without-points",
+      "why": "The disk floor leaves the slot points out.",
+      "replace": [
+        {
+          "from": "s.res.n else 0, rowsOf(s, best(s, q, p => pointFits(q, p)))))",
+          "to": "s.res.n else 0, 0))"
+        }
+      ],
+      "expect": {
+        "violates": "floorCoversSlots"
+      },
+      "mirrors": "code_mutants.py floor-without-points (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-lost-ticket-stays-off-disk",
+      "why": "A turn whose PD ticket has no state does not ask the disk for its prompt.",
+      "replace": [
+        {
+          "from": "if (auto(local(asked, arg))) floorOf(w, local(asked, arg)) else -1",
+          "to": "if (auto(asked)) floorOf(w, asked) else -1"
+        }
+      ],
+      "expect": {
+        "violates": "floorCoversSlots"
+      },
+      "mirrors": "code_mutants.py lost-ticket-stays-off-disk (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-ticket-reads-disk",
+      "why": "A turn whose PD ticket has its state still asks the disk.",
+      "replace": [
+        {
+          "from": "if (auto(local(asked, arg))) floorOf(w, local(asked, arg)) else -1",
+          "to": "if (asked == \"R\" or auto(asked)) floorOf(w, body(asked)) else -1"
+        }
+      ],
+      "expect": {
+        "violates": "stageOnlyForLocal"
+      },
+      "mirrors": "code_mutants.py ticket-reads-disk (engine/serve/batch_session_slots.h)"
+    },
+    {
+      "name": "mutant-poison-not-set",
+      "why": "A device failure does not mark the session.",
+      "replace": [
+        {
+          "from": "{ w: { ...VACANT, poisoned: true }, out: \"poisoned\", n: 0 }",
+          "to": "{ w: VACANT, out: \"poisoned\", n: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "poisonIsFinal"
+      },
+      "mirrors": "code_mutants.py poison-not-set (engine/serve/batch_session.h)"
+    },
+    {
+      "name": "mutant-poison-ignored",
+      "why": "A call after a device failure runs.",
+      "replace": [
+        {
+          "from": "else if (c.op == \"probe\") { w: old, out: \"poisoned\", n: 0 }",
+          "to": "else if (c.op == \"probe\") { w: old, out: \"ok\", n: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "poisonIsFinal"
+      },
+      "mirrors": "code_mutants.py poison-ignored (engine/serve/batch_session.h)"
+    },
+    {
+      "name": "mutant-poison-clears",
+      "why": "The first refused call after a device failure clears the mark, so the next call runs.",
+      "replace": [
+        {
+          "from": "else if (c.op == \"probe\") { w: old, out: \"poisoned\", n: 0 }",
+          "to": "else if (c.op == \"probe\") { w: { ...old, poisoned: false }, out: \"poisoned\", n: 0 }"
+        }
+      ],
+      "expect": {
+        "violates": "poisonIsFinal"
+      },
+      "mirrors": "code_mutants.py poison-clears (engine/serve/batch_session.h)"
+    }
+  ]
+}

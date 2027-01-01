@@ -1,0 +1,160 @@
+{
+  "spec": "stageDecision.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "3900fe5795c32fc29e9ec540120ecf32b6b136e8",
+  "invariants": [
+    "offTouchesNothing",
+    "readBeatsFloor",
+    "oneReadPerTurn",
+    "longerWriteFirst",
+    "waitEnds",
+    "admitOnlyForARead",
+    "noStateIsTrue",
+    "takeIsReady"
+  ],
+  "covers": [
+    {
+      "path": "engine/serve/batch_state_disk.h",
+      "what": "BatchDiskTier::StageWith, Take and Consume: the order of the decisions."
+    },
+    {
+      "path": "engine/serve/batch_session_slots.h",
+      "what": "BatchSession::Stage: the floor."
+    },
+    {
+      "path": "engine/runtime/state_disk.h",
+      "what": "PollStaged, BestAndPending, Stage, Ready and Consume, as the disk tier sees them."
+    }
+  ],
+  "checks": [
+    {
+      "name": "at-sync",
+      "why": "All properties hold for every order of polls, writes, reads, trims and restores.",
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-rope-tenant-reads",
+      "why": "A YaRN tenant gets a disk read.",
+      "mirrors": "code_mutants.py stage-rope-tenant (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "if (kind == \"off\" or kind == \"rope\") reply(d",
+          "to": "if (kind == \"off\") reply(d"
+        }
+      ],
+      "expect": {
+        "violates": "offTouchesNothing"
+      }
+    },
+    {
+      "name": "mutant-read-below-floor",
+      "why": "A read starts for a state that the slots hold already.",
+      "mirrors": "code_mutants.py stage-below-floor (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "    else if (file <= floor) reply(d, \"none\", file, \"floor\", 0)\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "readBeatsFloor"
+      }
+    },
+    {
+      "name": "mutant-second-read",
+      "why": "A poll does not look at the read that the turn holds.",
+      "mirrors": "code_mutants.py stage-second-read (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "    val h = held(d)\n",
+          "to": "    val h = 0\n"
+        }
+      ],
+      "expect": {
+        "violates": "oneReadPerTurn"
+      }
+    },
+    {
+      "name": "mutant-short-read-first",
+      "why": "A longer state that waits for the writer does not hold the read of a shorter one.",
+      "mirrors": "code_mutants.py stage-short-read-first (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "    else if (job > floor and job > file) reply(d, \"reading\", job, \"writing\", 0)\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "longerWriteFirst"
+      }
+    },
+    {
+      "name": "mutant-stuck-writer",
+      "why": "The turn waits for a write that is older than kPendingSeconds.",
+      "mirrors": "code_mutants.py stage-stuck-writer (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "val job = longest(SIZES.filter(n => d.jobs.get(n) == \"new\"))",
+          "to": "val job = longest(SIZES.filter(n => d.jobs.get(n) != \"\"))"
+        }
+      ],
+      "expect": {
+        "violates": "waitEnds"
+      }
+    },
+    {
+      "name": "mutant-admit-first",
+      "why": "The host cache evicts for a read that does not start.",
+      "mirrors": "code_mutants.py stage-admit-first (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "else if (file <= floor) reply(d, \"none\", file, \"floor\", 0)",
+          "to": "else if (file <= floor) reply(d, \"none\", file, \"floor\", 1)"
+        }
+      ],
+      "expect": {
+        "violates": "admitOnlyForARead"
+      }
+    },
+    {
+      "name": "mutant-silent-floor",
+      "why": "A turn whose state is in a slot is reported as a turn without a state.",
+      "mirrors": "code_mutants.py stage-silent-floor (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "if (floor > 0) \"floor\" else \"nostate\"",
+          "to": "\"nostate\""
+        }
+      ],
+      "expect": {
+        "violates": "noStateIsTrue"
+      }
+    },
+    {
+      "name": "mutant-take-below-host",
+      "why": "A read that the host cache beats replaces the longer host state.",
+      "mirrors": "code_mutants.py take-below-host (engine/serve/batch_state_disk.h)",
+      "replace": [
+        {
+          "from": "    if (n <= beat) reply(",
+          "to": "    if (n == 0) reply("
+        }
+      ],
+      "expect": {
+        "violates": "takeIsReady"
+      }
+    }
+  ],
+  "traces": {
+    "check": "at-sync",
+    "out": "stage.itf.jsonl.gz",
+    "n": 200,
+    "steps": 24,
+    "seed": "0x5e55",
+    "witnesses": [
+      "witnessBeatenRead",
+      "witnessTaken",
+      "witnessFailed"
+    ]
+  }
+}

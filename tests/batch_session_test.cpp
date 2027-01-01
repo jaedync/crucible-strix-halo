@@ -357,8 +357,39 @@ void PdTransferFailureTest() {
   assert(!session.Active());
 }
 
+// A sent prompt has no row left and no first token here. A second prefill command for it refuses, and its peer goes on.
+void PdSentPromptTest() {
+  MockEngine engine;
+  crucible::BatchSession<MockEngine> session(engine, 2);
+  crucible::BatchCacheHooks hooks;
+  int sends = 0;
+  hooks.pd_export = [&](uint64_t, const auto&, int, std::vector<float>) { return [&] { ++sends; }; };
+  session.SetCacheHooks(hooks);
+  session.Open(1, Request(3), true);
+  session.Open(2, Request(4), true);
+  assert(session.Prefill(1).empty() && sends == 1);
+  const int calls = engine.calls;
+  bool refused = false;
+  try { session.Prefill(1); }
+  catch (const std::invalid_argument&) { refused = true; }
+  catch (const std::runtime_error& error) { std::fprintf(stderr, "second prefill: %s\n", error.what()); }
+  assert(refused && engine.calls == calls && !session.Poisoned());
+  assert(session.Prefill(2).empty() && sends == 2);
+  session.Close(1);
+  session.Close(2);
+  assert(!session.Active());
+  // An open that prefills at once ends at the send too, with the request in place for its close.
+  std::string error;
+  try { assert(session.Open(3, Request(3)).empty()); }
+  catch (const std::exception& thrown) { error = thrown.what(); }
+  if (!error.empty()) std::fprintf(stderr, "open of a sender: %s\n", error.c_str());
+  assert(error.empty() && sends == 3 && session.Active() == 1);
+  session.Close(3);
+}
+
 int main() {
   PdTransferFailureTest();
+  PdSentPromptTest();
   TextKeyTest();
   PdFallbackKeyTest();
   JoinTests();

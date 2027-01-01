@@ -1,0 +1,436 @@
+{
+  "spec": "httpListenerConn.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "0306128d100d246ae1d62911a24fae85c11adcb8",
+  "invariants": [
+    "slotsBalance",
+    "lineBalance",
+    "ownedSlotStays",
+    "noVainRefusal",
+    "noVainEviction",
+    "noLostWake",
+    "validNeverCut",
+    "cutRunsNoJob",
+    "cutRunsNoRoute",
+    "pollSeesClose",
+    "checkedHasNoEntry",
+    "closedIsClean"
+  ],
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/listener.rs",
+      "what": "Slots, Deadlines, Unkeyed, SlotPermit, WaiterPermit, dispatch_accepted_with, the wait for a slot and handle_with"
+    },
+    {
+      "path": "rust/crucible-server/src/conn.rs",
+      "what": "client_gone, cut, read_head and receive_body of a TCP connection"
+    },
+    {
+      "path": "rust/crucible-server/src/wire.rs",
+      "what": "close_connection, the only close flag"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/waiting.rs",
+      "what": "idle, check_client and gone_in_submit"
+    },
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "authorize, refuse_cut, read_body, request_read and the order of post_body"
+    },
+    {
+      "path": "rust/crucible-server/src/sched/batch_backend.rs",
+      "what": "check_submission and enqueue_checked: a caller that left gets no job"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "caller_gone, and the drop of Tracked, which stops the job of a handler that unwinds"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "The drop of Registration, which stops the jobs of a request that is still in the list"
+    },
+    {
+      "path": "rust/crucible-server/src/tunables.rs",
+      "what": "The limits of connections, addresses and deadlines"
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "One slot, two places in the line and three connections.",
+      "expect": "pass"
+    },
+    {
+      "name": "code-two-slots",
+      "why": "Two slots: two handlers run at the same time, and the address limit cuts the older one.",
+      "replace": [
+        {
+          "from": "pure val CAP = 1 //",
+          "to": "pure val CAP = 2 //"
+        },
+        {
+          "from": "pure val LINE = 2 //",
+          "to": "pure val LINE = 1 //"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-four",
+      "why": "Four connections: two waiters and a later connection compete for the slot.",
+      "replace": [
+        {
+          "from": "pure val N = 3 //",
+          "to": "pure val N = 4 //"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-wide",
+      "why": "Four connections, two slots and two places in the line. The replay runs traces of this check.",
+      "replace": [
+        {
+          "from": "pure val N = 3 //",
+          "to": "pure val N = 4 //"
+        },
+        {
+          "from": "pure val CAP = 1 //",
+          "to": "pure val CAP = 2 //"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "code-sleep",
+      "why": "The sleep and the wake-up of a waiter are steps, and a waiter can unwind in its eviction.",
+      "replace": [
+        {
+          "from": "pure val SLEEPS = false",
+          "to": "pure val SLEEPS = true"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "defect-claim-before-cut",
+      "why": "The code before the fix: an eviction or a deadline took the entry, and shut the socket down later.",
+      "replace": [
+        {
+          "from": "pure val CLAIM_CUTS = true",
+          "to": "pure val CLAIM_CUTS = false"
+        }
+      ],
+      "expect": {
+        "violates": "validNeverCut"
+      }
+    },
+    {
+      "name": "defect-claim-before-cut-job",
+      "why": "The same code: the late shutdown ends a connection whose job runs.",
+      "replace": [
+        {
+          "from": "pure val CLAIM_CUTS = true",
+          "to": "pure val CLAIM_CUTS = false"
+        }
+      ],
+      "expect": {
+        "violates": "cutRunsNoJob"
+      }
+    },
+    {
+      "name": "defect-later-connection-first",
+      "why": "The code before the fix: the accept loop took a free slot while a waiter stood in line.",
+      "replace": [
+        {
+          "from": "pure val WAITERS_FIRST = true",
+          "to": "pure val WAITERS_FIRST = false"
+        }
+      ],
+      "expect": {
+        "violates": "ownedSlotStays"
+      }
+    },
+    {
+      "name": "defect-hidden-close",
+      "why": "The code before the fix: client_gone did not ask for POLLRDHUP, and unread bytes hid a close.",
+      "replace": [
+        {
+          "from": "pure val SEES_HALF_CLOSE = true",
+          "to": "pure val SEES_HALF_CLOSE = false"
+        }
+      ],
+      "expect": {
+        "violates": "pollSeesClose"
+      }
+    },
+    {
+      "name": "defect-cut-runs-route",
+      "why": "The code before the fix: a connection that the server cut ran a route without a job.",
+      "replace": [
+        {
+          "from": "pure val CUT_STOPS = true",
+          "to": "pure val CUT_STOPS = false"
+        }
+      ],
+      "expect": {
+        "violates": "cutRunsNoRoute"
+      }
+    },
+    {
+      "name": "mutant-any-waiter-takes",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::wait with `free > 0` in place of `free > place`",
+      "replace": [
+        {
+          "from": "val ready = mine(free, line, c)",
+          "to": "val ready = free > 0"
+        }
+      ],
+      "expect": {
+        "violates": "ownedSlotStays"
+      }
+    },
+    {
+      "name": "mutant-time-before-slot",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::wait with the check of the time before the check of the slot",
+      "replace": [
+        {
+          "from": "val empty = not(mine(free, line, c))",
+          "to": "val empty = true"
+        }
+      ],
+      "expect": {
+        "violates": "noVainRefusal"
+      }
+    },
+    {
+      "name": "mutant-evict-with-slot",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::unless_owned without its check",
+      "why": "With one slot, a free slot means that no connection has an entry, so this change needs two.",
+      "replace": [
+        {
+          "from": "pure val CAP = 1 //",
+          "to": "pure val CAP = 2 //"
+        },
+        {
+          "from": "val victim = if (splits or (served and x.pc == \"evict\")) 0 else roomFor",
+          "to": "val victim = roomFor"
+        }
+      ],
+      "expect": {
+        "violates": "noVainEviction"
+      }
+    },
+    {
+      "name": "mutant-split-check",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::unless_owned that unlocks between the check and the choice",
+      "why": "A connection ends after the check, and the waiter with its slot shuts down another one.",
+      "replace": [
+        {
+          "from": "pure val CAP = 1 //",
+          "to": "pure val CAP = 2 //"
+        },
+        {
+          "from": "pure val ROOM_LOCKED = true",
+          "to": "pure val ROOM_LOCKED = false"
+        }
+      ],
+      "expect": {
+        "violates": "noVainEviction"
+      }
+    },
+    {
+      "name": "mutant-wake-one",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::release with notify_one: the wake-up can go to a waiter that is not first",
+      "replace": [
+        {
+          "from": "val woken = asleep",
+          "to": "val woken = asleep.filter(w => asleep.forall(v => v <= w))"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWake"
+      },
+      "base": "code-sleep"
+    },
+    {
+      "name": "mutant-leave-without-wake",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::leave without notify_all",
+      "replace": [
+        {
+          "from": "val roused = if (line.has(c)) asleep else Set()",
+          "to": "val roused = Set()"
+        }
+      ],
+      "expect": {
+        "violates": "noLostWake"
+      },
+      "base": "code-sleep"
+    },
+    {
+      "name": "mutant-later-waiter-first",
+      "mirrors": "rust/crucible-server/src/listener.rs, Slots::join with push_front",
+      "replace": [
+        {
+          "from": "line.append(c)",
+          "to": "[c].concat(line)"
+        }
+      ],
+      "expect": {
+        "violates": "lineBalance"
+      }
+    },
+    {
+      "name": "mutant-slot-kept",
+      "mirrors": "rust/crucible-server/src/listener.rs, SlotPermit::drop without the release of the slot",
+      "replace": [
+        {
+          "from": "pool(free + 1, line)",
+          "to": "pool(free, line)"
+        }
+      ],
+      "expect": {
+        "violates": "slotsBalance"
+      }
+    },
+    {
+      "name": "mutant-slot-kept-without-thread",
+      "mirrors": "rust/crucible-server/src/listener.rs, dispatch_accepted_with without a permit in the task",
+      "replace": [
+        {
+          "from": "pool(if (spawned) free - 1 else free, line)",
+          "to": "pool(free - 1, line)"
+        }
+      ],
+      "expect": {
+        "violates": "slotsBalance"
+      }
+    },
+    {
+      "name": "mutant-place-kept",
+      "mirrors": "rust/crucible-server/src/listener.rs, WaiterPermit::drop without the release of the place",
+      "replace": [
+        {
+          "from": "places' = places + 1,",
+          "to": "places' = places,"
+        }
+      ],
+      "expect": {
+        "violates": "lineBalance"
+      }
+    },
+    {
+      "name": "mutant-place-kept-without-thread",
+      "mirrors": "rust/crucible-server/src/listener.rs, dispatch_accepted_with without a WaiterPermit in the task",
+      "replace": [
+        {
+          "from": "places' = if (spawned) places - 1 else places,",
+          "to": "places' = places - 1,"
+        }
+      ],
+      "expect": {
+        "violates": "lineBalance"
+      }
+    },
+    {
+      "name": "mutant-key-keeps-entry",
+      "mirrors": "rust/crucible-server/src/listener.rs, Unkeyed::keyed without the removal",
+      "replace": [
+        {
+          "from": "items' = if (good) without(items, c) else items,",
+          "to": "items' = items,"
+        }
+      ],
+      "expect": {
+        "violates": "checkedHasNoEntry"
+      }
+    },
+    {
+      "name": "mutant-read-keeps-deadline",
+      "mirrors": "rust/crucible-server/src/listener.rs, handle_with with an on_read that does nothing",
+      "replace": [
+        {
+          "from": "val y = { ...x, timer: false }",
+          "to": "val y = x"
+        }
+      ],
+      "expect": {
+        "violates": "checkedHasNoEntry"
+      }
+    },
+    {
+      "name": "mutant-end-keeps-entry",
+      "mirrors": "rust/crucible-server/src/listener.rs, SlotPermit::drop without Unkeyed::keyed",
+      "replace": [
+        {
+          "from": "items' = without(items, c),",
+          "to": "items' = items,"
+        }
+      ],
+      "expect": {
+        "violates": "closedIsClean"
+      }
+    },
+    {
+      "name": "mutant-end-keeps-deadline",
+      "mirrors": "rust/crucible-server/src/listener.rs, SlotPermit::drop without Deadlines::done",
+      "replace": [
+        {
+          "from": "pc: \"release\", address: 0, old: false, timer: false }",
+          "to": "pc: \"release\", address: 0, old: false }"
+        }
+      ],
+      "expect": {
+        "violates": "closedIsClean"
+      }
+    },
+    {
+      "name": "mutant-submit-unchecked",
+      "mirrors": "rust/crucible-server/src/sched/batch_backend.rs, check_submission that ignores a caller that left",
+      "replace": [
+        {
+          "from": "val left = gone(x)",
+          "to": "val left = false"
+        }
+      ],
+      "expect": {
+        "violates": "pollSeesClose"
+      }
+    },
+    {
+      "name": "mutant-job-runs-on",
+      "mirrors": "rust/crucible-server/src/handler.rs, do_post without the cancel of its jobs",
+      "replace": [
+        {
+          "from": "if (gone(x)) { ...over(x, 0), job: \"stopped\" }",
+          "to": "if (gone(x)) over(x, 0)"
+        }
+      ],
+      "expect": {
+        "violates": "closedIsClean"
+      }
+    }
+  ],
+  "traces": {
+    "check": "code-wide",
+    "out": "traces.itf.jsonl.gz",
+    "n": 300,
+    "steps": 90,
+    "seed": "0x4",
+    "witnesses": [
+      "witnessEvictorServed",
+      "witnessEvictorRefused",
+      "witnessLineMoves",
+      "witnessLaterWaits",
+      "witnessAddressLimit",
+      "witnessCutThenChecked",
+      "witnessCutShort",
+      "witnessHiddenClose",
+      "witnessPlainClose",
+      "witnessLateSubmit",
+      "witnessLastServed",
+      "witnessShort",
+      "witnessNoKey"
+    ]
+  }
+}

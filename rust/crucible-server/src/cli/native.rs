@@ -781,6 +781,16 @@ impl Backend for BackendRef {
     ) -> crate::error::Res<crate::traits::JobRef> {
         self.0.continue_job(first, ids, request, options)
     }
+    fn continue_job_checked(
+        &self,
+        first: &crate::traits::JobRef,
+        ids: &[i64],
+        request: &crate::request::Request,
+        options: &crucible_chat::Dict,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> crate::error::Res<crate::traits::JobRef> {
+        self.0.continue_job_checked(first, ids, request, options, gone)
+    }
     fn context(&self) -> Value {
         self.0.context()
     }
@@ -980,6 +990,28 @@ mod tests {
         fn submit(&self, _ids: &[i64], _request: &Request, _options: &crucible_chat::Dict) -> Res<JobRef> {
             Err(crate::error::Fail::unexpected("RuntimeError", "the fake engine takes no jobs"))
         }
+        fn submit_checked(
+            &self,
+            ids: &[i64],
+            request: &Request,
+            options: &crucible_chat::Dict,
+            gone: &mut dyn FnMut() -> bool,
+        ) -> Res<JobRef> {
+            if gone() {
+                return Err(crate::error::Fail::Gone("BrokenPipeError"));
+            }
+            self.submit(ids, request, options)
+        }
+        fn continue_job_checked(
+            &self,
+            _first: &JobRef,
+            ids: &[i64],
+            request: &Request,
+            options: &crucible_chat::Dict,
+            gone: &mut dyn FnMut() -> bool,
+        ) -> Res<JobRef> {
+            self.submit_checked(ids, request, options, gone)
+        }
         fn context(&self) -> Value {
             Value::Int(512)
         }
@@ -1052,6 +1084,24 @@ mod tests {
             .map(|_| std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap())
             .collect();
         assert_eq!(sockets.len(), 16);
+    }
+
+    /// The defaults of the trait do not look at the client, so the wrapper must forward each checked call.
+    #[test]
+    fn the_http_backend_passes_the_look_at_the_client_to_the_engine() {
+        let backend = BackendRef(Arc::new(FakeEngine { started: Instant::now(), stops: false }));
+        let (request, options) = (Request::new("completion", "crucible", 1, 0), crucible_chat::Dict::new());
+        let first: JobRef = crate::sched::job::SchedJob::new(crucible_chat::Dict::new());
+        let mut looks = 0;
+        let mut gone = || {
+            looks += 1;
+            true
+        };
+        let submitted = backend.submit_checked(&[1], &request, &options, &mut gone);
+        assert!(matches!(submitted, Err(crate::error::Fail::Gone(_))));
+        let continued = backend.continue_job_checked(&first, &[1], &request, &options, &mut gone);
+        assert!(matches!(continued, Err(crate::error::Fail::Gone(_))));
+        assert_eq!(looks, 2);
     }
 
     fn free_port() -> u16 {

@@ -870,7 +870,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
       logit_view_->SetDevice(ws_.logits, stride, std::move(tail_rows));
       return EmitBatchSpecResults(reqs, results, dt);
     } catch (...) {
-      if (stream_.handle) (void)hipStreamSynchronize(stream_.handle);
+      if (stream_.handle) HIP_OK_CLEANUP(hipStreamSynchronize(stream_.handle));
       for (auto& stg : verify_stagings_) if (stg) stg->source = nullptr;
       if (mutated) poisoned_ = true;
       throw;
@@ -999,7 +999,7 @@ class MuseGlimmerGpuSession final : public muse_glimmer::MusePagedSession<MuseGp
       logit_view_->SetDevice(ws_.logits, stride, std::move(tail_rows));
       return EmitBatchSpecResults(reqs, results, dt);
     } catch (...) {
-      if (stream_.handle) (void)hipStreamSynchronize(stream_.handle);
+      if (stream_.handle) HIP_OK_CLEANUP(hipStreamSynchronize(stream_.handle));
       for (auto& stg : verify_stagings_) if (stg) stg->source = nullptr;
       if (mutated) poisoned_ = true;
       throw;

@@ -116,14 +116,18 @@ static __global__ void __launch_bounds__(256) PackedBundleProduct(PackedBundle b
                                      w.in, w.out, rows, col - b.offsets[id], int(blockIdx.y));
 }
 
-template <int K>
+template <int K, int R>
 static __global__ void __launch_bounds__(256) PackedBundleProduct16(PackedBundle b, int rows) {
   const int col = int(blockIdx.x) * kBlock;
   int id = 0;
   while (id + 1 < b.count && col >= b.offsets[id + 1]) ++id;
   const auto w = b.views[id];
-  packed::ProductBlock16<K>(b.outputs[id], b.packed[id], w.tiles, w.sv,
+  if constexpr (K == 35)
+    packed::PhaseProduct<R>(b.outputs[id], b.packed[id], w.tiles, w.sv,
                             w.in, w.out, rows, col - b.offsets[id], int(blockIdx.y));
+  else
+    packed::ProductBlock16<K>(b.outputs[id], b.packed[id], w.tiles, w.sv,
+                              w.in, w.out, rows, col - b.offsets[id], int(blockIdx.y));
 }
 
 template <int K, int R, int Stride>
@@ -142,7 +146,10 @@ inline void LaunchPackedBundle16(PackedBundle b, int in, int rows) {
   PackBundleKernel<8><<<dim3(in / 128, blocks16 * 2, b.count), 8 * 32>>>(b, in, rows);
   HIP_OK(hipGetLastError());
   const int total_blocks = b.offsets[b.count] / kBlock;
-  PackedBundleProduct16<K><<<dim3(total_blocks, blocks16), 256>>>(b, rows);
+  if (K == 35 && rows <= 12)
+    PackedBundleProduct16<35, 12><<<dim3(total_blocks, blocks16), 256>>>(b, rows);
+  else
+    PackedBundleProduct16<K, 16><<<dim3(total_blocks, blocks16), 256>>>(b, rows);
   HIP_OK(hipGetLastError());
 }
 
