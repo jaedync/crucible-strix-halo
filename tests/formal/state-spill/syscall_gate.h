@@ -87,7 +87,8 @@ extern "C" ssize_t write(int fd, const void* data, size_t bytes) {
   return gate::Run(gate::Op::Write, fd, "", 0, [&] { return ::syscall(SYS_write, fd, data, bytes); });
 }
 extern "C" int close(int fd) {
-  return int(gate::Run(gate::Op::Close, fd, "", 0, [&] { return ::syscall(SYS_close, fd); }));
+  static const auto real = reinterpret_cast<int (*)(int)>(::dlsym(RTLD_NEXT, "close"));  // TSan must see that the number is free
+  return int(gate::Run(gate::Op::Close, fd, "", 0, [&] { return long(real(fd)); }));
 }
 extern "C" struct dirent* readdir(DIR* dir) {
   static const auto real = reinterpret_cast<struct dirent* (*)(DIR*)>(::dlsym(RTLD_NEXT, "readdir"));

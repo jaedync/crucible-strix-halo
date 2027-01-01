@@ -612,7 +612,146 @@ void BusyLedgerLockDelaysTheCharge() {
   assert(Ledger(root) == Line(1, 5));
 }
 
-// A log that throws while bytes wait does not end the process at the stop.
+StateFd LedgerFolder(const fs::path& root) {
+  fs::create_directories(root / "kv_pages_v1");
+  return StateFd(::open((root / "kv_pages_v1").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+}
+void Quiet(const std::string&) {}
+
+// Another engine keeps the ledger lock during a whole stop. The bytes that wait stay on the disk in a parked name, and the
+// next engine that has the lock counts them: at its start, at its charge, or at its own stop with no write of its own.
+void LedgerStopParksUnderABusyLock() {
+  for (const std::string next : {"start", "charge", "stop"}) {
+    const fs::path root = NewRoot("ledger-park-" + next);
+    const StateFd folder = LedgerFolder(root);
+    std::optional<KvWriteLedger> last;
+    last.emplace(folder.Get(), Quiet);
+    assert(last->Start(1) == 0);
+    {
+      const StateFd lock = TakeLedgerLock(root);
+      for (int engine = 0; engine < 3; ++engine) {  // equal counts give names that differ
+        KvWriteLedger ledger(folder.Get(), Quiet);
+        assert(ledger.Charge(1, kPayload).day == 0);
+      }
+      assert(Ledger(root).empty() && LedgerStaging(root) == 3);
+    }
+    if (next == "start") assert(last->Start(1) == 3 * kPayload && Ledger(root) == Line(1, 3));
+    if (next == "charge") assert(last->Charge(1, kPayload).bytes == 4 * kPayload);
+    if (next == "stop") last.reset();
+    assert(Ledger(root) == Line(1, next == "charge" ? 4 : 3) && LedgerStaging(root) == 0);
+  }
+}
+
+// The holder of the lock can leave between the last try of a stop and its park. The stop tries the lock once more, so no
+// parked name stays when no other engine runs.
+void LedgerStopTakesItsParkedBytes() {
+  const fs::path root = NewRoot("ledger-park-late");
+  const StateFd folder = LedgerFolder(root);
+  StateFd lock = TakeLedgerLock(root);
+  {
+    KvWriteLedger ledger(folder.Get(), Quiet);
+    ledger.Charge(1, kPayload);
+    before_openat = [&](std::string_view name, int flags) {
+      if ((flags & O_CREAT) && name.starts_with("write-ledger.tmp.0")) lock = StateFd();
+      return 0;
+    };
+  }
+  before_openat = nullptr;
+  assert(!lock.Valid() && Ledger(root) == Line(1, 1) && LedgerStaging(root) == 0);
+}
+
+// No memory at any point of a stop: the count is in the file or in a parked name.
+void LedgerStopSurvivesOom() {
+  long points = 0;
+  for (bool failed = true; failed; ++points) {
+    const fs::path root = NewRoot("ledger-stop-oom");
+    const StateFd folder = LedgerFolder(root);
+    {
+      std::optional<KvWriteLedger> ledger;
+      ledger.emplace(folder.Get(), Quiet);
+      {
+        const StateFd lock = TakeLedgerLock(root);
+        ledger->Charge(1, kPayload);
+        KvWriteLedger(folder.Get(), Quiet).Charge(1, kPayload);
+      }
+      const long before = allocations_failed;
+      allocations_one_shot = true;
+      allocations_left = points;
+      ledger.reset();
+      allocations_left = -1;
+      allocations_one_shot = false;
+      failed = allocations_failed != before;
+    }
+    assert(KvWriteLedger(folder.Get(), Quiet).Start(1) == 2 * kPayload && LedgerStaging(root) == 0);
+  }
+  assert(points > 5);
+}
+
+// A stop with an I/O error parks its bytes too. A parked name of a day that ended leaves with no count, and one of a later
+// day waits for that day. When no name can be made, the log gives the bytes that the count lost.
+void LedgerParkedDays() {
+  const fs::path root = NewRoot("ledger-park-days");
+  const StateFd folder = LedgerFolder(root);
+  before_openat = [](std::string_view name, int) { return name == "write-ledger" ? EMFILE : 0; };
+  for (const uint64_t day : {uint64_t(1), uint64_t(2), uint64_t(3)}) KvWriteLedger(folder.Get(), Quiet).Charge(day, day * kPayload);
+  before_openat = nullptr;
+  assert(LedgerStaging(root) == 3);
+  assert(KvWriteLedger(folder.Get(), Quiet).Start(2) == 2 * kPayload);
+  assert(Ledger(root) == Line(2, 2) && LedgerStaging(root) == 1);
+  assert(KvWriteLedger(folder.Get(), Quiet).Start(3) == 3 * kPayload && LedgerStaging(root) == 0);
+
+  std::vector<std::string> lines;
+  {
+    KvWriteLedger ledger(folder.Get(), [&](const std::string& line) { lines.push_back(line); });
+    before_openat = [](std::string_view name, int) { return name.starts_with("write-ledger") ? ENOSPC : 0; };
+    ledger.Charge(3, kPayload);
+  }
+  before_openat = nullptr;
+  assert(lines.size() == 2 && lines[1] == "kv-pool: write-ledger errno=28 (the stop lost the count of " +
+                                              std::to_string(kPayload) + " bytes)");
+  assert(Ledger(root) == Line(3, 3) && LedgerStaging(root) == 0);
+
+  // A stop after midnight, when another engine counts the new day: the bytes and the parked name of the old day leave.
+  {
+    KvWriteLedger late(folder.Get(), Quiet);
+    assert(late.Start(3) == 3 * kPayload);
+    assert(KvWriteLedger(folder.Get(), Quiet).Charge(4, kPayload).bytes == kPayload);
+    const StateFd lock = TakeLedgerLock(root);
+    KvWriteLedger(folder.Get(), Quiet).Charge(3, kPayload);
+    late.Charge(3, kPayload);
+    assert(LedgerStaging(root) == 1);
+  }
+  assert(Ledger(root) == Line(4, 1) && LedgerStaging(root) == 0);
+}
+
+// Day 0 is no day: a charge of it counts for no day, and a stop writes no line and parks no name for it. A name with day 0
+// that is there already leaves with no count.
+void LedgerIgnoresDayZero() {
+  for (const bool started : {false, true}) {
+    for (const bool busy : {false, true}) {
+      const fs::path root = NewRoot("ledger-day-zero");
+      const StateFd folder = LedgerFolder(root);
+      {
+        const StateFd lock = busy ? TakeLedgerLock(root) : StateFd();
+        KvWriteLedger ledger(folder.Get(), Quiet);
+        if (started) assert(ledger.Start(1) == 0);
+        assert(ledger.Charge(0, kPayload).day == 0);
+      }
+      assert(Ledger(root).empty() && LedgerStaging(root) == 0);
+    }
+  }
+  const fs::path root = NewRoot("ledger-park-zero");
+  const StateFd folder = LedgerFolder(root);
+  const std::string name = "write-ledger.tmp.0" + std::string(20, '0') + "00000000000000004096" + "0";
+  assert(StateFd(::openat(folder.Get(), name.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600)).Valid() && LedgerStaging(root) == 1);
+  { KvWriteLedger(folder.Get(), Quiet).Charge(0, kPayload); }
+  assert(Ledger(root).empty());
+  KvWriteLedger ledger(folder.Get(), Quiet);
+  assert(ledger.Charge(1, kPayload).bytes == kPayload);
+  assert(Ledger(root) == Line(1, 1) && LedgerStaging(root) == 0);
+}
+
+// A log that throws while bytes wait does not end the process at the stop, and the bytes are parked.
 void LedgerStopSurvivesTheLog() {
   const fs::path root = NewRoot("ledger-stop-log");
   fs::create_directories(root / "kv_pages_v1");
@@ -625,7 +764,14 @@ void LedgerStopSurvivesTheLog() {
     try { ledger.Charge(1, kPayload); } catch (const std::runtime_error&) { threw = true; }
     assert(threw && lines == 1);
   }
-  assert(lines == 2 && Ledger(root).empty());
+  assert(lines == 1 && Ledger(root).empty() && LedgerStaging(root) == 1);
+  {
+    KvWriteLedger ledger(folder.Get(), [&](const std::string&) { ++lines; throw std::runtime_error("log"); });
+    before_openat = [](std::string_view name, int) { return name.starts_with("write-ledger") ? ENOSPC : 0; };
+    try { ledger.Charge(1, kPayload); } catch (const std::runtime_error&) {}
+  }
+  before_openat = nullptr;
+  assert(lines == 3);
 }
 
 // A ledger that cannot be read keeps its number: the charge waits and does not write a smaller one.
@@ -1207,6 +1353,7 @@ int main(int argc, char** argv) {
       TEST(LowMemlockReload), TEST(FailedReloadKeepsNewFile), TEST(ReloadDuringRenameLeavesNoPhantom), TEST(ReadErrorKeepsGoodFile),
       TEST(WrongFileLeaves), {"RandomReloadsKeepTheBooks", [] { for (uint32_t s = 1; s <= 12; ++s) RandomReloadsKeepTheBooks(s); }},
       TEST(LedgerAddsAllEngines), TEST(LedgerAddsConcurrentEngines), TEST(RunningEnginesShareTheDailyLimit), TEST(BusyLedgerLockDelaysTheCharge),
+      TEST(LedgerStopParksUnderABusyLock), TEST(LedgerStopTakesItsParkedBytes), TEST(LedgerStopSurvivesOom), TEST(LedgerParkedDays), TEST(LedgerIgnoresDayZero),
       TEST(LedgerReadErrorKeepsTheCount), TEST(LedgerWriteFinishes), TEST(LedgerPartialReadTruncatedAndFsync), TEST(LedgerFollowsTheNewestDay), TEST(LedgerStagingNeverStays),
       TEST(LedgerStopSurvivesTheLog), TEST(ProbeDrmFailsClosedWhenGttUsedIsUnreadable),
       TEST(Sec14RootGuardRejectsUnsafeRoots), TEST(Rsc06FifoDoesNotHangSpillStore),

@@ -141,6 +141,23 @@ void TestLosslessStorage() {
   }
 }
 
+// The storage of a result does not depend on where its first unrounded value is, also at the end of a packed block.
+void TestUnroundedAnywhere() {
+  for (const size_t size : {1, 511, 512, 513, 1024, 1337}) {
+    std::vector<float> rounded(size, 1.0f);
+    assert(VisionTokenRows(rounded).Bytes() == 2 * size);
+    for (size_t at = 0; at < size; ++at) {
+      auto values = rounded;
+      values[at] = std::bit_cast<float>(0x7f800001u);  // a NaN with a low bit
+      const VisionTokenRows rows(values);
+      std::vector<float> copy;
+      rows.AppendTo(copy, 0, size);
+      assert(rows.Bytes() == 4 * size && rows.Bf16().empty());
+      assert(std::memcmp(copy.data(), values.data(), size * sizeof(float)) == 0);
+    }
+  }
+}
+
 void TestLru() {
   // Model recency independently across different byte charges, refresh, bypass and oversized rows.
   std::mt19937 rng(20261230);
@@ -452,6 +469,7 @@ int main() {
   TestAliasCase();
   TestInvalidControls();
   TestLosslessStorage();
+  TestUnroundedAnywhere();
   TestLru();
   TestFlight(false);
   TestFlight(true);
