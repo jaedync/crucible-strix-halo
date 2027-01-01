@@ -348,9 +348,9 @@ class Loader {
       const std::string B = P + "blocks." + std::to_string(i) + ".";
       auto& b = v.blocks[i];
       LinGroup({B + "attn.q_proj", B + "attn.k_proj", B + "attn.v_proj"}, {&b.q, &b.k, &b.v});
-      b.o = LinW(B + "attn.proj");
-      b.fc1 = LinW(B + "mlp.linear_fc1");
-      b.fc2 = LinW(B + "mlp.linear_fc2");
+      LinGroup({B + "attn.proj"}, {&b.o});
+      LinGroup({B + "mlp.linear_fc1"}, {&b.fc1});
+      LinGroup({B + "mlp.linear_fc2"}, {&b.fc2});
       b.bq = bias(B + "attn.q_proj"); b.bk = bias(B + "attn.k_proj"); b.bv = bias(B + "attn.v_proj");
       b.bo = bias(B + "attn.proj"); b.bfc1 = bias(B + "mlp.linear_fc1"); b.bfc2 = bias(B + "mlp.linear_fc2");
       b.n1w = F32(B + "norm1.weight", 0.f); b.n1b = F32(B + "norm1.bias", 0.f);
@@ -358,8 +358,8 @@ class Loader {
     }
     v.mnw = F32(P + "merger.norm.weight", 0.f);
     v.mnb = F32(P + "merger.norm.bias", 0.f);
-    v.m1 = LinW(P + "merger.linear_fc1");
-    v.m2 = LinW(P + "merger.linear_fc2");
+    LinGroup({P + "merger.linear_fc1"}, {&v.m1});
+    LinGroup({P + "merger.linear_fc2"}, {&v.m2});
     v.bm1 = bias(P + "merger.linear_fc1");
     v.bm2 = bias(P + "merger.linear_fc2");
     Run();
@@ -739,21 +739,6 @@ class Loader {
       return;
     }
     LinGroup({p}, {&L}, front_s);
-  }
-
-  Lin LinW(const std::string& p, int front_s = 0, bool force_bf16 = false) {
-    Lin L;
-    if (native_fp8_bf16_ || force_bf16) {
-      const std::string wn = p + ".weight";
-      const auto& ti = Info(wn);
-      if (ti.dtype != "BF16" || ti.shape.size() != 2) ck_.Error(wn, "expected 2D BF16 weight");
-      L.O = int(ti.shape[0]);
-      L.I = int(ti.shape[1]);
-      L.bf16 = reinterpret_cast<uint16_t*>(Raw(wn));
-      return L;
-    }
-    LinGroup({p}, {&L}, front_s);
-    return L;
   }
 
   void QueueRouterHuff(const std::string& gate_name, const std::string& sh_name,
