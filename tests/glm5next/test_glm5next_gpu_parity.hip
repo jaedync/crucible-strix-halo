@@ -2937,6 +2937,17 @@ static void TestPlan1DecodeTurboParity(std::mt19937& rng) {
       CheckParity("ArgmaxRows small and unaligned rows", d_small_id.ToHost() == expected ? 0.0f : 1.0f, 0.0f);
     }
 
+    // Every wave must read the row maximum, not the partial sum of a faster wave.
+    {
+      constexpr int kRows = 8192, kSmall = 256;
+      DevBuf<float> d_flat(std::vector<float>(size_t(kRows) * kSmall, 0.0f)), d_flat_prob(kRows);
+      DevBuf<int> d_flat_id(kRows);
+      hipLaunchKernelGGL(Glm5NextArgmaxRowsKernel, dim3(kRows), dim3(256), 0, nullptr, d_flat.ptr, kRows, kSmall,
+                         d_flat_id.ptr, d_flat_prob.ptr);
+      HIP_CHECK(hipDeviceSynchronize());
+      CheckParity("ArgmaxRows equal logits", d_flat_prob.ToHost() == std::vector<float>(kRows, 1.0f / kSmall) ? 0.0f : 1.0f,
+                  0.0f);
+    }
   }
 
   // 5. Glm5NextWriteTokensKernel (n=1, 16, 32).

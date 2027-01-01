@@ -2317,6 +2317,7 @@ __global__ void __launch_bounds__(256) Glm5NextArgmaxRowsKernel(
   __shared__ int s_i[8];
   __shared__ int s_f[8];
   __shared__ int s_bad[8];
+  __shared__ float s_max;  // apart from s_v, which wave 0 overwrites while other waves still read the maximum
   if (lane == 0) {
     s_v[warp] = best_v;
     s_i[warp] = best_i;
@@ -2337,7 +2338,7 @@ __global__ void __launch_bounds__(256) Glm5NextArgmaxRowsKernel(
         bi = s_i[w];
       }
     }
-    s_v[0] = bv;
+    s_max = bv;
     s_bad[0] = (any_bad || !any_found) ? 1 : 0;
     out_ids[b] = (any_bad || !any_found) ? -1 : bi;
   }
@@ -2347,7 +2348,7 @@ __global__ void __launch_bounds__(256) Glm5NextArgmaxRowsKernel(
     if (tid == 0) out_prob[b] = 0.0f;
     return;
   }
-  const float max_v = s_v[0];
+  const float max_v = s_max;
   float sum_e = 0.0f;
   for (int i = tid; i < vocab; i += 256) {
     const float v = row[i];
