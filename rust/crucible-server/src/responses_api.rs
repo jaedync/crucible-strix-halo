@@ -920,6 +920,8 @@ impl IncompleteReason {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct TerminalOutcome {
+    /// The parser accepted every call of the reply, so the end of the output did not cut a call.
+    whole_calls: bool,
     reason: Option<IncompleteReason>,
     status: &'static str,
     event: &'static str,
@@ -942,10 +944,11 @@ fn terminal_outcome(finish_reason: Option<&str>, out: &OutView) -> TerminalOutco
     } else {
         None
     };
+    let whole_calls = finish_reason == Some("tool_calls");
     if reason.is_some() {
-        TerminalOutcome { reason, status: "incomplete", event: "response.incomplete" }
+        TerminalOutcome { whole_calls, reason, status: "incomplete", event: "response.incomplete" }
     } else {
-        TerminalOutcome { reason: None, status: "completed", event: "response.completed" }
+        TerminalOutcome { whole_calls, reason: None, status: "completed", event: "response.completed" }
     }
 }
 
@@ -956,7 +959,9 @@ fn is_malformed_call(arguments: &str) -> bool {
 /// The final status of one output item, shared by streaming `done()` and non-streaming `reply()`.
 fn item_done_status(kind: Kind, arguments: Option<&str>, is_last: bool, outcome: TerminalOutcome) -> &'static str {
     let malformed = kind == Kind::FunctionCall && arguments.is_some_and(is_malformed_call);
-    if malformed || (is_last && outcome.is_incomplete()) { "incomplete" } else { "completed" }
+    // The limit can come right after a whole call. A client must still see that it can run the call.
+    let cut = is_last && outcome.is_incomplete() && !(kind == Kind::FunctionCall && outcome.whole_calls);
+    if malformed || cut { "incomplete" } else { "completed" }
 }
 
 /// Write one SSE event at the next sequence number, advancing only after a successful write.
@@ -1051,7 +1056,9 @@ impl ResponsesSink {
     /// assigning the final status, so a token limit marks the channel that was actually cut.
     fn leading_items(message: &Value, out: &OutView) -> (Vec<Value>, usize) {
         let mut items = Vec::new();
-        let Some(thought) = text_of(message, "reasoning_content") else { return (items, 0) };
+        // The original thoughts, so that the items have the text of the stream and the sites fit.
+        let original = out.reasoning.as_deref().filter(|thought| !thought.is_empty());
+        let Some(thought) = original.or_else(|| text_of(message, "reasoning_content")) else { return (items, 0) };
         let text = text_of(message, "content").unwrap_or("");
         let (mut content_at, mut thought_at) = (0, 0);
         for &(next_text, next_thought) in &out.reasoning_sites {

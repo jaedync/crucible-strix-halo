@@ -1,0 +1,647 @@
+{
+  "spec": "responsesApiStream.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "65933a2ae9897de00d0e2431de006fc012dc6aa3",
+  "covers": [
+    {
+      "path": "rust/crucible-server/src/responses_api.rs",
+      "what": "95-168,715-826,828-1496: refused fields, conversion, usage, items, ResponsesSink, statuses and errors"
+    },
+    {
+      "path": "rust/crucible-server/src/responses_api/tools.rs",
+      "what": "83-130: echoed tools and applied strict flags"
+    },
+    {
+      "path": "rust/crucible-server/src/wire.rs",
+      "what": "26-63,87-160: HTTP, SSE framing and the sites of OutView"
+    },
+    {
+      "path": "rust/crucible-server/src/handler.rs",
+      "what": "736-768,810-1034,1048-1116: errors, refusal, submit, read, finish and settlement"
+    },
+    {
+      "path": "rust/crucible-server/src/handler/requests.rs",
+      "what": "115-209: registration, settlement and cancellation"
+    },
+    {
+      "path": "rust/crucible-server/src/active_requests.rs",
+      "what": "135-198: the list of active requests"
+    },
+    {
+      "path": "rust/crucible-server/src/response.rs",
+      "what": "278-495,585-700,757-769,835-1175: deltas, sites of thoughts, finish, usage and JSON"
+    },
+    {
+      "path": "rust/crucible-server/src/response/inkling.rs",
+      "what": "22-51: Inkling 2 channels"
+    },
+    {
+      "path": "rust/crucible-server/src/response/muse_glimmer.rs",
+      "what": "19-46: Muse-Glimmer channels"
+    },
+    {
+      "path": "rust/crucible-server/src/service.rs",
+      "what": "295-323: event validation"
+    },
+    {
+      "path": "rust/crucible-server/src/traits.rs",
+      "what": "29-58,96-114,277-347: job, backend and tokenizer contracts"
+    },
+    {
+      "path": "rust/crucible-chat/src/thinking.rs",
+      "what": "46-114,166-180: splitter and end token"
+    },
+    {
+      "path": "rust/crucible-chat/src/nemochonk/output.rs",
+      "what": "294-319,362-375: repeated thoughts"
+    },
+    {
+      "path": "rust/crucible-chat/src/tools/stream.rs",
+      "what": "227-262,340-348,446-450,505-535: argument fragments"
+    },
+    {
+      "path": "docs/OPENAI_CLIENTS.md",
+      "what": "176-207: the public contract of /v1/responses"
+    }
+  ],
+  "invariants": [
+    "sequence",
+    "startOnce",
+    "headerBoundary",
+    "itemIndices",
+    "partBoundary",
+    "liveDeltas",
+    "doneText",
+    "doneOrder",
+    "terminalOrder",
+    "terminalItems",
+    "streamItems",
+    "jsonItems",
+    "cutCallText",
+    "resultParity",
+    "terminalReason",
+    "itemStatus",
+    "callTiming",
+    "usage",
+    "errorTerminal",
+    "dropSilent",
+    "stateless",
+    "cleanup"
+  ],
+  "checks": [
+    {
+      "name": "fixed",
+      "why": "The fixed code: both formats give the same items for each plan and each interrupt.",
+      "expect": "pass"
+    },
+    {
+      "name": "survivor-malformed",
+      "why": "The check for malformed arguments has no effect on these streams. A call that the end cuts is always the last item of an incomplete response, and the parser accepts every other call. It stays as a second barrier.",
+      "replace": [
+        {
+          "from": "if (malformed or cut)",
+          "to": "if (cut)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-skip-number",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:971 Advance the sequence number by two.",
+      "replace": [
+        {
+          "from": "seq: q.seq + 1 }",
+          "to": "seq: q.seq + 2 }"
+        }
+      ],
+      "expect": {
+        "violates": "sequence"
+      }
+    },
+    {
+      "name": "mutant-restart-error",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1446 Number the error event from zero.",
+      "replace": [
+        {
+          "from": "emit(s, \"error\", -1, none)",
+          "to": "emit({ ...s, seq: 0 }, \"error\", -1, none)"
+        }
+      ],
+      "expect": {
+        "violates": "sequence"
+      }
+    },
+    {
+      "name": "mutant-restart",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1137 Remove the guard of the first event.",
+      "replace": [
+        {
+          "from": "if (q.started) q else {",
+          "to": "if (false) q else {"
+        }
+      ],
+      "expect": {
+        "violates": "startOnce"
+      }
+    },
+    {
+      "name": "mutant-no-progress",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1144 Omit response.in_progress.",
+      "replace": [
+        {
+          "from": "    emit(created, \"in_progress\", -1, none)",
+          "to": "    created"
+        }
+      ],
+      "expect": {
+        "violates": "startOnce"
+      }
+    },
+    {
+      "name": "mutant-early-headers",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:941 Send headers before a strict call can fail.",
+      "replace": [
+        {
+          "from": "headers: s.p.profile != \"strict\"",
+          "to": "headers: true"
+        }
+      ],
+      "expect": {
+        "violates": "headerBoundary"
+      }
+    },
+    {
+      "name": "mutant-wrong-index",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1162 Announce each item at the next output index.",
+      "replace": [
+        {
+          "from": "emit(held, \"item.added\", i,",
+          "to": "emit(held, \"item.added\", i + 1,"
+        }
+      ],
+      "expect": {
+        "violates": "itemIndices"
+      }
+    },
+    {
+      "name": "mutant-no-part",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1168 Omit response.content_part.added.",
+      "replace": [
+        {
+          "from": "if (k == \"call\") added else emit(added",
+          "to": "if (true) added else emit(added"
+        }
+      ],
+      "expect": {
+        "violates": "liveDeltas"
+      }
+    },
+    {
+      "name": "mutant-no-part-done",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1236,1257 Omit response.content_part.done.",
+      "replace": [
+        {
+          "from": "if (x.kind == \"call\") data else emit(data",
+          "to": "if (true) data else emit(data"
+        }
+      ],
+      "expect": {
+        "violates": "partBoundary"
+      }
+    },
+    {
+      "name": "mutant-open-text",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1352 Keep the message open when a call starts.",
+      "replace": [
+        {
+          "from": "fragment(openItem(closeText(q), \"call\"), x)",
+          "to": "fragment(openItem(q, \"call\"), x)"
+        }
+      ],
+      "expect": {
+        "violates": "liveDeltas"
+      }
+    },
+    {
+      "name": "mutant-split-item",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1288 Open a new item for each delta.",
+      "replace": [
+        {
+          "from": "val reuse = active >= 0",
+          "to": "val reuse = false"
+        }
+      ],
+      "expect": {
+        "violates": "streamItems"
+      }
+    },
+    {
+      "name": "mutant-last-delta",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1297 Keep only the last delta of an item.",
+      "replace": [
+        {
+          "from": "pieces: slot.pieces.append(x)",
+          "to": "pieces: [x]"
+        }
+      ],
+      "expect": {
+        "violates": "doneText"
+      }
+    },
+    {
+      "name": "mutant-early-done",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1203 Close an item before a lower item.",
+      "replace": [
+        {
+          "from": "if (stage == \"pending\" and r.go)",
+          "to": "if (stage == \"pending\")"
+        }
+      ],
+      "expect": {
+        "violates": "doneOrder"
+      }
+    },
+    {
+      "name": "mutant-open-end",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1386 End the response with open items.",
+      "replace": [
+        {
+          "from": "range(0, n).foldl(released",
+          "to": "range(0, 0).foldl(released"
+        }
+      ],
+      "expect": {
+        "violates": "terminalOrder"
+      }
+    },
+    {
+      "name": "mutant-terminal-event",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:949 Name each terminal event response.completed.",
+      "replace": [
+        {
+          "from": "emit(shut, sse.status, -1, none)",
+          "to": "emit(shut, \"completed\", -1, none)"
+        }
+      ],
+      "expect": {
+        "violates": "terminalOrder"
+      }
+    },
+    {
+      "name": "mutant-stale-output",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1277 Keep the first form of each item in the terminal response.",
+      "replace": [
+        {
+          "from": "xs.append({ kind: x.kind, pieces: x.pieces, status: x.status })",
+          "to": "xs.append({ kind: x.kind, pieces: [], status: \"in_progress\" })"
+        }
+      ],
+      "expect": {
+        "violates": "terminalItems"
+      }
+    },
+    {
+      "name": "mutant-late-thought",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/response.rs:773 Defect 1. Do not record the place of a thought after text.",
+      "replace": [
+        {
+          "from": "if (known) w else",
+          "to": "if (true) w else"
+        }
+      ],
+      "expect": {
+        "violates": "jsonItems"
+      }
+    },
+    {
+      "name": "mutant-strip-thought",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1060 Defect 2. Use the stripped thought of the chat message.",
+      "replace": [
+        {
+          "from": "{ ...marked, thought: w.thought.append(x) }",
+          "to": "{ ...marked, thought: if (x == \"space\") w.thought else w.thought.append(x) }"
+        }
+      ],
+      "expect": {
+        "violates": "jsonItems"
+      }
+    },
+    {
+      "name": "mutant-cut-call",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:963 Defect 3. Mark a whole call at the token limit incomplete.",
+      "replace": [
+        {
+          "from": " and not(k == \"call\" and wholeCalls)",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "itemStatus"
+      }
+    },
+    {
+      "name": "mutant-blank-thought",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/response.rs:770 Defect 4. Record a place for a thought without text.",
+      "replace": [
+        {
+          "from": "else if (x == \"text\") { ...w, text: w.text.append(\"text\") }",
+          "to": "else if (x == \"blank\") marked else if (x == \"text\") { ...w, text: w.text.append(\"text\") }"
+        }
+      ],
+      "expect": {
+        "violates": "jsonItems"
+      }
+    },
+    {
+      "name": "mutant-every-item",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:963 Mark each open item of an incomplete response incomplete.",
+      "replace": [
+        {
+          "from": "last and reason != \"\"",
+          "to": "reason != \"\""
+        }
+      ],
+      "expect": {
+        "violates": "itemStatus"
+      }
+    },
+    {
+      "name": "mutant-json-status",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1434 Mark each JSON item completed.",
+      "replace": [
+        {
+          "from": "i == whole.length() - 1, limitReason",
+          "to": "false, limitReason"
+        }
+      ],
+      "expect": {
+        "violates": "resultParity"
+      }
+    },
+    {
+      "name": "mutant-json-filter",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:942 Report a content filter in JSON for a call that EOS cut.",
+      "replace": [
+        {
+          "from": "limitReason, calls) }))",
+          "to": "reason, calls) }))"
+        },
+        {
+          "from": "json: result(items, limitReason, u)",
+          "to": "json: result(items, reason, u)"
+        }
+      ],
+      "expect": {
+        "violates": "cutCallText"
+      }
+    },
+    {
+      "name": "mutant-limit-reason",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:940 Report the token limit as a content filter.",
+      "replace": [
+        {
+          "from": "if (atLimit) \"max_output_tokens\"",
+          "to": "if (atLimit) \"content_filter\""
+        }
+      ],
+      "expect": {
+        "violates": "terminalReason"
+      }
+    },
+    {
+      "name": "mutant-complete-cut",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:942 Complete a response after EOS cut its streamed call.",
+      "replace": [
+        {
+          "from": "\"content_filter\" else limitReason",
+          "to": "\"\" else limitReason"
+        }
+      ],
+      "expect": {
+        "violates": "terminalReason"
+      }
+    },
+    {
+      "name": "mutant-lose-argument",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1370 Drop the delta of the argument value.",
+      "replace": [
+        {
+          "from": "else if (x == \"arg\") fragment(q, \"arg\")",
+          "to": "else if (x == \"arg\") q"
+        }
+      ],
+      "expect": {
+        "violates": "callTiming"
+      }
+    },
+    {
+      "name": "mutant-drop-usage",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1324 Ignore the usage chunk.",
+      "replace": [
+        {
+          "from": "val sse = result(sent, reason, u)",
+          "to": "val sse = result(sent, reason, empty.usage)"
+        }
+      ],
+      "expect": {
+        "violates": "usage"
+      }
+    },
+    {
+      "name": "mutant-lose-reasoning",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:815 Lose the count of reasoning tokens.",
+      "replace": [
+        {
+          "from": "reasoning: q.thoughts",
+          "to": "reasoning: 0"
+        }
+      ],
+      "expect": {
+        "violates": "usage"
+      }
+    },
+    {
+      "name": "mutant-lose-cache",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:814 Lose the count of cached tokens.",
+      "replace": [
+        {
+          "from": "cached: cached(p), output: q.tokens",
+          "to": "cached: 0, output: q.tokens"
+        }
+      ],
+      "expect": {
+        "violates": "usage"
+      }
+    },
+    {
+      "name": "mutant-silent-error",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:1443 Omit the error event.",
+      "replace": [
+        {
+          "from": "if (s.headers and how != \"drop\") emit",
+          "to": "if (false) emit"
+        }
+      ],
+      "expect": {
+        "violates": "errorTerminal"
+      }
+    },
+    {
+      "name": "mutant-cancel-status",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler/requests.rs:198 Report an API cancellation as an engine fault.",
+      "replace": [
+        {
+          "from": "if (how == \"cancel\") 499",
+          "to": "if (how == \"cancel\") 503"
+        }
+      ],
+      "expect": {
+        "violates": "errorTerminal"
+      }
+    },
+    {
+      "name": "mutant-drop-error",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:748 Send an error after a disconnect.",
+      "replace": [
+        {
+          "from": "if (s.headers and how != \"drop\") emit",
+          "to": "if (s.headers) emit"
+        }
+      ],
+      "expect": {
+        "violates": "dropSilent"
+      }
+    },
+    {
+      "name": "mutant-accept-state",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/responses_api.rs:125 Accept a request that needs stored state.",
+      "replace": [
+        {
+          "from": "fault: input.inputs[0], pc: \"done\", status: 400",
+          "to": "fault: input.inputs[0], listed: true, pc: \"submit\""
+        }
+      ],
+      "expect": {
+        "violates": "stateless"
+      }
+    },
+    {
+      "name": "mutant-leak-entry",
+      "base": "fixed",
+      "mirrors": "rust/crucible-server/src/handler.rs:1109 Keep the request in the list when its end goes out.",
+      "replace": [
+        {
+          "from": "pc: \"done\", listed: false, status: 200",
+          "to": "pc: \"done\", listed: true, status: 200"
+        }
+      ],
+      "expect": {
+        "violates": "cleanup"
+      }
+    }
+  ],
+  "traces": {
+    "check": "fixed",
+    "out": "traces.itf.jsonl.gz",
+    "n": 256,
+    "steps": 13,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLateThoughtInkling",
+      "witnessLateThoughtMuse",
+      "witnessLateThoughtNative",
+      "witnessReopenInkling",
+      "witnessReopenMuse",
+      "witnessReopenNative",
+      "witnessSpace",
+      "witnessSpaceBefore",
+      "witnessSpaceAfter",
+      "witnessSpaceLimit",
+      "witnessCallLimit",
+      "witnessCallsLimit",
+      "witnessCallTextLimit",
+      "witnessStrictCallLimit",
+      "witnessBlankLast",
+      "witnessBlankMiddle",
+      "witnessBlankOnly",
+      "witnessBlankFirst",
+      "witnessPending",
+      "witnessPendingText",
+      "witnessStrictCall",
+      "witnessStrictCutLimit",
+      "witnessStrictCutEos",
+      "witnessStrictCutHead",
+      "witnessNativeSource",
+      "witnessNativeCall",
+      "witnessInklingCall",
+      "witnessMuseCall",
+      "witnessInklingHeld",
+      "witnessMuseHeld",
+      "witnessEmpty",
+      "witnessEmptyLimit",
+      "witnessThoughtLimit",
+      "witnessRefusedPreviousResponseId",
+      "witnessRefusedConversation",
+      "witnessRefusedPrompt",
+      "witnessRefusedStore",
+      "witnessRefusedBackground",
+      "witnessRefusedTruncation",
+      "witnessCancelSubmit",
+      "witnessCancelHeaders",
+      "witnessCancelStrict",
+      "witnessCancelThought",
+      "witnessCancelText",
+      "witnessCancelCall",
+      "witnessCancelPending",
+      "witnessCancelFinish",
+      "witnessDropSubmit",
+      "witnessDropHeaders",
+      "witnessDropStrict",
+      "witnessDropThought",
+      "witnessDropText",
+      "witnessDropCall",
+      "witnessDropPending",
+      "witnessDropFinish",
+      "witnessErrorSubmit",
+      "witnessErrorHeaders",
+      "witnessErrorStrict",
+      "witnessErrorThought",
+      "witnessErrorText",
+      "witnessErrorCall",
+      "witnessErrorPending",
+      "witnessErrorFinish"
+    ]
+  }
+}
