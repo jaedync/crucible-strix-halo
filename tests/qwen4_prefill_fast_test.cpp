@@ -22,8 +22,10 @@ using namespace crucible;
 
 void TestMoeTileAndPcThresholds() {
 #ifdef QWEN4_MODEL_TARGET
-  static_assert(kPrefillMoeTileRows == 3072);
-  static_assert(!PrefillMoeTileLaunch(3071));
+  static_assert(kPrefillMoeTileRows == 1024);
+  static_assert(!PrefillMoeTileLaunch(1023));
+  static_assert(PrefillMoeTileLaunch(1024));
+  static_assert(PrefillMoeTileLaunch(2048));
   static_assert(PrefillMoeTileLaunch(3072));
   static_assert(PrefillMoeTileLaunch(3669));
   static_assert(PrefillMoeTileLaunch(4096));
@@ -49,7 +51,7 @@ void TestMoeTileAndPcThresholds() {
 void TestPrefillExpertOrder() {
 #ifdef QWEN4_MODEL_TARGET
   std::mt19937 rng(47);
-  for (int rows : {3072, 4096, 5079, 16384, 32768}) {
+  for (int rows : {1024, 1025, 2048, 3071, 3072, 4096, 5079, 16384, 32768}) {
     for (int top_k : {1, kTopK, 32}) {
       std::vector<int> counts(kExperts);
       std::vector<int> order(kExperts);
