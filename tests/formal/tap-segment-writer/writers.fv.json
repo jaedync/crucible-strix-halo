@@ -1,0 +1,475 @@
+{
+  "spec": "writers.qnt",
+  "quint": "0.33.1",
+  "invariants": [
+    "committedIsReadable",
+    "commitsStay",
+    "indexShape",
+    "fullSegmentsAreSealed",
+    "capHolds",
+    "recoverLeavesOnlyCommits",
+    "freshAppendIsNeverRefused",
+    "indexComesFirst",
+    "aloneIsNeverRefused"
+  ],
+  "syncCommit": "9527781",
+  "covers": [
+    {
+      "path": "engine/runtime/tap_segment_writer.h",
+      "what": "TapSegmentWriter: the constructor, Append, Flush, Close, Recover and their private functions. UnpackTsi2Index gives the index rules."
+    },
+    {
+      "path": "tools/spec_train/segment.py",
+      "what": "Store.append, _seal_previous and snapshot: a Python writer follows the rules of a C++ writer with groups of 1 record."
+    }
+  ],
+  "checks": [
+    {
+      "name": "code",
+      "why": "The code as it is: two writers, groups of 1 and 2, 4 appends and 1 stop inside a call. Every property holds.",
+      "expect": "pass"
+    },
+    {
+      "name": "two-cuts",
+      "why": "3 appends with 2 stops inside calls.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 3"
+        },
+        {
+          "from": "MAX_CUTS = 1",
+          "to": "MAX_CUTS = 2"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "long-records",
+      "why": "A record can fill a segment, so records of two writers can end at the same place with other starts.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 3"
+        },
+        {
+          "from": "SIZES = Set(2, 3)",
+          "to": "SIZES = Set(2, 3, 5)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "long-groups",
+      "why": "Groups of 1 and 3 records of one size.",
+      "replace": [
+        {
+          "from": "GROUPS = Set(1, 2)",
+          "to": "GROUPS = Set(1, 3)"
+        },
+        {
+          "from": "CAPS = Set(5)",
+          "to": "CAPS = Set(6)"
+        },
+        {
+          "from": "SIZES = Set(2, 3)",
+          "to": "SIZES = Set(2)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "two-caps",
+      "why": "The writers have other values of max_segment_bytes, so one rolls over while the other still writes to the old segment.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 3"
+        },
+        {
+          "from": "CAPS = Set(5)",
+          "to": "CAPS = Set(4, 5)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "one-writer",
+      "why": "One writer with 6 appends and 2 stops. No group is refused for another writer.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 6"
+        },
+        {
+          "from": "MAX_CUTS = 1",
+          "to": "MAX_CUTS = 2"
+        },
+        {
+          "from": "WRITERS = Set(\"a\", \"b\")",
+          "to": "WRITERS = Set(\"a\")"
+        },
+        {
+          "from": "MAX_ROWS = 4",
+          "to": "MAX_ROWS = 5"
+        },
+        {
+          "from": "BUDGET = 1108",
+          "to": "BUDGET = 1500"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "before",
+      "why": "The code of commit 2c66375, with no fix: a flush writes an old index over the commit of another writer.",
+      "replace": [
+        {
+          "from": "pure val FIX_FLUSH_INDEX = true",
+          "to": "pure val FIX_FLUSH_INDEX = false"
+        },
+        {
+          "from": "pure val FIX_BUFFER_CHECK = true",
+          "to": "pure val FIX_BUFFER_CHECK = false"
+        },
+        {
+          "from": "pure val FIX_REOPEN = true",
+          "to": "pure val FIX_REOPEN = false"
+        },
+        {
+          "from": "pure val FIX_RESEAL = true",
+          "to": "pure val FIX_RESEAL = false"
+        },
+        {
+          "from": "pure val FIX_CUT_FIRST = true",
+          "to": "pure val FIX_CUT_FIRST = false"
+        },
+        {
+          "from": "pure val FIX_FAILED_WRITE = true",
+          "to": "pure val FIX_FAILED_WRITE = false"
+        },
+        {
+          "from": "pure val FIX_STUCK = true",
+          "to": "pure val FIX_STUCK = false"
+        },
+        {
+          "from": "pure val FIX_STAGING = true",
+          "to": "pure val FIX_STAGING = false"
+        }
+      ],
+      "expect": {
+        "violates": "commitsStay"
+      }
+    },
+    {
+      "name": "before-flush-index",
+      "why": "F1. Flush and Close do not compare the index with the one of the group. The commits of another writer leave the index.",
+      "replace": [
+        {
+          "from": "pure val FIX_FLUSH_INDEX = true",
+          "to": "pure val FIX_FLUSH_INDEX = false"
+        }
+      ],
+      "expect": {
+        "violates": "commitsStay"
+      }
+    },
+    {
+      "name": "before-buffer-check",
+      "why": "F2 and F3. Two writers buffer at the same place, or Recover of one removes the segment of the other. The flush publishes rows for bytes that are not there.",
+      "replace": [
+        {
+          "from": "pure val FIX_BUFFER_CHECK = true",
+          "to": "pure val FIX_BUFFER_CHECK = false"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "before-reopen",
+      "why": "F3. After a failed write, Recover of another writer removes the open file. The next record goes into the file without a name, and its flush is refused.",
+      "replace": [
+        {
+          "from": "pure val FIX_REOPEN = true",
+          "to": "pure val FIX_REOPEN = false"
+        }
+      ],
+      "expect": {
+        "violates": "freshAppendIsNeverRefused"
+      }
+    },
+    {
+      "name": "before-reseal",
+      "why": "F4. The write of a rollover seals the full segment. Before its flush, a smaller record of another writer comes to that segment, and its process stops.",
+      "replace": [
+        {
+          "from": "pure val FIX_RESEAL = true",
+          "to": "pure val FIX_RESEAL = false"
+        }
+      ],
+      "expect": {
+        "violates": "fullSegmentsAreSealed"
+      }
+    },
+    {
+      "name": "before-cut-first",
+      "why": "F2. The code cut the old tail after the write. A kill leaves the header of the same record in front of other bytes.",
+      "replace": [
+        {
+          "from": "pure val FIX_CUT_FIRST = true",
+          "to": "pure val FIX_CUT_FIRST = false"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "before-failed-write",
+      "why": "F5. A failed write leaves a part of its record behind the group.",
+      "replace": [
+        {
+          "from": "pure val FIX_FAILED_WRITE = true",
+          "to": "pure val FIX_FAILED_WRITE = false"
+        },
+        {
+          "from": "WRITERS = Set(\"a\", \"b\")",
+          "to": "WRITERS = Set(\"a\")"
+        }
+      ],
+      "expect": {
+        "violates": "aloneIsNeverRefused"
+      }
+    },
+    {
+      "name": "before-staging",
+      "why": "F7. A killed publish leaves its staging file for ever.",
+      "replace": [
+        {
+          "from": "pure val FIX_STAGING = true",
+          "to": "pure val FIX_STAGING = false"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "mutant-append-skips-end-check",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1061 Append without VerifyBufferedEndLocked",
+      "replace": [
+        {
+          "from": "SIZES = Set(2, 3)",
+          "to": "SIZES = Set(2, 3, 5)"
+        },
+        {
+          "from": "else if (buffered and FIX_BUFFER_CHECK and not(endIsMine(s.d, old)))",
+          "to": "else if (buffered and FIX_BUFFER_CHECK and not(true))"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "survivor-append-index-check",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1061 Append without VerifyUnchangedIndexLocked",
+      "why": "The end check of Append and the index check of the flush cover it. The check gives the caller the right message early.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 3"
+        },
+        {
+          "from": "(buffered and s.d.rows != old.committed)",
+          "to": "(buffered and s.d.rows != s.d.rows)"
+        }
+      ],
+      "expect": "pass"
+    },
+    {
+      "name": "mutant-end-check-skips-name",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1353 without ActiveSegmentIsInStoreLocked",
+      "replace": [
+        {
+          "from": "not(if (endIsMine(s.d, m)) headersAreMine(s.d, m) else false)) failedFlush",
+          "to": "not(if (not(m.named)) true else if (endIsMine(s.d, m)) headersAreMine(s.d, m) else false)) failedFlush"
+        },
+        {
+          "from": "FIX_BUFFER_CHECK and not(endIsMine(s.d, old)))",
+          "to": "FIX_BUFFER_CHECK and old.named and not(endIsMine(s.d, old)))"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      },
+      "why": "The unlinked file still has the bytes of the group, so its end and its headers are right."
+    },
+    {
+      "name": "mutant-end-check-skips-size",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1353 without the file size",
+      "replace": [
+        {
+          "from": "m.named and d.data.get(m.fd).length() == endOf(lastOf(m.pending))",
+          "to": "m.named and d.data.get(m.fd).length() >= lastOf(m.pending).off + 1"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-no-header-check",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1361 a flush without VerifyBufferedHeadersLocked",
+      "replace": [
+        {
+          "from": "if (endIsMine(s.d, m)) headersAreMine(s.d, m) else false)) failedFlush",
+          "to": "if (endIsMine(s.d, m)) true else false)) failedFlush"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-first-header-only",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1361 only the header of the first record",
+      "replace": [
+        {
+          "from": "GROUPS = Set(1, 2)",
+          "to": "GROUPS = Set(3)"
+        },
+        {
+          "from": "MAX_CUTS = 1",
+          "to": "MAX_CUTS = 0"
+        },
+        {
+          "from": "    elems(m.pending).forall(e => d.data.get(e.seg)[e.off]",
+          "to": "    Set(m.pending[0]).forall(e => d.data.get(e.seg)[e.off]"
+        }
+      ],
+      "expect": {
+        "violates": "committedIsReadable"
+      }
+    },
+    {
+      "name": "mutant-append-keeps-old-index",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1061 Append without RefreshLocked",
+      "replace": [
+        {
+          "from": "{ ...old, committed: s.d.rows }",
+          "to": "old"
+        },
+        {
+          "from": "pure val FIX_FLUSH_INDEX = true",
+          "to": "pure val FIX_FLUSH_INDEX = false"
+        }
+      ],
+      "expect": {
+        "violates": "commitsStay"
+      }
+    },
+    {
+      "name": "mutant-budget-skips-group",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1204 without pending_segment_bytes",
+      "replace": [
+        {
+          "from": "128 * (chunks(rows) + len)",
+          "to": "128 * (chunks(m.committed) + len)"
+        }
+      ],
+      "expect": {
+        "violates": "capHolds"
+      }
+    },
+    {
+      "name": "mutant-budget-skips-index",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1204 without next_index",
+      "replace": [
+        {
+          "from": "+ len) + 12 + 24 * n > BUDGET",
+          "to": "+ len) > BUDGET"
+        }
+      ],
+      "expect": {
+        "violates": "capHolds"
+      }
+    },
+    {
+      "name": "mutant-recover-keeps-orphan",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1028 without RemoveOrphanSegmentLocked",
+      "replace": [
+        {
+          "from": "there: sealed.there.exclude(Set(orphan))",
+          "to": "there: sealed.there"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "mutant-recover-keeps-tail",
+      "mirrors": "engine/runtime/tap_segment_writer.h:1028 without SealCommittedSegmentLocked",
+      "replace": [
+        {
+          "from": "val sealed = if (rows.length() > 0) seal(s.d, lastOf(rows)) else s.d",
+          "to": "val sealed = s.d"
+        }
+      ],
+      "expect": {
+        "violates": "recoverLeavesOnlyCommits"
+      }
+    },
+    {
+      "name": "traces-base",
+      "why": "The variant for the traces: the code with more appends, cuts and bytes, and groups of up to 3 records. The check shows that a run reaches a segment file without a name.",
+      "replace": [
+        {
+          "from": "MAX_APPENDS = 4",
+          "to": "MAX_APPENDS = 14"
+        },
+        {
+          "from": "MAX_CUTS = 1",
+          "to": "MAX_CUTS = 5"
+        },
+        {
+          "from": "GROUPS = Set(1, 2)",
+          "to": "GROUPS = Set(1, 2, 3)"
+        },
+        {
+          "from": "CAPS = Set(5)",
+          "to": "CAPS = Set(4, 5)"
+        },
+        {
+          "from": "BUDGET = 1108",
+          "to": "BUDGET = 1790"
+        },
+        {
+          "from": "MAX_SEGMENT = 5",
+          "to": "MAX_SEGMENT = 9"
+        }
+      ],
+      "expect": {
+        "violates": "witnessUnnamedFile"
+      }
+    }
+  ],
+  "traces": {
+    "check": "traces-base",
+    "out": "writers.itf.jsonl.gz",
+    "n": 150,
+    "steps": 45,
+    "seed": "0x5eed",
+    "witnesses": [
+      "witnessLostGroup",
+      "witnessUnnamedFile",
+      "witnessThirdSegment",
+      "witnessTwoGroups",
+      "witnessFullIndex",
+      "witnessBudget"
+    ]
+  }
+}

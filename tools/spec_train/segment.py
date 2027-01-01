@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from . import dct
-from .files import atomic, directory, exact, regular, reject_canary
+from .files import atomic, directory, exact, regular, reject_canary, sync_folder
 
 CAP = 4 << 30
 MAX_INDEX = 64 << 20
@@ -208,12 +208,15 @@ class Store:
         self.folder = Path(folder)
         self.index = self.folder / 'index.tsi2'
         self.max_bytes = max_bytes
-        with directory(self.folder, create=True) as fd:
+        with directory(self.folder, create=True, sync_names=True) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
             if not os.path.lexists(self.index):
                 if any(self.folder.glob('*.tsv2')):
                     raise ValueError("Missing TSV2 commit index")
                 self._publish(INDEX)
+            else:
+                # The process that renamed this index can be killed before its fsync of the folder.
+                sync_folder(fd)
             self._refresh()
 
     def _refresh(self):
@@ -245,10 +248,12 @@ class Store:
         """Discard the final uncommitted tail without appending another record."""
         with directory(self.folder) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            # A different writer can publish a new commit after this store opens.
+            # A different writer can publish a new commit after this store opens, with a
+            # kill before its fsync of the folder.
             self._refresh()
             if self.entries:
                 self._seal_previous()
+            sync_folder(fd)
 
     def _publish(self, data):
         with atomic(self.index) as stream:
@@ -275,7 +280,9 @@ class Store:
                 raise ValueError("Truncated committed record")
             if size > end:
                 stream.truncate(end)
-                os.fdatasync(stream.fileno())
+            # An earlier cut of this tail can wait for its sync. Nobody cuts a segment again
+            # when it is not the last one.
+            os.fdatasync(stream.fileno())
 
     def append(self, trace, taps, *, window=2048):
         head, body, tail, crc = _parts(trace, taps, window, self.max_bytes)
@@ -290,10 +297,11 @@ class Store:
             with regular(self._path(entry.number), update=True) as stream:
                 if os.fstat(stream.fileno()).st_size < entry.offset:
                     raise ValueError("Truncated committed data")
-                # A crash can leave an uncommitted tail beyond the durable offset.
+                # A crash can leave an uncommitted tail beyond the durable offset. Cut it
+                # before the write: a kill then never leaves a new header in front of old bytes.
                 stream.seek(entry.offset)
-                stream.writelines((head, body, tail))
                 stream.truncate()
+                stream.writelines((head, body, tail))
                 stream.flush()
                 os.fdatasync(stream.fileno())
                 _advise(stream.fileno(), entry)
