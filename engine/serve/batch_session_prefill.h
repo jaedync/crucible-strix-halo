@@ -11,9 +11,9 @@ std::vector<BatchEvent> BatchSession<E>::Prefill(uint64_t id, const std::vector<
   const auto found = active_.find(id);
   if (found == active_.end() || found->second->last >= 0)
     throw std::invalid_argument("request is not waiting for prefill");
-  // A PD sender publishes no first token, so a sent prompt still looks like a waiting one. A launch without rows would
-  // fail on the device and end every request of the session.
-  if (const Request& waiting = *found->second; waiting.cursor >= waiting.options.ids.size() && !waiting.end_outputs)
+  // A second prefill of a sent prompt would start a launch without rows. That fails on the device and ends every
+  // request of the session.
+  if (PromptSent(*found->second))
     throw std::invalid_argument("request is not waiting for prefill");
   if (!decoders.empty()) {
     if (every <= 0 || !part) throw std::invalid_argument("interleaved prefill needs a layer interval and a sink");

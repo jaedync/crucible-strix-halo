@@ -274,7 +274,7 @@ class BatchSession {
   std::vector<BatchEvent> PrefillToFirstEvent(uint64_t id) {
     for (;;) {
       auto events = Prefill(id);
-      if (!events.empty()) return events;
+      if (!events.empty() || PromptSent(*active_.at(id))) return events;
     }
   }
 
@@ -285,6 +285,10 @@ class BatchSession {
 
  private:
   struct Request;
+  // A PD sender publishes no first token, so a sent prompt still looks like a waiting one.
+  static bool PromptSent(const Request& state) {
+    return state.last < 0 && state.cursor >= state.options.ids.size() && !state.end_outputs;
+  }
   // Slot forks need the paged pool, with none of the hooks that keep or move whole slot states.
   bool ForksOn() const {
     return kv_pool_ && !cache_.pd_claim && !cache_.pd_export && !cache_.restore && !cache_.checkpoint_save;

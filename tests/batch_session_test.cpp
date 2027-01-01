@@ -378,6 +378,13 @@ void PdSentPromptTest() {
   session.Close(1);
   session.Close(2);
   assert(!session.Active());
+  // An open that prefills at once ends at the send too, with the request in place for its close.
+  std::string error;
+  try { assert(session.Open(3, Request(3)).empty()); }
+  catch (const std::exception& thrown) { error = thrown.what(); }
+  if (!error.empty()) std::fprintf(stderr, "open of a sender: %s\n", error.c_str());
+  assert(error.empty() && sends == 3 && session.Active() == 1);
+  session.Close(3);
 }
 
 int main() {
