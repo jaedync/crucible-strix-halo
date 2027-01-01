@@ -131,8 +131,10 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "copyleft-license-header",
         re.compile(
-            r"SPDX-License-Identifier:[^\n]*?(?<![A-Za-z])(?:A|L)?GPL-"
-            r"|GNU\s+(?:Affero\s+|Lesser\s+|Library\s+)?General\s+Public\s+License",
+            r"SPDX-License-Identifier:[^\n]{0,200}?(?<![A-Za-z])[AL]?GPL(?![A-Za-z])"
+            r"|GNU\s+(?:(?:Affero|Lesser|Library)\s+)?General\s+Public\b"
+            r"|(?:Affero|Lesser|Library)\s+General\s+Public\s+License"
+            r"|GNU\s+[AL]?GPL\b",
             re.IGNORECASE,
         ),
         "copyleft license header or license text",

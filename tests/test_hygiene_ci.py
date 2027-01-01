@@ -197,6 +197,11 @@ class HygieneScanTests(unittest.TestCase):
                 "bad_lgpl_expr.c": "/* " + spdx + "(MIT OR LGPL-2.1-only) */\n",
                 "bad_gnu.txt": gnu.format("") + "\n",
                 "bad_gnu_affero.txt": gnu.format("Affero ") + "\n",
+                "bad_spdx_bare.h": "// " + spdx + "GPL\n",
+                "bad_gnu_short.h": "// GNU " + "GPL, version 2\n",
+                # The LGPL-2.1 notice breaks its license name across lines, and the scanner reads single lines.
+                "bad_lgpl_wrap_end.c": " * the GNU Lesser General " + "Public\n * License as published\n",
+                "bad_lgpl_wrap_start.c": " * See the GNU\n * Lesser General " + "Public License for details.\n",
             }
             for name, text in bad.items():
                 (t / name).write_text(text)

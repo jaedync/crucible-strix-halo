@@ -87,10 +87,10 @@ The following permissive open-source projects informed clean-room ports, kernel 
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
 | [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
 
-Crucible also credits these public ideas, which came before the related Crucible work:
+Crucible also credits these earlier public ideas:
 
-- [powderluv/plasm](https://github.com/powderluv/plasm) (MIT) showed a 2-bit `lm_head` screen on December 8, 2026 ([commit](https://github.com/powderluv/plasm/commit/350891b)). Crucible added its 2-bit head screen (`engine/exl3/head_screen.h`) on December 15, 2026.
-- `outsider` described the Panel16 weight layout in the `#llms` Discord channel on December 4, 2026, and `sh1roi_` ([Cheblan](https://github.com/Cheblan), author of `faf`) suggested there on December 6, 2026 that an engine pack the weights while it loads them. Crucible added load-time weight packing and its panel prefill kernels (`engine/model/nemochonk/kernels/panel.h`) on December 17, 2026.
+- [powderluv/plasm](https://github.com/powderluv/plasm) (MIT) published a 2-bit `lm_head` screen on December 8, 2026 ([commit](https://github.com/powderluv/plasm/commit/350891b)). It informed the head screen for the main model (`engine/exl3/head_screen.h`), which Crucible released in v0.44.28. The 2-bit head for MTP drafts is earlier Crucible work from v0.32.0 (November 3, 2026).
+- `outsider` described the Panel16 weight layout in the `#llms` Discord channel on December 4, 2026. `sh1roi_`, the author of `faf`, suggested there on December 6, 2026 that an engine pack the weights while it loads them. Both posts came before the load-time weight packing and the panel prefill kernels for NemoChonk in v0.46.0 (`engine/model/nemochonk/kernels/panel.h`). The posts have no public link.
 
 The offline MXFP4 converter uses two Apache-2.0 format references:
 
