@@ -11,10 +11,12 @@
 #include "../../engine/model/inkling2/gpu_forward.h"
 #include "../../engine/runtime/sampling.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 #include <vector>
 
 using namespace crucible::inkling2;
@@ -533,6 +535,26 @@ int main() {
     const auto got_big_c = Down(d_bcand, size_t(K));
     for (int j = 0; j < K; ++j) {
       CHECK(got_big_c[size_t(j)] == (j * 6131 + 17) % kBigVocab);
+    }
+
+    // Ties and repeated winners of one thread: value descending, then ID ascending, as in a host sort. The two sizes
+    // take the register path and the direct path.
+    for (int vocab : {kBigVocab, 220000}) for (int levels : {1, 3, 1000}) {
+      std::vector<float> tied(static_cast<size_t>(vocab));
+      for (float& v : tied) v = std::floor(rng.Next() * float(levels));
+      for (int j = 0; j < 5; ++j) tied[size_t(256 * j + 7)] = 2000.0f - float(j / 2);
+      std::vector<int> order(tied.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+        return tied[size_t(a)] > tied[size_t(b)] || (tied[size_t(a)] == tied[size_t(b)] && a < b);
+      });
+      float* d_tied = Up(tied);
+      DFlashTopKChunkKernel<<<dim3(kDFlashTopKChunks, 1), 256, 0, s>>>(d_tied, vocab, vocab, K, d_btmp_i, d_btmp_v);
+      DFlashTopKMergeKernel<<<1, 256, 0, s>>>(d_btmp_i, d_btmp_v, K, d_bcand, d_bunary);
+      HIP_OK(hipDeviceSynchronize());
+      const auto ids = Down(d_bcand, size_t(K));
+      const auto values = Down(d_bunary, size_t(K));
+      for (size_t j = 0; j < size_t(K); ++j) CHECK(ids[j] == order[j] && values[j] == tied[size_t(order[j])]);
     }
 
     // Direct 0-ULP bitwise parity: cooperative row+GQA DFlashBlockAttn vs single-warp baseline at Mini shape.

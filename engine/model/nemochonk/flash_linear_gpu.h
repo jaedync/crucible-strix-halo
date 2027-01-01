@@ -621,11 +621,17 @@ inline void LaunchPanelFused(float* y, const __half* xh, const uint32_t* tiles, 
   HIP_OK(hipGetLastError());
 }
 
+// PanelFusedKernel stores four floats at a time.
+inline void CheckPanelOutput(const float* y) {
+  if (!y || reinterpret_cast<uintptr_t>(y) % 16) throw std::invalid_argument("invalid Flash panel output");
+}
+
 inline void GpuPanel(float* y, const float* x, const uint32_t* tiles, const uint16_t* suh, const uint16_t* svh,
                      int rows, int in, int out, int k, uint16_t* scratch, int capacity=256) {
   linear_gpu::CheckShape(rows,in,out,k);
   if (!rows) return;
-  if (rows>capacity || !scratch || !x || !y || !tiles || !suh || !svh || out>262144)
+  CheckPanelOutput(y);
+  if (rows>capacity || !scratch || !x || !tiles || !suh || !svh || out>262144)
     throw std::invalid_argument("invalid Flash prefill panel");
   auto* xh = reinterpret_cast<__half*>(scratch);
   PackPanelInKernel<<<dim3(in / 128, (rows + 7) / 8), 256>>>(x, xh, suh, rows, in);
@@ -638,6 +644,11 @@ inline void GpuPanelFfnPair(float* y, const float* x, const ExpertView& w1, cons
                             int rows, uint16_t* xh_w1, uint16_t* xh_w2) {
   linear_gpu::CheckShape(rows, w1.in, w1.out, w1.k);
   linear_gpu::CheckShape(rows, w2.in, w2.out, w2.k);
+  if (!rows) return;
+  CheckPanelOutput(y);
+  if (!x || !w1.tiles || !w1.su || !w1.sv || !w2.tiles || !w2.su || !w2.sv || !xh_w1 || !xh_w2 ||
+      w1.out != w2.in || (w1.k != 35 && w1.k != 5 && w1.k != 6))
+    throw std::invalid_argument("invalid Flash FFN panel pair");
   auto* p1 = reinterpret_cast<__half*>(xh_w1);
   auto* p2 = reinterpret_cast<__half*>(xh_w2);
   PackPanelInKernel<<<dim3(w1.in / 128, (rows + 7) / 8), 256>>>(x, p1, w1.su, rows, w1.in);
@@ -667,6 +678,12 @@ inline void GpuPanelMulti(const ExpertView (&views)[N], float* const (&ys)[N], c
     linear_gpu::CheckShape(rows, views[i].in, views[i].out, views[i].k);
     if (views[i].in != in) throw std::invalid_argument("mismatched Flash panel multi input width");
     scales.su[i] = views[i].su;
+  }
+  if (!rows) return;
+  if (!x || !scratch) throw std::invalid_argument("invalid Flash panel multi input");
+  for (int i = 0; i < N; ++i) {
+    CheckPanelOutput(ys[i]);
+    if (!views[i].tiles || !views[i].su || !views[i].sv) throw std::invalid_argument("invalid Flash panel multi weights");
   }
   auto* xh = reinterpret_cast<__half*>(scratch);
   PackPanelInMultiKernel<N><<<dim3(in / 128, (rows + 7) / 8), 256>>>(x, xh, scales, rows, in);

@@ -393,6 +393,36 @@ void PanelPairs() {
   }
 }
 
+// Bad arguments must fail on the host, before a kernel launch can fault. Zero rows are a no-op, also without buffers.
+void PanelGuards() {
+  std::mt19937 rng(518);
+  constexpr int in=1536, width=2560, rows=17;
+  Matrix m1(in,width,5,rng), m2(width,in,5,rng), narrow(in,width,1,rng);
+  DeviceMatrix d1(m1), d2(m2), d3(narrow);
+  const flash::ExpertView w1{d1.tiles.p,d1.suh.p,d1.svh.p,in,width,5}, w2{d2.tiles.p,d2.suh.p,d2.svh.p,width,in,5},
+      w3{d3.tiles.p,d3.suh.p,d3.svh.p,in,width,1};
+  Device<float> x(std::vector<float>(size_t(rows)*in)), y(std::vector<float>(size_t(rows+1)*width));
+  Device<uint16_t> xh1(std::vector<uint16_t>(size_t(rows)*width)), xh2(std::vector<uint16_t>(size_t(rows)*width));
+  auto rejects=[](const char* name,auto fn) {
+    try { fn(); } catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error(std::string("panel accepted ")+name);
+  };
+  auto pair=[&](float* out,const float* src,const flash::ExpertView& a,const flash::ExpertView& b,uint16_t* s1,uint16_t* s2) {
+    flash::GpuPanelFfnPair(out,src,a,b,rows,s1,s2);
+  };
+  rejects("a null pair output",[&]{ pair(nullptr,x.p,w1,w2,xh1.p,xh2.p); });
+  rejects("an unaligned pair output",[&]{ pair(y.p+1,x.p,w1,w2,xh1.p,xh2.p); });
+  rejects("a null pair input",[&]{ pair(y.p,nullptr,w1,w2,xh1.p,xh2.p); });
+  rejects("null pair scratch",[&]{ pair(y.p,x.p,w1,w2,xh1.p,nullptr); });
+  rejects("mismatched pair widths",[&]{ pair(y.p,x.p,w1,w1,xh1.p,xh2.p); });
+  rejects("an unsupported pair width",[&]{ pair(y.p,x.p,w3,w2,xh1.p,xh2.p); });
+  rejects("an unaligned output",[&]{ flash::GpuPanel(y.p+2,x.p,w1.tiles,w1.su,w1.sv,rows,in,width,5,xh1.p); });
+  rejects("a null multi output",[&]{ flash::GpuPanelMulti<1>({w1},{nullptr},x.p,rows,xh1.p); });
+  rejects("null multi scratch",[&]{ flash::GpuPanelMulti<1>({w1},{y.p},x.p,rows,nullptr); });
+  flash::GpuPanelFfnPair(nullptr,nullptr,w1,w2,0,nullptr,nullptr);
+  flash::GpuPanelMulti<1>({w1},{nullptr},nullptr,0,nullptr);
+}
+
 // The packed schedule must handle partial final groups without reading or
 // writing beyond the rows. Random scales detect indexing errors after WHT.
 void PackedProjection() {
@@ -528,6 +558,7 @@ int main() try {
   ProposeTop2Exact();
   Combined();
   PanelPairs();
+  PanelGuards();
   PackedProjection();
   // Every kernel: all widths with one to eight rows, and a full group with a tail.
   for (const int k : flash::linear_gpu::kWidths) {

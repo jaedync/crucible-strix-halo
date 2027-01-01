@@ -255,6 +255,18 @@ void CheckHalfWmma() {
       }
     }
   }
+  // A NaN with a full mantissa must stay a NaN in the BF16 panel.
+  {
+    std::vector<float> x(size_t(32) * in, 1.f);
+    x[size_t(3) * in + 5] = __builtin_bit_cast(float, 0x7fffffffu);
+    x[size_t(9) * in + 6] = __builtin_bit_cast(float, 0xffffffffu);
+    Buffer<float> input(x), y(size_t(32) * 40);
+    Buffer<uint16_t> ones(std::vector<uint16_t>(size_t(40) * in, 0x3f80));
+    flash::ProjectBfPanel(y.ptr, input.ptr, ones.ptr, in, 40, 32);
+    const auto got = y.Get();
+    for (int r = 0; r < 32; ++r) for (int c = 0; c < 40; ++c)
+      Require(std::isnan(got[size_t(r) * 40 + c]) == (r == 3 || r == 9), "Flash dense panel changed a NaN input");
+  }
   // Verify ProjectHalfPair(..., fast=true) matches independent HalfProjection calls.
   std::vector<uint16_t> w0(size_t(40) * in), w1(size_t(120) * in);
   for (auto& v : w0) v = crucible::exl3_host::F32ToHalfBits(std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng));

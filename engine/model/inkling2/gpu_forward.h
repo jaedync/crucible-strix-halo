@@ -315,18 +315,9 @@ inline void EnqueueForwardBody(
       batch.Add(lw.wr, ws.q_in, ws.rel_lin, d, r_dim);
       batch.Add(lw.gate_attn, ws.q_in, ws.gate_lin, d, q_dim);
       const size_t partial_cap = size_t(ws.exl3_r) * size_t(ws.max_io);
-      const size_t gu_bytes = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
-                                          size_t(2 * g.moe_inter), sizeof(float));
-      const size_t xh_need = CheckedMul3(size_t(batch.count), size_t(n_tokens), size_t(d) * sizeof(__half));
-      if (!crucible::NumericsExact() && n_tokens >= 64 && xh_need <= gu_bytes) {
+      if (!crucible::NumericsExact() && n_tokens >= 16) {
         // ws.expert_gu is dead throughout the attention block; reuse it for pre-transformed FP16 WHT-128 inputs.
-        if (n_tokens == 64) {
-          LaunchExl3Wmma64Projections(batch, n_tokens, reinterpret_cast<__half*>(ws.expert_gu), stream);
-        } else {
-          LaunchExl3Wmma128Projections(batch, n_tokens, reinterpret_cast<__half*>(ws.expert_gu), stream);
-        }
-      } else if (!crucible::NumericsExact() && n_tokens >= 16) {
-        LaunchExl3Wmma32Projections(batch, n_tokens, stream);
+        LaunchExl3WmmaProjections(batch, n_tokens, ws.expert_gu, ExpertGuBytes(ws), stream);
       } else if (crucible::NumericsExact() || n_tokens != 8 ||
                  !LaunchExl3ProjectionsSplit8(batch, ws.exl3_partial, partial_cap, 2, stream)) {
         LaunchExl3Projections(batch, n_tokens, stream);
@@ -436,18 +427,10 @@ inline void EnqueueForwardBody(
     HIP_OK(hipGetLastError());
 
     // 7. o_proj + post-attn ShortConv + boundary residual update.
-    const size_t gu_bytes_o = CheckedMul4(size_t(ws.max_tokens), size_t(ws.geom.top_k),
-                                          size_t(2 * g.moe_inter), sizeof(float));
-    const size_t xh_need_o = CheckedMul3(size_t(n_tokens), size_t(q_dim), sizeof(__half));
-    if (!crucible::NumericsExact() && n_tokens >= 64 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
-        xh_need_o <= gu_bytes_o) {
+    if (!crucible::NumericsExact() && n_tokens >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
       Exl3ProjectionBatch obatch;
       obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma128Projections(obatch, n_tokens, reinterpret_cast<__half*>(ws.expert_gu), stream);
-    } else if (!crucible::NumericsExact() && n_tokens >= 16 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0) {
-      Exl3ProjectionBatch obatch;
-      obatch.Add(lw.wo, ws.attn_gated, ws.o_lin, q_dim, d);
-      LaunchExl3Wmma32Projections(obatch, n_tokens, stream);
+      LaunchExl3WmmaProjections(obatch, n_tokens, ws.expert_gu, ExpertGuBytes(ws), stream);
     } else if (!crucible::NumericsExact() && n_tokens == 8 && lw.wo.IsExl3() && (q_dim % 128) == 0 && (d % 128) == 0 &&
                d / 128 < 32) {
       Exl3ProjectionBatch obatch;
@@ -515,12 +498,9 @@ inline void EnqueueForwardBody(
     const bool exl3_tiles = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsTileMaxDim;
     const bool exl3_wide = lw.exl3_experts && std::max(d, g.moe_inter) <= kExl3LdsWideMaxDim &&
                            lw.exl3_moe_max_k <= kExl3Row8MaxK;
-    // Pre-transform scratch reuses ws.expert_act during gate/up and ws.expert_gu during down (0 extra VRAM).
     const bool exl3_wmma_ok = !crucible::NumericsExact() && n_tokens >= 16 && lw.exl3_experts &&
                               slots <= kMaxGroupedSlots && (d % 128) == 0 && (g.moe_inter % 128) == 0;
-    const bool exl3_wmma128 = exl3_wmma_ok && n_tokens >= 64 &&
-                              size_t(d) * sizeof(__half) <= size_t(g.moe_inter) * sizeof(float);
-    const bool exl3_wmma32 = exl3_wmma_ok && !exl3_wmma128;
+    const bool exl3_wmma128 = exl3_wmma_ok && n_tokens >= 64;
     const bool grouped = exl3_wmma_ok || (n_tokens > 1 && slots <= kMaxGroupedSlots && (packed_tiles || exl3_tiles));
     if (!grouped && slots > 65535) {
       throw std::invalid_argument("inkling2 MoE ungrouped slots (" + std::to_string(slots) +
@@ -549,10 +529,11 @@ inline void EnqueueForwardBody(
       const int out = down ? d : 2 * g.moe_inter;
       const auto packed = down ? lw.block_down : lw.block_gu;
       if (exl3_wmma128) {
-        __half* xh_scratch = reinterpret_cast<__half*>(down ? ws.expert_gu : ws.expert_act);
+        // The output buffer that this pass does not use holds the packed inputs of every matrix of the pass.
+        __half* xh_scratch = reinterpret_cast<__half*>(down ? ws.expert_gu : ws.expert_out);
         LaunchExl3Wmma128Routed(lw.exl3_experts, down ? x : ws.mlp_in, y, xh_scratch, slots, in, down ? d : g.moe_inter,
                                 down, ws.groups, bound, stream, down ? nullptr : ws.sorted_slots, g.top_k);
-      } else if (exl3_wmma32) {
+      } else if (exl3_wmma_ok) {
         LaunchExl3Wmma32Routed(lw.exl3_experts, x, y, slots, in, down ? d : g.moe_inter, down, ws.groups, bound,
                                stream);
       } else if (k4_grouped) {

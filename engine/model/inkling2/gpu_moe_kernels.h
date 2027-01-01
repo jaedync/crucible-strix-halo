@@ -552,13 +552,12 @@ __global__ void __launch_bounds__(256) InklingFinalAttnResNormKernel(
   if (t >= n_tokens) return;
   const int tid = threadIdx.x;
 
-  extern __shared__ float s_h[];
-  __shared__ float s_red[8];
+  extern __shared__ __align__(16) float s_h[];  // DevAttnResMixFused stores float4.
+  __shared__ float s_red[kMaxAttnResBlocks * 16];
   __shared__ float s_inv[kMaxAttnResBlocks];
   __shared__ float s_p[kMaxAttnResBlocks];
 
-  DevComputeSrcInvRms(blocks, n_blocks, h_cur, t, n_tokens, hidden, eps, s_inv, s_red);
-  DevAttnResMixSingle(blocks, n_blocks, h_cur, s_inv, output_query, t, n_tokens, hidden, s_p, s_red, s_h);
+  DevAttnResMixFused(blocks, n_blocks, h_cur, output_query, t, n_tokens, hidden, eps, s_inv, s_p, s_red, s_h);
 
   float sq = 0.0f;
   for (int i = tid; i < hidden; i += 256) {

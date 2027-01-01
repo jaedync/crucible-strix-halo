@@ -155,7 +155,7 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
     // The seven proposals fit one live 16-row fragment. Only the draft uses this reduction.
     Exl3ProjectionBatch batch;
     batch.Add(head.unembed, ws.hid, ws.logits, D, stride);
-    LaunchExl3Wmma32Projections(batch, P, stream);
+    LaunchExl3WmmaUnembed(batch, P, target_ws->expert_gu, ExpertGuBytes(*target_ws), stream);
   } else {
     LaunchInklingDense(head.unembed, ws.hid, P, stride, ws.logits, stream);
   }
@@ -303,16 +303,7 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   if (head.unembed.IsExl3()) {
     Exl3ProjectionBatch batch;
     batch.Add(head.unembed, ws.hid, ws.logits, D, stride);
-    const size_t gu_bytes = CheckedMul4(size_t(target_ws->max_tokens), size_t(target_ws->geom.top_k),
-                                        size_t(2 * target_ws->geom.moe_inter), sizeof(float));
-    const size_t xh_need = CheckedMul3(size_t(N_prop), size_t(D), sizeof(__half));
-    if (N_prop > 32 && N_prop <= 64 && xh_need <= gu_bytes) {
-      LaunchExl3Wmma64Projections(batch, N_prop, reinterpret_cast<__half*>(target_ws->expert_gu), stream);
-    } else if (N_prop > 64 && xh_need <= gu_bytes) {
-      LaunchExl3Wmma128Projections(batch, N_prop, reinterpret_cast<__half*>(target_ws->expert_gu), stream);
-    } else {
-      LaunchExl3Wmma32Projections(batch, N_prop, stream);
-    }
+    LaunchExl3WmmaUnembed(batch, N_prop, target_ws->expert_gu, ExpertGuBytes(*target_ws), stream);
   } else {
     LaunchInklingDense(head.unembed, ws.hid, N_prop, stride, ws.logits, stream);
   }

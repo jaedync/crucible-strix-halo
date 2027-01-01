@@ -104,7 +104,8 @@ void fp8_rounding() {
   compare("MXFP8 rounding", k, n, k, expected, batch, single, true);
 }
 
-void experts(int m, int n, int k, bool broadcast) {
+// routes holds one group size for each expert in place of the interleaved pattern.
+void experts(int m, int n, int k, bool broadcast, const std::vector<int>& routes = {}) {
   std::vector<float> x((broadcast ? 1 : m) * k), expected(m * n);
   std::vector<uint8_t> packed(3 * n * k / 2), scales(3 * n * k / 32);
   std::vector<int> ids(m);
@@ -122,6 +123,8 @@ void experts(int m, int n, int k, bool broadcast) {
   }
   // Interleaved routes, a full tile of equal IDs, then a partial tile.
   for (int i = 0; i < m; ++i) ids[i] = chosen[(i >= 16 && i < 32) ? 0 : i % 3];
+  for (size_t e = 0, i = 0; e < routes.size(); ++e)
+    for (int r = 0; r < routes[e]; ++r) ids[i++] = chosen[e];
   cpu_experts(expected.data(), x.data(), host_w.data(), host_s.data(), ids.data(), m, n, k, broadcast);
   Device<const uint8_t*> w(device_w), scale(device_s);
   Device<int> selected(ids);
@@ -159,5 +162,9 @@ int main() {
     dense(4, 17, 128, mx);
     dense(4, 17, 160, mx);
   }
+  // Grouped routes with one row, two to four rows and a full tile plus one row.
+  experts(16, 33, 768, false, {11, 1, 4});
+  experts(20, 17, 4096, false, {17, 2, 1});
+  experts(21, 33, 768, false, {16, 3, 2});
   std::puts("NemoChonk linear GPU tests passed");
 }
