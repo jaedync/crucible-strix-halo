@@ -73,7 +73,7 @@ def _calibrate(trainer):
 
 
 def _cpu_quantize(w, samples, seed, bits):
-    from tools.quantize_qwen4_mtp_exl3 import quantize_matrix_cpu
+    from tools.exl3_encoder import quantize_matrix_cpu
 
     encoded = quantize_matrix_cpu(w.cpu().numpy(), bits=bits, seed=seed)
     packed = {k: torch.from_numpy(v) for k, v in encoded.items()}
