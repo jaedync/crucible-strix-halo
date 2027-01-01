@@ -111,6 +111,7 @@ fn geometry_bounds_name_the_field() {
     assert_refuses!(broken(|g| (g.kda_heads, g.kda_head_dim) = (1 << 14, 1 << 13)), "kda_heads x kda_head_dim");
     assert_refuses!(broken(|g| (g.mla_heads, g.v_dim) = (1 << 14, 1 << 13)), "mla_heads x v_dim");
     assert_refuses!(broken(|g| (g.mla_heads, g.qk_nope_dim) = (1 << 14, 1 << 12)), "qk_nope_dim + qk_extra_dim");
+    assert_eq!(broken(|g| (g.qk_nope_dim, g.qk_extra_dim) = (1 << 14, 1 << 14)), Ok(())); // a sum, not a product
     assert_refuses!(broken(|g| (g.index_heads, g.index_head_dim) = (1 << 31, 1 << 31)), "index_heads x index_head_dim");
     assert_refuses!(broken(|g| (g.shared_experts, g.moe_intermediate) = (8, 1 << 24)), "shared_experts x");
     assert_refuses!(broken(|g| g.kda_gate_lower_bound = 0.0), "kda_gate_lower_bound");
