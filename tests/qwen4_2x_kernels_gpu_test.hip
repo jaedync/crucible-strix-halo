@@ -428,8 +428,8 @@ void TestGdnPackedSpansMatchSolo() {
     return v;
   };
   const auto hist = floats(kSpans * kHistRows * size_t(kGdnQkvWidth), .5f);
-  const auto pend = floats(kSpans * kPendFloats, .5f);
-  const auto state = floats(kSpans * kStateValues, 1.f);
+  auto pend = floats(kSpans * kPendFloats, .5f);
+  auto state = floats(kSpans * kStateValues, 1.f);
   std::vector<uint16_t> state_bf16(state.size());
   for (size_t i = 0; i < state.size(); ++i) {
     uint32_t bits = 0;
@@ -525,6 +525,24 @@ void TestGdnPackedSpansMatchSolo() {
         for (bool scale_out : {true, false}) check({rows, 5, rows - 2, kSpans, bf16, cache, scale_out});
   }
   Check(all, "packed GDN spans match the solo kernel bit for bit (FP32 and BF16 state, NaN, infinity, replay 0..15)");
+
+  // One replay update computes (1 + 2^-13) * (1 - 2^-13) - 1 at key 1, column 0.
+  // A separate multiply rounds to 1. Zero conv and unit decay preserve the result through commit.
+  std::fill_n(state.begin(), kStateValues, 0.f);
+  state[kGdnDim] = -1.f;
+  std::fill_n(pend.begin(), kPend, 0.f);
+  pend[1] = 1.f + 0x1p-13f;
+  pend[kGdnDim] = -0x1p-12f;
+  pend[256] = pend[257] = 1.f;
+  HIP_OK(hipMemset(d_conv, 0, 4 * kGdnQkvWidth * sizeof(float)));
+  const float log_a = -1000.f;
+  HIP_OK(hipMemcpy(d_A, &log_a, sizeof(float), hipMemcpyHostToDevice));
+  for (bool packed : {false, true}) {
+    const auto result = run({2, 1, 1, 2, false}, packed);
+    float updated;
+    std::memcpy(&updated, result.state.data() + 2 * kGdnDim, sizeof(updated));
+    Check(updated == -0x1p-26f, packed ? "packed GDN replay rounds once" : "solo GDN replay rounds once");
+  }
   for (float* p : {d_qkv, d_x, d_z, d_conv, d_A, d_dt, d_gamma, d_hist, d_pend, d_state}) HIP_OK(hipFree(p));
   for (__half* p : {d_ab, d_suh, d_out}) HIP_OK(hipFree(p));
   GdnSplitFree(scratch);
