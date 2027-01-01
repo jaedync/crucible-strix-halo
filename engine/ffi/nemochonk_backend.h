@@ -1260,6 +1260,7 @@ class NemoSession final : public ffi::SessionBackend {
   int Draw(Slot& s, int row, const sampling::Options& active) {
     const auto position = s.request.ids.size()+s.progress.completion_tokens;
     if (auto token = screen_cert::TryPacketDraw(model_.Candidates(row),active,s.history,nullptr,position)) return *token;
+    if (layout_.flash) return screen_cert::DrawFlash(model_.Logits(row),active,s.history,position);
     return sampling::Draw(model_.Logits(row),active,s.history,position);
   }
   void Emit(Slot& s, Events& out, int row) {
