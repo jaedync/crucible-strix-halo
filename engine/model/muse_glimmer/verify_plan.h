@@ -135,7 +135,7 @@ struct MusePackedPlan {
   }
 
   Widths Choose(int batch) const {
-    // EVO-X2 EXL3 cycle prior in ms. C4 measured ~116/141/198 at 16/32/64 rows.
+    // Strix Halo EXL3 cycle prior in ms. C4 measured ~116/141/198 at 16/32/64 rows.
     // One correction per lane is guaranteed, even at zero draft width.
     auto cost = [batch](int rows) { return 70 + 5 * batch + 26 * ((rows + 15) / 16); };
     Widths widths{}, best{};
