@@ -167,7 +167,7 @@ struct Cache {
   std::map<int, std::pair<Tokens, std::string>> held;  // slot: the resident tail and its content
   bool copies = true, ticket = false;
   size_t floor = 0;
-  int exported = 0;
+  std::map<uint64_t, int> exported;  // request: the sends of its state
 
   static std::string Content(const ServeRequest& r) { return r.tenant == OtherTenant() ? "T" : "A"; }
   size_t HostTail(const ServeRequest& r) const {
@@ -189,9 +189,9 @@ struct Cache {
     if (mode == "export") {
       hooks.restore = [](const ServeRequest&) { return BatchRestore(); };
       hooks.pd_claim = [](const ServeRequest&) { return crucible::BatchCacheHooks::PdRestore(); };
-      hooks.pd_export = [this](uint64_t, const ServeRequest& r, int greedy, std::vector<float>) {
+      hooks.pd_export = [this](uint64_t id, const ServeRequest& r, int greedy, std::vector<float>) {
         Need(engine.rows.at(engine.selected) == r.ids && greedy == Next(r.ids.back()), "the export has the wrong rows");
-        return [this] { ++exported; };
+        return [this, id] { ++exported[id]; };
       };
       return hooks;
     }
@@ -287,6 +287,7 @@ struct World {
   crucible::BatchSession<Engine> session;
   std::map<int, uint64_t> ids;       // the running request of a slot
   std::map<int, std::string> kinds;  // and its prompt
+  std::map<int, int> sent, limits;   // the tokens that its events gave, and its max_tokens
   uint64_t next = 1;
   explicit World(const std::string& mode) : cache{engine, mode}, session(engine, 2) {
     session.SetCoreRows(16);
@@ -353,6 +354,9 @@ void CompareRequest(World& world, int slot, Line& model) {
   Same(name + "cached", state.cached, size_t(numbers[1]));
   Same(name + "count", state.count, size_t(numbers[2]));
   Same(name + "last token", state.last, numbers[2] ? Next(state.options.ids.back()) : -1);
+  Same(name + "tokens in events", world.sent.at(slot), numbers[2]);
+  if (world.cache.mode == "export")
+    Same(name + "sends", world.cache.exported[state.id], int(size_t(numbers[0]) == state.options.ids.size()));
   const bool due = std::ranges::any_of(world.session.prompt_ends_, [&](const auto& end) { return end.id == state.id; });
   const std::array<std::pair<const char*, bool>, 13> real{{
       {"held", state.held}, {"prompt end queued", due}, {"from_tail", state.from_tail},
@@ -424,7 +428,7 @@ void Compare(World& world, Line& model) {
   if (model.in >> rest) Fail("the state line is long");
 }
 
-// What one request must send: the tokens of its prompt end and of its decode step, its hold and its end.
+// What the events of one command say about a request.
 struct Sent { int tokens = 0; bool held = false, done = false; };
 void CheckEvents(World& world, const std::vector<BatchEvent>& events) {
   std::map<uint64_t, Sent> sent;
@@ -432,7 +436,13 @@ void CheckEvents(World& world, const std::vector<BatchEvent>& events) {
     Sent& seen = sent[event.request_id];
     Need(!seen.done, "an event after the end of its request");
     Need(!event.error, "an error event: " + event.error.value_or(""));
-    seen.tokens += event.token.has_value();
+    if (event.token) {
+      const auto at = std::ranges::find(world.ids, event.request_id, &std::pair<const int, uint64_t>::second);
+      Need(at != world.ids.end(), "a token of a request that does not run");
+      const size_t rows = Prompt(world.kinds.at(at->first)).size() + size_t(++world.sent.at(at->first));
+      Same("token of slot " + std::to_string(at->first), *event.token, Rows(world.kinds.at(at->first), rows).back());
+      ++seen.tokens;
+    }
     seen.held |= event.held;
     seen.done |= event.done;
   }
@@ -442,6 +452,7 @@ void CheckEvents(World& world, const std::vector<BatchEvent>& events) {
     const bool runs = active.contains(id);
     Same("done event of slot " + std::to_string(slot), sent[id].done, !runs);
     if (runs) Same("held event of slot " + std::to_string(slot), sent[id].held, sent[id].tokens && active.at(id)->held);
+    if (!runs) Same("tokens of the ended slot " + std::to_string(slot), world.sent.at(slot), world.limits.at(slot));
     if (!runs) ended.push_back(slot);
   }
   for (const int slot : ended) world.ids.erase(slot), world.kinds.erase(slot);
@@ -492,6 +503,7 @@ std::string Run(World& world, const Command& c) {
     Need(!world.ids.contains(state.slot), "an open took the slot of a running request");
     world.ids[state.slot] = open;
     world.kinds[state.slot] = c.kind;
+    world.sent[state.slot] = 0, world.limits[state.slot] = state.options.max_tokens;
     return "ok";
   }
   if (c.op == "prefill") {
@@ -511,6 +523,7 @@ std::string Run(World& world, const Command& c) {
     const auto opened = session.Append(id(), Make(world, c.kind));
     Need(opened.size() == 1 && opened[0].cached_tokens == 54, "the appended event");
     world.kinds[c.slot] = c.kind;
+    world.sent[c.slot] = 0, world.limits[c.slot] = 2;
     return "ok";
   }
   if (c.op == "release") return session.ReleaseHold(id()), "ok";

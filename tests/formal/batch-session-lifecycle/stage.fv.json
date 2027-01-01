@@ -1,7 +1,7 @@
 {
   "spec": "stageDecision.qnt",
   "quint": "0.33.1",
-  "syncCommit": "08b42a8ad6b892d22604a62857db82aa43889c95",
+  "syncCommit": "3900fe5795c32fc29e9ec540120ecf32b6b136e8",
   "invariants": [
     "offTouchesNothing",
     "readBeatsFloor",

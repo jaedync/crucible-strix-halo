@@ -6,7 +6,7 @@ Parent: [Formal verification models](../README.md).
 A request can start from six origins: no state, the tail of its slot, a point of its slot, a copy from another slot, a prefill-decode (PD) ticket, or the host and disk cache.
 A wrong origin gives wrong tokens without an error, and a failed device update stops every request of the worker.
 
-The suite holds two specifications at commit `08b42a8ad6b892d22604a62857db82aa43889c95`:
+The suite holds two specifications at commit `3900fe5795c32fc29e9ec540120ecf32b6b136e8`:
 
 - [batchSessionLifecycle.qnt](batchSessionLifecycle.qnt) models two slots, the `Request` fields, the three slot points, the host tail, and the host frontiers. It covers `SharedFrontierCopy`, `TwinCopy`, and `HeaderCopy`. Its check record is [fv.json](fv.json).
 - [stageDecision.qnt](stageDecision.qnt) models the polls of one waiting turn in `BatchDiskTier::StageWith`. The writer, the reader, and the disk trim run between two polls. Its check record is [stage.fv.json](stage.fv.json).
@@ -28,7 +28,7 @@ Each property holds in every reachable state and fails under at least one mutant
 | `firstTokenIsOwn` | A first token from saved outputs is the first token of that prompt and tenant. | `mutant-outputs-of-another-tenant` |
 | `promptEndOnce` | The prompt end runs once, after the first token and before the next device work. | `mutant-prompt-end-twice` |
 | `holdAtPause` | A request holds exactly when it reaches its pause count. | `mutant-no-hold` |
-| `frontierKept` | No open loses a frontier point: the slot keeps it or the host receives it. | `mutant-drop-frontier` |
+| `frontierKept` | An open gives each frontier point that it drops to the host cache. | `mutant-drop-frontier` |
 | `peerUntouched` | A command changes only the slots of its own requests. | `mutant-copy-moves-point` |
 | `refusalChangesNothing` | A refused command and a disk-stage query leave the session as it is. | `mutant-refused-append-releases` |
 | `leaseIsFree` | An open takes a free slot. | `mutant-busy-slot` |
@@ -72,7 +72,7 @@ The check for a waiting request read only the last token, so a sent prompt still
 3. Send a second prefill command for the same request.
 
 - **Harm:** The launch had no row. The engine failed inside `DeviceUpdate`, which poisons the session, so the second request ended too.
-- **Fix:** `BatchSession::Prefill` refuses a request that has no row left and no saved outputs, before any device work.
+- **Fix:** `BatchSession::Prefill` refuses a request that has no row left and no saved outputs, before any device work. An open that prefills at once ends at the send.
 - **Guards:** `before-sent-prompt-guard`, the code mutant `sent-prompt-again`, and `PdSentPromptTest` in [batch_session_test.cpp](../../batch_session_test.cpp).
 
 ## Bounds and assumptions
@@ -80,7 +80,8 @@ The check for a waiting request read only the last token, so a sent prompt still
 - **Prompts:** Seven prompts of 54 rows and two of 78 rows share 36, 46, 55, or 56 rows with another prompt, or all of them. They reach each point kind: `Start`, `Grid`, `End`, `Frontier`, and `Pre`. The launch size is 32 rows and the core size is 16 rows.
 - **Six server modes:** twin prompts, a shared header, several turns, tenants with cache bypass, a PD receiver, and a PD sender. Each trace has one mode.
 - **Disk floor:** The floor counts the points of busy slots too. A disk state between the best free slot and a busy slot is then not read. The request stays correct and prefills more rows.
-- **Fakes:** The engine keeps the token of each row. The cache hooks keep one host tail and one frontier for each tenant. The disk below `BatchDiskTier` gives the replies of `StateDisk` and has no threads.
+- **Fakes:** The engine keeps the token of each row. The cache hooks keep one host tail and one frontier for each tenant, and they take every frontier. In the engine a slot keeps a frontier only at a multiple of 128 rows, and the host cache can refuse one when memory is short. The disk below `BatchDiskTier` gives the replies of `StateDisk` and has no threads.
+- **Prompt ends:** The replay compares the queue of prompt ends. A repeated end changes no slot point, so only the model counts the runs.
 - **Other suites:** [slot-checkpoints](../slot-checkpoints/README.md) covers the device buffers and the choice of a victim. [conv-cache-disk-stage](../conv-cache-disk-stage/README.md) covers the host cache, the read room, and the real disk. [spec-decoder-mtp](../spec-decoder-mtp/README.md) covers drafts. [qsa-kv-slab](../qsa-kv-slab/README.md) and [sched-fork-pd](../sched-fork-pd/README.md) cover the paged pool and forks.
 - **Excluded scope:** Images, grammars, penalties, joined launches, numeric results, and liveness.
 - **Threads:** One thread calls `BatchSession`, so the replay runs under ASan and UBSan and needs no thread sanitizer.
@@ -89,12 +90,12 @@ The check for a waiting request read only the last token, so a sent prompt still
 
 [replay.py](replay.py) builds two drivers against the unmodified headers with ASan and UBSan:
 
-- [replay_driver.cpp](replay_driver.cpp) replays [traces.itf.jsonl.gz](traces.itf.jsonl.gz): 429 traces (400 random walks and 29 named witnesses) with 14,901 commands. After each command it compares the events, every modeled `Request` field, the resident tails, all points with their buffers, and the host state.
+- [replay_driver.cpp](replay_driver.cpp) replays [traces.itf.jsonl.gz](traces.itf.jsonl.gz): 429 traces (400 random walks and 29 named witnesses) with 14,901 commands. After each command it compares the events with their token values, the sends of a PD sender, every modeled `Request` field, the resident tails, all points with their buffers, and the host state.
 - [stage_driver.cpp](stage_driver.cpp) replays [stage.itf.jsonl.gz](stage.itf.jsonl.gz): 203 traces (200 random walks and 3 named witnesses) with 4,839 commands. After each command it compares the reply, the number of admit calls, and the disk.
 
-All traces pass at commit `08b42a8` on Linux x86_64.
+All traces pass at commit `3900fe5` on Linux x86_64.
 [code_mutants.py](code_mutants.py) changes private copies of the headers.
-All 42 changes (30 in `BatchSession` and 12 in `BatchDiskTier`) fail the replay with a `MISMATCH` line and exit code 42.
+All 44 changes (32 in `BatchSession` and 12 in `BatchDiskTier`) fail the replay with a `MISMATCH` line and exit code 42.
 Each model mutant names the code change that it mirrors.
 
 ## Reproduce

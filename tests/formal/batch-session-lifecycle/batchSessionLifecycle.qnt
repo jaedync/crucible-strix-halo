@@ -1,5 +1,5 @@
 // Paths refer to engine/serve at SYNC unless qualified. A command is one call of BatchSession (batch_serve_loop.h:199-316).
-// Step size 32, core rows 16, exact resume on, no launch merge and no cut buffer (batch_session.h:603-610).
+// Step size 32, core rows 16, exact resume on, no launch merge and no cut buffer (batch_session.h:607-614).
 module batchSessionLifecycle {
   pure val MODES = Set("twin", "header", "turns", "tenant", "pd", "export")
   pure val OPENS = 2
@@ -13,7 +13,7 @@ module batchSessionLifecycle {
   type Rows = { k: str, n: int, clean: bool }
   // mine: the running request of the slot took the point (SlotCheckpoint::owner). out: whose last row the outputs hold.
   type Point = { n: int, k: str, kind: str, mine: bool, cold: bool, out: str, clean: bool }
-  // The Request fields of batch_session.h:305-352. due: queued in prompt_ends_ (:406). ends (ghost): FinishPrompt runs.
+  // The Request fields of batch_session.h:309-356. due: queued in prompt_ends_ (:410). ends (ghost): FinishPrompt runs.
   type Req = { on: bool, kind: str, life: str, cursor: int, cached: int, count: int, held: bool, due: bool, ends: int,
                tail: bool, ckpt: bool, fcopy: bool, grid: bool, core: bool, live: bool, bulk: bool, twin: bool,
                tried: bool, cold: bool, endOut: str, endRes: bool }
@@ -61,11 +61,11 @@ module batchSessionLifecycle {
   pure def kinds(m: str): Set[str] = if (m == "twin") Set("A", "B", "C", "D") else if (m == "header") Set("A", "B")
     else if (m == "turns") Set("A", "D", "E") else if (m == "tenant") Set("A", "T", "N", "D")
     else if (m == "pd") Set("A", "R") else Set("X")
-  // one: max_tokens 1. pause: pause_at 1 (batch_session.h:339). run: max_tokens 2.
+  // one: max_tokens 1. pause: pause_at 1 (batch_session.h:343). run: max_tokens 2.
   pure def lives(m: str, q: str): Set[str] = if (m == "turns" and q == "A") Set("run", "pause", "one")
     else if (q == "R") Set("hit", "miss") else Set("run")
 
-  // batch_session.h:603-610, batch_session_slots.h:124-129,153-181. No length here ends in a small-row tail.
+  // batch_session.h:607-614, batch_session_slots.h:124-129,153-181. No length here ends in a small-row tail.
   pure def bulkResumes(n: int, q: str): bool = n % 16 == 0 or (n % 4 == 0 and len(q) > n + 8)
   pure def pointFits(q: str, p: Point): bool =
     if (p.kind == "End" or p.kind == "Pre") p.n >= len(q) or (len(q) > p.n + 8 and p.n % 4 == 0)
@@ -142,7 +142,7 @@ module batchSessionLifecycle {
     { k: if (r.n > 0 and r.k != canon(q, r.n)) "?" else canon(q, at), n: at, clean: clean }
   pure def forget(s: Slot): int -> Point = BANKS.mapBy(i => { ...s.pts.get(i), mine: false })
 
-  // batch_session.h:407-412; batch_session_prefill.h:452-493. Every command settles first (batch_session.h:229-236).
+  // batch_session.h:411-416; batch_session_prefill.h:452-493. Every command settles first (batch_session.h:229-236).
   pure def finish(m: str, s: Slot, out: str): Slot =
     save(m, { ...s, req: { ...s.req, due: false, ends: s.req.ends + 1 } }, "End", out)
   pure def settle(m: str, w: World): World = { ...w, slots: SLOTS.mapBy(id => {
@@ -316,7 +316,7 @@ module batchSessionLifecycle {
     val s = w.slots.get(c.slot)
     if (c.op == "open") { val o = open(m, w, c.kind, c.arg) { w: o.w, out: "ok", n: o.id } }
     else if (c.op == "prefill") (
-      if (c.arg == "crash") { w: { ...VACANT, poisoned: true }, out: "poisoned", n: 0 } // batch_session.h:447-458
+      if (c.arg == "crash") { w: { ...VACANT, poisoned: true }, out: "poisoned", n: 0 } // batch_session.h:451-462
       // A sent prompt of a PD sender waits for its close only (batch_session_prefill.h:11-17).
       else if (s.req.cursor >= len(s.req.kind) and s.req.endOut == "") { w: w, out: "refused", n: 0 }
       else { w: prefill(m, w, c.slot, c.arg == "ok"), out: "ok", n: 0 })

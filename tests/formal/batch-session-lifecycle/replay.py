@@ -96,8 +96,9 @@ def build(part, root, program, sanitizer='asan'):
 
 
 def run(program, wire):
+    # The model describes the default numerics, whatever the caller's environment sets.
     env = dict(os.environ, ASAN_OPTIONS='detect_leaks=1:halt_on_error=1',
-               UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
+               UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1', CRUCIBLE_EXACT='0')
     return subprocess.run([str(program)], input=wire, text=True, capture_output=True, env=env, check=False, timeout=600)
 
 

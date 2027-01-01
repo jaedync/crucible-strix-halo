@@ -21,8 +21,14 @@ DISK = 'batch_state_disk.h'
 # A header and its edits. Each model mutant of fv.json and stage.fv.json names the change here that it mirrors.
 MUTANTS = {
     'sent-prompt-again': (PREFILL,
-        ('if (const Request& waiting = *found->second; waiting.cursor',
-         'if (const Request& waiting = *found->second; false && waiting.cursor'),),
+        ('if (PromptSent(*found->second))',
+         'if (false && PromptSent(*found->second))'),),
+    'prompt-not-sent': (PREFILL,
+        ('    send = cache_.pd_export(id,',
+         '    cache_.pd_export(id,'),),
+    'other-token-in-event': (PREFILL,
+        ('  return Publish(state.id, token);',
+         '  auto events = Publish(state.id, token);\n  events.front().token = 7;\n  return events;'),),
     'tail-of-another-prompt': (SLOTS,
         ('held->key.size() < prompt.Size() && prompt.StartsWith(held->key);',
          'held->key.size() < prompt.Size();'),),
