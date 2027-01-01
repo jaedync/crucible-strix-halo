@@ -78,6 +78,7 @@ impl Plan {
             "system_prompt_enabled" => self.system_prompt.is_some(),
             "dflash_enabled" => has_opt("--dflash"),
             "dflash_tree" => has_opt("--dflash-tree"),
+            "dflash_ragged" => has_opt("--dflash-ragged") && !exact,
             "dflash_adaptive" => has_opt("--dflash-adaptive") && !exact,
             "lora_enabled" => has_opt("--lora"),
             "crucible_exact" => exact,

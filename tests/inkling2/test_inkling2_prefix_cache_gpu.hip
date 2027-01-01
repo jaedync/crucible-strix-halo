@@ -15,8 +15,10 @@ using namespace inkling2_test;
 
 namespace {
 
+using crucible::ffi::inkling2::DraftMode;
+
 std::unique_ptr<EngineBackend> MakeGpuEngine(const LoadConfig& load, const std::string& draft_dir, bool tree) {
-  return std::make_unique<crucible::ffi::Inkling2GpuEngine>(load, draft_dir, tree);
+  return std::make_unique<crucible::ffi::Inkling2GpuEngine>(load, draft_dir, tree ? DraftMode::Tree : DraftMode::Linear);
 }
 
 std::vector<int> TextIds(int n, uint32_t seed) {
@@ -58,6 +60,31 @@ void CheckSpread(const SuiteConfig& config, const std::vector<std::vector<int>>&
               config.tag.c_str(), turns.prefill, turns.decode, noise.prefill, noise.decode);
   CHECK(std::isfinite(noise.prefill) && std::isfinite(noise.decode));
   CHECK(turns.prefill <= 2 * noise.prefill && turns.decode <= 2 * noise.decode);
+}
+
+// After prefill the greedy lane has only its correction left. Check published
+// tail rows against serial AR, including the sampled lane's continuation.
+void TestMixedCompletion(const SuiteConfig& config, bool expect_packed, int top_k = 0) {
+  Suite s(config, 2, 0);
+  auto a = s.Request({1, 3, 5, 7, 9, 11, 13}, 2, "bypass");
+  auto b = s.Request({4, 3, 9}, 3, "bypass");
+  b.temperature = .75;
+  b.top_k = top_k;
+  b.seed = 1729;
+  const auto first = s.Open(a);
+  s.Prefill(first);
+  const auto second = s.Open(b);
+  s.Prefill(second);
+  s.Step({first, second}, true);
+  CHECK(s.At(first).finished && s.At(first).tokens.size() == 2);
+  s.Finish(second);
+  // The synthetic selector's low-confidence draft does not pay for a third row.
+  // Stock, exact and filtered sampling run these two lanes serially, as for C1.
+  CHECK(s.At(second).done.draft_proposed == (expect_packed ? 0 : 1));
+  CHECK(s.Run(b).done.draft_proposed == 1);
+  a.spec = b.spec = 0;
+  s.Match("anchor only", s.At(first), s.Run(a), 0);
+  s.Match("sampled continuation", s.At(second), s.Run(b), 0);
 }
 
 // A cached and a cold run that have equal passes agree bit for bit in every mode.
@@ -175,6 +202,17 @@ int main(int argc, char** argv) {
       base.draft = tree ? Draft::kTree : Draft::kLinear;
       base.tag = (tree ? "GPU-TREE" : "GPU-DFLASH") + mode;
       RunSuite(base);
+      if (!tree) {
+        TestMixedCompletion(base, false);
+        auto ragged = base;
+        ragged.tag = "GPU-RAGGED" + mode;
+        ragged.make = [](const LoadConfig& load, const std::string& dir, bool) {
+          return std::make_unique<crucible::ffi::Inkling2GpuEngine>(load, dir, DraftMode::Ragged);
+        };
+        TestMixedCompletion(ragged, !exact);
+        if (!exact) TestMixedCompletion(ragged, false, /*top_k=*/2);
+        TestBatches(ragged);
+      }
     }
     base.checkpoint = (tmp / "mtp").string();
     base.draft_dir.clear();

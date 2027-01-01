@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -436,6 +437,57 @@ inline constexpr int kMaxSplits = 64;
 
 inline constexpr int kSplitVerifyMaxRows = 8;
 
+#ifdef __HIPCC__
+#define INKLING_ROWS_HD __host__ __device__
+#else
+#define INKLING_ROWS_HD
+#endif
+
+// Each byte holds an exclusive end. Bit r marks the final row of a slot.
+// Counting ends strictly before r also works for r=63 without a shift by 64.
+class PackedVerifyRows {
+  static_assert(8 * kSplitVerifyMaxRows <= 64);
+
+ public:
+  explicit PackedVerifyRows(std::span<const int> widths) {
+    if (widths.size() < 2 || widths.size() > 8) throw std::invalid_argument("inkling2: expected 2..8 slots");
+    int end = 0;
+    for (size_t b = 0; b < widths.size(); ++b) {
+      if (widths[b] < 1 || widths[b] > kSplitVerifyMaxRows) {
+        throw std::invalid_argument("inkling2: expected 1..8 verification rows per slot");
+      }
+      end += widths[b];
+      ends_ |= uint64_t(end) << (8 * b);
+      last_ |= uint64_t{1} << (end - 1);
+    }
+  }
+  INKLING_ROWS_HD int Base(int b) const { return b ? int((ends_ >> (8 * (b - 1))) & 255) : 0; }
+  INKLING_ROWS_HD int Width(int b) const { return Base(b + 1) - Base(b); }
+  INKLING_ROWS_HD int Slot(int r) const { return __builtin_popcountll(last_ & ((uint64_t{1} << r) - 1)); }
+  int Slots() const { return __builtin_popcountll(last_); }
+  int Total() const { return Base(Slots()); }
+  constexpr int WidthBound() const { return kSplitVerifyMaxRows; }
+  bool ValidFor(int slots) const { return slots == Slots(); }
+
+ private:
+  uint64_t ends_ = 0, last_ = 0;
+};
+
+// Keep the scalar width specialization for rectangular launches.
+struct UniformVerifyRows {
+  int width;
+  INKLING_ROWS_HD constexpr int Base(int b) const { return b * width; }
+  INKLING_ROWS_HD int Width(int) const { return width; }
+  INKLING_ROWS_HD int Slot(int r) const { return r / width; }
+  constexpr int WidthBound() const { return width; }
+  constexpr bool ValidFor(int slots) const {
+    return slots >= 2 && slots <= 8 && width >= 2 && width <= std::numeric_limits<int>::max() / slots;
+  }
+};
+INKLING_ROWS_HD inline constexpr UniformVerifyRows VerifyLayout(int width) { return {width}; }
+INKLING_ROWS_HD inline PackedVerifyRows VerifyLayout(PackedVerifyRows rows) { return rows; }
+#undef INKLING_ROWS_HD
+
 // Finish a short verification pass before its first split row.
 inline constexpr int SplitVerifyRows(int pos, int requested) {
   const int until_split = kSplitStartVerify - 1 - pos;
@@ -453,11 +505,13 @@ inline constexpr int SplitParts(size_t floats, int rows, int heads) {
   return fit < 2 ? 0 : int(std::min(size_t(kMaxSplits), fit));
 }
 
-inline constexpr int VerifySlotSplits(const Inkling2Geometry& g, size_t gu_bytes, int slots, int rows, int max_pos) {
-  if (slots < 2 || slots > 8 || rows < 2 || rows > kSplitVerifyMaxRows ||
+template <class Rows>
+inline constexpr int VerifySlotSplits(const Inkling2Geometry& g, size_t gu_bytes, int slots, Rows rows, int max_pos) {
+  const auto layout = VerifyLayout(rows);
+  if (!layout.ValidFor(slots) || layout.WidthBound() > kSplitVerifyMaxRows ||
       max_pos < kSplitStartVerify || !Gqa3FlashShape(g)) return 0;
   // The private tail tiles share the last partial. Only live (slot, row, head) tuples need storage.
-  return SplitParts(gu_bytes / sizeof(float), slots * rows, g.q_heads);
+  return SplitParts(gu_bytes / sizeof(float), layout.Base(slots), g.q_heads);
 }
 
 inline constexpr int AttentionSplits(const Inkling2Geometry& g, int capacity, int n, int pos) {

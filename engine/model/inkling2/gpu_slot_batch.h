@@ -561,25 +561,25 @@ inline void Inkling2ForwardGraphs::ForwardSlotsOnDevice(
 }
 
 // ---------------------------------------------------------------------------
-// Batched Multi-Stream Causal Verification (B = 2..8 slots x kv_rows = 2..8)
+// Batched Multi-Stream Causal Verification (2..8 slots).
 // ---------------------------------------------------------------------------
-// Executes B * kv_rows tokens in one trunk pass so EXL3 attention projections,
-// routed MoE experts, and unembed are read ONCE across all B speculative streams.
+// One trunk pass shares EXL3 projections, routed experts and unembedding across slots.
 // Each slot's SWA KV and 4 short-conv histories stage into stagings[b]; caller
 // samples logits on device and commits accepted prefixes via CommitVerifyPrefix.
+template <class Rows>
 inline void ValidateVerifySlotBatch(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots,
-    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    const std::vector<Inkling2VerifyStaging*>& stagings, Rows kv_rows,
     const Inkling2DeviceWorkspace& ws, DFlashTapBuffer capture) {
   ValidateSlotBatchWeights(dw, ws);
   const auto& g = dw.geom;
   const int b = int(slots.size());
-  if (b < 2 || b > kInkling2MaxDecodeSlots || stagings.size() != slots.size() || kv_rows < 2 ||
-      tokens.size() != size_t(b) * size_t(kv_rows)) {
-    throw std::invalid_argument("inkling2: verify slot batch needs 2..8 slots, matching stagings, and B*kv_rows tokens");
+  const auto layout = VerifyLayout(kv_rows);
+  if (!layout.ValidFor(b) || stagings.size() != slots.size() || tokens.size() != size_t(layout.Base(b))) {
+    throw std::invalid_argument("inkling2: verification rows, slots and stagings must match");
   }
-  const int n_total = b * kv_rows;
+  const int n_total = layout.Base(b);
   if (!(ws.geom == g)) throw std::invalid_argument("inkling2: verify slot batch workspace mismatch");
   if (n_total > ws.max_tokens || n_total > ws.max_logit_rows) {
     throw std::out_of_range("inkling2: verify slot batch exceeds workspace token or logit capacity");
@@ -602,10 +602,10 @@ inline void ValidateVerifySlotBatch(
     if (st->kv_format != slots.front()->kv_format || stg->kv_format != st->kv_format) {
       throw std::invalid_argument("inkling2: mixed KV formats in verify batch");
     }
-    if (st->pos < 0 || kv_rows > st->max_ctx - st->pos) {
+    if (st->pos < 0 || layout.Width(i) > st->max_ctx - st->pos) {
       throw std::out_of_range("inkling2: verify slot batch exceeds slot max_ctx");
     }
-    if (kv_rows > stg->max_rows || stg->source != nullptr) {
+    if (layout.Width(i) > stg->max_rows || stg->source != nullptr) {
       throw std::invalid_argument("inkling2: verify staging busy or too small");
     }
     if (st->kv.size() != size_t(g.LogicalApps()) || st->conv.size() != size_t(g.LogicalApps())) {
@@ -618,10 +618,11 @@ inline void ValidateVerifySlotBatch(
   }
 }
 
+template <class Rows>
 inline void ForwardVerifySlotBatchOnDevice(
     const Inkling2DeviceWeights& dw, const std::vector<int>& tokens,
     const std::vector<Inkling2DeviceState*>& slots,
-    const std::vector<Inkling2VerifyStaging*>& stagings, int kv_rows,
+    const std::vector<Inkling2VerifyStaging*>& stagings, Rows kv_rows,
     Inkling2DeviceWorkspace& ws, bool bf16_act_rounding, hipStream_t stream,
     DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {}) {
   ValidateVerifySlotBatch(dw, tokens, slots, stagings, kv_rows, ws, capture);
@@ -629,7 +630,8 @@ inline void ForwardVerifySlotBatchOnDevice(
   ws.pass_wait.Begin(false);
   const auto g = dw.geom.WithRoute(slots.front()->route);
   const int n_slots = int(slots.size());
-  const int n = n_slots * kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int n = layout.Base(n_slots);
   const int d = g.hidden;
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
@@ -638,7 +640,7 @@ inline void ForwardVerifySlotBatchOnDevice(
   const bool exact = crucible::NumericsExact();
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
   const size_t gu_bytes = CheckedMul3(ws.expert_slots, size_t(2 * g.moe_inter), sizeof(float));
-  const bool slot_flash = !exact && bf16_act_rounding && Gqa3FlashShape(g) && kv_rows <= kSplitVerifyMaxRows;
+  const bool slot_flash = !exact && bf16_act_rounding && Gqa3FlashShape(g) && layout.WidthBound() <= kSplitVerifyMaxRows;
   int max_pos = 0;
   for (const auto* slot : slots) max_pos = std::max(max_pos, slot->pos);
   const int full_splits = slot_flash ? VerifySlotSplits(g, gu_bytes, n_slots, kv_rows, max_pos) : 0;
@@ -715,7 +717,7 @@ inline void ForwardVerifySlotBatchOnDevice(
       RunInkling2Linear(lw.gate_attn, ws.q_in, n, q_dim, ws.gate_lin, ws, stream);
     }
 
-    // Per-slot causal KV conv + staging + Q/Rel clip + attention across B * kv_rows.
+    // Per-slot causal KV conv + staging + Q/Rel clip + attention.
     const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
     SlotBatchPtrs8 conv_k_ptrs{}, conv_v_ptrs{};
     SlotBatchPtrs8 stage_conv_k{}, stage_conv_v{}, conv_attn_ptrs{}, stage_conv_attn{};
@@ -768,20 +770,20 @@ inline void ForwardVerifySlotBatchOnDevice(
                                ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, slot_meta, n_slots,
                                kv_rows, g.kv_heads, rel_ext, g.sliding_window, lw.is_full,
                                lw.is_full ? full_splits : 0, ws.expert_gu, ws.attn_gated, stream);
-      } else if (!exact && g.head_dim == 128 && kv_rows <= 16) {
+      } else if (!exact && g.head_dim == 128 && layout.WidthBound() <= 16) {
         InklingAttnVerifySlotsWmmaKernel<Kv><<<dim3(g.q_heads, n_slots), 128, 0, stream>>>(
             ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
             ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
             g.q_heads, g.kv_heads, rel_ext, g.sliding_window,
             lw.is_full, bf16_act_rounding, ws.attn_gated);
       } else if (g.head_dim == 128) {
-        InklingAttnGatedVerifySlotsKernel<true, Kv><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+        InklingAttnGatedVerifySlotsKernel<true, Kv><<<dim3(g.q_heads, n), 256, 0, stream>>>(
             ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
             ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
             g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
             lw.is_full, bf16_act_rounding, ws.attn_gated);
       } else {
-        InklingAttnGatedVerifySlotsKernel<false, Kv><<<dim3(g.q_heads, n_slots * kv_rows), 256, 0, stream>>>(
+        InklingAttnGatedVerifySlotsKernel<false, Kv><<<dim3(g.q_heads, n), 256, 0, stream>>>(
             ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
             ws.bias_table, ws.sinks, ws.gate_lin, slot_meta, n_slots, kv_rows,
             g.q_heads, g.kv_heads, g.head_dim, rel_ext, g.sliding_window,
@@ -922,7 +924,7 @@ inline void ForwardVerifySlotBatchOnDevice(
   for (int b = 0; b < n_slots; ++b) {
     stagings[size_t(b)]->source = slots[size_t(b)];
     stagings[size_t(b)]->pos = slots[size_t(b)]->pos;
-    stagings[size_t(b)]->rows = kv_rows;
+    stagings[size_t(b)]->rows = layout.Width(b);
   }
 }
 

@@ -42,6 +42,15 @@ Pass `--dflash <drafter_dir>` to enable DFlash2 parallel block-diffusion draftin
 Pass `--dflash-tree` with `--dflash` and `--streams 1` to enable experimental 31-node tree verification.
 Pass `--ablate <sidecar.safetensors>` to serve opt-in per-request abliterated mode (`-ablit`) alongside stock in one process ([ABLITERATED.md](../ABLITERATED.md)).
 
+For experimental packed verification, add `--dflash-ragged` to linear `--dflash <drafter_dir>` in fast mode.
+It is off by default and incompatible with `--dflash-tree` and `--dflash-adaptive`.
+With 2 to 8 compatible requests, the drafter generates full blocks.
+The target verifies one anchor per request plus a prefix of up to 7 drafts within its `spec` limit.
+The planner uses selector confidence and past matches by depth to estimate output tokens per byte of weights read.
+It accounts for the EXL3 kernel change at 16 rows. It does not measure bandwidth.
+Fast kernels can round differently when row counts change, so token IDs can differ.
+One request keeps fixed-width verification. `CRUCIBLE_EXACT=1` disables packing.
+
 ## 3. Measured performance on Radeon 8060S (`gfx1151`)
 
 Decode throughput with the `4.09 SAGE` pack (ROCm 10.2, `performance` profile):

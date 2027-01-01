@@ -14,11 +14,11 @@ __device__ __forceinline__ const Kv* SlotAddress(const SlotPointers<Kv>& slots, 
   return reinterpret_cast<const Kv*>((uintptr_t(hi) << 32) | lo);
 }
 
-template <bool Full, bool Split, class Kv>
+template <bool Full, bool Split, class Kv, class Rows>
 __global__ void __launch_bounds__(96) InklingAttnVerifySlotsFlashKernel(
     const float* q, SlotPointers<Kv> ks, SlotPointers<Kv> vs, SlotPointers<Kv> stage_k, SlotPointers<Kv> stage_v,
     const float* rel, const float* proj, const float* sinks, const float* gate, SlotBatchMeta8 meta,
-    int rows, int extent, int window, float* out) {
+    Rows shape, int extent, int window, float* out) {
   static_assert(!Split || Full);
   constexpr int precision = Split && std::is_same_v<Kv, float> ? kFlashFull : kFlashRounded;
   const int b = blockIdx.y, heads = 3 * gridDim.x;
@@ -28,7 +28,9 @@ __global__ void __launch_bounds__(96) InklingAttnVerifySlotsFlashKernel(
   const Kv* v = SlotAddress(vs, b);
   const Kv* chunk_k = Full ? nullptr : SlotAddress(stage_k, b);
   const Kv* chunk_v = Full ? nullptr : SlotAddress(stage_v, b);
-  const size_t first = size_t(b) * rows * heads;
+  const auto layout = VerifyLayout(shape);
+  const int rows = layout.Width(b);
+  const size_t first = size_t(layout.Base(b)) * heads;
   const int parts = Split ? int(gridDim.z) : 1;
   const size_t pitch = Split ? size_t(parts) * kSplitPartStride : kFlashHd;
   // The last partial has one private tail per query. Distribute these extra tiles
@@ -42,13 +44,14 @@ __global__ void __launch_bounds__(96) InklingAttnVerifySlotsFlashKernel(
   }
 }
 
-template <class Kv>
+template <class Kv, class Rows>
 inline void LaunchVerifySlotsFlash(
     const float* q, SlotPointers<Kv> ks, SlotPointers<Kv> vs, SlotPointers<Kv> stage_k, SlotPointers<Kv> stage_v,
     const float* rel, const float* proj, const float* sinks, const float* gate, SlotBatchMeta8 meta,
-    int slots, int rows, int kv_heads, int extent, int window, bool full, int splits,
+    int slots, Rows rows, int kv_heads, int extent, int window, bool full, int splits,
     float* parts, float* out, hipStream_t stream) {
-  if (slots < 2 || slots > kMaxSlotBatch || rows < 2 || rows > kSplitVerifyMaxRows ||
+  const auto layout = VerifyLayout(rows);
+  if (!layout.ValidFor(slots) || layout.WidthBound() > kSplitVerifyMaxRows ||
       (splits && (!full || !parts || splits < 2 || splits > kMaxSplits))) {
     throw std::invalid_argument("inkling2: invalid slot flash shape or workspace");
   }
@@ -61,7 +64,7 @@ inline void LaunchVerifySlotsFlash(
   if (splits) {
     launch.template operator()<true, true>();
     // Flatten slots in the same order as the projections and the partial buffer.
-    InklingAttnSplitKvCombineKernel<<<dim3(3 * kv_heads, slots * rows), 128, 0, stream>>>(
+    InklingAttnSplitKvCombineKernel<<<dim3(3 * kv_heads, layout.Base(slots)), 128, 0, stream>>>(
         parts, sinks, gate, 3 * kv_heads, splits, true, out);
     HIP_OK(hipGetLastError());
   } else if (full) {

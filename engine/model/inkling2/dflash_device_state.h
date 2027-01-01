@@ -257,10 +257,12 @@ struct DFlashBatchCommitReq {
   int count = 0;
 };
 
+// Optional confidence is [slot][Proposals()], before per-request trimming.
+using DFlashConfidence = std::array<float, kDFlashMaxSlotBatch * (kDFlashRtMaxBlock - 1)>;
 std::vector<std::vector<int>> ProposeDFlashBatchTu(
     const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
     Inkling2DeviceWorkspace* target_ws, const std::vector<DFlashBatchSlotReq>& reqs,
-    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream);
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream, DFlashConfidence* confidence = nullptr);
 
 void CommitDFlashContextBatchTu(
     const Inkling2DFlashDeviceWeights& w, const float* d_src_taps,

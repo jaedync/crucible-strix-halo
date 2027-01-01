@@ -1167,9 +1167,11 @@ __global__ void __launch_bounds__(256) DFlashLatticeBatchKernel(
   }
 }
 
+template <bool Confidence>
 __global__ void __launch_bounds__(32) DFlashWalkBatchKernel(
     const float* __restrict__ scores, const int* __restrict__ cand_ids, int proposals, int k,
-    DFlashBatchMeta8 meta, int* __restrict__ path, int* __restrict__ tokens, float* __restrict__ q) {
+    DFlashBatchMeta8 meta, int* __restrict__ path, int* __restrict__ tokens, float* __restrict__ q,
+    float* __restrict__ confidence) {
   const int b = int(blockIdx.x);
   const int lane = int(threadIdx.x);
   const float temperature = meta.temperature[b];
@@ -1204,6 +1206,9 @@ __global__ void __launch_bounds__(32) DFlashWalkBatchKernel(
         }
       }
       prev = rank;
+      if constexpr (Confidence) {
+        if (lane == rank) confidence[b * proposals + e] = weight / sum;
+      }
       if (!lane) {
         path_b[e] = rank;
         tok_b[e] = winner;
@@ -1218,6 +1223,12 @@ __global__ void __launch_bounds__(32) DFlashWalkBatchKernel(
       }
       path_b[e] = idx;
       tok_b[e] = cand_b[e * k + idx];
+      if constexpr (Confidence) {
+        // Greedy never writes q. Normalize the chosen predecessor's logits at T=1.
+        float sum = 0;
+        for (int c = 0; c < k; ++c) sum += expf(s[c] - s[idx]);
+        confidence[b * proposals + e] = 1.f / sum;
+      }
       prev = idx;
     }
   }

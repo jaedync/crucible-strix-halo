@@ -233,13 +233,13 @@ __global__ void __launch_bounds__(128) InklingAttnPrefillWmmaKernel(
 
 // Multi-slot batched verification WMMA attention (BQ=16 x BK=32, 1 WG per (q_head, slot), kv_rows <= 16).
 // Reads each slot's KV cache ONCE across all kv_rows (8x fewer KV reads and 8x fewer WGs than per-row GatedVerifySlots).
-template <class Kv = float>
+template <class Kv = float, class Rows>
 __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
     const float* __restrict__ q, SlotPointers<Kv> kv_ks, SlotPointers<Kv> kv_vs,
     SlotPointers<Kv> stage_ks, SlotPointers<Kv> stage_vs,
     const float* __restrict__ bias_table, const float* __restrict__ sinks,
     const float* __restrict__ gate_lin,
-    SlotBatchMeta8 meta, int n_slots, int kv_rows,
+    SlotBatchMeta8 meta, int n_slots, Rows kv_rows,
     int q_heads, int kv_heads, int rel_ext, int sliding_window,
     bool is_full, bool bf16_act, float* __restrict__ attn_gated_out) {
   constexpr int HD = 128;
@@ -254,8 +254,9 @@ __global__ void __launch_bounds__(128) InklingAttnVerifySlotsWmmaKernel(
   const int gqa = q_heads / kv_heads;
   const int kvh = h / gqa;
   const int kv_dim = kv_heads * HD;
-  const int q_row0 = b * kv_rows;
-  const int n_q = kv_rows;
+  const auto layout = VerifyLayout(kv_rows);
+  const int q_row0 = layout.Base(b);
+  const int n_q = layout.Width(b);
   const int pos0 = meta.pos[b];
   const int kv_cap = meta.kv_cap[b];
   const KvPages pages = meta.pages[b];

@@ -1210,6 +1210,10 @@ impl FamilyId {
         matches!(self, Self::MuseGlimmer)
     }
 
+    pub const fn supports_dflash_ragged(self) -> bool {
+        matches!(self, Self::Inkling)
+    }
+
     /// True for Qwen4 MoE and Qwen4 dense checkpoints.
     pub const fn is_qwen4(self) -> bool {
         matches!(self, Self::Qwen4Moe | Self::Qwen4Dense)

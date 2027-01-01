@@ -200,9 +200,10 @@ inline std::vector<int> ProposeDFlashBlockGpu(const Inkling2DFlashDeviceWeights&
 inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
     const Inkling2DFlashDeviceWeights& w, const DFlashTargetHead& head,
     Inkling2DeviceWorkspace* target_ws, const std::vector<DFlashBatchSlotReq>& reqs,
-    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream) {
+    Inkling2DFlashDeviceWorkspace& ws, hipStream_t stream, DFlashConfidence* confidence = nullptr) {
   const auto& g = w.geom;
   const int B = int(reqs.size());
+  if (confidence && B < 2) throw std::invalid_argument("inkling2: confidence requires a multi-slot walk");
   if (B == 0) return {};
   if (B == 1) {
     DFlashProposeOptions opt;
@@ -308,12 +309,22 @@ inline std::vector<std::vector<int>> ProposeDFlashBatchGpu(
   LaunchDFlashLinear(ws.hid, N_prop, w.sel_hidden_proj, R, D, ws.hproj, stream);
   DFlashLatticeBatchKernel<<<dim3(K, N_prop), 256, 0, stream>>>(
       w.sel_pred, w.sel_succ, ws.hproj, ws.cand, ws.unary, meta, P, K, R, g.final_logit_softcap, ws.lattice);
-  DFlashWalkBatchKernel<<<B, 32, 0, stream>>>(ws.lattice, ws.cand, P, K, meta, ws.path, ws.out_tokens, ws.qrows);
+  // Top-K merge has consumed tmp_vals. Reuse its first B * P floats until the token fence.
+  auto walk = [&]<bool Collect>() {
+    DFlashWalkBatchKernel<Collect><<<B, 32, 0, stream>>>(
+        ws.lattice, ws.cand, P, K, meta, ws.path, ws.out_tokens, ws.qrows, Collect ? ws.tmp_vals : nullptr);
+  };
+  if (confidence) walk.template operator()<true>();
+  else walk.template operator()<false>();
   HIP_OK(hipGetLastError());
 
   std::vector<int> flat(static_cast<size_t>(N_prop));
   HipStreamSyncGuard guard{stream};
   HIP_OK(hipMemcpyAsync(flat.data(), ws.out_tokens, sizeof(int) * size_t(N_prop), hipMemcpyDeviceToHost, stream));
+  if (confidence) {
+    HIP_OK(hipMemcpyAsync(confidence->data(), ws.tmp_vals, sizeof(float) * size_t(N_prop),
+                          hipMemcpyDeviceToHost, stream));
+  }
   HIP_OK(hipStreamSynchronize(stream));
   guard.Dismiss();
 

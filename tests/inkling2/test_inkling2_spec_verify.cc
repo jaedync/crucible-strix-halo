@@ -845,7 +845,65 @@ static void TestPhasedVerification() {
   }
 }
 
+static void TestPackedVerification() {
+  const PackedVerifyRows rows(std::array{1, 8, 2, 4});
+  CHECK(rows.Total() == 15 && rows.Base(2) == 9 && rows.Width(0) == 1);
+  for (int b = 0; b < 4; ++b) {
+    for (int t = 0; t < rows.Width(b); ++t) CHECK(rows.Slot(rows.Base(b) + t) == b);
+  }
+  const PackedVerifyRows full(std::array{8, 8, 8, 8, 8, 8, 8, 8});
+  CHECK(full.Total() == 64 && full.Slot(63) == 7 && full.Width(7) == 8);
+  const size_t part = size_t(rows.Total()) * kInkling2Mini.q_heads * kSplitPartStride * sizeof(float);
+  CHECK(VerifySlotSplits(kInkling2Mini, 2 * part - 1, 4, rows, 4096) == 0);
+  CHECK(VerifySlotSplits(kInkling2Mini, 2 * part, 4, rows, 4096) == 2);
+  CHECK(VerifySlotSplits(kInkling2Mini, 2 * part, 3, rows, 4096) == 0);
+  CHECK_THROWS(PackedVerifyRows(std::array{1}));
+  CHECK_THROWS(PackedVerifyRows(std::array{0, 2}));
+  CHECK_THROWS(PackedVerifyRows(std::array{2, 9}));
+  CHECK_THROWS(PackedVerifyRows(std::array{8, 8, 8, 8, 8, 8, 8, 8, 1}));
+
+  DraftCalibration history;
+  const std::array q{.8f, .7f, .6f};
+  history.Observe(q, 1);
+  CHECK(history.Predict(0, q[0]) > q[0] && history.Predict(1, q[1]) < q[1]);
+  CHECK(history.Predict(2, q[2]) == q[2]);  // Censored after the first mismatch.
+  history.Observe(std::span(q).first(1), 1);
+  CHECK(history.trials[1] == 1);  // Full acceptance at the cap is not a rejection.
+  CHECK_THROWS(history.Observe(q, 4));
+  CHECK_THROWS(history.Observe(std::array<float, 8>{}, 0));
+  DraftCalibration fresh;
+  CHECK(fresh.Predict(0, q[0]) == q[0]);
+  const auto stop = [](int tok) { return tok == 3; };
+  const auto drafts = TrimSpecDrafts({2, 3, 4}, 3, 5, stop);
+  CHECK(drafts.size() == 2 && drafts.back() == 3);
+  PackedPlan plan;
+  plan.Include(fresh, std::array{.001f, 1.f});
+  plan.Include(fresh, std::array{1.f, .99f, .99f, 1.f}, true);  // Last candidate is STOP.
+  plan.Include(fresh, std::array{1.f, std::numeric_limits<float>::quiet_NaN(), 1.f});
+  plan.Include(fresh, {});
+  const auto selected = plan.Choose(8);
+  CHECK(selected.Width(0) == 1 && selected.Width(1) == 4 && selected.Width(2) == 2);
+  CHECK(selected.Width(3) == 1 && selected.Total() == 8);
+  CHECK_THROWS(plan.Include(fresh, std::array<float, 8>{}));
+  PackedPlan empty;
+  empty.Include(fresh, std::array{1.f}, true);
+  empty.Include(fresh, std::array{1.1f});
+  CHECK(empty.Choose(8).Total() == 2);
+  CHECK(DraftStepBytes(16, 8) < DraftStepBytes(15, 8));  // EXL3 switches to WMMA.
+  CHECK(DraftStepBytes(16, 8) > DraftStepBytes(16, 2));
+  PackedPlan wide;
+  for (int b = 0; b < 8; ++b) wide.Include(fresh, std::array{1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f});
+  CHECK(wide.Choose(8).Total() == 64);
+  CHECK_THROWS(wide.Include(fresh, {}));
+  CHECK_THROWS(wide.Choose(0));
+  const float logits[5]{};
+  auto noop = [](int) {};
+  const auto res = VerifyDraftRows({}, logits, 5, 1, [](size_t, const float*, int) { return 3; }, noop, noop, stop);
+  CHECK(res.committed_rows == 1 && res.stopped && res.done && res.accepted_drafts == 0);
+}
+
 int main() {
+  TestPackedVerification();
   TestMiniPrefillGrid();
   TestRoutedContinuation();
   TestRoutedMtpBoundary();
