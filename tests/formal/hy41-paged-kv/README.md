@@ -12,8 +12,7 @@ TLC checks every reachable order of events inside the bounds of each configurati
 A C++ harness replays the model traces on the real C++ headers under ASan and UBSan.
 
 **State:** The model follows `syncCommit` in `fv.json`. The earlier review covered `e4dc421` (including `#297`, `#375`, `#477`, `#491`, `#523`, `#590`, and `#597`). `#590` and `#597` added in-flight upgrade ticket tracking and exception-safe `CompleteSpills` while preserving all modeled invariants.
-Checked on 2026-12-27 and 2026-12-28 with Quint 0.33.1 and TLC (CPU-only).
-Only a part of the TLC checks ran on this model. The table in Results names the model of each run.
+The results table identifies the configurations with shared-start hints.
 #492 limits how often memory pressure shrinks the pool. The model lets a shrink occur at any time, so its rules stay the same.
 
 | File | Content |
@@ -60,7 +59,8 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 | `noUnwrittenCanonicalPage` | Every canonicalized tree page holds 64 written rows of its own tenant and prompt, and `canonBlocks <= writtenTokens / 64` |
 | `checkpointSoundness` | Grid and off-grid checkpoints stay inside the shared budget, sit only at image-safe offsets, and match their written content. The page of a payload has the key of its text |
 | `budgetIsShared` | A checkpoint leaves only when the new one does not fit in the whole budget. A small budget still holds four grid payloads or two tails |
-| `cheapestCheckpointLeaves` | The checkpoint that leaves is one that no request can reach, or the one that costs least. Of equal ones, the oldest use leaves |
+| `sharedReserveSound` | Each marked ID occurs once and is live. The newest starts that fit get priority. A longer hit promotes only the start of its own tenant. |
+| `cheapestCheckpointLeaves` | The store evicts the cheapest eligible checkpoint outside the reserve first. On a tie, it evicts the oldest use. |
 | `keptCheckpointsStay` | A pinned payload and a protected tail stay while the store makes room |
 | `resumeCountsAsUse` | A resume makes its checkpoint the last used one |
 | `storedLinksLive` | Each stored link names a checkpoint that is in the store, in an earlier place of the same text |
@@ -72,7 +72,7 @@ TLC explores every reachable interleaving within bounds and produces shortest co
 | `strandedStaysUnreachable` | No request can resume from a checkpoint at or after a page that the scan marked as stranded, in RAM or on the disk |
 | `lifoPauseOrderValid` | Preemption selects the newest active slot, never pauses peers for a sequence that exceeds `MaxTotalPages`, and never gives `SingleSessionCeiling` while a fittable pause exists |
 
-All 20 properties are safety invariants. The model checks safety only, without temporal fairness rules.
+All 21 properties are safety invariants. The model checks safety only, without temporal fairness rules.
 
 ## The checkpoint store
 
@@ -86,6 +86,32 @@ A checkpoint far before the end of its text costs less: at 2048 tokens before th
 - The action `storeOptional` makes the call of DeepSeek-V4.1 with pinned payloads and a protected tail (`deepseekv41_paged_kv.h:550-564`).
 - `ckpt-cap` and `ckpt-disk-tail` give a grid payload a floor of two payloads in place of four. With the floor of the code, two pinned payloads always leave room, so the store would refuse no optional payload in the model. `store_guards.h` checks the refusal with the floor of the code.
 - The checks use two bytes for a grid payload and three for a tail, because TLC has 32-bit numbers. The traces use the byte counts of the code.
+
+### Shared starts
+
+A client can return to its shared start after compaction, even with only one continuation.
+The store counts a marked checkpoint as a text end.
+It keeps the last hint (`shared_use`) separate from ordinary resumes (`use.order`).
+A hint shorter than one page does not qualify. Otherwise, a short settings header could displace a long start.
+
+For each eviction, the store reserves at most one quarter of the effective byte budget.
+It checks live marked entries in order, newest hint first.
+If an entry does not fit, the store checks the next one.
+For example, a tail larger than one grid payload cannot use the reserve in a budget of four grid payloads.
+When a tail save has less than four grid payloads of effective budget, even a grid start can exceed the reserve.
+Pins and protected tails stay. If only reserved entries can leave, the cheapest of those leaves.
+
+The `ckpt-shared` check uses one segment with six pages, two tenants, one text of 130 tokens and up to two opens.
+It has one active slot and one optional store. It excludes images, decode, shrink and disk writes.
+It checks captures at 64, 128 and 130 tokens and a hint at 64 tokens.
+A grid payload costs two units and a tail costs three. The budget is eight units.
+The model checks the reserve against the full texts, separately from the page tree.
+
+Five mutations remove the text end, omit the reserve, treat a mark as a pin, skip a hint on resume, or match another tenant.
+The replay checks the hint order after each step, including a resume past the hinted page.
+The trace at `witnessSharedReserve` includes an eviction with both reserved and ordinary entries.
+The replay also sends a 66-token hint directly to the manager to check the tail path of the shared store.
+Hy4.1 aligns its own prefill hints to full pages. The family tests check alignment and the other three capture paths.
 
 ### Pages after an image
 
@@ -194,98 +220,103 @@ Each `defect-*` check fails TLC when its `FIX_*` switch is set to `false`.
 
 ## Results
 
-`fv.json` has 78 checks: 14 `pass` checks, 11 `defect-*` checks, 51 `mutant-*` checks, `reach-images-one-block`, and `traces-base`.
-On 2026-12-31, 77 of them ran on the model in this folder, and each gave the expected result (Quint 0.33.1 and TLC). `8528142` is the commit of the covered headers on its branch, before the squash.
-`idle-shrink` has no result: it ran for 1,164 s on an earlier model. `idle-shrink-two` and `idle-shrink-tenants` check the same rules with smaller bounds.
+On 2026-12-31, all 84 checks in `fv.json` gave the expected result with Quint 0.33.1 and TLC.
+The 15 safety checks covered 4,209,748 distinct states across their configurations.
+The other checks include 11 `defect-*` checks, 56 `mutant-*` checks and two witnesses.
+A mutant or a defect check broke each of the 21 safety invariants.
 
-Every safety invariant was broken by at least one model mutant or defect check that ran.
-
-| Check | Expected | Result | Distinct states | Depth | Time (s) | Model |
+| Check | Expected | Result | Distinct states | Depth | Time (s) | Hints |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| `core` | pass | pass | 68022 | 21 | 95.2 | `8528142` |
-| `admit-wait` | pass | pass | 25597 | 21 | 66.8 | `8528142` |
-| `admit-partial` | pass | pass | 629123 | 25 | 361.1 | `8528142` |
-| `lifo-cap` | pass | pass | 22812 | 18 | 84.5 | `8528142` |
-| `faults` | pass | pass | 93215 | 20 | 127.8 | `8528142` |
-| `spill-reload` | pass | pass | 36679 | 22 | 76.1 | `8528142` |
-| `ckpt-cap` | pass | pass | 345824 | 21 | 209.7 | `8528142` |
-| `ckpt-cost` | pass | pass | 297043 | 35 | 360.3 | `8528142` |
-| `ckpt-disk` | pass | pass | 499486 | 28 | 195.6 | `8528142` |
-| `ckpt-disk-tail` | pass | pass | 137534 | 33 | 126.5 | `8528142` |
-| `ckpt-image` | pass | pass | 696493 | 23 | 311.3 | `8528142` |
-| `idle-shrink` | pass | did not run | - | - | - | - |
-| `idle-shrink-two` | pass | pass | 62015 | 19 | 142.3 | `8528142` |
-| `idle-shrink-tenants` | pass | pass | 103411 | 22 | 171.2 | `8528142` |
-| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 1507 | 10 | 81.5 | `8528142` |
-| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 990 | 10 | 64.7 | `8528142` |
-| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 288 | 7 | 66.4 | `8528142` |
-| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 250 | 7 | 68.0 | `8528142` |
-| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 29 | 5 | 66.3 | `8528142` |
-| `defect-375-split-lru` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1070 | 10 | 58.6 | `8528142` |
-| `defect-no-link-pass` | violates `storedLinksLive` | violates `storedLinksLive` | 566 | 9 | 54.9 | `8528142` |
-| `defect-no-disk-link` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 309 | 8 | 41.2 | `8528142` |
-| `defect-no-disk-link-eviction` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 3815 | 11 | 30.4 | `8528142` |
-| `defect-297-evicts-last-segment` | violates `pressureEvictsDeficit` | violates `pressureEvictsDeficit` | 1218 | 9 | 40.6 | `8528142` |
-| `defect-375-leaf-order` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 16970 | 12 | 55.7 | `8528142` |
-| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 166 | 6 | 30.4 | `8528142` |
-| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 159 | 7 | 39.0 | `8528142` |
-| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 4 | 3 | 44.1 | `8528142` |
-| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 122 | 6 | 45.2 | `8528142` |
-| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 263 | 7 | 49.8 | `8528142` |
-| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 47 | 5 | 45.1 | `8528142` |
-| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 104 | 7 | 49.3 | `8528142` |
-| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 71 | 6 | 44.6 | `8528142` |
-| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 210 | 8 | 33.0 | `8528142` |
-| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 33228 | 12 | 49.0 | `8528142` |
-| `mutant-tail-skips-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 3723 | 9 | 39.7 | `8528142` |
-| `mutant-optional-over-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 3493 | 9 | 48.4 | `8528142` |
-| `reach-images-one-block` | violates `witnessImagesOneBlock` | violates `witnessImagesOneBlock` | 2080 | 9 | 43.2 | `8528142` |
-| `mutant-key-without-ancestors` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 716 | 10 | 58.0 | `8528142` |
-| `mutant-tail-ignores-images` | violates `tenantIsolation` | violates `tenantIsolation` | 3055 | 12 | 79.8 | `8528142` |
-| `mutant-payload-image-of-block` | violates `checkpointSoundness` | violates `checkpointSoundness` | 136 | 7 | 31.0 | `8528142` |
-| `mutant-half-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 46 | 6 | 79.1 | `8528142` |
-| `mutant-grid-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 1460 | 11 | 37.0 | `8528142` |
-| `mutant-tail-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 12503 | 10 | 36.9 | `8528142` |
-| `mutant-pinned-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 3711 | 9 | 41.0 | `8528142` |
-| `mutant-protected-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 3979 | 9 | 47.8 | `8528142` |
-| `mutant-reload-drops-tail` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 15416 | 14 | 46.3 | `8528142` |
-| `mutant-tie-newest` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 4184 | 14 | 68.6 | `8528142` |
-| `mutant-cost-ignores-age` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1775 | 10 | 44.0 | `8528142` |
-| `mutant-cost-ignores-bytes` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1241 | 10 | 43.1 | `8528142` |
-| `mutant-cost-ignores-end` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 5975 | 12 | 57.4 | `8528142` |
-| `mutant-cost-ignores-link` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 255 | 9 | 61.8 | `8528142` |
-| `mutant-rank-without-incoming` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7574 | 12 | 43.6 | `8528142` |
-| `mutant-link-own-page-only` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 65 | 6 | 57.6 | `8528142` |
-| `mutant-link-farthest` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 239 | 8 | 33.9 | `8528142` |
-| `mutant-fork-is-no-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1147 | 10 | 45.3 | `8528142` |
-| `mutant-touch-grid-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 1414 | 9 | 34.3 | `8528142` |
-| `mutant-touch-tail-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 487 | 9 | 41.7 | `8528142` |
-| `mutant-save-keeps-old-links` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 23712 | 14 | 53.0 | `8528142` |
-| `mutant-disk-link-drops-chain` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1230 | 10 | 70.2 | `8528142` |
-| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 132 | 6 | 67.6 | `8528142` |
-| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 544 | 9 | 73.6 | `8528142` |
-| `mutant-idle-ignores-room` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 17427 | 12 | 42.2 | `8528142` |
-| `mutant-expired-pages-last` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 12302 | 13 | 49.5 | `8528142` |
-| `mutant-contraction-unproven-first` | violates `pressureEvictsDeficit` | violates `pressureEvictsDeficit` | 18107 | 12 | 43.3 | `8528142` |
-| `mutant-cold-move-keeps-node` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 975 | 8 | 28.2 | `8528142` |
-| `mutant-cold-move-drops-rows` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 7111 | 11 | 37.4 | `8528142` |
-| `mutant-stranded-forgets-tails` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 253 | 8 | 40.4 | `8528142` |
-| `mutant-stranded-marks-own-page` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 944 | 8 | 41.6 | `8528142` |
-| `mutant-stranded-skips-aged` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 15795 | 11 | 63.7 | `8528142` |
-| `mutant-stranded-scan-with-disk` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 208 | 8 | 38.9 | `8528142` |
-| `mutant-attach-keeps-expiry` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 226 | 7 | 34.9 | `8528142` |
-| `mutant-release-keeps-stamp` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 2755 | 10 | 28.0 | `8528142` |
-| `mutant-reload-keeps-use` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 3071 | 12 | 47.9 | `8528142` |
-| `mutant-attach-keeps-use` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 1610 | 8 | 53.9 | `8528142` |
-| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 28 | 5 | 23.3 | `8528142` |
-| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 1591 | 11 | 32.7 | `8528142` |
-| `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 110283 | 4 | 125.2 | `8528142` |
+| `core` | pass | pass | 68022 | 21 | 75.9 | no |
+| `admit-wait` | pass | pass | 25597 | 21 | 117.6 | no |
+| `admit-partial` | pass | pass | 629123 | 25 | 475.2 | no |
+| `lifo-cap` | pass | pass | 22812 | 18 | 85.2 | no |
+| `faults` | pass | pass | 93215 | 20 | 217.3 | no |
+| `spill-reload` | pass | pass | 36679 | 22 | 94.1 | no |
+| `ckpt-cap` | pass | pass | 345824 | 21 | 241.7 | no |
+| `ckpt-cost` | pass | pass | 297043 | 36 | 342.9 | no |
+| `ckpt-shared` | pass | pass | 11409 | 19 | 107.9 | yes |
+| `mutant-shared-not-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 46 | 6 | 93.0 | yes |
+| `mutant-shared-no-reserve` | violates `sharedReserveSound` | violates `sharedReserveSound` | 946 | 9 | 80.5 | yes |
+| `mutant-shared-stays-pinned` | violates `budgetIsShared` | violates `budgetIsShared` | 900 | 10 | 115.2 | yes |
+| `mutant-shared-skip-resume` | violates `sharedReserveSound` | violates `sharedReserveSound` | 92 | 7 | 130.8 | yes |
+| `mutant-shared-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 131 | 7 | 101.2 | yes |
+| `ckpt-disk` | pass | pass | 499486 | 27 | 282.4 | no |
+| `ckpt-disk-tail` | pass | pass | 137534 | 33 | 193.8 | no |
+| `ckpt-image` | pass | pass | 696493 | 23 | 917.7 | no |
+| `idle-shrink` | pass | pass | 1181085 | 24 | 2300.7 | no |
+| `idle-shrink-two` | pass | pass | 62015 | 19 | 172.0 | no |
+| `idle-shrink-tenants` | pass | pass | 103411 | 22 | 222.5 | no |
+| `defect-h1-admit-stale-match` | violates `tenantIsolation` | violates `tenantIsolation` | 903 | 9 | 70.7 | no |
+| `defect-h1b-partial-prefix-shared` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 820 | 9 | 126.2 | no |
+| `defect-h2-lifo-useless-pause` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 343 | 6 | 122.7 | no |
+| `defect-h3-bind-diff-poison` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 131 | 5 | 99.9 | no |
+| `defect-h3b-set-segment-poison` | violates `pageConservation` | violates `pageConservation` | 25 | 4 | 107.6 | no |
+| `defect-375-split-lru` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1127 | 10 | 74.5 | no |
+| `defect-no-link-pass` | violates `storedLinksLive` | violates `storedLinksLive` | 416 | 8 | 74.2 | no |
+| `defect-no-disk-link` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 299 | 8 | 85.6 | no |
+| `defect-no-disk-link-eviction` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 3909 | 11 | 96.0 | no |
+| `defect-297-evicts-last-segment` | violates `pressureEvictsDeficit` | violates `pressureEvictsDeficit` | 1051 | 8 | 78.5 | no |
+| `defect-375-leaf-order` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 12352 | 11 | 96.6 | no |
+| `mutant-drop-tenant-check` | violates `tenantIsolation` | violates `tenantIsolation` | 137 | 6 | 93.7 | no |
+| `mutant-drop-policy-in-tenant` | violates `tenantIsolation` | violates `tenantIsolation` | 117 | 5 | 93.1 | no |
+| `mutant-drop-alloc-seg-sync` | violates `pageConservation` | violates `pageConservation` | 4 | 3 | 96.5 | no |
+| `mutant-fork-drop-ref-inc` | violates `refcountExact` | violates `refcountExact` | 73 | 5 | 100.4 | no |
+| `mutant-shrink-skip-rebind` | violates `noUseAfterFree` | violates `noUseAfterFree` | 129 | 5 | 93.6 | no |
+| `mutant-decode-skip-rebind` | violates `bindingMatchesPageTable` | violates `bindingMatchesPageTable` | 24 | 4 | 74.1 | no |
+| `mutant-decode-skip-make-tail-private` | violates `privatePartialTail` | violates `privatePartialTail` | 95 | 6 | 87.2 | no |
+| `mutant-canon-unwritten-blocks` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 36 | 5 | 97.8 | no |
+| `mutant-drop-image-safe-guard` | violates `checkpointSoundness` | violates `checkpointSoundness` | 147 | 6 | 109.7 | no |
+| `mutant-drop-ckpt-budget-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 17410 | 9 | 128.5 | no |
+| `mutant-tail-skips-evict` | violates `checkpointSoundness` | violates `checkpointSoundness` | 8624 | 9 | 100.7 | no |
+| `mutant-optional-over-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 2525 | 7 | 116.6 | no |
+| `reach-images-one-block` | violates `witnessImagesOneBlock` | violates `witnessImagesOneBlock` | 2377 | 10 | 99.8 | no |
+| `mutant-key-without-ancestors` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1288 | 8 | 94.1 | no |
+| `mutant-tail-ignores-images` | violates `tenantIsolation` | violates `tenantIsolation` | 3597 | 10 | 108.9 | no |
+| `mutant-payload-image-of-block` | violates `checkpointSoundness` | violates `checkpointSoundness` | 109 | 6 | 101.3 | no |
+| `mutant-half-budget` | violates `budgetIsShared` | violates `budgetIsShared` | 57 | 6 | 122.7 | no |
+| `mutant-grid-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 1819 | 10 | 103.4 | no |
+| `mutant-tail-floor` | violates `budgetIsShared` | violates `budgetIsShared` | 7178 | 8 | 136.5 | no |
+| `mutant-pinned-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 2342 | 7 | 88.0 | no |
+| `mutant-protected-ignored` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 2246 | 7 | 79.8 | no |
+| `mutant-reload-drops-tail` | violates `keptCheckpointsStay` | violates `keptCheckpointsStay` | 14808 | 14 | 96.5 | no |
+| `mutant-tie-newest` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 4855 | 12 | 89.5 | no |
+| `mutant-cost-ignores-age` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1792 | 10 | 118.9 | no |
+| `mutant-cost-ignores-bytes` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 1196 | 10 | 129.3 | no |
+| `mutant-cost-ignores-end` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7470 | 12 | 110.5 | no |
+| `mutant-cost-ignores-link` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 335 | 8 | 94.9 | no |
+| `mutant-rank-without-incoming` | violates `cheapestCheckpointLeaves` | violates `cheapestCheckpointLeaves` | 7137 | 12 | 103.1 | no |
+| `mutant-link-own-page-only` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 49 | 6 | 94.1 | no |
+| `mutant-link-farthest` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 317 | 8 | 98.3 | no |
+| `mutant-fork-is-no-end` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1350 | 10 | 118.7 | no |
+| `mutant-touch-grid-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 880 | 8 | 117.5 | no |
+| `mutant-touch-tail-dropped` | violates `resumeCountsAsUse` | violates `resumeCountsAsUse` | 445 | 8 | 143.1 | no |
+| `mutant-save-keeps-old-links` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 27767 | 13 | 190.1 | no |
+| `mutant-disk-link-drops-chain` | violates `ranksFollowTexts` | violates `ranksFollowTexts` | 1869 | 10 | 137.8 | no |
+| `mutant-spill-read-fail-leaks-page` | violates `spillAndRetiringSound` | violates `spillAndRetiringSound` | 199 | 6 | 87.4 | no |
+| `mutant-drop-child-detach` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 344 | 7 | 94.8 | no |
+| `mutant-idle-ignores-room` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 17355 | 11 | 117.0 | no |
+| `mutant-expired-pages-last` | violates `idleKeepsUsablePages` | violates `idleKeepsUsablePages` | 11306 | 11 | 112.8 | no |
+| `mutant-contraction-unproven-first` | violates `pressureEvictsDeficit` | violates `pressureEvictsDeficit` | 10289 | 10 | 163.3 | no |
+| `mutant-cold-move-keeps-node` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 1179 | 8 | 141.1 | no |
+| `mutant-cold-move-drops-rows` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 6545 | 10 | 95.9 | no |
+| `mutant-stranded-forgets-tails` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 156 | 6 | 80.7 | no |
+| `mutant-stranded-marks-own-page` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 655 | 7 | 73.9 | no |
+| `mutant-stranded-skips-aged` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 16800 | 11 | 126.9 | no |
+| `mutant-stranded-scan-with-disk` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 235 | 7 | 67.3 | no |
+| `mutant-attach-keeps-expiry` | violates `strandedStaysUnreachable` | violates `strandedStaysUnreachable` | 212 | 6 | 81.5 | no |
+| `mutant-release-keeps-stamp` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 1735 | 8 | 138.8 | no |
+| `mutant-reload-keeps-use` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 3431 | 10 | 98.6 | no |
+| `mutant-attach-keeps-use` | violates `treeAndEvictionSound` | violates `treeAndEvictionSound` | 3345 | 8 | 100.3 | no |
+| `mutant-lifo-pick-oldest` | violates `lifoPauseOrderValid` | violates `lifoPauseOrderValid` | 46 | 5 | 95.4 | no |
+| `mutant-corrupt-kvp-accepted` | violates `noUnwrittenCanonicalPage` | violates `noUnwrittenCanonicalPage` | 1104 | 9 | 102.3 | no |
+| `traces-base` | violates `witnessCapturedTail` | violates `witnessCapturedTail` | 104428 | 4 | 217.9 | yes |
 
-- **Conformance replay (`replay.py`, ASan+UBSan):** All 232 ITF traces (200 random, 32 witness, 10929 steps) and 15 guard suites matched the C++ headers of `8528142`. After each step, the harness compares canonical blocks (`SequenceBlockKey`), cold pages (use, tier, and expiry), and both cold-leaf lists. It also compares stored checkpoints, their byte sizes, last uses, links, costs, and file-replacing payloads. Guard 9 checks the choice between the two lists because traces seldom reach it. Guard 10 checks the price of a leaf after a partial checkpoint.
-- **Trace invariants (`check_traces.py`):** All 20 invariants hold in all 11161 states of the 232 traces. Each witness trace broke only its own witness, and the traces are those of the model in this folder.
-- **Code mutants (`code_mutants.py`):** The file has 91 single-guard C++ mutations across `hy4flash_paged_kv.h`, `paged_kv_coordinator.h`, `host_checkpoint_store.h`, `kv_page_pool.h`, `kv_page_pool_types.h`, `kv_page_pool_eviction.h`, `kv_page_pool_segments.h`, `kv_segment_controller.h`, and `kv_spill_policy.h`. On 2026-12-31 this harness caught all 91. Some guards wait up to 5 s for a page, and a busy machine can end this wait too early. The script therefore runs a mutant again when its failure is `kv_pool_busy`.
-- **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan):** All layout, GPU page-ID encoding, image-digest, and tenant-hash checks passed against the real C++ headers.
-- **Model drift:** At `0cbe605`, both reload paths still verify the payload before copying it. At `8528142`, the sanitizer replay matched 232 traces and 15 direct checks.
+- **Conformance replay (`replay.py`, ASan+UBSan and TSan):** All 233 ITF traces (200 random, 33 witnesses, 10,960 steps) and 15 guard suites matched the headers of `4e58da3`. The replay compares canonical blocks, cold pages and both eviction lists after each step. It also compares checkpoint sizes, links, costs, upgrade flags, the order of uses and the order of shared hints.
+- **Trace invariants (`check_traces.py`):** All 21 invariants held in all 11,193 states of the 233 traces. Each witness broke only its own witness condition. The simulator reproduced every trace.
+- **Code mutants (`code_mutants.py`):** The harness runs 101 single-guard mutations on copies of the engine. Ten check the shared-start policy and hint updates. The unmodified controls must pass. The harness repeats a run on `kv_pool_busy` because a busy host can exceed the admission wait time.
+- **Platform rules (`engine_rules_probe.cpp`, ASan+UBSan and TSan):** All layout, GPU page-ID encoding, image-digest and tenant checks passed. A `Hy4FlashTailCheckpoint` consumes 264 bytes before the payload and the tail data.
+- **Model drift:** The C++ replay matched the 233 traces at `4e58da3`. The optional payload in the fixture includes the history of its canonical page. The replay checks the history after every restore.
 
 ## How to run
 

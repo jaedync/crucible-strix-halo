@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -219,8 +220,8 @@ struct CheckpointRig {
   }
   void Close() { pool.ReleaseSequence(seq, /*keep_in_cache=*/true); }
   // Saves the state after text, which ends at a page end.
-  uint64_t SaveGrid(std::span<const int> text) {
-    Open(text);
+  uint64_t SaveGrid(std::span<const int> text, const StateTenant& tenant = kLocalTenant) {
+    Open(text, tenant);
     const size_t block = text.size() / kKvPageTokens - 1;
     const uint64_t cid = store.NextGridId();
     assert(pool.AttachGdpCheckpoint(seq, block, cid, kGridBytes));
@@ -482,6 +483,56 @@ void TestSharedStartSavedLateStays() {
   assert(rig.Match(Joined(start, Tokens(100, 300))) == start.size());
 }
 
+// A single branch does not show where the client will return after compaction.
+void TestSharedStartAfterTenTurns() {
+  CheckpointRig rig(512, kGridBytes, 4 * kGridBytes);
+  const auto chat = Tokens(28000, 1);
+  const auto start = std::span(chat).first(8000);
+  const auto id = rig.SaveGrid(start);
+  rig.store.MarkSharedGrid(id);
+  for (size_t turn = 1; turn <= 10; ++turn) {
+    const auto text = std::span(chat).first(start.size() + turn * 2000);
+    if (text.size() % kKvPageTokens) rig.SaveTail(text, kGridBytes);
+    else rig.SaveGrid(text);
+    assert(rig.Match(text) == text.size());
+    assert(rig.store.TotalBytes() <= rig.store.CacheBudgetBytes());
+  }
+  assert(rig.Match(Joined(start, Tokens(512, 100))) == start.size());
+  assert(rig.RankOf(id).to_end == 0);
+  CheckStore(rig.store);
+}
+
+// A settings header alone must not displace a full-page start from the reserve.
+void TestShortHeaderYieldsToSharedStart() {
+  CheckpointRig rig(256, kGridBytes, 4 * kGridBytes);
+  const auto start = rig.SaveGrid(Tokens(64, 1));
+  rig.store.MarkSharedGrid(start);
+  auto header = rig.SaveTail(Tokens(12, 2), kGridBytes);
+  rig.store.MarkSharedOffGrid(*header);
+  for (int i = 3; i <= 5; ++i) rig.SaveGrid(Tokens(2048, i));
+  assert(rig.store.FindGrid(start) && rig.store.OffGridCount() == 0);
+  CheckStore(rig.store);
+}
+
+void TestSharedStartsAcrossTenants() {
+  CheckpointRig rig(2048, kGridBytes, 4 * kGridBytes);
+  auto& store = rig.store;
+  const auto chat = Tokens(2048, 1);
+  for (int i = 1; i <= 32; ++i) {
+    StateTenant tenant = kLocalTenant;
+    tenant[0] = i;
+    const auto start = rig.SaveGrid(std::span(chat).first(64), tenant);
+    store.MarkSharedGrid(start);
+    for (size_t n : {512, 1024, 1536, 2048}) {
+      const auto turn = rig.SaveGrid(std::span(chat).first(n), tenant);
+      assert(store.TotalBytes() <= store.CacheBudgetBytes());
+      assert(store.FindGrid(turn) && store.FindGrid(start));
+      CheckStore(store);
+    }
+  }
+  assert(rig.Match(chat) == 0);
+}
+
 // A checkpoint between two stored ones takes over a part of the tokens that the later one saves.
 void TestInteriorSaveLinksLaterCheckpoints() {
   CheckpointRig rig(1024, kGridBytes, 100 * kGridBytes);
@@ -606,6 +657,7 @@ struct StoreModel {
     bool placed = true;  // its last full page is in the pool
     bool replaced = false;
     int64_t before = 0;  // 0: none
+    uint64_t shared = 0;
   };
   static constexpr int64_t kIncoming = std::numeric_limits<int64_t>::max();
   struct Cost {
@@ -670,7 +722,7 @@ struct StoreModel {
       const size_t tokens = c.replaced ? 0 : c.text.size();
       const size_t only = tokens - (before.contains(id) ? all.at(before.at(id)).text.size() : 0);
       int64_t end = id;
-      while (after[end].size() == 1) end = after[end].front();
+      while (!all.at(end).shared && after[end].size() == 1) end = after[end].front();
       const size_t to_end = all.at(end).text.size() - c.text.size();
       costs[id] = {tokens, only, to_end, double(only) * 2048 / double(2048 + to_end) / double(saves + 2 - c.use.save) /
                                              double(c.bytes)};
@@ -689,10 +741,19 @@ struct StoreModel {
     std::vector<int64_t> out;
     for (size_t total = Bytes(); total + bytes > budget;) {
       const auto costs = Costs(all);
+      std::map<uint64_t, int64_t, std::greater<>> marked;
+      for (const auto& [id, c] : all) if (c.shared && !c.replaced) marked.emplace(c.shared, id);
+      std::set<int64_t> reserved;
+      size_t used = 0;
+      for (const auto& [stamp, id] : marked) {
+        if (used + all.at(id).bytes > budget / 4) continue;
+        used += all.at(id).bytes;
+        reserved.insert(id);
+      }
       int64_t victim = 0;
       for (const auto& [id, cost] : costs) {
         if (id == kIncoming || (id > 0 && std::ranges::count(pinned, uint64_t(id)))) continue;
-        const auto order = [&](int64_t key) { return std::pair(costs.at(key).cost, all.at(key).use.order); };
+        const auto order = [&](int64_t key) { return std::tuple(reserved.contains(key), costs.at(key).cost, all.at(key).use.order); };
         if (!victim || order(id) < order(victim)) victim = id;
       }
       if (!victim) break;
@@ -855,6 +916,11 @@ void FuzzStoreAgainstModel(uint32_t seed, std::array<int, 7>& seen) {
       const size_t smaller = pick(budget + 1);
       evicting(model.Victims(0, smaller, {}), false, [&] { s.EvictFor(0, smaller, {}); });
       assert(s.TotalBytes() <= smaller);
+    } else if (op == 9 && !model.saved.empty()) {
+      auto& [id, c] = *std::next(model.saved.begin(), long(pick(model.saved.size())));
+      if (id > 0) s.MarkSharedGrid(uint64_t(id));
+      else s.MarkSharedOffGrid(*std::ranges::find(s.OffGrid(), int(-id), &OffGrid::tag));
+      if (c.text.size() >= kKvPageTokens) c.shared = uint64_t(step + 1);
     }
     check();
   }
@@ -1981,6 +2047,9 @@ int main() {
   TestGridCheckpointsUseTheWholeBudget();
   TestBusyStreamKeepsIdleAndSharedCheckpoints();
   TestSharedStartSavedLateStays();
+  TestSharedStartAfterTenTurns();
+  TestShortHeaderYieldsToSharedStart();
+  TestSharedStartsAcrossTenants();
   TestInteriorSaveLinksLaterCheckpoints();
   TestTailFindsItsPageAgain();
   TestTailsWithoutPagesKeepTheirLinks();

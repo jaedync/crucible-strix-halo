@@ -1934,6 +1934,8 @@ void CheckOffGridCheckpointsSupersededAndPruned() {
     for (int turn = 0; turn < 3; ++turn) {
       const auto gen = RunTurn(shared_session, uint64_t(200 + turn), s);
       assert(shared_session.OffGridCheckpointCountForTest() == 3);
+      for (const auto& c : shared_session.CheckpointsForTest().OffGrid())
+        assert((c.record.shared_use != 0) == (c.TokenCount() == 70));
       s.ids.insert(s.ids.end(), gen.begin(), gen.end());
       for (int i = 0; i < 13; ++i) s.ids.push_back(7000 + 31 * turn + i);
     }
@@ -2025,12 +2027,40 @@ void CheckBranchCheckpointsSurviveSupersede() {
     second.ids.insert(second.ids.end(), gen.begin(), gen.end());
     for (int i = 0; i < 13; ++i) second.ids.push_back(6000 + i);
     second.shared_prefix_tokens = 70;
-    RunTurn(session, 11, second);
+    int second_cached = 0;
+    RunTurn(session, 11, second, &second_cached);
+    assert(second_cached > second.shared_prefix_tokens);
+    const auto& tails = session.CheckpointsForTest().OffGrid();
+    assert(std::ranges::any_of(tails, [](const auto& c) { return c.TokenCount() == 70 && c.record.shared_use; }));
     OpenRequest other = first;
     for (int i = 0; i < 20; ++i) other.ids.push_back(9200 + i);
     int other_cached = 0;
     RunTurn(session, 12, other, &other_cached);
     assert(other_cached == 70);
+  }
+  {
+    HotPathPagedMock model;
+    NemoSession session(model, 4096, true, 256, true, 2, {}, opts);
+    OpenRequest r;
+    r.ids.assign(128, 55);
+    r.max_tokens = 1;
+    r.default_stop = false;
+    r.shared_prefix_tokens = 64;
+    RunTurn(session, 20, r);
+    const auto start = [&] {
+      const auto& entries = session.CheckpointsForTest().Grid();
+      for (const auto& [id, entry] : entries) {
+        const auto meta = session.PagePool()->GetNodeGdpCheckpoint(entry.node);
+        if (meta && meta->checkpoint_id == id && meta->token_pos == 64) return entry.record.shared_use;
+      }
+      return uint64_t(0);
+    };
+    const auto first_hint = start();
+    assert(first_hint);
+    r.ids.push_back(56);
+    const auto opened = session.Open(21, r);
+    assert(opened.front().cached_tokens == 128 && start() > first_hint);
+    session.Close(21);
   }
   std::puts("NemoChonk branch checkpoints survive supersede passed");
 }
