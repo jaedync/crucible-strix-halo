@@ -23,13 +23,15 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
 | [`response-stream/`](response-stream/README.md) | `responseStream.qnt` | Stop prefixes, thinking limits, loop detection, EOS, choice isolation and shared usage | Rust `Handler` and `CompletionResponse` (`replay_response_stream`) |
+| [`responses-api-stream/`](responses-api-stream/README.md) | `responsesApiStream.qnt` | OpenAI Responses SSE and JSON items, statuses, sequence numbers, usage, refused state fields, cancellation and errors | Rust `Handler` and `ResponsesSink` (`replay_responses_api_stream`) |
+| [`sampling-phase-constraint/`](sampling-phase-constraint/README.md) | `samplingPhaseConstraint.qnt` | Sampling phases, penalty history and grammar constraint over speculative passes, rollbacks and forced tokens | C++ headers via `replay.py` (ASan/UBSan) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt`, `pagedRotation.qnt` | Decode and prefill under contention, paged lease rotation | Rust `the_scheduler_follows_the_fairness_model`, `replay_paged_rotation` |
 | [`sched-fork-pd/`](sched-fork-pd/README.md) | `schedForkPd.qnt` | Batch scheduler forks, appends, pauses, API cancels, implicit grammars, and PD retries | Rust batch worker (`the_worker_follows_the_fork_pd_model`) |
 | [`slot-checkpoints/`](slot-checkpoints/README.md) | `slotCheckpoints.qnt` | In-slot checkpoints, bank eviction, cross-slot copy, prefill cut planning, and rollback | C++ headers via `replay.py` (ASan/UBSan) |
 | [`slot-lru/`](slot-lru/README.md) | `slotLru.qnt` | Slot selection, heat, prefix marks, admission waits, and cancellation | Rust `crucible-server` (`replay_slot_lru`) |
 | [`spec-decoder-mtp/`](spec-decoder-mtp/README.md) | `specDecoderMtp.qnt` | Batched speculative decoding MTP and DFlash2 warm-up, verification, overlap, fork, close, and cache settlement | C++ headers via `replay.py` (ASan/UBSan) |
 | [`stage-swap/`](stage-swap/README.md) | `stageSwap.qnt` | Bundle update, crash recovery, rollback, snapshot activation and pending ref promotion | Quint and TLC model with ITF traces |
-| [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan) |
+| [`state-spill/`](state-spill/README.md) | `store.qnt`, `siblings.qnt`, `ledger.qnt` | `--state-dir` disk cap, sibling folder locks, and daily SSD write ledger | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`storage-reload/`](storage-reload/README.md) | `charges.qnt`, `sibling_counts.qnt`, `kv_reload.qnt`, `cold_pages.qnt` | Grouped write-ledger charges, kept sibling folder counts, parallel SSD KV page reload, and cold page counts of each segment | C++ headers via `replay.py` (ASan/UBSan/TSan) |
 | [`tap-segment-writer/`](tap-segment-writer/README.md) | `writers.qnt`, `durability.qnt`, `spool.qnt` | `TSV2`/`TSI2` tap segments with several writers, rollover, budgets, failed syncs, kills and power loss, and the `DCT3` spool | C++ header via `replay.py` (ASan/UBSan/TSan), read back by `tools/spec_train` |
 | [`tool-loop-retry/`](tool-loop-retry/README.md) | `toolLoopRetry.qnt` | Held tool calls, loop-guard cancellation, single-retry transitions, and implicit grammar recovery | Rust `crucible-server` (`replay_tool_loop_traces`) |
@@ -38,7 +40,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 ## How to run checks
 
 - **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Twelve suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, `storage-reload`, and `tap-segment-writer`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring`, `storage-reload` and `tap-segment-writer` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **C++ conformance replay and mutants:** Thirteen suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `sampling-phase-constraint`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, `storage-reload`, and `tap-segment-writer`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring`, `state-spill`, `storage-reload` and `tap-segment-writer` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
@@ -50,6 +52,7 @@ cargo test --manifest-path rust/Cargo.toml --locked -p crucible-chat --test chat
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test http_reply_ownership_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test pro_waves_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test response_stream_model
+cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test responses_api_stream_model
 cargo test --manifest-path rust/Cargo.toml --locked -p crucible-server --test slot_lru_model
 ```
 

@@ -154,7 +154,7 @@ impl<'a> JpegFile<'a> {
         };
         let mut decoder = JpegDecoder::new(out_kind, self.width, self.height, row_bytes)?;
         let mut fp = Reader::new(self.raw);
-        super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+        super::run_decoder(&mut im, &mut decoder, &mut fp)?;
         for y in 0..self.height {
             let source = &decoder.rows[y * row_bytes..(y + 1) * row_bytes];
             unpacker(im.row_mut(y), source, self.width);

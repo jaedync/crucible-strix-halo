@@ -3,6 +3,9 @@
 use super::zlib::{crc32, decompress_bounded, Bounded, Inflater};
 use super::*;
 
+mod canvas;
+mod input;
+
 #[test]
 fn crc32_is_the_zlib_value() {
     assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926);

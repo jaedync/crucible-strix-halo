@@ -120,8 +120,10 @@ proptest! {
         let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
         let mut items = vec![a.clone(), a];
         items.extend(bad.iter().cycle().skip(at).take(2).cloned());
-        let list = Value::List(items);
-        prop_assert_eq!(compact_len(&list).unwrap_err(), dumps_compact(&list).unwrap_err());
+        let dict = Value::Dict(items.iter().enumerate().map(|(i, item)| (i.to_string(), item.clone())).collect());
+        for value in [Value::List(items), dict] {
+            prop_assert_eq!(compact_len(&value).unwrap_err(), dumps_compact(&value).unwrap_err());
+        }
     }
 
     #[test]

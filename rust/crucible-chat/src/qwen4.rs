@@ -751,14 +751,19 @@ fn normalize_tools(tools: &[Value]) -> Result<Vec<Cow<'_, Value>>> {
     Ok(out)
 }
 
+/// The memory of the lines: for each one the pointer, and the strong and weak counts that are next to its text.
+fn tool_lines_bytes(lines: &[Arc<str>]) -> usize {
+    const LINE_BYTES: usize = size_of::<Arc<str>>() + 2 * size_of::<usize>();
+    lines.iter().map(|line| LINE_BYTES + line.len()).sum()
+}
+
 /// The JSON line of each normalized tool. Agent clients send the same tools with every turn.
 fn tool_lines(tools: &[Value]) -> Result<Arc<Vec<Arc<str>>>> {
     static LINES: ExactCache<Vec<Arc<str>>> = ExactCache::new();
     if tools.is_empty() {
         return Ok(Arc::default());
     }
-    let bytes = |lines: &Vec<Arc<str>>| lines.iter().map(|line| size_of::<String>() + line.len()).sum();
-    LINES.get_or_compute("", &[tools], bytes, || {
+    LINES.get_or_compute("", &[tools], |lines| tool_lines_bytes(lines), || {
         Ok(normalize_tools(tools)?.iter().map(|tool| pyjson::dumps(tool).into()).collect())
     })
 }
@@ -877,6 +882,18 @@ mod tests {
         }
         for _ in 0..3 {
             assert!(tool_lines(&[tools[0].clone(), Value::Null]).is_err());
+        }
+    }
+
+    /// The cache limits hold for the memory that a line takes: its pointer, and the two counts and the text that it owns.
+    #[test]
+    fn the_bytes_of_kept_tool_lines_include_their_reference_counts() {
+        let counts = std::alloc::Layout::new::<[usize; 2]>();
+        for texts in [&[][..], &[""], &["12345678"], &["é", "a longer line of a tool"]] {
+            let lines: Vec<Arc<str>> = texts.iter().map(|&text| text.into()).collect();
+            let heap = |line: &Arc<str>| counts.extend(std::alloc::Layout::for_value(&**line)).unwrap().0.size();
+            let expected: usize = lines.iter().map(|line| size_of_val(line) + heap(line)).sum();
+            assert_eq!(tool_lines_bytes(&lines), expected);
         }
     }
 

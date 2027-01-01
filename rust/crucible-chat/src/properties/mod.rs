@@ -10,6 +10,15 @@ mod render;
 mod schema;
 mod xml;
 
+/// Run a check on a thread whose stack is much smaller than that of a server thread. The process aborts when the check
+/// takes one stack frame for each level of a deep value.
+pub(crate) fn with_small_stack<T: Send>(check: impl FnOnce() -> T + Send) -> T {
+    const STACK_BYTES: usize = 64 * 1024;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(scope, check).unwrap().join().unwrap()
+    })
+}
+
 fn cuts() -> impl Strategy<Value = Vec<usize>> {
     prop::collection::vec(0..1024usize, 1..24)
 }

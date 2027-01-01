@@ -198,7 +198,7 @@ impl<'a> BmpFile<'a> {
                 super::check_extents(&im, 0, 0, xsize, ysize)?;
                 let mut decoder =
                     RawDecoder::new(bits, unpacker, stride as i64, self.direction, self.width, self.height);
-                super::run_decoder(&mut im, &mut decoder, |n| Ok(fp.read(n).to_vec()))?;
+                super::run_decoder(&mut im, &mut decoder, &mut fp)?;
             }
             Kind::Rle { rle4 } => {
                 super::check_extents(&im, 0, 0, xsize, ysize)?;

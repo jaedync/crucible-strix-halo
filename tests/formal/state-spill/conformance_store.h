@@ -19,7 +19,7 @@ enum class Role { Worker, Controller, Replay };
 inline thread_local Role role = Role::Worker;  // the store makes the worker; the two others set their role
 inline Thread* worker = nullptr;
 inline Thread* controller = nullptr;
-inline KvPageSpillStore* live = nullptr;
+inline std::atomic<KvPageSpillStore*> live = nullptr;  // the worker reads it while its store starts
 inline bool room = true;           // the pick of makeStaging or writeStaging
 inline bool read_error = false;    // the pick of readFile
 inline bool in_job = false;        // the worker is between its two critical sections
@@ -69,13 +69,14 @@ inline void Hook(gate::Call& call) {
   else if (role == Role::Controller) ControllerHook(call);
 }
 inline void LockHook(pthread_mutex_t* mutex) {
-  if (!live) return;
-  if (role == Role::Worker && in_job && mutex == live->mu_.native_handle()) {
+  KvPageSpillStore* const store = live;
+  if (!store) return;
+  if (role == Role::Worker && in_job && mutex == store->mu_.native_handle()) {
     in_job = false;
     worker->Stop("finish");
-  } else if (role == Role::Worker && in_job && mutex == live->disk_mu_.native_handle()) {
+  } else if (role == Role::Worker && in_job && mutex == store->disk_mu_.native_handle()) {
     worker->Stop("rename");  // the rename and the record have one critical section
-  } else if (role == Role::Controller && pruning && mutex == live->disk_mu_.native_handle()) {
+  } else if (role == Role::Controller && pruning && mutex == store->disk_mu_.native_handle()) {
     pruning = false;
     controller->Stop("prune");
   }
@@ -100,8 +101,7 @@ class World {
     gate::hook = nullptr;
     gate::before_lock = nullptr;
     for (int i = 0; i < 100; ++i) { ::sem_post(&worker_.go); ::sem_post(&controller_.go); }
-    task_ = nullptr;
-    ::sem_post(&task_ready_);
+    ::sem_post(&task_ready_);  // with no task: the controller thread takes a last task before it ends
     controller_thread_.join();
     store_.reset();
     live = nullptr;

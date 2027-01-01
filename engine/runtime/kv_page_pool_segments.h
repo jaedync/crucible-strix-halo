@@ -307,9 +307,9 @@ inline void KvPagePool::EvictColdLeafOfSegment(uint32_t node_id, uint32_t retiri
   const int32_t page_id = node.page_id;
   PageDesc& page = pages_[static_cast<size_t>(page_id)];
   const bool is_protected = node.proven;
-  RemoveFromEvictionList(node_id);
+  const LeafGap gap = RemoveFromEvictionList(node_id);
   const PageKey key = node.key;
-  const auto evicted_ckpt = DetachColdLeafNode(node_id);
+  const auto evicted_ckpt = DetachColdLeafNode(node_id, gap);
   page.tree_node = kInvalidTreeNode;
   page.partial_len = 0;
   ++stats_.cold_evictions;
