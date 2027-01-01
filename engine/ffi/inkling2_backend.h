@@ -837,8 +837,9 @@ class Inkling2HostServe final : public PluginBatchServe<Inkling2HostServe> {
     while (args.Next()) {
       if (args.Is("--conversation-cache-mib") || args.Is("--cache-mib")) {
         start.session.cache_mib = args.Int(0, kServeMaxCacheMib);
-      } else if (!ParseCommonServeFlag(args, kLimits, start) && !ParsePagedServeFlag(args, start)) {
-        ParseDraftServeFlag(args, kCaps.family, bool(factory), start);
+      } else if (!ParseCommonServeFlag(args, kLimits, start) && !ParsePagedServeFlag(args, start) &&
+                 !ParseDraftServeFlag(args, kCaps.family, bool(factory), start)) {
+        SkipOrRefuseServeFlag(args);
       }
     }
     if (start.draft_tree && (start.draft_dir.empty() || start.streams != 1)) {

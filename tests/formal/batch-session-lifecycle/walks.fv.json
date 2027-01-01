@@ -1,0 +1,93 @@
+{
+  "spec": "batchSessionLifecycle.qnt",
+  "quint": "0.33.1",
+  "syncCommit": "3900fe5795c32fc29e9ec540120ecf32b6b136e8",
+  "invariants": [
+    "rowsMatch",
+    "pointsArePrefixes",
+    "coldIsClean",
+    "tailOfFreeSlot",
+    "oneOrigin",
+    "outputsCoverPrompt",
+    "firstTokenIsOwn",
+    "promptEndOnce",
+    "holdAtPause",
+    "frontierKept",
+    "peerUntouched",
+    "refusalChangesNothing",
+    "leaseIsFree",
+    "launchHasRows",
+    "settledBeforeWork",
+    "oneCopyAttempt",
+    "appendKeepsRows",
+    "floorCoversSlots",
+    "stageOnlyForLocal",
+    "poisonIsFinal"
+  ],
+  "covers": [
+    {
+      "path": "engine/serve/batch_session.h",
+      "what": "The commands of a replay trace. fv.json lists every covered file."
+    }
+  ],
+  "checks": [
+    {
+      "name": "walks",
+      "why": "The source of the replay traces: four opens, and more weight for the work of an open request. The exhaustive four-open run is four-opens in fv.json.",
+      "replace": [
+        {
+          "from": "OPENS = 2",
+          "to": "OPENS = 4"
+        },
+        {
+          "from": "TURNS = Set(\"any\")",
+          "to": "TURNS = Set(\"any\", \"work\", \"work 2\", \"work 3\")"
+        }
+      ],
+      "expect": "pass"
+    }
+  ],
+  "traces": {
+    "check": "walks",
+    "out": "traces.itf.jsonl.gz",
+    "n": 400,
+    "steps": 36,
+    "seed": "0x5e55",
+    "witnesses": [
+      "witnessTail",
+      "witnessHostTail",
+      "witnessLongerHostTail",
+      "witnessWarmDonor",
+      "witnessBaseKept",
+      "witnessForeignTail",
+      "witnessGrid",
+      "witnessPre",
+      "witnessEnd",
+      "witnessFrontier",
+      "witnessFrontierCopy",
+      "witnessHostFrontier",
+      "witnessShared",
+      "witnessTwin",
+      "witnessTwinEnd",
+      "witnessHeader",
+      "witnessRefusedCopy",
+      "witnessRefusedOpenCopy",
+      "witnessBatchTwin",
+      "witnessBatchTwinEnd",
+      "witnessTicket",
+      "witnessTicketMoves",
+      "witnessSent",
+      "witnessAppend",
+      "witnessRelease",
+      "witnessHandover",
+      "witnessPoison",
+      "witnessHeldStep",
+      "witnessForeignAppend",
+      "witnessStage",
+      "witnessStageTicket",
+      "witnessStageLost",
+      "witnessOne",
+      "witnessOneTwinEnd"
+    ]
+  }
+}

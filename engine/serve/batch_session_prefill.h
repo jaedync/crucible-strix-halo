@@ -8,7 +8,12 @@ std::vector<BatchEvent> BatchSession<E>::Prefill(uint64_t id, const std::vector<
                                                  const PartSink& part) {
   SettlePrompt();
   RequireHealthy();
-  if (!active_.contains(id) || active_.at(id)->last >= 0)
+  const auto found = active_.find(id);
+  if (found == active_.end() || found->second->last >= 0)
+    throw std::invalid_argument("request is not waiting for prefill");
+  // A second prefill of a sent prompt would start a launch without rows. That fails on the device and ends every
+  // request of the session.
+  if (PromptSent(*found->second))
     throw std::invalid_argument("request is not waiting for prefill");
   if (!decoders.empty()) {
     if (every <= 0 || !part) throw std::invalid_argument("interleaved prefill needs a layer interval and a sink");

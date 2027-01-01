@@ -42,6 +42,7 @@ struct crucible_serve {
   bool sink_threw = false;        // during the current call
   int32_t ended = CRUCIBLE_OK;    // the status that ended the loop; CRUCIBLE_OK while it runs
   int exit_status = 0;            // the CLI's exit status once the loop ended
+  bool shutdown = false;          // a shutdown command ended the loop: the stop still writes the states
   std::string ended_message;      // last_error of the end (empty when ended_fallback holds a static literal)
   const char* ended_fallback = "";
 };
@@ -938,24 +939,40 @@ int32_t crucible_serve_command(crucible_serve_t* serve, const char* line, size_t
   return Guarded([&]() -> int32_t {
     if (!serve) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "serve is NULL");
     if (const int32_t rc = ServeEntry(serve)) return rc;
+    // An ended loop reads no line, so its status goes before the checks of the line.
+    if (serve->ended)
+      return FailPrefixed(CRUCIBLE_E_POISONED, "the serve loop ended: ", EndedMessageView(serve),
+                          "the serve loop ended");
     if (!line && length) return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "line is NULL and length is not 0");
     // The CLI splits its input at each newline: a newline here would be two commands in one call.
     if (length && std::memchr(line, '\n', length))
       return Fail(CRUCIBLE_E_INVALID_ARGUMENT, "a command line must not hold a newline");
-    if (serve->ended)
-      return FailPrefixed(CRUCIBLE_E_POISONED, "the serve loop ended: ", EndedMessageView(serve),
-                          "the serve loop ended");
     serve->sink_threw = false;
-    return ServeOperation(serve, [&](const auto& end) -> int32_t {
+    serve->line.clear();
+    bool shutdown = false;
+    const int32_t status = ServeOperation(serve, [&](const auto& end) -> int32_t {
       const std::optional<int> exit = serve->backend->Command(std::string_view(line ? line : "", length));
-      if (exit)
+      // Exit status 0 after an answered command: the command was a shutdown, and it succeeded.
+      shutdown = exit == 0 && serve->line.starts_with(R"({"event":"batch_end")");
+      if (exit && !shutdown)
         return end(Fail(CRUCIBLE_E_POISONED, "the session is poisoned and the serve loop ended (see its error line)"),
                    *exit);
+      if (serve->sink_threw && shutdown)
+        return Fail(CRUCIBLE_E_UNKNOWN, "the line sink threw an exception (sinks must not throw); every line of the "
+                                        "call was delivered and the shutdown command ended the loop");
       if (serve->sink_threw)
         return Fail(CRUCIBLE_E_UNKNOWN, "the line sink threw an exception (sinks must not throw); every line of the "
                                         "call was delivered and the loop goes on");
       return CRUCIBLE_OK;
     });
+    // A device failure during the command has ended the loop before this, and its status wins.
+    if (shutdown && !serve->ended) {
+      serve->shutdown = true;
+      serve->ended = CRUCIBLE_E_POISONED;
+      serve->ended_message.clear();
+      serve->ended_fallback = "the shutdown command ended the serve loop";
+    }
+    return status;
   });
 }
 
@@ -969,6 +986,8 @@ int32_t crucible_serve_stop(crucible_serve_t* serve, int32_t* exit_status) {
       return rc;
     }
     std::unique_ptr<crucible_serve> owned(serve);
+    // A loop that its shutdown command ended is healthy: it still writes its states, as the CLI does at its end.
+    if (serve->shutdown) serve->ended = CRUCIBLE_OK;
     int32_t status = serve->ended;
     if (!serve->ended) {
       serve->sink_threw = false;

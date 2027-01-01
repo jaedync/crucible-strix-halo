@@ -919,6 +919,41 @@ void TestSelectorTreeAndLosslessVerify(const fs::path& tmp) {
   }
 }
 
+// A model without the wide kernels serves DecodeBatchWide through DecodeBatch. The fork must arrive whole: Path() and
+// Depth() read the parents only when `branched` is set.
+void TestWideDecodeKeepsTheBranches() {
+  struct BranchingModel final : Model {
+    TreeFork fork;
+    void DecodeBatch(std::span<const DecodeRow>, const AcceptRows& accept) override {
+      const std::array<int, 4> input{5, 6, 7, 8};
+      accept(0, 0, input, fork);
+    }
+    void Reset() override {}
+    size_t SnapshotBytes(int, bool) const override { return 0; }
+    void Transfer(int, uint8_t*, bool, bool) override {}
+    void Readout() override {}
+    void Save() override {}
+    void Rollback(std::span<const int>, int) override {}
+    void Synchronize() override {}
+    std::vector<int> Propose(int, int, int) override { return {}; }
+    void Target(std::span<const int>, int, int) override {}
+    void Commit(std::span<const int>, int, bool) override {}
+    std::span<const float> Logits(int) override { return {}; }
+  } model;
+  const TreeFork forks[] = {TreeFork{}, TreeFork::Legacy(0, 2), TreeFork::Legacy(0, 2, 1), TreeFork::Siblings()};
+  for (const TreeFork& fork : forks) {
+    model.fork = fork;
+    int calls = 0;
+    model.DecodeBatchWide({}, [&](int, int, std::span<const int> input, DFlashTreeFork wide) {
+      ++calls;
+      CHECK(NarrowDFlashFork(wide) == fork);
+      for (int row = 0; row < int(input.size()); ++row) CHECK(wide.Depth(row) == fork.Depth(row));
+      return 1;
+    });
+    CHECK(calls == 1);
+  }
+}
+
 void TestCoupledGumbelPositionAndNemoSessionDFlash2() {
   using namespace crucible::ffi;
   // 1. Verify PlanNemoDFlashTree couples Gumbel noise at exact target draw position (pos + 1 + slot).
@@ -1521,6 +1556,7 @@ int main() {
   TestMalformedHeaders(tmp);
   TestCausalBidirectionalRopeAndStateFuzz(tmp);
   TestSelectorTreeAndLosslessVerify(tmp);
+  TestWideDecodeKeepsTheBranches();
   TestCoupledGumbelPositionAndNemoSessionDFlash2();
 
   fs::remove_all(tmp, ec);

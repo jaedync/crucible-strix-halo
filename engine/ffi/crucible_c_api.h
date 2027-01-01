@@ -215,13 +215,16 @@ int32_t crucible_session_close(crucible_session_t* session, uint64_t request_id)
  * - The sink runs synchronously on the owner thread during start, command and stop. A serve-line call on the same
  *   handle, crucible_serve_start, or crucible_engine_load from inside the sink returns CRUCIBLE_E_REENTRANT. The sink
  *   must not throw or unwind: if a C++ sink throws, the library still delivers every line of the call, then returns
- *   CRUCIBLE_E_UNKNOWN, and the loop goes on.
+ *   CRUCIBLE_E_UNKNOWN, and the loop goes on. A shutdown command ends the loop also when it returns this status.
  * - Exit status: crucible_serve_start (on a failure) and crucible_serve_stop give the exit status that the CLI process
  *   would have had: 0, 1 (a poisoned session, or a device or load failure), 2 (a bad option, switch or start error),
  *   4 (admission refused: the sink got the admission_refused line, and the status is CRUCIBLE_E_REFUSED).
  * - After a command returns CRUCIBLE_E_POISONED, CRUCIBLE_E_DEVICE, CRUCIBLE_E_CONFIG or CRUCIBLE_E_ENGINE, the loop
  *   has ended (the CLI would have exited): each later command returns CRUCIBLE_E_POISONED. Stop the handle; stop does
  *   not flush the states of an ended loop, as the CLI does not.
+ * - A shutdown command that succeeds returns CRUCIBLE_OK (CRUCIBLE_E_UNKNOWN when the sink threw) and also ends the
+ *   loop: each later command returns CRUCIBLE_E_POISONED, and the stop flushes the states, as the CLI does at the end
+ *   of its input.
  * - The real engine: one engine per process. crucible_serve_start returns CRUCIBLE_E_BUSY while a crucible_engine_t
  *   or another serve handle exists. The CLI's SIGTERM rule of the state disk (KeepRunningOnTerm) does not apply: the
  *   host owns its signals and calls crucible_serve_stop to flush.
@@ -250,8 +253,9 @@ int32_t crucible_serve_start(const crucible_serve_cfg_t* cfg, crucible_line_cb s
 int32_t crucible_serve_command(crucible_serve_t* serve, const char* line, size_t length);
 /* Ends the input: a running loop writes its states to the disk. Then frees the handle in every case except
  * CRUCIBLE_E_WRONG_THREAD and CRUCIBLE_E_REENTRANT (then *exit_status does not change). *exit_status (when not NULL)
- * gets the CLI's exit status. Returns
- * CRUCIBLE_OK when it is 0, else the status of the failure that ended the loop. NULL: no-op, exit status 0. */
+ * gets the CLI's exit status. Returns CRUCIBLE_OK when it is 0, else the status of the failure that ended the loop.
+ * Two failures have exit status 0: CRUCIBLE_E_POISONED when a command ended the loop without its batch_end line (an
+ * early end, not a shutdown), and CRUCIBLE_E_UNKNOWN when the sink threw during the stop. NULL: no-op, exit status 0. */
 int32_t crucible_serve_stop(crucible_serve_t* serve, int32_t* exit_status);
 
 #ifdef __cplusplus

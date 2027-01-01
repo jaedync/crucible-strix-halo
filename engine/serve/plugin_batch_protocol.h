@@ -376,10 +376,7 @@ inline BatchEnvelope ParseStrictBatchEnvelope(std::string_view line, const Stric
       .duplicate = "duplicate batch command field", .unknown = "unknown batch command field: ", .name_unknown = true};
   BatchEnvelope cmd;
   ParseBatchEnvelope(line, kTexts, cmd, [&](const std::string& key, st::Scanner& s) {
-    if (key == "cmd") {  // An alias of op.
-      auto op = s.Str();
-      if (cmd.op.empty()) cmd.op = std::move(op);
-    } else if (key == "every") {
+    if (key == "every") {
       const uint64_t every = s.Uint();
       if (every < 1 || every > uint64_t(limits.max_every)) throw std::runtime_error(std::string(limits.every_text));
       cmd.every = int(every);
