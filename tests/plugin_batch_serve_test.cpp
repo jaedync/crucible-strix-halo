@@ -249,7 +249,7 @@ void TestEnvelope() {
       .label = "fam serve: ", .max_ids = 3, .max_every = 4, .every_text = "bad every", .kv_pool = true};
   const auto strict = [&](std::string_view line) { return crucible::ParseStrictBatchEnvelope(line, limits); };
   CHECK(strict(R"({"op":"open","request_id":1,"request":{}})").id == 1);
-  CHECK(strict(R"({"cmd":"ping"})").op == "ping" && strict(R"({"op":"kv_pool_status"})").op == "kv_pool_status");
+  CHECK(strict(R"({"op":"ping"})").op == "ping" && strict(R"({"op":"kv_pool_status"})").op == "kv_pool_status");
   CHECK(strict(R"({"op":"kv_pool_release","target_segments":2})").target_segments == 2);
   CHECK(strict(R"({"op":"prefill","request_id":1,"request_ids":[2],"every":4})").every == 4);
   struct Case {
@@ -261,6 +261,8 @@ void TestEnvelope() {
       {R"({"op":"ping","request_id":1})", "ping takes no extra fields"},
       {R"({"op":"open","request_id":0,"request":{}})", "open requires a positive request_id and request object"},
       {R"({"op":"open","request_id":1})", "open requires a positive request_id and request object"},
+      {R"({"cmd":"ping"})", "unknown batch command field: cmd"},
+      {R"({"cmd":"close","request_id":1})", "unknown batch command field: cmd"},
       {R"({"op":"step","request_ids":[]})", "step and verify_step require unique positive request_ids"},
       {R"({"op":"step","request_ids":[1,1]})", "step and verify_step require unique positive request_ids"},
       {R"({"op":"verify_step","request_ids":[0]})", "step and verify_step require unique positive request_ids"},
