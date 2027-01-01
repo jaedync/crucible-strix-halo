@@ -52,7 +52,7 @@ struct DeviceArena {
 
   void Release() noexcept {
     if (base) {
-      (void)hipFree(base);
+      HIP_OK_CLEANUP(hipFree(base));
       base = nullptr;
     }
     capacity = 0;

@@ -17,6 +17,7 @@
 
 #include "forward_graph_cache.h"
 #include "../../gfx1151/graph.h"
+#include "../../gfx1151/hip_checks.h"
 #include "gpu_forward.h"
 
 #include <algorithm>
@@ -179,13 +180,10 @@ class Inkling2ForwardGraphs {
                               Enqueue enqueue) {
     float* const start_cur = ws.h_cur;
     float* const start_next = ws.h_next;
-    HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
-    hipGraph_t graph = nullptr;
+    HipGraphCapture capture(stream);
     try {
       enqueue();
     } catch (...) {
-      (void)hipStreamEndCapture(stream, &graph);
-      if (graph) (void)hipGraphDestroy(graph);
       ws.h_cur = start_cur;
       ws.h_next = start_next;
       throw;
@@ -194,11 +192,8 @@ class Inkling2ForwardGraphs {
     // The capture only recorded work. Restore the start parity for the launch.
     ws.h_cur = start_cur;
     ws.h_next = start_next;
-    HIP_OK(hipStreamEndCapture(stream, &graph));
     hipGraphExec_t exec = nullptr;
-    const hipError_t inst = crucible::InstantiateGraph(&exec, graph);
-    HIP_OK_CLEANUP(hipGraphDestroy(graph));
-    HIP_OK(inst);
+    HIP_OK(crucible::InstantiateGraph(&exec, capture.Finish()));
     return cache_.Insert(key, exec, end);
   }
 

@@ -20,6 +20,8 @@
 #include <utility>
 #include <vector>
 
+#include "fatal.h"
+
 namespace crucible {
 struct SnapshotChunk { uint8_t* host = nullptr; uint8_t* device = nullptr; };
 // Gives the list `idle` room for `chunks` chunks. False: no memory. The owners of an idle list call it before they count a
@@ -48,6 +50,8 @@ class SnapshotChunkPool {
   void SetPinnedLimit(size_t bytes) {
     {
       std::lock_guard lock(mutex_);
+      if (CurrentFatalMode() == FatalMode::kThrow) owner_failures_ = BackgroundDeviceFailures();
+      if (CurrentFatalMode() == FatalMode::kExit) owner_failures_.reset();
       pinned_limit_ = bytes;
       blocked_ = false;
     }
@@ -71,6 +75,7 @@ class SnapshotChunkPool {
   void Reserve(size_t bytes, std::function<bool()> may_pin = {}, bool touch_pages = false) {
     {
       std::lock_guard lock(mutex_);
+      RecordDeviceFailures(std::exchange(helper_failures_, 0));
       reserve_ = bytes;
       touch_pages_ = touch_pages;
       may_pin_ = std::move(may_pin);
@@ -94,6 +99,8 @@ class SnapshotChunkPool {
     }
     wake_.notify_all();
     if (helper.joinable()) helper.join();
+    std::lock_guard lock(mutex_);
+    RecordDeviceFailures(std::exchange(helper_failures_, 0));
   }
   // The helper pins now or has chunks left to pin (tests wait for it).
   bool Filling() const {
@@ -130,11 +137,23 @@ class SnapshotChunkPool {
   }
   // ~PinnedChunk calls it. The idle list has room for every pinned chunk (SnapshotChunkRoom), so it takes no heap memory.
   void Give(SnapshotChunk chunk) noexcept {
+    std::shared_ptr<std::atomic_ulong> owner;
     {
       std::lock_guard lock(mutex_);
       idle_.push_back(chunk);
+      if (CurrentFatalMode() == FatalMode::kExit) owner = owner_failures_;
     }
+    // A disk worker can release the last reference outside the owner's C ABI scope.
+    if (!owner) return FreeExcess();
+    const FatalScope record(FatalMode::kRecord);
+    const auto before = RecordedDeviceFailures();
     FreeExcess();
+    if (const auto failures = RecordedDeviceFailures() - before) {
+      std::lock_guard lock(mutex_);
+      // The disk writer can stop after StopReserve. A late failure belongs to this free, not the next engine.
+      if (stop_) owner->fetch_add(failures, std::memory_order_relaxed);
+      else helper_failures_ += failures;
+    }
   }
 
  public:
@@ -162,7 +181,9 @@ class SnapshotChunkPool {
   }
   // The helper thread: pins outside the lock, so Take, Give and IdleBytes on the device worker never wait for a pin.
   void Fill() {
+    const FatalScope record(FatalMode::kRecord);
     for (;;) {
+      const auto before = RecordedDeviceFailures();
       std::function<bool()> may_pin;
       bool touch_pages;
       {
@@ -194,7 +215,6 @@ class SnapshotChunkPool {
       } catch (const std::exception&) {}
       {
         std::lock_guard lock(mutex_);
-        pinning_ = false;
         if (!chunk || !SnapshotChunkRoom(idle_, pinned_ + 1)) {
           blocked_ = true;
         } else if ((pinned_ + 1) * kChunkBytes <= pinned_limit_) {  // else a Take on the worker pinned at the same time
@@ -205,13 +225,16 @@ class SnapshotChunkPool {
       }
       if (chunk) HIP_OK_CLEANUP(hipHostFree(chunk->host));  // the pool could not keep it
       FreeExcess();
+      // Publish cleanup before reporting idle. Only Reserve and StopReserve run on the owner.
+      std::lock_guard lock(mutex_);
+      helper_failures_ += RecordedDeviceFailures() - before;
+      pinning_ = false;
     }
   }
   // The idle chunks above the limit leave the pool, one at a time: a list of them would take heap memory. Each free is
   // outside the lock: hipHostFree synchronizes the device, so a disk writer that frees hundreds of chunks must not stop the
   // device worker's Take, Give and IdleBytes.
-  // HIP_OK_CLEANUP: Give (from ~PinnedChunk) calls it; a failed free is counted, and a C ABI call returns
-  // CRUCIBLE_E_DEVICE for it.
+  // The owner collects background failures at the next Reserve or StopReserve.
   void FreeExcess() noexcept {
     for (;;) {
       SnapshotChunk chunk;
@@ -233,6 +256,8 @@ class SnapshotChunkPool {
   std::thread helper_;
   std::function<bool()> may_pin_;
   size_t reserve_ = 0;
+  unsigned long helper_failures_ = 0;
+  std::shared_ptr<std::atomic_ulong> owner_failures_;
   bool stop_ = false, blocked_ = false, pinning_ = false, touch_pages_ = false;
 };
 

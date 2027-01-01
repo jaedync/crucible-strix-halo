@@ -3,6 +3,7 @@
 
 #include "../../exl3/exl3.h"
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/hip_checks.h"
 #include "../../layers/keyed_noise.h"
 #include "gpu_kernels.h"
 #include "gpu_packed_experts.h"
@@ -984,13 +985,9 @@ inline std::vector<int> SampleLogitsOnGpu(
   if (n_rows <= 0 || n_rows > Inkling2DeviceWorkspace::kSampleMaxRows || vocab <= 0 || stride < vocab) {
     throw std::invalid_argument("inkling2: invalid GPU sampling dimensions");
   }
-  struct SampleSyncGuard {
-    hipStream_t s;
-    bool active = true;
-    ~SampleSyncGuard() {
-      if (active) (void)hipStreamSynchronize(s);
-    }
-  } guard{stream};
+  std::vector<int> out;
+  HipStreamSyncGuard guard{stream};
+  out.resize(static_cast<size_t>(n_rows));
   InklingLogitMaxChunkKernel<<<dim3(Inkling2DeviceWorkspace::kSampleChunks, n_rows), 256, 0, stream>>>(
       ws.logits, stride, vocab, ws.sample_chunk_ids, ws.sample_chunk_vals);
   InklingLogitMaxMergeKernel<<<n_rows, 32, 0, stream>>>(
@@ -1007,10 +1004,9 @@ inline std::vector<int> SampleLogitsOnGpu(
         ws.sample_chunk_ids, ws.sample_chunk_rates, ws.sample_temps, ws.sample_out_ids);
   }
   HIP_OK(hipGetLastError());
-  std::vector<int> out(static_cast<size_t>(n_rows));
   HIP_OK(hipMemcpyAsync(out.data(), ws.sample_out_ids, size_t(n_rows) * sizeof(int), hipMemcpyDeviceToHost, stream));
   HIP_OK(hipStreamSynchronize(stream));
-  guard.active = false;
+  guard.Dismiss();
   return out;
 }
 

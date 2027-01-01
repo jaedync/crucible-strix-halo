@@ -8,6 +8,7 @@
 #define MODULAR_SKIP_SHARED_GLOBALS 1
 #endif
 
+#include "../../gfx1151/hip_checks.h"
 #include "vision_gpu.h"
 
 #include <hip/hip_fp16.h>
@@ -27,11 +28,7 @@ namespace {
 inline constexpr int kDsv41VisionMaxHeadDim = 128;
 
 inline void CheckVisionLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 vision hip launch failed (") + op +
-                             "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 vision hip launch failed", op);
 }
 
 __device__ __forceinline__ float Dsv41VisRoundBf16(float x) {

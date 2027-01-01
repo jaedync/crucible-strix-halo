@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../../gfx1151/common.h"
+#include "../../gfx1151/hip_checks.h"
 #include "../../runtime/pass_wait.h"
 #include "../../switches.h"
 #include "cpu_ref.h"
@@ -54,10 +55,7 @@ namespace crucible::deepseekv41 {
 namespace gpu_detail {
 
 inline void CheckLaunch(const char* op) {
-  const hipError_t err = hipGetLastError();
-  if (err != hipSuccess) {
-    throw std::runtime_error(std::string("deepseek_v41 gpu launch failed (") + op + "): " + hipGetErrorString(err));
-  }
+  CheckHipDevice(hipGetLastError(), "deepseek_v41 gpu launch failed", op);
 }
 
 inline Dsv41KvBank StagePrefillKeys(Dsv41KvBank bank, int rows, float* scratch, size_t words, hipStream_t stream) {

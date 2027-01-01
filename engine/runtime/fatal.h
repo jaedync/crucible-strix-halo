@@ -4,10 +4,12 @@
 // maps FatalError to a status and poisons the session after a device failure.
 // No HIP include: the CPU fake backend and the C++ tests use this header too.
 #pragma once
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -36,6 +38,7 @@ class FatalError : public std::runtime_error {
 
 namespace fatal_detail {
 inline thread_local FatalMode mode = FatalMode::kExit;
+inline thread_local std::shared_ptr<std::atomic_ulong> background;
 inline thread_local unsigned long recorded = 0;  // device failures that did not throw (kRecord, or during unwinding)
 }  // namespace fatal_detail
 
@@ -52,7 +55,33 @@ class FatalScope {
 };
 
 inline FatalMode CurrentFatalMode() noexcept { return fatal_detail::mode; }
-inline unsigned long RecordedDeviceFailures() noexcept { return fatal_detail::recorded; }
+inline unsigned long RecordedDeviceFailures() noexcept {
+  const auto& background = fatal_detail::background;
+  return fatal_detail::recorded + (background ? background->load(std::memory_order_relaxed) : 0);
+}
+
+// Bind an asynchronous release to its owner at setup. The worker can outlive the owner's last
+// explicit drain, so it needs a counter that stays valid even if the owner thread ends.
+inline std::shared_ptr<std::atomic_ulong> BackgroundDeviceFailures() {
+  auto& count = fatal_detail::background;
+  if (!count) count = std::make_shared<std::atomic_ulong>(0);
+  return count;
+}
+
+// Transfer a helper's failures to the thread that returns the C ABI status.
+inline void RecordDeviceFailures(unsigned long count) noexcept { fatal_detail::recorded += count; }
+
+// Like HipFailed, retain the count if formatting the device error runs out of memory.
+[[noreturn]] [[gnu::cold]] inline void ThrowHipError(const char* context, const char* operation, const char* error) {
+  // The CLI serve guard maps ordinary errors to status 2 and rethrows C ABI errors.
+  const auto message = [&] { return std::string(context) + ": " + operation + ": " + error; };
+  if (CurrentFatalMode() == FatalMode::kExit) throw std::runtime_error(message());
+  ++fatal_detail::recorded;
+  std::fprintf(stderr, "%s: %s: %s\n", context, operation, error);
+  FatalError failure(FatalKind::kDevice, 1, message());
+  --fatal_detail::recorded;
+  throw failure;
+}
 
 // Prints message and a newline, then exits with exit_code or throws. A throw during stack unwinding would end the
 // process (std::terminate), so then it exits as before.

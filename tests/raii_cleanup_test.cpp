@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -97,6 +98,36 @@ hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, int) {
 }
 hipError_t hipStreamSynchronize(int) { return hipSuccess; }
 
+using hipGraph_t = void*;
+constexpr int hipStreamCaptureModeThreadLocal = 1;
+struct CaptureStub {
+  int begin = 0, end = 0, destroy = 0, sync = 0;
+  bool fail_begin = false, fail_end = false, fail_destroy = false;
+  bool have_graph = true;
+} capture;
+
+hipError_t hipStreamSynchronize(hipStream_t stream) {
+  assert(!stream);  // The default stream also needs a fence on unwind.
+  ++capture.sync;
+  return hipErrorInvalidValue;
+}
+hipError_t hipStreamBeginCapture(hipStream_t stream, int mode) {
+  assert(stream == &capture && mode == hipStreamCaptureModeThreadLocal);
+  ++capture.begin;
+  return capture.fail_begin ? hipErrorInvalidValue : hipSuccess;
+}
+hipError_t hipStreamEndCapture(hipStream_t stream, hipGraph_t* graph) {
+  assert(stream == &capture);
+  ++capture.end;
+  *graph = capture.have_graph ? &capture : nullptr;
+  return capture.fail_end ? hipErrorInvalidValue : hipSuccess;
+}
+hipError_t hipGraphDestroy(hipGraph_t graph) {
+  assert(graph == &capture);
+  ++capture.destroy;
+  return capture.fail_destroy ? hipErrorInvalidValue : hipSuccess;
+}
+
 hipError_t hipHostMalloc(uint8_t** out, size_t bytes) {
   void* p = std::malloc(bytes ? bytes : 1);
   if (!p) return hipErrorMemoryAllocation;
@@ -135,6 +166,7 @@ double Now() { return 1.0; }
     if (e_ != hipSuccess) crucible::HipCleanupFailed(hipGetErrorString(e_), __FILE__, __LINE__, #x); \
   } while (0)
 
+#include "../engine/gfx1151/hip_checks.h"
 #include "../engine/runtime/spec_steps.h"
 #include "../engine/runtime/snapshot_bytes.h"
 #include "../engine/model/nemochonk/weights.h"
@@ -229,6 +261,140 @@ void TestSnapshotChunkPoolCleanup() {
   assert(g_double_destroys.load() == 0);
 }
 
+void TestCliDeviceCheck() {
+  // BatchedServeGuard maps an ordinary exception to CLI status 2, but forwards FatalError to the C ABI.
+  assert(crucible::CurrentFatalMode() == crucible::FatalMode::kExit);
+  try {
+    crucible::CheckHipDevice(hipErrorInvalidValue, "MTP cache initialization failed", "hipMemset");
+    assert(false);
+  } catch (const crucible::FatalError&) {
+    assert(false);
+  } catch (const std::runtime_error& e) {
+    assert(std::strstr(e.what(), "hipMemset"));
+  }
+}
+
+void TestDeviceCheckAndSync() {
+  using namespace crucible;
+  const FatalScope scope(FatalMode::kThrow);
+  const auto before = RecordedDeviceFailures();
+  CheckHipDevice(hipSuccess, "model", "launch");
+  try {
+    HipStreamSyncGuard guard(nullptr);
+    CheckHipDevice(hipErrorInvalidValue, "model", "badLaunch");
+    assert(false);
+  } catch (const FatalError& e) {
+    assert(e.Kind() == FatalKind::kDevice && e.ExitCode() == 1);
+    assert(std::strstr(e.what(), "model") && std::strstr(e.what(), "badLaunch"));
+    assert(std::strstr(e.what(), "mockHipError"));
+  }
+  assert(capture.sync == 1 && RecordedDeviceFailures() == before + 1);
+  {
+    HipStreamSyncGuard guard(nullptr);
+    guard.Dismiss();
+  }
+  assert(capture.sync == 1 && RecordedDeviceFailures() == before + 1);
+}
+
+void TestGraphCleanup() {
+  using namespace crucible;
+  const FatalScope scope(FatalMode::kThrow);
+  // Even a failed end can return a graph. Release it once and preserve the first exception.
+  for (bool emit_fails : {false, true}) {
+    for (bool end_fails : {false, true}) {
+      for (bool destroy_fails : {false, true}) {
+        capture = {.fail_end = end_fails, .fail_destroy = destroy_fails};
+        const auto before = RecordedDeviceFailures();
+        try {
+          HipGraphCapture graph(&capture);
+          if (emit_fails) throw std::logic_error("emit");
+          const auto handle = graph.Finish();
+          assert(!end_fails && handle == &capture);
+        } catch (const std::logic_error&) {
+          assert(emit_fails);
+        } catch (const FatalError& e) {
+          assert(!emit_fails && end_fails && e.Kind() == FatalKind::kDevice);
+        }
+        assert(capture.begin == 1 && capture.end == 1 && capture.destroy == 1);
+        assert(RecordedDeviceFailures() == before + (emit_fails && end_fails) + destroy_fails);
+      }
+    }
+  }
+  capture = {.fail_begin = true};
+  try {
+    HipGraphCapture graph(&capture);
+    assert(false);
+  } catch (const FatalError& e) {
+    assert(e.Kind() == FatalKind::kDevice && !capture.end && !capture.destroy);
+  }
+  capture = {.fail_end = true, .have_graph = false};
+  const auto before = RecordedDeviceFailures();
+  { HipGraphCapture graph(&capture); }
+  assert(capture.end == 1 && !capture.destroy && RecordedDeviceFailures() == before + 1);
+}
+
+void TestDiskWorkerCleanupTransfer() {
+  ResetMocks();
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  for (bool stop_first : {false, true}) {
+    crucible::SnapshotChunkPool pool;
+    pool.SetPinnedLimit(0);
+    const auto before = crucible::RecordedDeviceFailures();
+    const auto chunk = pool.Take();
+    g_fail_host_free_after = 0;
+    // BatchPrefixCache stops the reserve before joining the disk writer.
+    if (stop_first) pool.StopReserve();
+    std::thread writer([&] {
+      pool.Give(chunk);
+      assert(crucible::CurrentFatalMode() == crucible::FatalMode::kExit);
+    });
+    writer.join();
+    if (!stop_first) pool.StopReserve();
+    assert(crucible::RecordedDeviceFailures() == before + 1);
+    // A later engine on the same thread must not collect a stale failure.
+    pool.SetPinnedLimit(0);
+    pool.Reserve(0);
+    assert(crucible::RecordedDeviceFailures() == before + 1);
+    assert(LiveHostAllocs() == 0);
+  }
+  ResetMocks();
+}
+
+void TestReserveCleanupTransfer() {
+  ResetMocks();
+  const crucible::FatalScope scope(crucible::FatalMode::kThrow);
+  crucible::SnapshotChunkPool pool;
+  constexpr size_t chunk = crucible::SnapshotChunkPool::kChunkBytes;
+  // Vary the point of failure and whether the owner collects the count before or during shutdown.
+  for (int fail_after : {0, 1, 2}) {
+    for (bool refresh : {false, true}) {
+      const auto before = crucible::RecordedDeviceFailures();
+      pool.SetPinnedLimit(2 * chunk);
+      pool.Give(pool.Take());
+      g_fail_host_free_after = fail_after;
+      pool.Reserve(2 * chunk, [&] {
+        // A lower limit during a pin forces both FreeExcess and the discard path on the helper.
+        pool.SetPinnedLimit(0);
+        return true;
+      });
+      while (pool.Filling()) std::this_thread::yield();
+      assert(LiveHostAllocs() == 0);
+      const auto expected = before + 2 - fail_after;
+      if (refresh) {
+        pool.Reserve(0);
+        assert(crucible::RecordedDeviceFailures() == expected);
+      }
+      pool.StopReserve();
+      assert(crucible::RecordedDeviceFailures() == expected);
+      pool.StopReserve();
+      assert(crucible::RecordedDeviceFailures() == expected);
+      assert(crucible::CurrentFatalMode() == crucible::FatalMode::kThrow);
+    }
+  }
+  assert(g_double_destroys == 0);
+  ResetMocks();
+}
+
 void TestNemochonkBufferHostResetAndDestruction() {
   crucible::nemochonk::Buffer buf;
   buf.Allocate(4096);
@@ -246,6 +412,11 @@ void TestNemochonkBufferHostResetAndDestruction() {
 int main() {
   TestSpecStepsLifecycleAndOom();
   TestSnapshotChunkPoolCleanup();
+  TestCliDeviceCheck();
+  TestDeviceCheckAndSync();
+  TestGraphCleanup();
+  TestReserveCleanupTransfer();
+  TestDiskWorkerCleanupTransfer();
   TestNemochonkBufferHostResetAndDestruction();
   std::puts("PASS: raii_cleanup_test");
   return 0;
