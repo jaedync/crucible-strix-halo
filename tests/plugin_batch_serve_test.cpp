@@ -455,6 +455,7 @@ struct Mock {
   ffi::OpenRequest opened;
   ffi::Events reply;           // The events of the next step.
   bool poisoned = false, poison_open = false, refuse_open = false, poison_step = false, fatal_step = false, refuse_load = false;
+  bool late_open = false;  // The open fails after the session took the request.
   int settles = 0, closes = 0, slots = 0, ticks = 0;
   std::set<uint64_t> live;  // The requests that the session opened and did not close.
 };
@@ -487,6 +488,7 @@ class MockSession : public Base {
     e.slot_context = request.slot_context ? request.slot_context : g_mock.info.context;
     ffi::Events out{e};
     g_mock.live.insert(id);
+    if (g_mock.late_open) throw std::bad_alloc();
     return out;
   }
   ffi::Events Step(const std::vector<uint64_t>& ids) override {
@@ -644,10 +646,10 @@ void TestInkling2Flags() {
   start({"--profile", "balanced", "--admission-reserve-mib", "4096", "--fit", "off", "--kv-cache-dtype", "fp16", "--streams", "2"});
   CHECK(g_mock.slots == 2);
   CHECK_TEXT(ErrorOf([&] { start({"--fit"}); }), "inkling2 serve: missing value for --fit");
-}
-
   // A skipped flag must not take the next flag as its value: that flag would have no effect and no error.
   CHECK_TEXT(ErrorOf([&] { start({"--fit", "--dflash-adaptive"}); }), "inkling2 serve: missing value for --fit");
+}
+
 struct Checkpoints {
   fs::path root;
   Checkpoints() {
@@ -852,6 +854,25 @@ void TestSlotRelease(const Checkpoints& checkpoints) {
   }
 }
 
+// A session can fail to make its events after it took the request. Each slot must stay free for the next open.
+void TestOpenFailsLate(const Checkpoints& checkpoints) {
+  const auto open = [](int id) {
+    return R"({"op":"open","request_id":)" + std::to_string(id) + R"(,"request":{"ids":[3,4],"max_tokens":4}})";
+  };
+  for (const Family family : {Family::kInkling2, Family::kMuse, Family::kGlm}) {
+    auto run = Start(family, checkpoints.For(family));
+    g_mock.late_open = true;
+    CHECK(!run->Send(open(1)) && run->lines.at(0).starts_with(R"({"event":"error")"));
+    CHECK(g_mock.live.empty());
+    g_mock.late_open = false;
+    for (const int id : {1, 2}) {
+      run->Send(open(id));
+      CHECK(Has(run->lines.at(0), "\"opened\""));
+    }
+    CHECK(g_mock.live.size() == 2);
+  }
+}
+
 // An allocation can fail at each point of an open. The host closes no request after an error reply, so the session must
 // not keep one.
 void TestOpenOutOfMemory(const Checkpoints& checkpoints) {
@@ -960,6 +981,7 @@ int main() {
   TestPoisonAndFatal(checkpoints);
   TestSlotPolicy(checkpoints);
   TestSlotRelease(checkpoints);
+  TestOpenFailsLate(checkpoints);
   TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);
   TestNemoKeepsItsVerifier(checkpoints);

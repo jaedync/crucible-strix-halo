@@ -519,9 +519,23 @@ class PluginBatchServe : public ServeBackend {
     slots_.Bind(cmd.id, slot, request.ids.size());
     try {
       return Self().OpenSession(cmd.id, open);
+    } catch (const FatalError&) {
+      throw;  // The loop ends, and the device may be lost: no more calls.
     } catch (...) {
       slots_.Release(cmd.id);
+      DropFailedOpen(cmd.id);
       throw;
+    }
+  }
+  // A session can take the request and then fail to make its events. The client gets an error and never closes it.
+  void DropFailedOpen(uint64_t id) {
+    if (session_->Poisoned()) return;
+    try {
+      session_->Close(id);
+    } catch (const FatalError&) {
+      throw;
+    } catch (const std::exception&) {
+      return;  // The session did not take the request. The client gets the error of the open.
     }
   }
   struct PlainOpen {
