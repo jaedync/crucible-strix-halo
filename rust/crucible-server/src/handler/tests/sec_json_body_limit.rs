@@ -157,6 +157,34 @@ fn an_interrupted_upload_releases_its_partial_reservation_and_closes() {
 }
 
 #[test]
+fn a_partial_refusal_drains_only_the_remaining_bytes() {
+    use crate::conn::TcpConn;
+    use std::io::{BufReader, Read, Write};
+    let (svc, mut client, mut wire, mut incoming) = tcp_post();
+    let mut conn = wire.conn.into_any().downcast::<TcpConn>().ok().unwrap();
+    conn.pending_continue = false;
+    // The first four bytes fit. The second read must refuse the growth to eight bytes.
+    conn.reader = BufReader::with_capacity(4, conn.stream.try_clone().unwrap());
+    wire.conn = conn;
+    incoming.headers = Some(Headers::new(vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("Content-Length".into(), "8".into()),
+    ]));
+    let _held = svc.reserve_body_bytes(99_996).unwrap();
+    let mut handler = Handler::new(&svc, wire, incoming);
+    // A marker after the body detects an excessive drain without timing the socket.
+    client.write_all(b"12345678NEXT").unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    handler.dispatch();
+    let mut status = [0; 12];
+    client.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 503");
+    assert!(handler.wire.close_connection);
+    assert_eq!(svc.in_flight_body_bytes(), 99_996);
+    assert_eq!(handler.wire.conn.read_body(4).unwrap(), b"NEXT");
+}
+
+#[test]
 fn idle_content_length_leaves_room_for_another_post() {
     use std::io::{Read, Write};
     let (svc, mut client, wire, incoming) = tcp_post();

@@ -194,7 +194,23 @@ impl PieceCache {
     }
 }
 
+pub(super) fn nemo_text_bytes(segments: &[nemochonk::Segment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| match segment {
+            nemochonk::Segment::Text(text) => text.len(),
+            nemochonk::Segment::Control(_) => 0,
+        })
+        .sum()
+}
+
 impl NativeTokenizer {
+    /// The input budget applies to all tokenizers in the server, including auxiliary encodings.
+    pub(super) fn admit_encoding(&self, bytes: usize) -> crate::error::Res<crate::service::BytePermit<'static>> {
+        crate::service::check_prompt_bytes(bytes)?;
+        Ok(self.input.reserve(bytes as u64)?)
+    }
+
     pub(super) fn enable_piece_cache(&mut self) {
         let deterministic = self.is_deterministic_tokenizer();
         // A content encoder splits the rendered text at the control tokens and encodes each piece on its own.

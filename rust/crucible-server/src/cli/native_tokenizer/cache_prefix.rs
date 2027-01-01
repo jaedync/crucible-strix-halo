@@ -1,8 +1,9 @@
 //! cache_prefix_tokens: the part of a prompt that the next turn of its chat starts with.
 use super::{to_i64, Kind, NativeTokenizer};
-use crate::error::Res;
+use crate::error::{Fail, Res};
 use crate::request::Request;
 use crate::vision::expand_pads;
+use crucible_chat::content::restored_len;
 use crucible_chat::qwen4::Qwen4ChatEncoder;
 use crucible_chat::{deepseekv41, Value};
 
@@ -12,9 +13,12 @@ impl NativeTokenizer {
         if let Some(count) = self.before_generation_prompt(request, ids) {
             return Ok(count);
         }
-        let mut prefix = match self.hf_history(request, ids)? {
-            History::Tokens(count) => return Ok(count),
-            History::Ids(prefix) => prefix,
+        // The prompt already fits. A different history suffix or a busy tokenizer can only cost a cache hit.
+        let mut prefix = match self.hf_history(request, ids) {
+            Err(Fail::Api(e)) if matches!(e.status, 413 | 503) => return Ok(0),
+            Err(e) => return Err(e),
+            Ok(History::Tokens(count)) => return Ok(count),
+            Ok(History::Ids(prefix)) => prefix,
         };
         if !request.images.is_empty() {
             prefix = expand_pads(&prefix, &request.images, &self.vision)?.0;
@@ -78,7 +82,7 @@ impl NativeTokenizer {
             if let Some(suffix) = suffix.filter(|suffix| content.splits_between(&history, suffix)) {
                 // An image that ends in the generation prompt is not complete in the history.
                 let vision = [self.vision.start, self.vision.pad, self.vision.end];
-                let _permit = super::admit_encoding(suffix.len())?;
+                let _permit = self.admit_encoding(restored_len(suffix, &restore))?;
                 let suffix = self.encode_pieces(suffix, &restore, None).ok();
                 let suffix =
                     suffix.filter(|ids| request.images.is_empty() || !ids.iter().any(|id| vision.contains(id)));
@@ -87,7 +91,7 @@ impl NativeTokenizer {
                 }
             }
         }
-        let _permit = super::admit_encoding(history.len())?;
+        let _permit = self.admit_encoding(restored_len(&history, &restore))?;
         self.encode_pieces(&history, &restore, None).map(History::Ids).map_err(|_| super::tokenize_err(request))
     }
 }

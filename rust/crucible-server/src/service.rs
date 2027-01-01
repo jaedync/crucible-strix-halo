@@ -196,8 +196,12 @@ impl ByteBudget {
         Self { used: AtomicU64::new(0), limit, purpose }
     }
 
+    pub(crate) fn empty_permit(&self) -> BytePermit<'_> {
+        BytePermit { budget: self, bytes: 0 }
+    }
+
     pub(crate) fn reserve(&self, bytes: u64) -> Result<BytePermit<'_>, ApiError> {
-        let mut permit = BytePermit { budget: self, bytes: 0 };
+        let mut permit = self.empty_permit();
         permit.grow(bytes)?;
         Ok(permit)
     }
@@ -212,6 +216,13 @@ pub struct BytePermit<'a> {
 pub type BodyBytesPermit<'a> = BytePermit<'a>;
 
 impl BytePermit<'_> {
+    pub(crate) fn ensure(&mut self, bytes: u64) -> Result<(), ApiError> {
+        if bytes > self.bytes {
+            self.grow(bytes - self.bytes)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn grow(&mut self, bytes: u64) -> Result<(), ApiError> {
         let used = &self.budget.used;
         let mut current = used.load(Ordering::Acquire);
@@ -240,7 +251,7 @@ impl Drop for BytePermit<'_> {
 
 // A byte-level tokenizer can allocate hundreds of bytes per input byte. Splitting text
 // at arbitrary offsets would change the token IDs at the boundaries.
-const MAX_PROMPT_BYTES: usize = 4 << 20;
+pub(crate) const MAX_PROMPT_BYTES: usize = 4 << 20;
 
 pub(crate) fn check_prompt_bytes(bytes: usize) -> Result<(), ApiError> {
     if bytes > MAX_PROMPT_BYTES {

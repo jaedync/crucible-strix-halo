@@ -237,6 +237,8 @@ impl DraftCapture {
         let path = self.spool_path(day)?;
         let used = self.spool_bytes()?;
         let header = spool_header();
+        let start = canary::day_start_epoch(day)?;
+        let stamp = || canary::utime_ns_nofollow(&path, start, 0, start, 0);
         let size = RECORD_HEADER_SIZE + 5 * n;
         let new = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => meta.len() == 0,
@@ -273,6 +275,9 @@ impl DraftCapture {
             end
         };
         if used.saturating_sub(meta.len() - end).saturating_add(bytes as u64) > self.max_bytes {
+            if end != meta.len() {
+                stamp()?;
+            }
             st.dropped += 1;
             return Ok(());
         }
@@ -284,12 +289,12 @@ impl DraftCapture {
         if let Err(error) = file.write_all(&buf).and_then(|()| file.sync_all()) {
             st.spool_end = None;
             truncate_and_sync(&file, end)?;
+            stamp()?;
             st.spool_end = Some(SpoolEnd::at(&meta, end));
             return Err(CaptureErr::io(error));
         }
         st.spool_end = Some(SpoolEnd::at(&meta, end + bytes as u64));
-        let start = canary::day_start_epoch(day)?;
-        canary::utime_ns_nofollow(&path, start, 0, start, 0)
+        stamp()
     }
 }
 

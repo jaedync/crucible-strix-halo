@@ -264,6 +264,23 @@ fn reopening_after_midnight_recovers_the_previous_day_without_an_append() {
 }
 
 #[test]
+fn repairing_a_full_spool_keeps_midnight_when_the_next_record_does_not_fit() {
+    use std::io::Write;
+    let s = Scratch::new("full-tail");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let size = (spool_header().len() + RECORD_HEADER_SIZE + 10) as u64;
+    let cap = DraftCapture::with_clock(s.0.clone(), "tokens", size, false, fixed_clock(DAY + 60.0)).unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 20]).unwrap();
+    cap.record_turn(false, false, &[3], &[4]).unwrap();
+    assert_eq!(cap.dropped(), 1);
+    let meta = fs::metadata(&path).unwrap();
+    assert_eq!(meta.len(), size);
+    assert_eq!((meta.mtime(), meta.mtime_nsec()), (DAY as i64, 0));
+    cap.close().unwrap();
+}
+
+#[test]
 fn a_live_append_recovers_a_short_tail_without_discarding_complete_records() {
     use std::io::Write;
     let s = Scratch::new("live-tail");

@@ -362,6 +362,7 @@ pub trait Conn: Send {
         &mut self,
         n: usize,
         permit: &mut crate::service::BodyBytesPermit<'_>,
+        _consumed: &mut usize,
     ) -> Result<Vec<u8>, Fail> {
         permit.grow(n as u64)?;
         self.read_body(n)
@@ -436,7 +437,11 @@ impl TcpConn {
         })
     }
 
-    fn receive_body(&mut self, n: usize, mut charge: impl FnMut(u64) -> Result<(), Fail>) -> Result<Vec<u8>, Fail> {
+    fn receive_body(
+        &mut self,
+        n: usize,
+        mut charge: impl FnMut(u64, usize) -> Result<(), Fail>,
+    ) -> Result<Vec<u8>, Fail> {
         if self.pending_continue {
             self.pending_continue = false;
             self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|e| gone(&e))?;
@@ -454,7 +459,7 @@ impl TcpConn {
             if needed > out.capacity() {
                 // Include spare capacity in the budget, but never round past Content-Length.
                 let capacity = needed.next_power_of_two().min(n);
-                charge((capacity - out.capacity()) as u64)?;
+                charge((capacity - out.capacity()) as u64, out.len())?;
                 out.reserve_exact(capacity - out.len());
             }
             out.extend_from_slice(&available[..take]);
@@ -584,15 +589,21 @@ impl Conn for TcpConn {
     }
 
     fn read_body(&mut self, n: usize) -> Result<Vec<u8>, Fail> {
-        self.receive_body(n, |_| Ok(()))
+        self.receive_body(n, |_, _| Ok(()))
     }
 
     fn read_body_budgeted(
         &mut self,
         n: usize,
         permit: &mut crate::service::BodyBytesPermit<'_>,
+        consumed: &mut usize,
     ) -> Result<Vec<u8>, Fail> {
-        self.receive_body(n, |bytes| permit.grow(bytes).map_err(Fail::Api))
+        self.receive_body(n, |bytes, received| {
+            permit.grow(bytes).map_err(|error| {
+                *consumed = received;
+                Fail::Api(error)
+            })
+        })
     }
 
     fn drain_body(&mut self, mut limit: usize, timeout: Duration) {
