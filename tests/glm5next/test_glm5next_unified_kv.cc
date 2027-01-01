@@ -1942,6 +1942,22 @@ static void TestRoutedThoughtSharesNoAnswerRows() {
 
 // G5: a hit on a full-grid checkpoint is a use. Every request resumes from the shared prefix, and each one also stores
 // a new checkpoint; the prefix must outlive them at the four-entry budget.
+static void TestLongerHitPromotesShortTail() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, 8, 1, 1, 2);
+  Glm5NextPagedKvManager mgr(tiny, storage, HostCacheOpts(8, 32ULL << 20));
+  CacheTurn(mgr, 1, Tokens(100, 9));
+  CacheTurn(mgr, 2, Tokens(164, 9));
+  const auto& tails = mgr.Checkpoints().OffGrid();
+  CHECK(tails.size() == 2 && !tails.back().record.shared_use);
+  const auto hit = mgr.OpenSequence(0, 3, 3, kLocalTenant, Tokens(165, 9), {}, 1, "auto", true,
+                                    PrefixUse::Prompt, 100);
+  CHECK(hit.admitted && hit.matched_tokens == 164);
+  CHECK(tails.front().TokenCount() == 164 && !tails.front().record.shared_use);
+  CHECK(tails.back().TokenCount() == 100 && tails.back().record.shared_use);
+  mgr.ReleaseSequence(0, 3, true);
+}
+
 static void TestSharedPrefixCheckpointSurvivesBurst() {
   const auto tiny = MakeTinyConfig();
   FakePagedStorage storage(tiny, 64, 1, 1, 2);
@@ -2962,6 +2978,7 @@ int main() {
   TestIsm01SessionHardeningAndOlatGuard();
   TestRoutedThoughtSharesNoAnswerRows();
   TestSharedPrefixCheckpointSurvivesBurst();
+  TestLongerHitPromotesShortTail();
   TestOrphanedOffGridCheckpointPruning();
   TestPrefillCheckpointsAndOrphanReleasePrune();
   TestFullPoolReload();

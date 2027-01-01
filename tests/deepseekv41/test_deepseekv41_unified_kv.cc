@@ -515,6 +515,29 @@ static void TestSecondCaptureOfTailEvictsNothing() {
   CHECK(store.GridCount() == grids && store.OffGridCount() == 1);
 }
 
+static void TestLongerHitPromotesShortTail() {
+  const auto tiny = MakeTinyConfig();
+  FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
+  Dsv41PagedKvManager mgr(tiny, storage, Opts(8, 1, 1, 1, /*mtp=*/true));
+  const auto prompt = Seq(165, 9);
+  auto opened = mgr.OpenSequence(0, 1, 1, kLocalTenant, "", prompt, kNoImages, true, "auto", true);
+  CHECK(opened.admitted);
+  for (size_t n : {100, 164}) {
+    mgr.MarkWrittenTokens(1, n);
+    mgr.CanonicalizeCompletedBlocks(0, 1, n / 64);
+    CHECK(mgr.CaptureCheckpoint(0, 1, opened.effective_tenant, std::span(prompt).first(n), kNoImages,
+                                Coherent(n, true), false, n));
+  }
+  mgr.ReleaseSequence(0, 1, true);
+  const auto& tails = mgr.Checkpoints().OffGrid();
+  CHECK(tails.size() == 2 && tails.front().record.shared_use > tails.back().record.shared_use);
+  const auto hit = mgr.OpenSequence(0, 2, 2, kLocalTenant, "", prompt, kNoImages, true, "auto", true,
+                                    PrefixUse::Prompt, 100);
+  CHECK(hit.admitted && hit.matched_tokens == 164);
+  CHECK(tails.front().TokenCount() == 164 && tails.back().record.shared_use > tails.front().record.shared_use);
+  mgr.ReleaseSequence(0, 2, true);
+}
+
 static void TestOffGridCheckpointPartialTailAndMtp() {
   const auto tiny = MakeTinyConfig();
   FakePagedStorage storage(tiny, false, 8, 1, 1, 4);
@@ -3343,6 +3366,7 @@ int main() {
   TestDynamicExpandOomRollbackAndShrinkRelocation();
   TestPrefixSharingCheckpointsTenantIsolationAndSsdSpill();
   TestSecondCaptureOfTailEvictsNothing();
+  TestLongerHitPromotesShortTail();
   TestOffGridCheckpointPartialTailAndMtp();
   TestLifoPauseSingleSessionCeilingAndStatusJson();
   TestDecodeHotPathAndOverflowPromotion();
