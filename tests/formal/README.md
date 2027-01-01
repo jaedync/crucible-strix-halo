@@ -23,6 +23,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 | [`psi-contraction/`](psi-contraction/README.md) | `psiContraction.qnt` | PSI memory-pressure segment release, 10-second cooldown, reserve-deficit override, and spill protection | C++ headers via `replay.py` (ASan/UBSan) |
 | [`qsa-kv-slab/`](qsa-kv-slab/README.md) | `qsaKvSlab.qnt` | Qwen 4 and Flash Next unified QSA paged KV pool, dynamic GPU segments, and recurrent checkpoints | C++ headers via `replay.py` (ASan/UBSan) |
 | [`response-stream/`](response-stream/README.md) | `responseStream.qnt` | Stop prefixes, thinking limits, loop detection, EOS, choice isolation and shared usage | Rust `Handler` and `CompletionResponse` (`replay_response_stream`) |
+| [`sampling-phase-constraint/`](sampling-phase-constraint/README.md) | `samplingPhaseConstraint.qnt` | Sampling phases, penalty history and grammar constraint over speculative passes, rollbacks and forced tokens | C++ headers via `replay.py` (ASan/UBSan) |
 | [`sched-fairness/`](sched-fairness/README.md) | `schedFairness.qnt`, `pagedRotation.qnt` | Decode and prefill under contention, paged lease rotation | Rust `the_scheduler_follows_the_fairness_model`, `replay_paged_rotation` |
 | [`sched-fork-pd/`](sched-fork-pd/README.md) | `schedForkPd.qnt` | Batch scheduler forks, appends, pauses, API cancels, implicit grammars, and PD retries | Rust batch worker (`the_worker_follows_the_fork_pd_model`) |
 | [`slot-checkpoints/`](slot-checkpoints/README.md) | `slotCheckpoints.qnt` | In-slot checkpoints, bank eviction, cross-slot copy, prefill cut planning, and rollback | C++ headers via `replay.py` (ASan/UBSan) |
@@ -37,7 +38,7 @@ Conformance replays and mutation checks live in each suite folder or in `crucibl
 ## How to run checks
 
 - **Quint and TLC model checking:** Each `fv.json` records the Quint entry points, invariants, bounds, and model mutants. Run `quint verify --backend=tlc` with the configurations in `fv.json` whenever a specification or covered state machine changes.
-- **C++ conformance replay and mutants:** Eleven suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, and `storage-reload`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring` and `storage-reload` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
+- **C++ conformance replay and mutants:** Twelve suites test C++ code (`conv-cache-disk-stage`, `hy41-paged-kv`, `pd-usb4-lease`, `ple-host-uma-ring`, `plugin-shutdown-pass`, `psi-contraction`, `qsa-kv-slab`, `sampling-phase-constraint`, `slot-checkpoints`, `spec-decoder-mtp`, `state-spill`, and `storage-reload`). Run each suite's `replay.py` under ASan and UBSan (`plugin-shutdown-pass` also runs `link_probe.py`, and `ple-host-uma-ring` and `storage-reload` also run under TSan). Then run `code_mutants.py` to confirm every code mutant fails replay. `hy41-paged-kv` and `psi-contraction` also include `check_traces.py`.
 - **Rust conformance replay and mutants:** Run the Rust replay tests from the repository root:
 
 ```sh
