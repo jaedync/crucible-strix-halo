@@ -406,7 +406,6 @@ pub struct TcpConn {
     head_buffer: Vec<u8>,
     /// The request's version ("" or "HTTP/0.9" change the head output).
     pub request_version: String,
-    pub close_connection: bool,
     /// True when an authorized POST request asked for `Expect: 100-continue` and no final response was sent yet.
     pub pending_continue: bool,
     pub log_line: Box<dyn Fn(&str) + Send>,
@@ -430,7 +429,6 @@ impl TcpConn {
             port,
             head_buffer: vec![],
             request_version: "HTTP/0.9".into(),
-            close_connection: true,
             pending_continue: false,
             log_line,
             log_parts: (None, None, None),
@@ -533,13 +531,6 @@ impl Conn for TcpConn {
         if self.request_version != "HTTP/0.9" {
             // latin-1 strict: the server only sends ASCII names and values.
             self.head_buffer.extend(format!("{name}: {value}\r\n").chars().map(|c| c as u32 as u8));
-        }
-        if name.eq_ignore_ascii_case("connection") {
-            if value.eq_ignore_ascii_case("close") {
-                self.close_connection = true;
-            } else if value.eq_ignore_ascii_case("keep-alive") {
-                self.close_connection = false;
-            }
         }
     }
 

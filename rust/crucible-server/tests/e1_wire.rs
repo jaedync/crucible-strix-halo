@@ -42,6 +42,13 @@ proptest! {
     }
 }
 
+/// The listener closes or keeps a connection after its reply by `Wire::close_connection`. A second flag in the socket can
+/// differ from it: nothing reads that flag, and a reader of the code takes it for the one that decides.
+#[test]
+fn the_wire_holds_the_only_close_flag() {
+    assert!(!include_str!("../src/conn.rs").contains("close_connection"));
+}
+
 /// The handler calls in order, as the Python fake handler records them.
 struct Recorder(Arc<Mutex<Vec<String>>>);
 
