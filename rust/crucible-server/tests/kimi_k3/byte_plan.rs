@@ -237,7 +237,8 @@ fn each_weight_total_has_its_own_allocation_limit() {
     let one = SlotRequest { context: 1, ..Default::default() };
     let limits = MemoryLimits { device_bytes: 65_536, host_available_bytes: 65_536, largest_allocation_bytes: 8192 };
     let text = FixedBytes { weights: whole(1024), ..Default::default() };
-    let sides: [(&str, fn(FixedBytes, Resident) -> FixedBytes); 3] = [
+    type With = fn(FixedBytes, Resident) -> FixedBytes;
+    let sides: [(&str, With); 3] = [
         ("weights", |fixed, weights| FixedBytes { weights, ..fixed }),
         ("media", |fixed, media| FixedBytes { media, ..fixed }),
         ("draft", |fixed, draft| FixedBytes { draft, ..fixed }),
@@ -318,6 +319,12 @@ fn a_pack_without_room_for_one_smallest_slot_is_refused() {
     assert!(refused(admit(MemoryLimits { device_bytes: 110 * GIB, ..full })).contains("one slot of 4096"));
     assert!(refused(admit(MemoryLimits { largest_allocation_bytes: EMBEDDING - 1, ..full })).contains("one allocation"));
     granted(admit(MemoryLimits { largest_allocation_bytes: EMBEDDING, ..full }));
+    // A peak equal to the limit fits, so the reason is the allocation.
+    let exact = planner().memory(&scenario(2600), &SlotRequest { context: 4096, ..want }).unwrap().peak_bytes;
+    let exact = MemoryLimits { device_bytes: exact, ..full };
+    assert!(refused(admit(MemoryLimits { largest_allocation_bytes: 1, ..exact })).contains("one allocation"));
+    assert!(refused(admit(MemoryLimits { device_bytes: exact.device_bytes - 1, ..full })).contains("one slot of 4096"));
+    granted(admit(exact));
 }
 
 #[test]

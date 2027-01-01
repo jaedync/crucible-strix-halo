@@ -333,7 +333,7 @@ impl Planner {
             if !fits(&plan) {
                 return Ok(Admission::Refused { plan, reason: shortfall(&plan, request.min_context, budget, limits) });
             }
-            slots = last_that_fits(1, slots - 1, |slots| Ok(fits(&at(slots, request.min_context)?)))?;
+            slots = last_that_fits(1, slots, |slots| Ok(fits(&at(slots, request.min_context)?)))?;
         }
         let context = last_that_fits(request.min_context, request.context, |context| Ok(fits(&at(slots, context)?)))?;
         let reduced = (slots, context) != (request.slots, request.context);

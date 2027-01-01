@@ -221,17 +221,33 @@ fn media_tensors_are_only_counted() {
 
 #[test]
 fn an_inventory_needs_mxfp4_experts_and_a_consistent_descriptor() {
-    let refused = |edit: fn(&mut Descriptor)| {
+    // The headers are good for the descriptor before the change, so only the descriptor can be the cause.
+    let good = headers(&pack(false));
+    let refuses = |edit: fn(&mut Descriptor), why: &str| {
         let mut d = pack(false);
         edit(&mut d);
-        assert_eq!(count_tensors(&d).is_err(), validate_inventory(&d, &[]).is_err());
-        count_tensors(&d)
+        assert_refuses!(count_tensors(&d), why);
+        assert_refuses!(validate_inventory(&d, &good), why);
     };
-    assert_refuses!(refused(|d| d.mxfp4_experts = false), "the routed experts must be MXFP4");
-    assert_refuses!(refused(|d| d.geometry.moe_intermediate = 48), "multiples of 32");
-    assert_refuses!(refused(|d| d.geometry.latent_dim = 48), "multiples of 32");
-    assert_refuses!(refused(|d| d.geometry.hidden = 0), "hidden");
-    assert_refuses!(refused(|d| d.schedule = schedule(&d.geometry, &[1, 2, 3, 5, 6, 7, 9], &[4, 8])), "must be global");
+    refuses(|d| d.mxfp4_experts = false, "the routed experts must be MXFP4");
+    refuses(|d| d.geometry.moe_intermediate = 48, "multiples of 32");
+    refuses(|d| d.geometry.latent_dim = 48, "multiples of 32");
+    refuses(|d| d.geometry.hidden = 0, "hidden = 0");
+    refuses(|d| d.schedule = schedule(&d.geometry, &[1, 2, 3, 5, 6, 7, 9], &[4, 8]), "must be global");
+}
+
+/// The largest allowed geometry has 412 billion expert tensors. The refusal comes before the first tensor.
+#[test]
+fn an_inventory_past_the_tensor_limit_is_refused_at_once() {
+    let first = |layers: u32, experts: u32| {
+        let mut d = pack(false);
+        d.geometry = Geometry { layers, first_k_dense: 0, experts, ..d.geometry };
+        d.schedule = Schedule::build(&d.geometry, &[], &(1..=layers).collect::<Vec<_>>(), &[]).unwrap();
+        for_each_tensor_spec(&d, |spec| Err(Error::Invalid(spec.name)))
+    };
+    assert_refuses!(first(1, 699_050), "embed_tokens");
+    assert_refuses!(first(1, 699_051), "4194306 expert tensors are more than the limit of 4194304");
+    assert_refuses!(first(4096, 1 << 24), "412316860416 expert tensors are more than the limit of 4194304");
 }
 
 /// Each size is in its range, and only the logical weight count is past 64 bits: the payload is half as many bytes.

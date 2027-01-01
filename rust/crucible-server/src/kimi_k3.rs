@@ -8,12 +8,13 @@ pub mod checked_bytes;
 pub mod config;
 pub mod geometry;
 pub mod inventory;
+mod json;
 mod json_fields;
 
 /// Why a configuration, an inventory or a plan was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The text is not JSON, or an object lists a key twice.
+    /// The text is not JSON, an object lists a key twice, or a number is out of range.
     Json(String),
     /// A value, a name or a combination is not supported.
     Invalid(String),

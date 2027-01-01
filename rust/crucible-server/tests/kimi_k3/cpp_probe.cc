@@ -33,6 +33,8 @@ std::string Outcome(Fn&& fn) {
     return "overflow";
   } catch (const std::invalid_argument&) {
     return "invalid";
+  } catch (const std::runtime_error&) {
+    return "json";  // only the JSON reader gives this type
   }
 }
 
@@ -98,7 +100,7 @@ std::string Plan(std::istream& in) {
   uint64_t weights = 0;
   int milli_bpw = 0;
   in >> weights >> milli_bpw;
-  if (!in) throw std::runtime_error("a plan case is too short");
+  if (!in) throw std::logic_error("a plan case is too short");
 
   std::string out = Outcome([&] {
     const auto p = k3::ExactStatePayload(g, s, formats);
@@ -181,7 +183,7 @@ int main() {
       if (command == "plan") return Plan(in);
       if (command == "config") return Config(rest);
       if (command == "specs") return Specs(in);
-      throw std::runtime_error("unknown command " + command);
+      throw std::logic_error("unknown command " + command);
     }) << '\n';
   }
 }

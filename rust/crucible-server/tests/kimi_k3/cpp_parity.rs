@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const CPP_DIGEST: &str = "886ddbfd717859de46fa13220dd0fca5693d42e398a8fbe39cf5b4ba347d617b";
+const CPP_DIGEST: &str = "9ccb8af1c24e682187b7eda8c3ac8bbf5ae4a6fddaf1d3af612da6b30a186456";
 const PLANS: usize = 20_000;
 const CONFIGS: usize = 6_000;
 const INVENTORIES: usize = 24;
@@ -304,22 +304,40 @@ fn outcome(result: Result<String, Error>) -> String {
         Ok(values) => format!("ok {values}"),
         Err(Error::Overflow) => "overflow".into(),
         Err(Error::Invalid(_)) => "invalid".into(),
-        Err(Error::Json(why)) => panic!("a case must be valid JSON: {why}"),
+        Err(Error::Json(_)) => "json".into(),
     }
 }
 
-/// One or two changes of a small configuration: a field goes away, gets another value, or is added.
+/// The digits of a number in the middle of two FP32 neighbours, or a little above it. FP64 cannot hold the difference.
+fn near_fp32_midpoint(random: &mut Random) -> String {
+    let low = f32::from_bits((1.0_f32.to_bits() + random.below(1 << 25) as u32) & !(1 << 31));
+    let middle = (f64::from(low) + f64::from(low.next_up())) / 2.0;
+    format!("{middle:.40}{}", random.below(2))
+}
+
+/// One or two changes of a small configuration: a field goes away, gets another value, or is added. Some cases also get
+/// one wrong character.
 fn random_config(random: &mut Random) -> String {
     const VALUES: &str = r#"0 -0 1 2 3 4 5 16 -1 7.0 1.5 0.1 -0.3 1e-3 1e-40 1e-60 1e39 2147483647 2147483648
         18446744073709551616 true false null [] {} [4,8,9] [9,4,8] [4,8] [1,2,3,5,6,7,9] [1,2,3,5,6,7,8] [4,9] [1,2.0]
-        "situ" "layernorm" "noaux_tc" {"quant_method":"compressed-tensors","format":"mxfp4-pack-quantized"}"#;
+        "situ" "layernorm" "noaux_tc" {"quant_method":"compressed-tensors","format":"mxfp4-pack-quantized"}
+        1.0000000596046448 7.006492321624086e-46 1.0000000000000001 1.0 1e400 1e-400 0e400 5e-324 2e-324 1E+2 01 NaN
+        "\u0073itu" "\ud800" "\ud83d\ude00" "\q" {"a":1,"a":1} {"a":1,"\u0061":1} [1,]"#;
     const EXTRA: &str = "n_routed_experts num_experts_per_tok n_shared_experts num_key_value_heads num_expert_group
         topk_group topk_method use_grouped_topk num_nextn_predict_layers tie_word_embeddings index_n_heads
         index_num_heads index_head_dim index_topk index_topk_freq index_rope_dim index_k_norm_type indexer_use_fp8
         index_skip_topk_offset layers dsa_config quantization_config vision_config new_field";
     let word =
         |random: &mut Random, words: &str| random.pick(&words.split_whitespace().collect::<Vec<_>>()).to_string();
-    let mut config = tiny_config(random.below(2) == 1);
+    let value = |random: &mut Random| match random.below(20) {
+        0 => {
+            let depth = 26 + random.below(8) as usize;
+            "[".repeat(depth) + &"]".repeat(depth)
+        }
+        _ => word(random, VALUES),
+    };
+    let pro = random.below(2) == 1;
+    let mut config = tiny_config(pro);
     for _ in 0..random.up_to(2) {
         let section = match random.below(4) {
             0 => &mut config.top,
@@ -331,19 +349,37 @@ fn random_config(random: &mut Random) -> String {
         let key = random.pick(&keys).clone();
         match random.below(8) {
             0 => drop(section.remove(&key)),
-            1..3 => drop(section.insert(word(random, EXTRA), word(random, VALUES))),
-            3 => drop(section.insert(key, word(random, VALUES))),
+            1..3 => {
+                let (name, value) = (word(random, EXTRA), value(random));
+                // The C++ reader lists an index field of K3 as unread. This reader refuses it, so it is not a case.
+                if pro || !name.starts_with("index_") {
+                    section.insert(name, value);
+                }
+            }
+            3 => drop(section.insert(key, value(random))),
             // A number close to the old one keeps more cases valid, and its digits test the rounding to FP32.
             _ if section[&key].parse::<f64>().is_ok_and(|_| section[&key].contains(['.', 'e'])) => {
                 let sign = if section[&key].starts_with('-') { "-" } else { "" };
-                let digits = format!("{sign}{}.{:09}", random.below(99), random.below(1_000_000_000));
-                section.insert(key, digits);
+                let digits = match random.below(2) {
+                    0 => near_fp32_midpoint(random),
+                    _ => format!("{}.{:09}", random.below(99), random.below(1_000_000_000)),
+                };
+                section.insert(key, format!("{sign}{digits}"));
             }
             _ if section[&key].parse::<u32>().is_ok() => drop(section.insert(key, random.up_to(20).to_string())),
             _ => {}
         }
     }
-    config.json()
+    let mut json = config.json();
+    if random.below(4) == 0 {
+        let (at, other) = (random.below(json.len() as u64) as usize, random.pick(&b"{}[]\",:-+.eE07 tfn'"[..]));
+        match random.below(3) {
+            0 => drop(json.remove(at)),
+            1 => json.insert(at, (*other).into()),
+            _ => json.replace_range(at..=at, &char::from(*other).to_string()),
+        }
+    }
+    json
 }
 
 fn config_answer(json: &str) -> String {
@@ -460,6 +496,7 @@ fn the_rust_planner_agrees_with_the_cpp_planner() {
         ("plan", "| ok 0 0 0 0 ", 1000),
         ("config", "ok", 1000),
         ("config", "invalid", 1000),
+        ("config", "json", 800),
         ("specs", "ok", INVENTORIES + 2),
     ] {
         let found = cases.iter().filter(|(line, row)| line.starts_with(prefix) && row.contains(answer)).count();

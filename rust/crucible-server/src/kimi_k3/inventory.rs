@@ -25,6 +25,10 @@ pub struct TensorSpec {
 
 /// Input values that share one exponent byte.
 const MXFP4_GROUP: u64 = 32;
+/// The packed codes and the scales of w1, w2 and w3.
+const TENSORS_PER_EXPERT: u64 = 6;
+/// More than eight times the count of K3. A geometry that is valid can ask for 412 billion, which would take hours.
+const MAX_EXPERT_TENSORS: u64 = 1 << 22;
 
 struct SpecWriter<F> {
     emit: F,
@@ -124,6 +128,11 @@ pub fn for_each_tensor_spec(d: &Descriptor, emit: impl FnMut(TensorSpec) -> Resu
     }
     if [g.latent_dim, g.moe_intermediate].iter().any(|width| !u64::from(*width).is_multiple_of(MXFP4_GROUP)) {
         return Err(Error::invalid("inventory", "MXFP4 needs expert widths that are multiples of 32"));
+    }
+    let expert_tensors = product(&[g.moe_layers() as u64, g.experts.into(), TENSORS_PER_EXPERT])?;
+    if expert_tensors > MAX_EXPERT_TENSORS {
+        let why = format_args!("{expert_tensors} expert tensors are more than the limit of {MAX_EXPERT_TENSORS}");
+        return Err(Error::invalid("inventory", why));
     }
     let mut out = SpecWriter { emit };
     let model = "language_model.model.";

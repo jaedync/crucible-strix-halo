@@ -66,12 +66,13 @@ fn geometry_bounds_name_the_field() {
     for g in [tiny_geometry(false), tiny_geometry(true), published_geometry(false), published_geometry(true)] {
         assert_eq!(g.validate(), Ok(()));
     }
-    let broken = |edit: fn(&mut Geometry)| {
+    type Edit = fn(&mut Geometry);
+    let broken = |edit: Edit| {
         let mut g = tiny_geometry(true);
         edit(&mut g);
         g.validate()
     };
-    let zeroed: [(&str, fn(&mut Geometry)); 20] = [
+    let zeroed: [(&str, Edit); 20] = [
         ("hidden", |g| g.hidden = 0),
         ("layers", |g| g.layers = 0),
         ("vocab", |g| g.vocab = 0),
@@ -195,7 +196,13 @@ fn an_unknown_tag_is_refused() {
     let format = r#"{"quant_method":"compressed-tensors","format":"nvfp4"}"#;
     assert_refuses!(with_top(false, "quantization_config", format), "quantization_config.format");
     let method = r#"{"quant_method":"gptq","format":"mxfp4-pack-quantized"}"#;
-    assert_refuses!(with_text(false, "quantization_config", method), "quantization_config");
+    let method_error = "quantization_config.quant_method must be compressed-tensors";
+    assert_refuses!(with_top(false, "quantization_config", method), method_error);
+    let only_in_text = edited(false, |c| {
+        c.top.remove("quantization_config");
+        c.text.insert("quantization_config".into(), method.into());
+    });
+    assert_refuses!(only_in_text, method_error);
 }
 
 #[test]
@@ -244,6 +251,13 @@ fn the_variant_and_the_index_must_agree() {
     assert_refuses!(with_dsa("index_topk", "0"), "index_topk must be positive");
     assert_refuses!(with_dsa("dsa_layers", "[]"), "the DSA layers must equal the global layers");
     assert_refuses!(with_dsa("dsa_layers", "[4,8]"), "the DSA layers must equal the global layers");
+    // K3 with an index beside the absent dsa_config is a mix of the two models. A zero says that there is no index.
+    for key in ["index_num_heads", "index_n_heads", "index_head_dim", "index_topk"] {
+        assert_refuses!(with_text(false, key, "4"), &format!("text_config.{key} must be 0"));
+        assert_refuses!(with_top(false, key, "4"), &format!("{key} must be 0"));
+        assert!(with_text(false, key, "0").unwrap().unrecognized_fields.is_empty());
+        assert!(with_top(false, key, "null").is_ok());
+    }
 
     // The same rule for a descriptor that a caller changes.
     for pro in [false, true] {
@@ -309,6 +323,28 @@ fn copies_of_a_field_must_agree() {
     assert_refuses!(with_text(false, "num_experts_per_tok", "3.0"), "num_experts_per_tok is not equal to its alias");
 }
 
+/// The refusal names the field that the file has, and not another alias of it.
+#[test]
+fn a_refused_alias_is_named() {
+    let only = |alias: &str, value: &str| {
+        edited(true, |c| {
+            c.dsa.remove("index_num_heads");
+            c.dsa.insert(alias.into(), value.into());
+        })
+    };
+    assert_refuses!(only("index_n_heads", "false"), "dsa_config.index_n_heads is not an integer");
+    assert_refuses!(only("index_n_heads", "0"), "dsa_config.index_n_heads must be positive");
+    assert_refuses!(only("index_num_heads", "0"), "dsa_config.index_num_heads must be positive");
+    let layers = |value: &str| {
+        edited(true, |c| {
+            c.dsa.remove("dsa_layers");
+            c.dsa.insert("layers".into(), value.into());
+        })
+    };
+    assert_refuses!(layers("4"), "dsa_config.layers is not an array");
+    assert_refuses!(layers("[4,8,true]"), "dsa_config.layers is not an integer");
+}
+
 #[test]
 fn the_quantization_copies_compare_by_value() {
     let copies = |outer: &str, inner: &str| {
@@ -330,6 +366,8 @@ fn the_quantization_copies_compare_by_value() {
         (r#"{"a":1}"#, r#"{"a":1,"b":2}"#),
         ("\"1\"", "1"),
         ("1", "1.0"),
+        ("1.0", "1.0000000000000001"), // one FP64 value
+        ("18446744073709551616", "18446744073709551617"),
         ("1", "true"),
         ("null", "false"),
     ] {
@@ -345,7 +383,7 @@ fn a_number_outside_its_type_is_refused() {
     // No other rule bounds this field.
     assert_eq!(with_dsa("index_topk", "2147483647").unwrap().geometry.index_topk, 2_147_483_647);
     assert_refuses!(with_dsa("index_topk", "2147483648"), "index_topk is not an integer");
-    for value in ["1e300", "1e400", "1e-60", "\"1\"", "true"] {
+    for value in ["1e300", "1e-60", "\"1\"", "true"] {
         assert_refuses!(with_text(false, "rms_norm_eps", value), "rms_norm_eps is not a finite FP32 number");
     }
     for (value, want) in [("1", 1.0), ("18446744073709551616", 18_446_744_073_709_551_616.0), ("1e-40", 1e-40)] {
@@ -356,6 +394,14 @@ fn a_number_outside_its_type_is_refused() {
     assert_refuses!(with_linear("kda_layers", "7"), "kda_layers is not an array");
     assert_refuses!(with_text(false, "moe_renormalize", "1"), "moe_renormalize is not true or false");
     assert_refuses!(with_text(false, "hidden_size", "0"), "hidden = 0");
+}
+
+/// The digits go to FP32 in one step. A step through FP64 makes 1 of the first value and 0 of the second.
+#[test]
+fn a_real_number_is_rounded_once() {
+    for (value, bits) in [("1.0000000596046448", 0x3f80_0001), ("7.006492321624086e-46", 1)] {
+        assert_eq!(with_text(false, "rms_norm_eps", value).unwrap().geometry.rms_eps.to_bits(), bits);
+    }
 }
 
 #[test]
@@ -377,9 +423,30 @@ fn damaged_text_is_refused() {
     assert!(json(&format!("{good}x")));
     assert!(json(r#"{"model_type":"kimi_k3","model_type":"kimi_k31"}"#));
     assert!(json(&"[".repeat(100_000)));
-    assert!(json(&good.replace("1e-03", "NaN")));
+    for value in ["NaN", "-Infinity", "01", "1.", ".5", "+1", "1e", "0x1", "1_0", "--1", "tru", "True", "'a'", "", "-"]
+    {
+        assert!(json(&good.replace("1e-03", value)), "{value}");
+    }
     for cut in (0..good.len()).step_by(7) {
         assert!(json(&good[..cut]), "cut at {cut}");
+    }
+    // The rules hold for a field that nothing reads.
+    let unread = |value: &str| with_text(false, "new_field", value);
+    for value in ["1e400", "-1e400", "1e-400", "2e-324", "[1,]", "[,1]", "[1 2]", "{\"a\":1,}", "{\"a\" 1}", "{a:1}"] {
+        assert!(matches!(unread(value), Err(Error::Json(_))), "{value}");
+    }
+    for value in [r#"{"a":1,"a":1}"#, r#"{"a":1,"\u0061":1}"#, r#""\ud800""#, r#""\q""#, "\"\t\"", r#""\"#] {
+        assert!(matches!(unread(value), Err(Error::Json(_))), "{value}");
+    }
+    for value in ["0e400", "0.0e-400", "5e-324", "-0", "1E+2", " [ 1 , { } ] ", r#""\\""#, r#""\ud83d\ude00\"""#] {
+        assert!(unread(value).is_ok(), "{value}");
+    }
+    assert!(with_text(false, "hidden_act", r#""\u0073itu""#).is_ok());
+    // The field is at level 2 of the file, and the last level is 32.
+    let nested = |depth: usize| "[".repeat(depth) + &"]".repeat(depth);
+    assert!(unread(&nested(31)).is_ok());
+    for deep in [nested(32), nested(31).replace("[]", "[1]")] {
+        assert!(matches!(unread(&deep), Err(Error::Json(_))), "{deep}");
     }
     for other in ["[]", "1", "null"] {
         assert_refuses!(parse_config(other), "is not an object");
