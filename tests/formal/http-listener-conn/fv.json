@@ -1,7 +1,7 @@
 {
   "spec": "httpListenerConn.qnt",
   "quint": "0.33.1",
-  "syncCommit": "e87a96ba88124081c8f893d19b0d74e230e78375",
+  "syncCommit": "0306128d100d246ae1d62911a24fae85c11adcb8",
   "invariants": [
     "slotsBalance",
     "lineBalance",
