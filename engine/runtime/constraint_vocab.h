@@ -4,6 +4,7 @@
 #pragma once
 #include "constraint.h"
 #include "constraint_helper.h"
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -12,6 +13,18 @@
 namespace crucible {
 // Opaque: the tokenizer view, the helper process, and the grammar cache.
 struct ConstraintVocab;
+
+// The checkpoint's tokenizer.json: at the top of the folder, or in tokenizer-compat/ (Qwen4 FP8, deepseek_v41). Empty
+// when neither exists. A FIFO, a folder or a broken link is returned too, so that the load refuses it.
+inline std::string FindTokenizerJson(const std::string& checkpoint) {
+  const std::filesystem::path root(checkpoint);
+  for (const auto& candidate : {root / "tokenizer.json", root / "tokenizer-compat" / "tokenizer.json"}) {
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(candidate, ec);
+    if (st.type() != std::filesystem::file_type::not_found) return candidate.string();
+  }
+  return {};
+}
 
 // The model's vocabulary from the checkpoint's tokenizer.json: byte-level BPE tokens, `rows` IDs (pad rows are never
 // legal). Of the added tokens only the call tags (<tool_call>, </tool_call>) are text; `stop` is the one stop token

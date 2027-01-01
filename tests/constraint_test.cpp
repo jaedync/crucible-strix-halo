@@ -1191,8 +1191,49 @@ void BoundedTokenizerFileReads() {
   std::puts("PASS: constraint vocab loaders reject FIFOs, non-regular files, and >64 MiB files immediately");
 }
 
+// Qwen/Qwen4-35B-A3B-FP8 and deepseek_v41 ship tokenizer.json only in tokenizer-compat/.
+void TokenizerInCompatFolder() {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / ("crucible_constraint_compat_" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir / "tokenizer-compat");
+  const fs::path top = dir / "tokenizer.json", compat = dir / "tokenizer-compat" / "tokenizer.json";
+  const auto load = [&](int rows) { return LoadConstraintVocab(FindTokenizerJson(dir.string()), rows, 1); };
+  const auto refused = [&](std::string_view needle) {
+    std::string what;
+    ::alarm(2);
+    try {
+      (void)load(4);
+    } catch (const ConstraintError& e) {
+      what = e.what();
+    }
+    ::alarm(0);
+    return what.find(needle) != std::string::npos;
+  };
+
+  assert(FindTokenizerJson(dir.string()).empty());
+  assert(refused("does not open"));
+
+  { std::ofstream(compat, std::ios::binary) << R"({"model":{"vocab":{"a":0,"<|end|>":1}}})"; }
+  assert(FindTokenizerJson(dir.string()) == compat.string());
+  assert(ConstraintVocabRows(*load(4)) == 4);
+
+  // The file at the top of the folder wins. A broken one is refused, not replaced by the other copy.
+  { std::ofstream(top, std::ios::binary) << "{}"; }
+  assert(FindTokenizerJson(dir.string()) == top.string());
+  assert(refused("no model vocabulary"));
+  fs::remove(top);
+  assert(::mkfifo(top.c_str(), 0600) == 0);
+  assert(FindTokenizerJson(dir.string()) == top.string());
+  assert(refused("not a regular file"));
+
+  fs::remove_all(dir);
+  std::puts("PASS: the constraint vocabulary loads from tokenizer-compat/tokenizer.json");
+}
+
 int main() {
   BoundedTokenizerFileReads();
+  TokenizerInCompatFolder();
   assert(ConstraintLibraryVersion() == "xgrammar 0.2.9 crucible-1");
   auto vocab = MakeConstraintVocab(CharTokens(), kStop);
   assert(ConstraintVocabRows(*vocab) == 100);
