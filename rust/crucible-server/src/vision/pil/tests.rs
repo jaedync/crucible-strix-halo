@@ -68,6 +68,15 @@ fn png_counts_repeated_profiles() {
 }
 
 #[test]
+fn empty_compressed_text_chunks_cannot_bypass_the_text_budget() {
+    for payload in [&[][..], b"\0\0", &[&b"\0\0"[..], &compress(b"")].concat()] {
+        let png = gray_png(&chunk(b"zTXt", payload).repeat(2), &[]);
+        let mut budget = 1;
+        assert!(open_with_text_budget(&png, 1, &mut budget).is_err());
+    }
+}
+
+#[test]
 fn png_counts_text_without_a_keyword() {
     check_metadata_budget(b"zTXt", b"\0\0", &compress(&vec![b'x'; SAFEBLOCK]));
 }

@@ -182,6 +182,23 @@ fn restore_has_surrogate(restore: &Restore) -> bool {
     restore.values().any(|v| has_surrogate(v))
 }
 
+/// Count the rendered bytes too: a template can repeat fields or add a system prompt.
+fn admit_encoding(bytes: usize) -> Res<crate::service::BytePermit<'static>> {
+    static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(8 << 20, "tokenizer input");
+    crate::service::check_prompt_bytes(bytes)?;
+    Ok(INPUT.reserve(bytes as u64)?)
+}
+
+fn nemo_text_bytes(segments: &[nemochonk::Segment]) -> usize {
+    segments
+        .iter()
+        .map(|segment| match segment {
+            nemochonk::Segment::Text(text) => text.len(),
+            nemochonk::Segment::Control(_) => 0,
+        })
+        .sum()
+}
+
 fn tokenize_err(request: &Request) -> Fail {
     let param = if request.kind == "chat" { "messages" } else { "prompt" };
     ApiError::param("The prompt could not be tokenized.", param).into()
@@ -677,6 +694,7 @@ impl NativeTokenizer {
     ) -> Res<Vec<i64>> {
         if let Kind::NemoChonk { tokenizer, replies } = &self.kind {
             let segments = self.nemochonk_prompt_segments(replies, request, add_generation_prompt, probe)?;
+            let _permit = admit_encoding(nemo_text_bytes(&segments))?;
             return PieceCache::encode_nemochonk(self.chat_cache(request), tokenizer, &segments, has_surrogate)
                 .map_err(|e| map_chat_err(e, request));
         }
@@ -685,6 +703,7 @@ impl NativeTokenizer {
             if segments_have_surrogate(&segs) {
                 return Err(tokenize_err(request));
             }
+            let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.qwen4_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         if self.deepseekv41 {
@@ -692,9 +711,11 @@ impl NativeTokenizer {
             if segs.iter().any(|s| has_surrogate(&s.text)) {
                 return Err(tokenize_err(request));
             }
+            let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum())?;
             return self.deepseekv41_ids(request, &segs).map_err(|_| tokenize_err(request));
         }
         let (text, restore) = self.render_prompt_parts(request, add_generation_prompt, probe)?;
+        let _permit = admit_encoding(text.len())?;
         self.encode_pieces(&text, &restore, self.chat_cache(request)).map_err(|_| tokenize_err(request))
     }
 
@@ -750,6 +771,7 @@ impl NativeTokenizer {
                         },
                     )?;
                 }
+                let _permit = admit_encoding(nemo_text_bytes(&segs)).ok()?;
                 self.encode_nemochonk_probe(request, tokenizer, &segs, memo).ok()?
             }
             Kind::Qwen4 { .. } => {
@@ -760,6 +782,7 @@ impl NativeTokenizer {
                 if segments_have_surrogate(&segs) {
                     return None;
                 }
+                let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum()).ok()?;
                 self.encode_qwen4_probe(request, &segs, memo).ok()?
             }
             Kind::DeepseekV41 { .. } => {
@@ -770,6 +793,7 @@ impl NativeTokenizer {
                 if segs.iter().any(|s| has_surrogate(&s.text)) {
                     return None;
                 }
+                let _permit = admit_encoding(segs.iter().map(|s| s.text.len()).sum()).ok()?;
                 self.encode_deepseekv41_probe(request, &segs, memo).ok()?
             }
             Kind::Hf { .. } => {
@@ -787,6 +811,7 @@ impl NativeTokenizer {
                 let cache = memo
                     .map(|m| m as &dyn crucible_chat::content::EncodingCache)
                     .or_else(|| self.chat_cache(request).map(|c| c as &dyn crucible_chat::content::EncodingCache));
+                let _permit = admit_encoding(end).ok()?;
                 self.encode_pieces_with(&text[..end], &restore, cache).ok()?
             }
         };
@@ -961,7 +986,10 @@ impl Tokenizer for NativeTokenizer {
                     _ => None,
                 })
                 .collect()),
-            Value::Str(text) => self.encode_completion(request, text).map_err(|_| tokenize_err(request)),
+            Value::Str(text) => {
+                let _permit = admit_encoding(text.len())?;
+                self.encode_completion(request, text).map_err(|_| tokenize_err(request))
+            }
             _ => Ok(vec![]),
         }
     }
@@ -1270,6 +1298,7 @@ impl Tokenizer for NativeTokenizer {
             if prefix_segs.is_empty() {
                 return Ok(Value::Int(0));
             }
+            let _permit = admit_encoding(prefix_segs.iter().map(|s| s.text.len()).sum())?;
             let Ok(prefix) = self.deepseekv41_ids(request, &prefix_segs) else {
                 return Ok(Value::Int(0));
             };
@@ -1294,6 +1323,7 @@ impl Tokenizer for NativeTokenizer {
             if cut == 0 {
                 return Ok(Value::Int(0));
             }
+            let _permit = admit_encoding(segs[..cut].iter().map(|s| s.text.len()).sum())?;
             let Ok(prefix) = self.qwen4_ids(request, &segs[..cut]) else {
                 return Ok(Value::Int(0));
             };
@@ -1313,6 +1343,7 @@ impl Tokenizer for NativeTokenizer {
         if end == 0 {
             return Ok(Value::Int(0));
         }
+        let _permit = admit_encoding(end)?;
         let Ok(prefix) = self.encode_pieces(&text[..end], &restore, self.chat_cache(request)) else {
             return Ok(Value::Int(0));
         };
@@ -1590,6 +1621,26 @@ pub(crate) mod tests {
         )
         .unwrap();
         dir
+    }
+
+    pub(crate) fn completion_fixture(tag: &str) -> NativeTokenizer {
+        let json = synthetic_hf_tokenizer_json(&flash_added());
+        let dir = make_temp_ckpt(tag, r#"{"model_type":"qwen3_next"}"#, &json);
+        let tok = NativeTokenizer::load(&dir, "text").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        tok
+    }
+
+    #[test]
+    fn cache_probe_checks_the_rendered_prefix_before_encoding() {
+        let tok = completion_fixture("cache-probe-limit");
+        let mut request = Request::new("chat", "crucible", 1, 0);
+        request.messages = vec![Value::Dict(crate::dict! {"role" => "user", "content" => "small"})];
+        let probe = ProbeChat::of(&request.messages);
+        assert!(tok.encode_probe(&request, &probe, None, None).is_some());
+        let messages = [Value::Dict(crate::dict! {"role" => "user", "content" => "x".repeat(4 << 20)})];
+        let probe = ProbeChat::of(&messages);
+        assert!(tok.encode_probe(&request, &probe, None, None).is_none());
     }
 
     #[test]

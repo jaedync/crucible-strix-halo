@@ -39,6 +39,7 @@ impl HeadTokenizer for NativeTokenizer {
     }
 
     fn encode_prompt(&self, text: &str, restore: &Value) -> Result<Vec<i64>, String> {
+        let _permit = super::admit_encoding(text.len()).map_err(|e| format!("{e:?}"))?;
         self.encode_prompt_text(text, &value_to_restore(restore)).map_err(|e| e.to_string())
     }
 }

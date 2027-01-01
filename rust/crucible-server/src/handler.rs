@@ -254,8 +254,9 @@ impl<'s> Handler<'s> {
         Ok(())
     }
 
-    fn headers(&self) -> Headers {
-        self.req.headers.clone().unwrap_or_default()
+    fn headers(&self) -> &Headers {
+        static EMPTY: Headers = Headers { items: Vec::new() };
+        self.req.headers.as_ref().unwrap_or(&EMPTY)
     }
 
     /// Handler.client_request_id
@@ -353,7 +354,7 @@ impl<'s> Handler<'s> {
 
     fn authorize(&mut self) -> Result<(), ApiError> {
         if let Some(gate) = &self.service.api_key {
-            gate.check(&self.headers())?;
+            gate.check(self.headers())?;
             if let Some(f) = self.on_keyed.as_mut() {
                 f();
             }
@@ -570,8 +571,15 @@ impl<'s> Handler<'s> {
         if headers.content_type() != "application/json" {
             return Err(ApiError::status("Use Content-Type: application/json.", 415).into());
         }
-        let _body_permit = self.service.reserve_body_bytes(length)?;
-        let raw = self.wire.conn.read_body(length as usize)?;
+        let mut permit = self.service.reserve_body_bytes(0)?;
+        let raw = match self.wire.conn.read_body_budgeted(length as usize, &mut permit) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // The budget can fill after part of the body. Never reuse a partially consumed stream.
+                self.wire.close_connection = true;
+                return Err(error);
+            }
+        };
         self.body_read = true;
         self.request_read();
         if raw.len() as u64 != length {
@@ -685,6 +693,11 @@ impl<'s> Handler<'s> {
         } else if let Some(content) = d.get("content") {
             if !matches!(content, Value::Str(_) | Value::List(_)) {
                 return Err(ApiError::param("content must be text or a list of token IDs.", "content").into());
+            }
+            // Raw tokenization has no context check and also returns all IDs as JSON.
+            const MAX_TOKENIZE_BYTES: usize = 1 << 20;
+            if matches!(content, Value::Str(text) if text.len() > MAX_TOKENIZE_BYTES) {
+                return Err(ApiError::status("Send at most 1 MiB of text in content.", 413).into());
             }
             let mut body = dict! {"prompt" => content.clone()};
             if let Some(m) = d.get("model") {

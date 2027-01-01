@@ -56,6 +56,125 @@ fn dispatch_raw(service: &Service, path: &str, body: Vec<u8>) -> Trace {
     Arc::into_inner(record).unwrap().0.into_inner().unwrap()
 }
 
+#[test]
+fn raw_tokenize_rejects_oversized_text_before_encoding() {
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+    let opt = ServiceOptions { max_body_mib: 16, ..Default::default() };
+    let tok = Arc::new(crate::cli::native_tokenizer::tests::completion_fixture("raw-completion"));
+    let svc = Service::new(script, tok, opt, None, None, rec);
+    let body = format!(r#"{{"content":"{}!"}}"#, "a ".repeat(1 << 19));
+    for path in ["/tokenize", "/v1/tokenize"] {
+        let trace = dispatch_raw(&svc, path, body.as_bytes().to_vec());
+        assert_eq!(trace.status, [413]);
+        assert_eq!(dispatch_raw(&svc, path, br#"{"content":"hi"}"#.to_vec()).status, [200]);
+    }
+}
+
+#[test]
+fn prompt_bytes_limit_covers_split_chat_text_and_completions() {
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+    let svc = Service::new(script.clone(), script, ServiceOptions::default(), None, None, rec);
+    let mut request = Request::new("completion", "crucible", 1, 0);
+    request.prompt = Value::Str("x".repeat((4 << 20) + 1));
+    assert!(matches!(svc.prompt_ids(&request), Err(Fail::Api(e)) if e.status == 413));
+    request.prompt = Value::List(vec![Value::Int(1)]);
+    assert!(svc.prompt_ids(&request).is_ok());
+    let mut request = Request::new("chat", "crucible", 1, 0);
+    request.messages = vec![Value::Dict(dict! {"role" => "user", "content" => "x".repeat(2 << 20)}); 2];
+    assert!(matches!(svc.prompt_ids(&request), Err(Fail::Api(e)) if e.status == 413));
+}
+
+#[test]
+fn omitted_tools_do_not_count_toward_the_prompt_limit() {
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+    let svc = Service::new(script.clone(), script, ServiceOptions::default(), None, None, rec);
+    let mut request = Request::new("chat", "crucible", 1, 0);
+    request.messages = vec![Value::Dict(dict! {"role" => "user", "content" => "ok"})];
+    let function = Value::Dict(dict! {"name" => "lookup", "description" => "x".repeat(4 << 20)});
+    request.tools = vec![Value::Dict(dict! {"type" => "function", "function" => function})];
+    request.tool_choice = Value::str("none");
+    assert!(svc.prompt_ids(&request).is_ok());
+}
+
+fn tcp_post() -> (Arc<Service>, std::net::TcpStream, Wire, Incoming) {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    let rec = Arc::new(Recorder::default());
+    let script = Arc::new(Script { record: rec.clone(), pieces: vec![], family: "qwen4", empty_polls: 0, mask: 0 });
+    let svc = Arc::new(
+        Service::new(script.clone(), script, ServiceOptions::default(), None, None, rec.clone())
+            .with_max_in_flight_body_bytes(100_000),
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    let mut conn = crate::conn::TcpConn::new(listener.accept().unwrap().0, Box::new(|_| {})).unwrap();
+    conn.pending_continue = true;
+    conn.request_version = "HTTP/1.1".into();
+    let wire = Wire {
+        conn: Box::new(conn),
+        response_started: false,
+        close_connection: false,
+        last_write: 0.0,
+        jobs: vec![],
+        client_request_id: None,
+        log: rec,
+        canary: false,
+    };
+    let headers = Headers::new(vec![
+        ("Content-Type".into(), "application/json".into()),
+        ("Content-Length".into(), "100000".into()),
+        ("Expect".into(), "100-continue".into()),
+    ]);
+    let incoming = Incoming { command: "POST".into(), path: "/tokenize".into(), headers: Some(headers) };
+    (svc, client, wire, incoming)
+}
+
+#[test]
+fn an_interrupted_upload_releases_its_partial_reservation_and_closes() {
+    use std::io::{Read, Write};
+    let (svc, mut client, wire, incoming) = tcp_post();
+    let held = svc.reserve_body_bytes(30_000).unwrap();
+    let mut handler = Handler::new(&svc, wire, incoming);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut reply = [0; 25];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+            client.write_all(&vec![b' '; 100_000]).unwrap();
+            let mut status = [0; 12];
+            client.read_exact(&mut status).unwrap();
+            assert_eq!(&status, b"HTTP/1.1 503");
+        });
+        handler.dispatch();
+    });
+    assert!(handler.wire.close_connection);
+    assert_eq!(svc.in_flight_body_bytes(), 30_000);
+    drop(held);
+    assert_eq!(svc.in_flight_body_bytes(), 0);
+}
+
+#[test]
+fn idle_content_length_leaves_room_for_another_post() {
+    use std::io::{Read, Write};
+    let (svc, mut client, wire, incoming) = tcp_post();
+    let service = svc.clone();
+    let thread = std::thread::spawn(move || Handler::new(&service, wire, incoming).read_body());
+    let mut reply = [0; 25];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+    let idle = svc.in_flight_body_bytes();
+    let other = dispatch_raw(&svc, "/tokenize", br#"{"content":"ok"}"#.to_vec());
+    let body = format!(r#"{{"content":"{}"}}"#, "a".repeat(100_000 - 14));
+    client.write_all(body.as_bytes()).unwrap();
+    thread.join().unwrap().unwrap();
+    assert_eq!(idle, 0);
+    assert_eq!(other.status, [200]);
+    assert_eq!(svc.in_flight_body_bytes(), 0);
+}
+
 struct BarrierConn {
     record: Arc<Recorder>,
     peer: Option<String>,

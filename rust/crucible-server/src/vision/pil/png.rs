@@ -188,6 +188,12 @@ impl PngStream {
 
     // Charge inflation before filtering metadata. Even a discarded value or a bad checksum costs work.
     fn decompress_text(&mut self, data: &[u8]) -> Res<Option<Vec<u8>>> {
+        // Do not allocate an inflater for an empty payload. Even an empty chunk costs parsing work.
+        const EMPTY_CHUNK_COST: usize = 1024;
+        if data.is_empty() {
+            self.check_text_memory(EMPTY_CHUNK_COST)?;
+            return Ok(None);
+        }
         let remaining = self.text_limit.saturating_sub(self.text_memory);
         let cap = MAX_TEXT_CHUNK.min(remaining.saturating_add(1));
         let (bytes, value) = match zlib::decompress_bounded(data, cap) {
@@ -203,7 +209,7 @@ impl PngStream {
             Bounded::Error(bytes) => (bytes, None),
             Bounded::Data(text) => (text.len(), Some(text)),
         };
-        self.check_text_memory(bytes)?;
+        self.check_text_memory(if bytes == 0 { EMPTY_CHUNK_COST } else { bytes })?;
         Ok(value)
     }
 

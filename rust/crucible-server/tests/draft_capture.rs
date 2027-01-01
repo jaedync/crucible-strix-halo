@@ -218,6 +218,68 @@ fn io_hardening_stats_reject_links_fifos_and_oversized_files() {
 }
 
 #[test]
+fn restart_repairs_each_torn_private_header_and_record_boundary() {
+    let s = Scratch::new("torn-spool");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let size = RECORD_HEADER_SIZE + 10;
+    let header = spool_header().len();
+    let open = || {
+        DraftCapture::with_clock(s.0.clone(), "tokens", (header + 2 * size) as u64, false, fixed_clock(DAY)).unwrap()
+    };
+    let capture = open();
+    capture.record_turn(false, false, &[1], &[2]).unwrap();
+    capture.record_turn(true, false, &[3], &[4]).unwrap();
+    capture.close().unwrap();
+    let complete = fs::read(&path).unwrap();
+    for end in (header + size + 1..complete.len()).chain(1..header + size) {
+        fs::write(&path, &complete[..end]).unwrap();
+        let capture = open();
+        capture.record_turn(true, true, &[5], &[6]).unwrap();
+        capture.close().unwrap();
+        let mut expected = vec![];
+        if end >= header + size {
+            expected.push(("chat".into(), vec![1], vec![2]));
+        }
+        expected.push(("tool+think".into(), vec![5], vec![6]));
+        assert_eq!(read_spool(&path).unwrap(), expected, "cut at {end}");
+    }
+}
+
+#[test]
+fn reopening_after_midnight_recovers_the_previous_day_without_an_append() {
+    let s = Scratch::new("prior-day");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let open = |day| DraftCapture::with_clock(s.0.clone(), "tokens", 4096, false, fixed_clock(day)).unwrap();
+    let cap = open(DAY);
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    cap.record_turn(true, true, &[3], &[4]).unwrap();
+    cap.close().unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    drop(file);
+    open(DAY + 86_400.0).close().unwrap();
+    assert_eq!(read_spool(&path).unwrap(), vec![("chat".into(), vec![1], vec![2])]);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+}
+
+#[test]
+fn a_live_append_recovers_a_short_tail_without_discarding_complete_records() {
+    use std::io::Write;
+    let s = Scratch::new("live-tail");
+    let path = s.0.join("draft-tokens-2025-10-14.bin");
+    let cap = DraftCapture::with_clock(s.0.clone(), "tokens", 4096, false, fixed_clock(DAY)).unwrap();
+    cap.record_turn(false, false, &[1], &[2]).unwrap();
+    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 20]).unwrap();
+    cap.record_turn(true, true, &[3], &[4]).unwrap();
+    cap.close().unwrap();
+    assert_eq!(
+        read_spool(&path).unwrap(),
+        vec![("chat".into(), vec![1], vec![2]), ("tool+think".into(), vec![3], vec![4])]
+    );
+}
+
+#[test]
 fn empty_spool_recovers_with_one_header_within_budget() {
     let scratch = Scratch::new("empty-spool");
     let path = scratch.0.join(format!("draft-tokens-{}.bin", format_utc_day(DAY)));
@@ -416,6 +478,54 @@ fn counts_are_numbers_only_by_class_and_day() {
     assert_eq!((counts[0], counts[1], counts[1937]), (1, 1, 2));
     assert_eq!(as_int(cats.get("chat+think").unwrap().as_dict().unwrap().get("tokens")), Some(2));
     assert!(!text.contains("123456"));
+}
+
+fn exercise_failed_flush(kind: &str, rollover: bool) {
+    let s = Scratch::new("write-interval");
+    let now = Arc::new(Mutex::new(DAY));
+    let clock = now.clone();
+    let cap =
+        DraftCapture::with_clock(s.0.clone(), "counts", 4096, true, Arc::new(move || *clock.lock().unwrap())).unwrap();
+    let record = || {
+        if kind == "counts" {
+            cap.record_turn(false, false, &[], &[1])
+        } else {
+            cap.record_draft_events(false, false, &[make_event(&[[70, 1, 3, 2]], &[], 40, 0, 0)])
+        }
+    };
+    record().unwrap();
+    let target = s.0.join(format!("draft-{kind}-2025-10-14.json"));
+    fs::rename(&target, s.0.join("saved")).unwrap();
+    // A directory at the target makes the atomic rename fail even when tests run as root.
+    fs::create_dir(&target).unwrap();
+    let interval = crucible_server::draft_capture::WRITE_SECONDS;
+    *now.lock().unwrap() += if rollover { 86_400.0 } else { interval };
+    assert!(record().is_err());
+    *now.lock().unwrap() += interval - 1.0;
+    record().expect("no second write during the retry interval");
+    fs::rename(&target, s.0.join("obstruction")).unwrap();
+    *now.lock().unwrap() += 1.0;
+    record().unwrap();
+    assert!(target.is_file());
+    cap.close().unwrap();
+    let doc = pyjson::loads(&fs::read_to_string(target).unwrap()).unwrap();
+    let (group, field) = if kind == "counts" { ("categories", "sequences") } else { ("classes", "turns") };
+    assert_eq!(as_int(doc.get(group).unwrap().get("chat").unwrap().get(field)), Some(if rollover { 1 } else { 4 }));
+}
+
+#[test]
+fn failed_counts_flush_waits_one_interval() {
+    exercise_failed_flush("counts", false);
+}
+
+#[test]
+fn failed_counts_rollover_waits_one_interval() {
+    exercise_failed_flush("counts", true);
+}
+
+#[test]
+fn failed_stats_rollover_waits_one_interval() {
+    exercise_failed_flush("stats", true);
 }
 
 #[test]

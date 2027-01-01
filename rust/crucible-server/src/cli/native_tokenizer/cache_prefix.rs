@@ -78,6 +78,7 @@ impl NativeTokenizer {
             if let Some(suffix) = suffix.filter(|suffix| content.splits_between(&history, suffix)) {
                 // An image that ends in the generation prompt is not complete in the history.
                 let vision = [self.vision.start, self.vision.pad, self.vision.end];
+                let _permit = super::admit_encoding(suffix.len())?;
                 let suffix = self.encode_pieces(suffix, &restore, None).ok();
                 let suffix =
                     suffix.filter(|ids| request.images.is_empty() || !ids.iter().any(|id| vision.contains(id)));
@@ -86,6 +87,7 @@ impl NativeTokenizer {
                 }
             }
         }
+        let _permit = super::admit_encoding(history.len())?;
         self.encode_pieces(&history, &restore, None).map(History::Ids).map_err(|_| super::tokenize_err(request))
     }
 }

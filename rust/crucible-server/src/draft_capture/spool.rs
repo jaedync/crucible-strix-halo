@@ -4,7 +4,7 @@ use super::{canary, check_ids, open_regular, CaptureErr, CaptureMode, CaptureSta
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const SPOOL_MAGIC: &[u8; 4] = b"DCT1";
@@ -142,6 +142,76 @@ fn read_version(file: &mut impl Read) -> Result<bool, CaptureErr> {
     Ok(&magic == SPOOL_V3_MAGIC)
 }
 
+/// The directory lock excludes other writers. Recheck record boundaries on restart, replacement or size change.
+#[derive(PartialEq)]
+pub(super) struct SpoolEnd {
+    device: u64,
+    inode: u64,
+    len: u64,
+}
+
+impl SpoolEnd {
+    fn at(meta: &fs::Metadata, len: u64) -> Self {
+        Self { device: meta.dev(), inode: meta.ino(), len }
+    }
+}
+
+fn truncate_and_sync(file: &File, len: u64) -> Result<(), CaptureErr> {
+    file.set_len(len).and_then(|()| file.sync_all()).map_err(CaptureErr::io)
+}
+
+/// Only short reads implied by the file length indicate a torn append. Propagate I/O errors and
+/// invalid headers instead of treating them as permission to discard data.
+fn complete_end(file: &File, size: u64, mut end: u64) -> Result<u64, CaptureErr> {
+    if size < end {
+        return Err(truncated());
+    }
+    let mut header = [0; RECORD_HEADER_SIZE];
+    while size - end >= RECORD_HEADER_SIZE as u64 {
+        file.read_exact_at(&mut header, end).map_err(CaptureErr::io)?;
+        if usize::from(header[20]) >= CLASSES.len() {
+            return Err(CaptureErr::value("invalid DCT3 record class"));
+        }
+        let field = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().expect("fixed header field"));
+        let tokens = token_count(field(24) as usize, field(28) as usize)?;
+        let bytes = (RECORD_HEADER_SIZE + 5 * tokens) as u64;
+        if bytes > size - end {
+            break;
+        }
+        end += bytes;
+    }
+    Ok(end)
+}
+
+/// Yesterday's last record may never get another append. Leave intact, read-only archives alone.
+pub(super) fn recover_on_open(path: &Path, source: &File, header: u64) -> Result<(), CaptureErr> {
+    let original = source.metadata().map_err(CaptureErr::io)?;
+    let size = original.len();
+    let end = complete_end(source, size, header)?;
+    if end == size {
+        return Ok(());
+    }
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(CaptureErr::io)?;
+    let meta = file.metadata().map_err(CaptureErr::io)?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || SpoolEnd::at(&meta, meta.len()) != SpoolEnd::at(&original, size)
+        || !read_version(&mut file)?
+        || complete_end(&file, size, header)? != end
+    {
+        return Err(CaptureErr::value("invalid private DCT3 spool"));
+    }
+    let modified = original.modified().map_err(CaptureErr::io)?;
+    file.set_len(end).map_err(CaptureErr::io)?;
+    file.set_modified(modified).map_err(CaptureErr::io)?;
+    file.sync_all().map_err(CaptureErr::io)
+}
+
 impl DraftCapture {
     // Do not relabel historical records with today's model or expand them beyond the byte budget.
     fn spool_path(&self, day: &str) -> Result<PathBuf, CaptureErr> {
@@ -175,7 +245,7 @@ impl DraftCapture {
             Err(e) => return Err(CaptureErr::io(e)),
         };
         let bytes = size + if new { header.len() } else { 0 };
-        if used.saturating_add(bytes as u64) > self.max_bytes {
+        if new && used.saturating_add(bytes as u64) > self.max_bytes {
             st.dropped += 1;
             return Ok(());
         }
@@ -192,13 +262,32 @@ impl DraftCapture {
             return Err(CaptureErr::value("invalid private DCT3 spool"));
         }
         file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(CaptureErr::io)?;
+        let end = if new || st.spool_end.as_ref() == Some(&SpoolEnd::at(&meta, meta.len())) {
+            meta.len()
+        } else {
+            let end = complete_end(&file, meta.len(), header.len() as u64)?;
+            if end != meta.len() {
+                truncate_and_sync(&file, end)?;
+            }
+            st.spool_end = Some(SpoolEnd::at(&meta, end));
+            end
+        };
+        if used.saturating_sub(meta.len() - end).saturating_add(bytes as u64) > self.max_bytes {
+            st.dropped += 1;
+            return Ok(());
+        }
         let mut buf = Vec::with_capacity(bytes);
         if new {
             buf.extend_from_slice(&header);
         }
         record.append(&mut buf);
-        file.write_all(&buf).map_err(CaptureErr::io)?;
-        file.sync_all().map_err(CaptureErr::io)?;
+        if let Err(error) = file.write_all(&buf).and_then(|()| file.sync_all()) {
+            st.spool_end = None;
+            truncate_and_sync(&file, end)?;
+            st.spool_end = Some(SpoolEnd::at(&meta, end));
+            return Err(CaptureErr::io(error));
+        }
+        st.spool_end = Some(SpoolEnd::at(&meta, end + bytes as u64));
         let start = canary::day_start_epoch(day)?;
         canary::utime_ns_nofollow(&path, start, 0, start, 0)
     }

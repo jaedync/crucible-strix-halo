@@ -126,7 +126,8 @@ pub fn forced_call(tools: &[Value], choice: &Value, parallel: bool, form: Option
             }
         }
     };
-    let spec = super::compact(&Value::Dict(dict! {"type" => "structural_tag", "format" => format})).ok()?;
+    let spec =
+        super::compact_spec(&Value::Dict(dict! {"type" => "structural_tag", "format" => format}), "tools").ok()?;
     // The thought is closed in the prompt, so the grammar starts at the first token.
     Some(Value::Dict(dict! {"kind" => "structural_tag", "spec" => spec, "reasoning" => 0i64}))
 }
@@ -142,6 +143,16 @@ mod tests {
         v(&format!(
             r#"{{"type":"function","function":{{"name":"{name}","strict":{strict},"parameters":{parameters}}}}}"#
         ))
+    }
+
+    #[test]
+    fn an_oversized_named_retry_is_skipped_for_this_request_only() {
+        let choice = v(r#"{"type":"function","function":{"name":"read"}}"#);
+        let entries = (0..8300).map(|n| format!(r#""p{n:04}":{{}}"#)).collect::<Vec<_>>().join(",");
+        let large = tool("read", false, &format!(r#"{{"type":"object","properties":{{{entries}}}}}"#));
+        assert!(forced_call(&[large], &choice, false, None).is_none());
+        let small = tool("read", false, r#"{"type":"object","properties":{"path":{}}}"#);
+        assert!(forced_call(&[small], &choice, false, None).is_some());
     }
 
     fn text(tools: &[Value], choice: &Value, parallel: bool, form: Option<&str>) -> String {

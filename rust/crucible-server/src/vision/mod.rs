@@ -182,8 +182,12 @@ pub const MAX_IMAGE_BYTES: i64 = 16 << 20;
 pub const MAX_IMAGE_TOKENS: i64 = 262144;
 /// Cumulative uncompressed RGB byte cap across all images in one request (256 MiB).
 pub const MAX_REQUEST_RGB_BYTES: i64 = 256 << 20;
-/// Cumulative PNG text and iCCP metadata byte cap across all images in one request (16 MiB).
+/// Up to 16 MiB of PNG metadata. NemoChonk also charges one byte per eight source pixels
+/// because resizing narrow strips produces few output tokens.
 pub const MAX_REQUEST_PNG_TEXT_BYTES: usize = 16 << 20;
+const SOURCE_PIXELS_PER_BYTE: usize = 8;
+const MAX_DECODE_BYTES: u64 = 512 << 20;
+static DECODE_MEMORY: crate::service::ByteBudget = crate::service::ByteBudget::new(MAX_DECODE_BYTES, "image decode");
 pub const VISION_BODY_MIB: i64 = 256;
 pub const VISION_BODY_MIB_MAX: i64 = 1024;
 pub const TOWER_MISSING: &str = concat!(
@@ -788,9 +792,17 @@ pub fn flatten_rgb(loaded: &pil::Loaded) -> pil::Res<pil::Im> {
     if !matches!(loaded.mode, Mode::Rgba | Mode::LA) && !keyed {
         return pil::convert::convert(&loaded.im, Mode::Rgb);
     }
-    let rgba = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
-    let white = pil::convert::composite_on_white(&rgba)?;
-    pil::convert::convert(&white, Mode::Rgb)
+    let converted;
+    let rgba = if loaded.im.mode == Mode::Rgba {
+        &loaded.im
+    } else {
+        converted = pil::convert::to_rgba(&loaded.im, loaded.mode, loaded.transparency.as_ref())?;
+        &converted
+    };
+    // Both core modes use four bytes per pixel. Compositing already set every alpha byte to 255.
+    let mut white = pil::convert::composite_on_white(rgba)?;
+    white.mode = Mode::Rgb;
+    Ok(white)
 }
 
 /// decode_bytes: the decode, the size and token checks, flatten_rgb, the resize and the digest.
@@ -804,6 +816,16 @@ pub fn decode_bytes_with_png_budget(
     settings: &VisionSettings,
     used_tokens: i64,
     png_text_budget: &mut usize,
+) -> Result<VisionImage, ApiError> {
+    decode_with_budget(raw, settings, used_tokens, png_text_budget, &DECODE_MEMORY)
+}
+
+fn decode_with_budget(
+    raw: &[u8],
+    settings: &VisionSettings,
+    used_tokens: i64,
+    png_text_budget: &mut usize,
+    memory: &crate::service::ByteBudget,
 ) -> Result<VisionImage, ApiError> {
     let settings = settings.bounded();
     let limit = settings.max_pixels.max(0).saturating_mul(DECODE_FACTOR);
@@ -864,6 +886,22 @@ pub fn decode_bytes_with_png_budget(
             MAX_REQUEST_RGB_BYTES >> 20
         )));
     }
+    let pixels = (width0 * height0) as usize;
+    if family.layout == VisionLayout::NemoChonk {
+        let charge = pixels.div_ceil(SOURCE_PIXELS_PER_BYTE);
+        *png_text_budget = png_text_budget.checked_sub(charge).ok_or_else(|| {
+            error("The images exceed the limit for source pixels and PNG metadata. Send fewer or smaller images.")
+        })?;
+    }
+    // Allow three four-byte source buffers, the horizontal pass, the canvas, and two packed RGB copies.
+    // The intermediate width and height can come from different grids.
+    let scratch = 12 * pixels as i128
+        + 4 * i128::from(content_w) * i128::from(height0)
+        + 10 * i128::from(width) * i128::from(height);
+    if scratch > i128::from(MAX_DECODE_BYTES) {
+        return Err(too_large());
+    }
+    let _permit = memory.reserve(scratch as u64)?;
     let loaded = opened.load_with_text_budget(png_text_budget).map_err(failed)?;
     let mut image = if muse {
         pil::convert::convert(&loaded.im, pil::Mode::Rgb).and_then(|image| orientation.apply(image))
@@ -871,6 +909,7 @@ pub fn decode_bytes_with_png_budget(
         flatten_rgb(&loaded)
     }
     .map_err(failed)?;
+    drop(loaded);
     if (content_w, content_h) != (width0, height0) {
         let resize = if muse { pil::resample::resize_lanczos } else { pil::resample::resize_bicubic };
         image = resize(&image, content_w as usize, content_h as usize).map_err(failed)?;

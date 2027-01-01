@@ -362,6 +362,8 @@ struct CaptureState {
     lock_fd: Option<RawFd>,
     doc: Option<CountsDoc>,
     last_write: f64,
+    write_failed: bool,
+    spool_end: Option<spool::SpoolEnd>,
     dropped: usize,
     stats: Option<DraftStats>,
 }
@@ -452,7 +454,7 @@ impl DraftCapture {
                     written += n as usize;
                 }
             }
-            migrate_dir(&dir)?;
+            migrate_dir(&dir, mode == CaptureMode::Tokens)?;
             Ok(())
         })();
         if let Err(err) = write_lock_res {
@@ -472,6 +474,8 @@ impl DraftCapture {
                 lock_fd: Some(lock_fd),
                 doc: None,
                 last_write: 0.0,
+                write_failed: false,
+                spool_end: None,
                 dropped: 0,
                 stats,
             }),
@@ -522,9 +526,10 @@ impl DraftCapture {
         let Some(doc) = st.doc.as_ref() else { return Ok(()) };
         let path = day_file(&self.dir, "counts", &doc.day, doc.vocab);
         let day_start = day_start_epoch(&doc.day)?;
-        write_day_file(&self.dir, &path, doc.to_dict(), day_start)?;
         st.last_write = (self.clock)();
-        Ok(())
+        let result = write_day_file(&self.dir, &path, doc.to_dict(), day_start);
+        st.write_failed = result.is_err();
+        result
     }
 
     fn load_counts(&self, day: &str, vocab: u32) -> Result<CountsDoc, CaptureErr> {
@@ -601,6 +606,11 @@ impl DraftCapture {
             return self.write_spool(&mut st, &day, record);
         }
         if st.doc.as_ref().is_none_or(|doc| doc.day != day || doc.vocab != model.vocab_size) {
+            // Keep the unsaved document. Never mix a new day or vocabulary into its counters.
+            if st.write_failed && now - st.last_write < WRITE_SECONDS {
+                st.dropped += 1;
+                return Ok(());
+            }
             self.flush_counts(&mut st)?;
             st.doc = Some(self.load_counts(&day, model.vocab_size)?);
         }
@@ -629,7 +639,12 @@ impl DraftCapture {
         let day = format_utc_day(now);
         let cls = turn_class(tools, thinking);
         if let Some(s) = st.stats.as_mut() {
-            s.set_vocab(&self.dir, now, self.model().vocab_size)?;
+            let vocab = self.model().vocab_size;
+            if s.defer_transition(&day, vocab, now) {
+                st.dropped += 1;
+                return Ok(());
+            }
+            s.set_vocab(&self.dir, now, vocab)?;
             s.record(&self.dir, &day, now, cls, events)?;
         }
         Ok(())
@@ -727,7 +742,7 @@ fn append_canary_trailer(dir: &Path, path: &Path, data: &[u8]) -> Result<(), Cap
 }
 
 /// Stamp the leak canary onto every pre-existing regular file in `dir` (mirrors `DraftCapture._migrate`).
-fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
+fn migrate_dir(dir: &Path, recover_tokens: bool) -> Result<(), CaptureErr> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(CaptureErr::io)?
         .filter_map(Result::ok)
@@ -749,9 +764,13 @@ fn migrate_dir(dir: &Path) -> Result<(), CaptureErr> {
             let mut f = open_regular(&path).map_err(CaptureErr::io)?;
             let mut head = Vec::with_capacity(header.len());
             Read::by_ref(&mut f).take(header.len() as u64).read_to_end(&mut head).map_err(CaptureErr::io)?;
-            // A first write can stop after file creation. A bare canary trailer is not a spool header.
-            if head.is_empty() {
+            // A crash can leave a prefix of the initial private header. Never adopt a foreign marker.
+            if head.len() < header.len() && header.starts_with(&head) {
                 rewrite_preserving_times(dir, &path, |out| out.write_all(&header).map_err(CaptureErr::io))?;
+                continue;
+            }
+            if recover_tokens && head == header {
+                spool::recover_on_open(&path, &f, header.len() as u64)?;
                 continue;
             }
             if head.get(..SPOOL_MAGIC.len()) != Some(SPOOL_MAGIC.as_slice()) {
