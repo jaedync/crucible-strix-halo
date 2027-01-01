@@ -1,6 +1,8 @@
 //! POST /v1/responses must return the same items in SSE and JSON for the same output IDs.
-//! Random token orders drive Handler in both formats for six model families. A client folds the events on its own.
-use crucible_chat::{inkling2 as ink, muse_glimmer as muse, nemochonk as nemo, pyjson, tools::hy4};
+//! Random token orders drive Handler in both formats for seven model families. A client folds the events on its own.
+use crucible_chat::{
+    deepseekv41 as dsml, inkling2 as ink, muse_glimmer as muse, nemochonk as nemo, pyjson, tools::hy4,
+};
 use crucible_server::conn::{Conn, Headers};
 use crucible_server::error::Res;
 use crucible_server::handler::{Handler, Incoming};
@@ -15,7 +17,26 @@ use std::sync::{Arc, Mutex, Weak};
 const STOP: i64 = 2;
 const FIRST: i64 = 5000;
 const JOINED: i64 = 90_000;
-const FAMILIES: [&str; 6] = ["qwen4", "glm5next", "hy4", "inkling2", "muse_glimmer", "nemochonk"];
+const FAMILIES: [&str; 7] = ["qwen4", "glm5next", "hy4", "deepseekv41", "inkling2", "muse_glimmer", "nemochonk"];
+/// The mark of a DeepSeek call is an ID of its own.
+const DSML: i64 = 7;
+const DSML_HEAD: [&str; 9] = [
+    "<",
+    dsml::DSML,
+    " calls>\n",
+    "<",
+    dsml::DSML,
+    " invoke name=\"read\">\n",
+    "<",
+    dsml::DSML,
+    " parameter name=\"path\" string=\"true\">",
+];
+const DSML_TAIL: [&str; 9] =
+    ["</", dsml::DSML, " parameter>\n", "</", dsml::DSML, " invoke>\n", "</", dsml::DSML, " calls>"];
+
+/// A part of a character: a stream holds it, and only the end of the output gives its replacement text.
+const CUT: i64 = 3;
+const CUT_TEXT: &str = "\u{fffd}";
 
 /// The output IDs of a family with their text. The last one ends the turn.
 fn pieces(family: &str) -> Vec<(i64, String)> {
@@ -46,10 +67,21 @@ fn pieces(family: &str) -> Vec<(i64, String)> {
             let tail = format!("{end}{}{}", hy4::CALL_END, hy4::CALLS_END);
             texts.extend([hy4::THINK_END.to_owned(), format!("{head}a.py{tail}"), head, tail]);
         }
+        "deepseekv41" => {
+            let parts = ["</think>", "a.py"].into_iter().chain(DSML_HEAD).chain(DSML_TAIL);
+            for text in parts.filter(|&text| text != dsml::DSML) {
+                if !texts.iter().any(|known| known == text) {
+                    texts.push(text.to_owned());
+                }
+            }
+            controls.push((DSML, dsml::DSML.to_owned()));
+        }
         "inkling2" => {
             texts.extend([r#"{"name":"read","args":{"path":"a.py"}}"#.into(), r#"{"name":"read","args":"#.into()]);
             controls.push((i64::from(ink::END_MESSAGE_ID), ink::END_MESSAGE.to_owned()));
-            for (i, kind) in [ink::CONTENT_THINKING, ink::CONTENT_TEXT, ink::CONTENT_INVOKE_TOOL_JSON].iter().enumerate() {
+            for (i, kind) in
+                [ink::CONTENT_THINKING, ink::CONTENT_TEXT, ink::CONTENT_INVOKE_TOOL_JSON].iter().enumerate()
+            {
                 controls.push((JOINED + i as i64, format!("{}{kind}", ink::MESSAGE_MODEL)));
             }
         }
@@ -141,6 +173,9 @@ impl Tokenizer for Engine {
     fn stream(&self) -> Res<StreamState> {
         Ok(Value::Null.into())
     }
+    fn deepseek_dsml_id(&self) -> Option<u32> {
+        (self.family == "deepseekv41").then_some(DSML as u32)
+    }
     fn stop_ids(&self) -> Res<Vec<i64>> {
         Ok(vec![STOP])
     }
@@ -149,10 +184,10 @@ impl Tokenizer for Engine {
         end.map_or(Value::Null, |(id, _)| Value::Int(*id))
     }
     fn step(&self, _: &StreamState, id: i64) -> Res<String> {
-        Ok(self.text(id).to_owned())
+        Ok(if id == CUT { String::new() } else { self.text(id).to_owned() })
     }
     fn decode(&self, ids: &[i64]) -> Res<String> {
-        Ok(ids.iter().map(|&id| self.text(id)).collect())
+        Ok(ids.iter().map(|&id| if id == CUT { CUT_TEXT } else { self.text(id) }).collect())
     }
 }
 
@@ -200,10 +235,14 @@ struct Case {
     reason: &'static str,
     tools: bool,
     strict: bool,
+    /// The client permits more than one call.
+    parallel: bool,
+    /// The server streams each call when it is whole.
+    live: bool,
 }
 
-/// The bytes that a client gets for one request.
-fn send(case: &Case, stream: bool) -> String {
+/// The bytes that a client of an API gets for one request.
+fn post(case: &Case, path: &str, body: Dict) -> String {
     let engine = Arc::new_cyclic(|myself| Engine {
         family: case.family,
         pieces: pieces(case.family),
@@ -214,21 +253,18 @@ fn send(case: &Case, stream: bool) -> String {
         sent: Mutex::default(),
         myself: myself.clone(),
     });
-    let mut body = dict! {"model" => "crucible", "input" => "Go", "max_output_tokens" => 64i64, "stream" => stream,
-    "reasoning" => dict! {"effort" => "high"}};
-    if case.tools {
-        let schema = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#;
-        let tool = dict! {"type" => "function", "name" => "read", "parameters" => pyjson::loads(schema).unwrap(),
-        "strict" => case.strict};
-        body.insert("tools".into(), Value::List(vec![Value::Dict(tool)]));
-    }
     let bytes = pyjson::dumps(&Value::Dict(body)).into_bytes();
     let headers = Headers::new(vec![
         ("Content-Type".into(), "application/json".into()),
         ("Content-Length".into(), bytes.len().to_string()),
     ]);
-    let incoming = Incoming { command: "POST".into(), path: "/v1/responses".into(), headers: Some(headers) };
-    let opts = ServiceOptions { thinking_answer_room: Some(0), tool_call_retry: false, ..Default::default() };
+    let incoming = Incoming { command: "POST".into(), path: path.into(), headers: Some(headers) };
+    let opts = ServiceOptions {
+        thinking_answer_room: Some(0),
+        tool_call_retry: false,
+        stream_tool_calls: case.live,
+        ..Default::default()
+    };
     let service = Arc::new(Service::new(engine.clone(), engine.clone(), opts, None, None, engine.clone()));
     let wire = Wire {
         conn: Box::new(Client(engine.clone(), bytes)),
@@ -244,6 +280,19 @@ fn send(case: &Case, stream: bool) -> String {
     assert!(service.active_requests.list().is_empty());
     let sent = std::mem::take(&mut *engine.sent.lock().expect("lock"));
     String::from_utf8(sent).unwrap()
+}
+
+fn send(case: &Case, stream: bool) -> String {
+    let mut body = dict! {"model" => "crucible", "input" => "Go", "max_output_tokens" => 256i64, "stream" => stream,
+    "reasoning" => dict! {"effort" => "high"}};
+    if case.tools {
+        let schema = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#;
+        let tool = dict! {"type" => "function", "name" => "read", "parameters" => pyjson::loads(schema).unwrap(),
+        "strict" => case.strict};
+        body.insert("tools".into(), Value::List(vec![Value::Dict(tool)]));
+        body.insert("parallel_tool_calls".into(), Value::Bool(case.parallel));
+    }
+    post(case, "/v1/responses", body)
 }
 
 fn word<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -314,28 +363,45 @@ fn same_reply(case: &Case) -> Items {
     let json = |value: &Value, key: &str| pyjson::dumps(value.get(key).unwrap());
     let usage = json(&reply, "usage");
     assert_eq!(json(&stream, "usage"), usage, "{case:?}");
+    let end = |value: &Value| (json(value, "status"), json(value, "incomplete_details"));
     // The client already has the arguments of a constrained call that fails later. The JSON reply can still
-    // return its source text.
+    // return the source text of all calls, after the same earlier items.
     let cut_call = sent.last().is_some_and(|(kind, status, _)| kind == "function_call" && status == "incomplete");
-    if !(case.strict && cut_call && usage.contains(r#""tool_call_fallback": true"#)) {
-        assert_eq!(sent, whole, "{case:?}");
-        for key in ["status", "incomplete_details"] {
-            assert_eq!(json(&stream, key), json(&reply, key), "{case:?}");
-        }
+    if case.strict && cut_call && usage.contains(r#""tool_call_fallback": true"#) {
+        while sent.pop_if(|(kind, ..)| kind == "function_call").is_some() {}
+        let source = whole.last().filter(|(kind, ..)| kind == "message").expect("the source of the call");
+        let prose = sent.pop_if(|(kind, ..)| kind == "message").map_or(String::new(), |(_, _, text)| text);
+        assert!(source.2.starts_with(&prose), "{case:?}: {source:?} {prose:?}");
+        assert_eq!(sent, whole[..whole.len() - 1], "{case:?}");
+        let limit = case.reason == "length";
+        let cut = |reason: &str| (r#""incomplete""#.to_owned(), format!(r#"{{"reason": "{reason}"}}"#));
+        assert_eq!(end(&stream), cut(if limit { "max_output_tokens" } else { "content_filter" }), "{case:?}");
+        let completed = (r#""completed""#.to_owned(), "null".to_owned());
+        assert_eq!(end(&reply), if limit { cut("max_output_tokens") } else { completed }, "{case:?}");
+    } else {
+        assert_eq!((&sent, end(&stream)), (&whole, end(&reply)), "{case:?}");
     }
     whole
 }
 
 fn ids(family: &str, texts: &[&str]) -> Vec<i64> {
     let all = pieces(family);
-    let find = |text: &&str| all.iter().find(|(_, known)| known == text).unwrap_or_else(|| panic!("no piece {text:?}")).0;
+    let find =
+        |text: &&str| all.iter().find(|(_, known)| known == text).unwrap_or_else(|| panic!("no piece {text:?}")).0;
     texts.iter().map(find).collect()
 }
 
-fn check(family: &'static str, texts: &[&str], expected: &[(&str, &str, &str)]) {
-    let case = Case { family, ids: ids(family, texts), reason: "length", tools: true, strict: false };
+fn at_limit(family: &'static str, ids: Vec<i64>) -> Case {
+    Case { family, ids, reason: "length", tools: true, strict: false, parallel: true, live: true }
+}
+
+fn check_case(case: &Case, expected: &[(&str, &str, &str)]) {
     let expected: Items = expected.iter().map(|&(a, b, c)| (a.into(), b.into(), c.into())).collect();
-    assert_eq!(same_reply(&case), expected, "{case:?}");
+    assert_eq!(same_reply(case), expected, "{case:?}");
+}
+
+fn check(family: &'static str, texts: &[&str], expected: &[(&str, &str, &str)]) {
+    check_case(&at_limit(family, ids(family, texts)), expected);
 }
 
 #[test]
@@ -344,6 +410,37 @@ fn a_thought_after_text_keeps_its_place() {
     check("nemochonk", &["text", "[THINK]", "Plan"], &expected);
     check("inkling2", &["text", &format!("{}{}", ink::MESSAGE_MODEL, ink::CONTENT_THINKING), "Plan"], &expected);
     check("muse_glimmer", &["text", "<|start|>assistant to=self<|message|>", "Plan"], &expected);
+}
+
+#[test]
+fn a_messages_reply_keeps_the_place_of_a_late_thought() {
+    let inkling = format!("{}{}", ink::MESSAGE_MODEL, ink::CONTENT_THINKING);
+    let muse = format!("{} to=self{}", muse::START_ASSISTANT, muse::MESSAGE_TOKEN);
+    for (family, think) in [("nemochonk", "[THINK]"), ("inkling2", &inkling), ("muse_glimmer", &muse)] {
+        let body = dict! {"model" => "crucible", "max_tokens" => 2048i64,
+        "thinking" => dict! {"type" => "enabled", "budget_tokens" => 1024i64},
+        "messages" => vec![Value::Dict(dict! {"role" => "user", "content" => "Go"})]};
+        let case = Case { tools: false, ..at_limit(family, ids(family, &["text", think, "Plan"])) };
+        let reply = pyjson::loads(&post(&case, "/v1/messages", body)).unwrap();
+        let blocks = reply.get("content").and_then(Value::as_list).expect("content");
+        let blocks: Vec<&str> = blocks.iter().map(|block| word(block, "type")).collect();
+        assert_eq!(blocks, ["text", "thinking"], "{family}");
+    }
+}
+
+#[test]
+fn a_deepseek_call_after_text_keeps_its_place() {
+    let call = [&DSML_HEAD[..], &["a.py"], &DSML_TAIL].concat();
+    let output = ids("deepseekv41", &[&["Plan", "</think>", "text"], &call[..], &["text"]].concat());
+    let expected = [
+        ("reasoning", "completed", "Plan"),
+        ("message", "completed", "text"),
+        ("function_call", "completed", r#"{"path":"a.py"}"#),
+        ("message", "incomplete", "text"),
+    ];
+    for live in [true, false] {
+        check_case(&Case { live, ..at_limit("deepseekv41", output.clone()) }, &expected);
+    }
 }
 
 #[test]
@@ -375,16 +472,66 @@ fn a_thought_keeps_its_outer_whitespace() {
     }
 }
 
+#[test]
+fn a_call_that_waits_for_the_end_keeps_its_place() {
+    let call = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>";
+    let case = at_limit("qwen4", ids("qwen4", &["</think>", "text", "\n\n", call, "text"]));
+    let arguments = r#"{"path":"a.py"}"#;
+    for (parallel, live) in [(false, true), (true, false)] {
+        let expected = [
+            ("message", "completed", "text\n\n"),
+            ("function_call", "completed", arguments),
+            ("message", "incomplete", "text"),
+        ];
+        check_case(&Case { parallel, live, ..case.clone() }, &expected);
+    }
+}
+
+#[test]
+fn a_character_cut_at_the_token_limit_stays_in_its_item() {
+    let inkling = [ink::CONTENT_THINKING, ink::CONTENT_TEXT].map(|kind| format!("{}{kind}", ink::MESSAGE_MODEL));
+    let muse = ["self", "user"].map(|to| format!("{} to={to}{}", muse::START_ASSISTANT, muse::MESSAGE_TOKEN));
+    for (family, think, text) in [
+        ("qwen4", vec![], vec!["</think>"]),
+        ("nemochonk", vec!["[THINK]"], vec!["[/THINK]"]),
+        ("inkling2", vec![&*inkling[0]], vec![ink::END_MESSAGE, &*inkling[1]]),
+        ("muse_glimmer", vec![&*muse[0]], vec![muse::EOM_TOKEN, &*muse[1]]),
+    ] {
+        let mut output = ids(family, &[&think[..], &["Plan"]].concat());
+        let thought = [&output[..], &[CUT]].concat();
+        check_case(&at_limit(family, thought), &[("reasoning", "incomplete", "Plan\u{fffd}")]);
+        output.extend(ids(family, &[&text[..], &["text"]].concat()));
+        output.push(CUT);
+        let expected = [("reasoning", "completed", "Plan"), ("message", "incomplete", "text\u{fffd}")];
+        check_case(&at_limit(family, output), &expected);
+    }
+}
+
+/// What a random output can add at once: an ID, or the IDs of a DeepSeek call.
+fn phrases(family: &str) -> Vec<Vec<i64>> {
+    let mut all: Vec<Vec<i64>> =
+        pieces(family).into_iter().map(|(id, _)| vec![id]).filter(|ids| ids != &[STOP]).collect();
+    if family == "deepseekv41" {
+        let whole = [&DSML_HEAD[..], &["a.py"], &DSML_TAIL].concat();
+        all.extend([&whole[..], &whole, &DSML_HEAD, &DSML_TAIL].map(|texts| ids(family, texts)));
+    }
+    all
+}
+
 fn cases() -> impl Strategy<Value = Case> {
     let picks = prop::collection::vec(any::<prop::sample::Index>(), 0..8);
-    (prop::sample::select(FAMILIES.to_vec()), picks, 0..3usize, any::<bool>(), any::<bool>()).prop_map(
-        |(family, picks, end, tools, strict)| {
-            let all = pieces(family);
-            let mut ids: Vec<i64> = picks.iter().map(|pick| all[pick.index(all.len() - 1)].0).collect();
-            if end == 0 {
-                ids.push(STOP);
+    let options = (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>());
+    (prop::sample::select(FAMILIES.to_vec()), picks, 0..3usize, options).prop_map(
+        |(family, picks, end, (tools, strict, cut, parallel, live))| {
+            let all = phrases(family);
+            let mut ids: Vec<i64> = picks.iter().flat_map(|pick| all[pick.index(all.len())].clone()).collect();
+            match end {
+                0 => ids.push(STOP),
+                _ if cut => ids.push(CUT),
+                _ => {}
             }
-            Case { family, ids, reason: if end == 1 { "length" } else { "stop" }, tools, strict: strict && tools }
+            let reason = if end == 1 { "length" } else { "stop" };
+            Case { family, ids, reason, tools, strict: strict && tools, parallel, live }
         },
     )
 }

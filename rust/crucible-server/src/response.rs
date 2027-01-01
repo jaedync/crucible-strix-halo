@@ -690,11 +690,16 @@ impl CompletionResponse {
         self.text.push_str(&delta);
         let Some(tools) = self.tools.as_mut() else { return self.content(wire, &delta, token) };
         let base = tools.content_len();
-        let shown = tools.feed(&delta).map_err(tool_fail)?;
+        let mut shown = tools.feed(&delta).map_err(tool_fail)?;
         let deltas = tools.take_deltas();
         // One token can complete a valid call or an example and fail the call after it. The first part then goes out.
         if self.retry && !self.answered && tools.invalid.is_some() && deltas.is_empty() && tools.failed_first() {
             return Ok(());
+        }
+        // A sink keeps the order of the items. When calls wait for the end, the text after the first one waits too.
+        let waits = self.sink.is_some() && self.request.stream && !self.stream_tool_calls;
+        if let Some(&site) = tools.call_sites().first().filter(|_| waits) {
+            shown.truncate(site.saturating_sub(base));
         }
         self.content_and_calls(wire, &shown, base, deltas, token)
     }
