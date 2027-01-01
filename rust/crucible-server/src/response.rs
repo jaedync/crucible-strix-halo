@@ -699,6 +699,10 @@ impl CompletionResponse {
         // A sink keeps the order of the items. When calls wait for the end, the text after the first one waits too.
         let waits = self.sink.is_some() && self.request.stream && !self.stream_tool_calls;
         if let Some(&site) = tools.call_sites().first().filter(|_| waits) {
+            // The loop guard and the retry rule count this text in the JSON reply, so they count it here too.
+            let held = shown.len() > site.saturating_sub(base);
+            self.answered |= held;
+            self.call_parts += usize::from(held);
             shown.truncate(site.saturating_sub(base));
         }
         self.content_and_calls(wire, &shown, base, deltas, token)

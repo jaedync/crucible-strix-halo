@@ -40,12 +40,13 @@ const CUT_TEXT: &str = "\u{fffd}";
 
 /// The output IDs of a family with their text. The last one ends the turn.
 fn pieces(family: &str) -> Vec<(i64, String)> {
-    let mut texts: Vec<String> = ["Plan", " ", "\n\n", "text", "水"].map(str::to_owned).to_vec();
+    let mut texts: Vec<String> = ["Plan", " ", "\n\n", "text", "水", "<"].map(str::to_owned).to_vec();
     let mut controls = vec![];
     match family {
         "qwen4" => texts.extend(
             [
                 "</think>",
+                "<tool_call>",
                 "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>",
                 "<tool_call>\n<function=read>\n<parameter=path>\n",
                 "\n</parameter>\n</function>\n</tool_call>",
@@ -130,7 +131,7 @@ impl Backend for Engine {
         self.strict
     }
     fn context(&self) -> Value {
-        Value::Int(4096)
+        Value::Int(1 << 16)
     }
     fn submit(&self, _: &[i64], _: &Request, _: &Dict) -> Res<JobRef> {
         Ok(self.myself.upgrade().expect("engine"))
@@ -283,7 +284,8 @@ fn post(case: &Case, path: &str, body: Dict) -> String {
 }
 
 fn send(case: &Case, stream: bool) -> String {
-    let mut body = dict! {"model" => "crucible", "input" => "Go", "max_output_tokens" => 256i64, "stream" => stream,
+    let limit = case.ids.len().max(256) as i64;
+    let mut body = dict! {"model" => "crucible", "input" => "Go", "max_output_tokens" => limit, "stream" => stream,
     "reasoning" => dict! {"effort" => "high"}};
     if case.tools {
         let schema = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#;
@@ -368,8 +370,17 @@ fn same_reply(case: &Case) -> Items {
     // return the source text of all calls, after the same earlier items.
     let cut_call = sent.last().is_some_and(|(kind, status, _)| kind == "function_call" && status == "incomplete");
     if case.strict && cut_call && usage.contains(r#""tool_call_fallback": true"#) {
-        while sent.pop_if(|(kind, ..)| kind == "function_call").is_some() {}
+        let first = sent.iter().rposition(|(kind, ..)| kind != "function_call").map_or(0, |last| last + 1);
+        let calls = sent.split_off(first);
         let source = whole.last().filter(|(kind, ..)| kind == "message").expect("the source of the call");
+        // Each call names the tool once, and no other text has its name.
+        assert!((1..=source.2.matches("read").count()).contains(&calls.len()), "{case:?}: {source:?} {calls:?}");
+        let mut rest = &source.2[..];
+        for (_, status, arguments) in &calls[..calls.len() - 1] {
+            assert_eq!(status, "completed", "{case:?}");
+            let arguments = pyjson::loads(arguments).unwrap();
+            rest = rest.split_once(word(&arguments, "path")).expect("the argument in the source").1;
+        }
         let prose = sent.pop_if(|(kind, ..)| kind == "message").map_or(String::new(), |(_, _, text)| text);
         assert!(source.2.starts_with(&prose), "{case:?}: {source:?} {prose:?}");
         assert_eq!(sent, whole[..whole.len() - 1], "{case:?}");
@@ -488,7 +499,18 @@ fn a_call_that_waits_for_the_end_keeps_its_place() {
 }
 
 #[test]
-fn a_character_cut_at_the_token_limit_stays_in_its_item() {
+fn the_loop_guard_reads_a_buffered_call_the_same_in_both_formats() {
+    let call = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>";
+    let mut output = ids("qwen4", &["</think>", call, "text"]);
+    output.extend([ids("qwen4", &["<tool_call>"])[0]].repeat(9000));
+    for live in [true, false] {
+        same_reply(&Case { live, ..at_limit("qwen4", output.clone()) });
+    }
+}
+
+/// At the limit, a parser still holds a cut character or the possible start of a tag.
+#[test]
+fn held_text_at_the_token_limit_stays_in_its_item() {
     let inkling = [ink::CONTENT_THINKING, ink::CONTENT_TEXT].map(|kind| format!("{}{kind}", ink::MESSAGE_MODEL));
     let muse = ["self", "user"].map(|to| format!("{} to={to}{}", muse::START_ASSISTANT, muse::MESSAGE_TOKEN));
     for (family, think, text) in [
@@ -497,13 +519,15 @@ fn a_character_cut_at_the_token_limit_stays_in_its_item() {
         ("inkling2", vec![&*inkling[0]], vec![ink::END_MESSAGE, &*inkling[1]]),
         ("muse_glimmer", vec![&*muse[0]], vec![muse::EOM_TOKEN, &*muse[1]]),
     ] {
-        let mut output = ids(family, &[&think[..], &["Plan"]].concat());
-        let thought = [&output[..], &[CUT]].concat();
-        check_case(&at_limit(family, thought), &[("reasoning", "incomplete", "Plan\u{fffd}")]);
-        output.extend(ids(family, &[&text[..], &["text"]].concat()));
-        output.push(CUT);
-        let expected = [("reasoning", "completed", "Plan"), ("message", "incomplete", "text\u{fffd}")];
-        check_case(&at_limit(family, output), &expected);
+        let thought = ids(family, &[&think[..], &["Plan"]].concat());
+        let answer = [&thought[..], &ids(family, &[&text[..], &["text"]].concat())].concat();
+        for (held, shown) in [(CUT, CUT_TEXT), (ids(family, &["<"])[0], "<")] {
+            let output = |ids: &[i64]| at_limit(family, [ids, &[held]].concat());
+            check_case(&output(&thought), &[("reasoning", "incomplete", &format!("Plan{shown}"))]);
+            let text = format!("text{shown}");
+            let expected = [("reasoning", "completed", "Plan"), ("message", "incomplete", &*text)];
+            check_case(&output(&answer), &expected);
+        }
     }
 }
 
