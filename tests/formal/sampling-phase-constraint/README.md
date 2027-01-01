@@ -113,7 +113,8 @@ Each trace runs on six lanes, and each lane has its own phase cursor, history an
 | `compact` | `DrawLegal`, `DrawMaskedPacket` and shortlist packets |
 | `serial` | `Dsv41Sampler`, one draw for each token and no drafts |
 
-The configuration with several-token delimiters compares the limited drafts on all lanes, and only the `serial` lane draws its tokens.
+In the configuration with several-token delimiters, all six lanes compare the limited drafts and draw their tokens with `Dsv41Sampler`.
+Only the `serial` lane compares its state after each step there.
 
 After each step, the driver compares the drafts, the planned masks, the verified tokens, the cursor, the history and the constraint.
 It also tests all 100 IDs of the vocabulary with `Allows` and `WalkDrafts`, compares the DRY penalties with a new history, takes the whole output back and accepts it again.

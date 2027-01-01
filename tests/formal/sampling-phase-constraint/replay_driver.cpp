@@ -6,6 +6,8 @@
 #include <engine/runtime/draft_stop.h>
 #include <engine/runtime/head_support.h>
 
+#include <unistd.h>
+
 #include <csignal>
 #include <iostream>
 #include <map>
@@ -540,9 +542,16 @@ int Replay() {
 }
 }  // namespace
 
+// A failed check of the standard library aborts, for example back() of an empty vector. The handler uses only calls that
+// are safe in a signal. code_mutants.py reads the text.
+extern "C" void OnAbort(int) {
+  static constexpr char kText[] = "MISMATCH abort\n";
+  [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, kText, sizeof kText - 1);
+  std::_Exit(42);
+}
+
 int main() try {
-  // A failed check of the standard library aborts, for example back() of an empty vector.
-  std::signal(SIGABRT, [](int) { Mismatch("abort"); });
+  std::signal(SIGABRT, OnAbort);
   return Replay();
 } catch (const std::exception& error) {
   Mismatch(std::string("exception: ") + error.what());

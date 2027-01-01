@@ -77,7 +77,8 @@ def encode_traces(path=TRACES):
 
 
 def build(root, program, sanitizer='asan', strict=True):
-    flags = ['-std=c++20', '-O0', '-g1', '-pthread', '-UNDEBUG']
+    # Some compilers turn the checks of the standard library on by default, and others do not.
+    flags = ['-std=c++20', '-O0', '-g1', '-pthread', '-UNDEBUG', '-D_GLIBCXX_ASSERTIONS']
     flags += ['-Wall', '-Wextra', '-Werror'] if strict else ['-w']
     if sanitizer == 'asan':
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-no-pie']
