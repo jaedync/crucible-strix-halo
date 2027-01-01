@@ -27,6 +27,7 @@ RANKS = {
     'layers': 2, 'layers/kernels': 2,
     'model/flashnext': 3,
     'model/inkling2': 3,
+    'model/kimi_k3': 3,
     'model/hy4flash': 3,
     'model/muse_glimmer': 3,
     'model/glm5next': 3,

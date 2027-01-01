@@ -22,6 +22,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | `glm5next/` | GLM 5.3 DSA, unified KV, and GPU session tests |
 | `hy4flash/` | Hy4.1-flash schema, weights, CPU oracle, and GPU parity tests |
 | [`inkling2/`](inkling2/README.md) | Inkling-2-Mini synthetic checkpoints, arena plans, prefix cache, and GPU checks |
+| `kimi_k3/` | Kimi K3 descriptor, byte planner, and CPU reference parity tests |
 | `muse_glimmer/` | Muse-Glimmer CPU, vision reference, plugin ABI, and GPU parity tests |
 | `nemochonk/` | NemoChonk loader, DSA, GDP, Huffman, DFlash2, and GPU kernel tests |
 | `qualification/` | KLD bundle replay and qualification host drivers |

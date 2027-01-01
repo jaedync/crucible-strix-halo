@@ -573,6 +573,19 @@ engine/model/inkling2/dflash_geometry.h	engine/model/inkling2/dflash_geometry.h	
 engine/model/inkling2/dflash_pack.h	engine/model/inkling2/dflash_pack.h	model/inkling2	Fail-closed single-file safetensors reader, 81-tensor manifest validator, and BF16 loader for the DFlash 2 drafter.	Tests: tests/inkling2/test_inkling2_dflash.cc.
 engine/model/inkling2/dflash_cpu_forward.h	engine/model/inkling2/dflash_cpu_forward.h	model/inkling2	Host FP32 DFlash 2 drafter oracle: context ring, bidirectional block draft, top-K, selector lattice, walks, verify law.	Tests: tests/inkling2/test_inkling2_dflash.cc.
 engine/model/inkling2/gpu_dflash_kernels.h	engine/model/inkling2/gpu_dflash_kernels.h	model/inkling2	gfx1151 wave32 DFlash 2 drafter kernels (linear, norms, grouped conv, attention, top-K, lattice, walk).	Tests: tests/inkling2/test_inkling2_dflash_gpu.hip.
+engine/model/kimi_k3/README.md	engine/model/kimi_k3/README.md	model/kimi_k3	Module charter of the Kimi K3 and K3.1 host reference.	Host only; no plugin or server entry.
+engine/model/kimi_k3/geometry.h	engine/model/kimi_k3/geometry.h	model/kimi_k3	Kimi K3 text geometry, range checks and the layer schedule from the one-based checkpoint lists.	Tests: tests/kimi_k3/test_kimi_k3_descriptor.cc.
+engine/model/kimi_k3/json_fields.h	engine/model/kimi_k3/json_fields.h	model/kimi_k3	Typed fail-closed access to one JSON configuration object.	Tests: tests/kimi_k3/test_kimi_k3_descriptor.cc.
+engine/model/kimi_k3/config.h	engine/model/kimi_k3/config.h	model/kimi_k3	Fail-closed config.json parser for kimi_k3 and kimi_k31.	Tests: tests/kimi_k3/test_kimi_k3_descriptor.cc.
+engine/model/kimi_k3/inventory.h	engine/model/kimi_k3/inventory.h	model/kimi_k3	Streamed tensor inventory and shard header validator for MXFP4 packs.	Tests: tests/kimi_k3/test_kimi_k3_descriptor.cc.
+engine/model/kimi_k3/checked_bytes.h	engine/model/kimi_k3/checked_bytes.h	model/kimi_k3	64-bit byte arithmetic that throws on overflow.	Tests: tests/kimi_k3/test_kimi_k3_byte_plan.cc.
+engine/model/kimi_k3/byte_plan.h	engine/model/kimi_k3/byte_plan.h	model/kimi_k3	Exact state payload, paged pool, load and serve peaks, and slot admission.	Tests: tests/kimi_k3/test_kimi_k3_byte_plan.cc.
+engine/model/kimi_k3/ref_ops.h	engine/model/kimi_k3/ref_ops.h	model/kimi_k3	Norms, SiTU-GLU and the top-k rule of the CPU reference.	Tests: tests/kimi_k3/test_kimi_k3_ref_ops.cc.
+engine/model/kimi_k3/ref_kda.h	engine/model/kimi_k3/ref_kda.h	model/kimi_k3	Kimi Delta Attention reference, one token at a time.	Tests: tests/kimi_k3/test_kimi_k3_ref_ops.cc.
+engine/model/kimi_k3/ref_attn_res.h	engine/model/kimi_k3/ref_attn_res.h	model/kimi_k3	Block Attention Residual reference with raw-row mixing.	Tests: tests/kimi_k3/test_kimi_k3_ref_ops.cc.
+engine/model/kimi_k3/ref_attention.h	engine/model/kimi_k3/ref_attention.h	model/kimi_k3	Gated MLA with extra key channels and per-query DSA selection.	Tests: tests/kimi_k3/test_kimi_k3_ref_ops.cc.
+engine/model/kimi_k3/ref_moe.h	engine/model/kimi_k3/ref_moe.h	model/kimi_k3	Latent mixture of experts with the norm before the expansion.	Tests: tests/kimi_k3/test_kimi_k3_ref_ops.cc.
+engine/model/kimi_k3/ref_model.h	engine/model/kimi_k3/ref_model.h	model/kimi_k3	Weights, sequence state, checkpoints and forward pass of the CPU reference.	Tests: tests/kimi_k3/test_kimi_k3_forward.cc.
 engine/runtime/phase_routing.h	engine/runtime/phase_routing.h	runtime	Expert job windows and prefill limits for thinking routes.	Tests: tests/stage_plan_test.cpp, tests/tool_phase_test.cpp.
 engine/serve/pd_handoff.h	engine/serve/pd_handoff.h	serve	Prompt snapshot metadata and KV block layout.	tests/pd_native_test.cpp
 engine/serve/pd_native.h	engine/serve/pd_native.h	serve	Native prefill export, bounded staging and single-use decoder claims.	tests/pd_native_test.cpp

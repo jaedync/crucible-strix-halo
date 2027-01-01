@@ -26,6 +26,7 @@ Parents: [docs/README.md](../docs/README.md) · [README.md](../README.md).
 | 3 | `model/glm5next/` | [model/glm5next/README.md](model/glm5next/README.md) | GLM 5.3 Flash model, KDA, vision, and MTP |
 | 3 | `model/hy4flash/` | [model/hy4flash/README.md](model/hy4flash/README.md) | Hy4.1-flash EXL3 model, streamed Engram, and DFly2-LC |
 | 3 | `model/inkling2/` | [model/inkling2/README.md](model/inkling2/README.md) | Inkling 2 Mini model, loop attention, and DFlash2 |
+| 3 | `model/kimi_k3/` | [model/kimi_k3/README.md](model/kimi_k3/README.md) | Kimi K3 and K3.1 host reference and byte planner (no plugin) |
 | 3 | `model/muse_glimmer/` | [model/muse_glimmer/README.md](model/muse_glimmer/README.md) | Muse-Glimmer-1.5-30B model, vision, compact KV, and DFlash2 |
 | 3 | `model/nemochonk/` | [model/nemochonk/README.md](model/nemochonk/README.md) | NemoChonk Nano (Mistral 5 Nano) model, vision, MTP, and DFlash2 |
 | 3 | `model/nemochonk/kernels/` | [model/nemochonk/kernels/README.md](model/nemochonk/kernels/README.md) | NemoChonk DSA, GDP, and Huffman GPU kernels |
