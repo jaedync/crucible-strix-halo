@@ -4,6 +4,7 @@
 // and bit-exact equivalence between unfused 4-stage and fused 48-layer CPU
 // reference execution.
 #include "../engine/layers/persistent_decode.h"
+#include "../engine/layers/persistent_gdn.h"
 
 #include <cassert>
 #include <cmath>
@@ -384,6 +385,20 @@ int main() {
         ++checks;
       }
     }
+  }
+
+  // 8. The resident blocks of the persistent GDN kernel (persistent_gdn.h). Every block must reach the grid barrier, so a
+  //    count that is too high never finishes. Both sides of each register and LDS boundary.
+  {
+    for (int registers = 1; registers <= 256; ++registers) {
+      const int expected = registers <= 120 ? 80 : registers <= 168 ? 60 : registers <= 240 ? 40 : 20;
+      assert(PersistentGdnResidentBlocks(registers, 16 << 10) == expected);
+    }
+    assert(PersistentGdnResidentBlocks(120, 32 << 10) == 80);
+    assert(PersistentGdnResidentBlocks(120, (32 << 10) + 1) == 60);
+    assert(PersistentGdnResidentBlocks(168, 64 << 10) == 40);
+    assert(PersistentGdnResidentBlocks(168, (128 << 10) + 1) == 0);
+    checks += 2;
   }
 
   std::cout << "persistent_decode: " << checks << " CPU checks PASS\n";
