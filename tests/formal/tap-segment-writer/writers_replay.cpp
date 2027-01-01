@@ -105,7 +105,8 @@ Dct3Trace TraceOf(int tag) {
   return trace;
 }
 
-// One writer, with its thread. The commands go in and the texts come out through relaxed atomics.
+// One writer, with its thread. The commands go in and the texts come out through relaxed atomics. The signal fences keep the
+// compiler from moving them across turn_, and TSan does not count the fences as synchronization.
 class Actor {
  public:
   Actor(const std::filesystem::path& folder, int probe) : folder_(folder.string()), probe_(probe), thread_([this] { Loop(); }) {}
@@ -135,8 +136,10 @@ class Actor {
       if (::syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, value, &limit, nullptr, 0) != 0 && errno == ETIMEDOUT)
         wire::Fail("a call does not end");
     }
+    std::atomic_signal_fence(std::memory_order_acq_rel);
   }
   static void Post(std::atomic<int>& word, int value) {
+    std::atomic_signal_fence(std::memory_order_acq_rel);
     word.store(value, std::memory_order_relaxed);
     ::syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
   }

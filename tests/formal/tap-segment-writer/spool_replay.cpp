@@ -27,7 +27,7 @@ class World {
 
   void Do(const wire::Step& step) {
     const std::string& action = step.action;
-    const bool ok = action == "rename" || !step.picks.contains("ok") || step.Bool("ok");  // rename has no error in the model
+    const bool ok = !step.picks.contains("ok") || step.Bool("ok");
     if (action == "powerLoss") return LosePower(step.Int("left"));
     if (action == "recoverStore") return TapSegmentWriter(folder_).Recover();
     if (action == "readOpen") return OpenReader();

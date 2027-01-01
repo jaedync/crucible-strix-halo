@@ -28,6 +28,13 @@ CUT_AFTER = '''    const uint64_t end = offset + rec.total_bytes;
       WriteRecordBytes(rec, offset);
       if (cur_size > end) io_detail::FtruncateRetry(active_seg_fd_.fd, end);
 '''
+SEGMENT_SYNC = '    if (first_off == 0) io_detail::FsyncRetry(dir_fd_.fd);\n'
+NEXT_ENTRIES = '''    std::vector<Tsv2IndexEntry> next_entries;
+    next_entries.reserve(committed_.size() + pending_.size());
+    next_entries.insert(next_entries.end(), committed_.begin(), committed_.end());
+    for (const BufferedRecord& rec : pending_) next_entries.push_back(rec.entry);
+    PublishIndexLocked(next_entries);
+'''
 STAGING_SYNC = ('  FsyncRetry(fd.fd);\n  fd.Close();\n', '  fd.Close();\n')
 NAME_SYNC = ('  renamed = true;\n  FsyncRetry(dir_fd);\n', '  renamed = true;\n')
 
@@ -87,8 +94,8 @@ MUTANTS = {
         'before-recover-staging': ('    RemoveIndexStagingLocked();\n    io_detail::FsyncRetry', '    io_detail::FsyncRetry'),
         'before-reseal': ('    if (first_off == 0 && !committed_.empty()) SealCommittedSegmentLocked(committed_.back());\n', ''),
         'no-data-sync': ('    io_detail::FdatasyncRetry(active_seg_fd_.fd);\n', ''),
-        'no-segment-sync': ('    if (first_off == 0) io_detail::FsyncRetry(dir_fd_.fd);\n', ''),
-        'segment-sync-after-publish': ('    if (first_off == 0) io_detail::FsyncRetry(dir_fd_.fd);\n    std::vector<Tsv2IndexEntry> next_entries;', '    std::vector<Tsv2IndexEntry> next_entries;'),
+        'no-segment-sync': (SEGMENT_SYNC, ''),
+        'segment-sync-after-publish': (SEGMENT_SYNC + NEXT_ENTRIES, NEXT_ENTRIES + SEGMENT_SYNC),
         'staging-not-synced': STAGING_SYNC,
         'name-not-synced': NAME_SYNC,
         'failed-staging-stays': ('if (!renamed) ::unlinkat(dir_fd, name.c_str(), 0);', '(void)renamed;'),
@@ -111,11 +118,30 @@ MUTANTS = {
             '      if (item.path().filename().string().starts_with(".pending-")) std::filesystem::remove(item.path());\n    }\n'),
         'sync-error-ignored': ('    ThrowErrno("fsync");\n', '    return;\n'),
         'rename-error-ignored': ('  if (::renameat(dir_fd, tmp.c_str(), dir_fd, target_name.c_str()) != 0) ThrowErrno("renameat");\n',
-                                 '  (void)target_name;\n'),
+                                 '  (void)::renameat(dir_fd, tmp.c_str(), dir_fd, target_name.c_str());\n'),
         'write-in-place': ('ScopedFd fd(::openat(dir_fd, tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));',
                            'ScopedFd fd(::openat(dir_fd, target_name.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600));'),
     },
 }
+
+
+def changed_header(model, name, change):
+    text = (REPO / HEADER).read_text(encoding='utf-8')
+    if not change:
+        return text
+    old, new = change
+    if text.count(old) != 1 or old == new:
+        raise ValueError(f'{model} {name}: expected one place, found {text.count(old)}: {old}')
+    return text.replace(old, new)
+
+
+def check_distinct(chosen):
+    """Two changes of one model with the same result would count one mistake two times."""
+    seen = {}
+    for model, name, change in chosen:
+        other = seen.setdefault((model, changed_header(model, name, change)), name)
+        if other != name:
+            raise ValueError(f'{model}: {other} and {name} are the same change')
 
 
 def exercise(folder, model, name, change, wire, sanitizer):
@@ -124,12 +150,7 @@ def exercise(folder, model, name, change, wire, sanitizer):
         (root / part).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(REPO / part, root / part)
     try:
-        if change:
-            old, new = change
-            text = (root / HEADER).read_text(encoding='utf-8')
-            if text.count(old) != 1 or old == new:
-                raise ValueError(f'{model} {name}: expected one place, found {text.count(old)}: {old}')
-            (root / HEADER).write_text(text.replace(old, new), encoding='utf-8')
+        (root / HEADER).write_text(changed_header(model, name, change), encoding='utf-8')
         build(model, root, root / 'replay', sanitizer)
         result = run(root / 'replay', wire, model)
     finally:
@@ -156,6 +177,7 @@ def main():
         parser.error('unknown: ' + ', '.join(sorted(unknown)))
     chosen = [(model, name, change) for model in MODELS for name, change in MUTANTS[model].items()
               if not options.names or model in options.names or name in options.names]
+    check_distinct(chosen)
     models = sorted({model for model, _, _ in chosen}, key=MODELS.index)
     wires = {model: encode(model) for model in models}
     with tempfile.TemporaryDirectory(prefix='tap-writer-mutants.', dir=scratch_parent()) as folder, \

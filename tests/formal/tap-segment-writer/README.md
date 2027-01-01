@@ -103,7 +103,7 @@ disk), and names the documents for four rules that need a power loss or a broken
 | --- | --- | --- |
 | `writers.itf.jsonl.gz` | 156 (6 witnesses) | 6,976 |
 | `durability.itf.jsonl.gz` | 157 (7 witnesses) | 12,206 |
-| `spool.itf.jsonl.gz` | 123 (3 witnesses) | 4,857 |
+| `spool.itf.jsonl.gz` | 123 (3 witnesses) | 4,875 |
 
 Each step of the code gives the state of the model. This holds for a build with ASan and UBSan, and for a build with TSan. A witness is a
 trace that reaches a rare state.
@@ -124,7 +124,7 @@ After each step the replay compares the segment bytes, the index, the staging fi
 - **Models:** 23 checks change one guard as a real code mistake can. TLC finds each one. One more change survives
   (`survivor-append-index-check`): when `Append` does not compare the index, the end check and the flush still protect each commit. The check
   gives the caller the right error before the write, and the replay finds its removal.
-- **Code:** `code_mutants.py` makes 70 changes in a copy of the header, one at a time. The replay finds each one.
+- **Code:** `code_mutants.py` makes 70 different changes in a copy of the header, one at a time. The replay finds each one.
 
 ## How to run it
 

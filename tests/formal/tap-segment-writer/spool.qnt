@@ -43,15 +43,15 @@ module spool {
     p.get(x).pc == "sync", ok or mayStop, keepNames,
     if (ok) all { become(x, { ...p.get(x), pc: "rename", synced: true }), acked' = acked, reader' = reader, used' = used } else throws(x),
   }
-  action rename(x: str): bool = {
+  action rename(x: str, ok: bool): bool = {
     val me = p.get(x)
     all {
-      me.pc == "rename",
-      if (me.staging) all {
+      me.pc == "rename", ok or mayStop,
+      if (not(ok)) all { keepNames, throws(x) }
+      else if (me.staging) all {
         become(x, { ...me, pc: "nameSync", staging: false }), target' = me.version, disk' = disk,
-        renamed' = renamed.union(Set(if (me.synced) me.version else -1)),
-      } else all { become(x, { ...IDLE, pc: "lost" }), keepNames },
-      acked' = acked, reader' = reader, used' = used,
+        renamed' = renamed.union(Set(if (me.synced) me.version else -1)), acked' = acked, reader' = reader, used' = used,
+      } else all { become(x, { ...IDLE, pc: "lost" }), keepNames, acked' = acked, reader' = reader, used' = used },
     }
   }
   // fsync of the folder. The call returns after it. After an error it throws, and the new file stays.
@@ -89,7 +89,7 @@ module spool {
 
   action step = any {
     { nondet x = PROGRAMS.oneOf() nondet ok = Set(false, true).oneOf()
-      any { stage(x, ok), sync(x, ok), rename(x), nameSync(x, ok), kill(x) } },
+      any { stage(x, ok), sync(x, ok), rename(x, ok), nameSync(x, ok), kill(x) } },
     recoverStore, readOpen, readRest,
     all { used.losses < MAX_LOSSES, nondet left = renamed.union(Set(disk)).oneOf() powerLoss(left) },
   }

@@ -14,6 +14,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -138,7 +139,9 @@ inline thread_local Listener* listener = nullptr;
 inline std::string NameOf(int fd) {
   char path[4096];
   const ssize_t n = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), path, sizeof(path));
-  const std::string whole(path, n > 0 ? size_t(n) : 0);
+  std::string whole(path, n > 0 ? size_t(n) : 0);
+  constexpr std::string_view kRemoved = " (deleted)";  // the kernel adds it for a file that has no name now
+  if (whole.ends_with(kRemoved)) whole.resize(whole.size() - kRemoved.size());
   return whole.substr(whole.rfind('/') + 1);
 }
 

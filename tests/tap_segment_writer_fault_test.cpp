@@ -400,7 +400,9 @@ void TestKilledPublishLeavesNoStaging() {
   }
   CHECK(Files(tmp.path, ".pending-").size() <= 1);
   // The staging file of a spool belongs to another program, which can still write it.
-  std::fclose(std::fopen((tmp.path / ".pending-0123456789abcdef0123456789abcdef").c_str(), "w"));
+  std::FILE* spool = std::fopen((tmp.path / ".pending-0123456789abcdef0123456789abcdef").c_str(), "w");
+  CHECK(spool != nullptr);
+  if (spool) std::fclose(spool);
   TapSegmentWriter writer(tmp.path, Group(1));
   writer.Recover();
   CHECK((Files(tmp.path, ".pending-") == std::vector<std::string>{".pending-0123456789abcdef0123456789abcdef"}));
