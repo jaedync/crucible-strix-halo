@@ -173,6 +173,7 @@ proptest! {
         let slow: String =
             input.chars().map(|c| restore.get(&c).cloned().unwrap_or_else(|| c.to_string())).collect();
         let changes = input.chars().any(|c| restore.contains_key(&c));
+        prop_assert_eq!(crucible_chat::content::restored_len(&input, &restore), slow.len());
         prop_assert_eq!(restore_text(&input, &restore), changes.then_some(slow));
     }
 }

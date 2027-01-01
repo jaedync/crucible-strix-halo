@@ -527,9 +527,11 @@ impl Rewrite<'_> {
             Cow::Borrowed(d)
         };
         if let Some(value) = d.get("const") {
+            self.charge_value(value)?;
             return Ok(Shape::literals(std::slice::from_ref(value)));
         }
-        if let Some(Value::List(items)) = d.get("enum") {
+        if let Some(values @ Value::List(items)) = d.get("enum") {
+            self.charge_value(values)?;
             return Ok(Shape::literals(items));
         }
         if let Some(Value::List(branches)) = d.get("anyOf") {
@@ -537,7 +539,14 @@ impl Rewrite<'_> {
             for branch in branches {
                 let own = self.shape(branch, false, path, depth + 1)?;
                 types |= own.types;
-                values = values.zip(own.values).map(|(all, more)| all.into_iter().chain(more).collect());
+                // Reuse the larger set instead of rehashing every earlier branch on each union.
+                values = values.zip(own.values).map(|(mut all, mut more)| {
+                    if all.len() < more.len() {
+                        std::mem::swap(&mut all, &mut more);
+                    }
+                    all.extend(more);
+                    all
+                });
             }
             return Ok(Shape::of(types, values));
         }
@@ -986,6 +995,18 @@ mod tests {
         let error = answer_request(&schema).expect_err("2-level allOf DAG with Value::Big must hit byte limit");
         assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")), "{}", error.message);
         assert!(error.message.contains("MAX_SPEC_BYTES"), "{}", error.message);
+    }
+
+    #[test]
+    fn nested_one_of_charges_each_literal_visit() {
+        let items: Vec<_> = (0..1000).map(Value::Int).collect();
+        let mut schema = Value::Dict(crate::dict! {"enum" => items});
+        for n in 1..=20 {
+            let other = Value::Dict(crate::dict! {"const" => Value::Int(-n)});
+            schema = Value::Dict(crate::dict! {"oneOf" => vec![schema, other]});
+        }
+        let error = super::canonicalize(&schema, "tools").expect_err("rewrite work limit");
+        assert!(error.message.contains("MAX_GRAMMAR_SCHEMA_WORK"), "{}", error.message);
     }
 
     #[test]

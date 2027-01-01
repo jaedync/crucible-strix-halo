@@ -16,6 +16,59 @@ const PROBE_MEMO_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROBE_WORKERS: usize = 16;
 const PARALLEL_SEG_MIN_BYTES: usize = 4096;
 
+/// One pass shares both the piece memo and the high-water reservation. At most one prompt's
+/// worth of input can be inside the encoders, even when every probe misses the cache.
+pub(super) struct ProbePass<'a> {
+    pub(super) memo: Option<ProbePieceMemo<'a>>,
+    input: Mutex<ProbeInput>,
+    released: std::sync::Condvar,
+}
+
+struct ProbeInput {
+    permit: crate::service::BytePermit<'static>,
+    active: usize,
+}
+
+impl<'a> ProbePass<'a> {
+    pub(super) fn new(input: &'static crate::service::ByteBudget, memo: Option<ProbePieceMemo<'a>>) -> Self {
+        Self {
+            memo,
+            input: Mutex::new(ProbeInput { permit: input.empty_permit(), active: 0 }),
+            released: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(super) fn claim(&self, bytes: usize) -> Option<ProbeSlot<'_>> {
+        crate::service::check_prompt_bytes(bytes).ok()?;
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let total = input.active + bytes;
+            if total <= crate::service::MAX_PROMPT_BYTES && input.permit.ensure(total as u64).is_ok() {
+                input.active = total;
+                return Some(ProbeSlot { pass: self, bytes });
+            }
+            // Wait only for this pass's other encoders. External contention must not block a request.
+            if input.active == 0 {
+                return None;
+            }
+            input = self.released.wait(input).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+pub(super) struct ProbeSlot<'a> {
+    pass: &'a ProbePass<'a>,
+    bytes: usize,
+}
+
+impl Drop for ProbeSlot<'_> {
+    fn drop(&mut self) {
+        let mut input = self.pass.input.lock().unwrap_or_else(|e| e.into_inner());
+        input.active -= self.bytes;
+        self.pass.released.notify_all();
+    }
+}
+
 /// Single-flight entry inside one cache_breakpoint_tokens call.
 /// claimed lets concurrent workers skip segments another thread is already tokenizing
 /// instead of waiting in lockstep on the first shared prefix segment.
@@ -679,9 +732,9 @@ impl super::NativeTokenizer {
         request: &crate::request::Request,
         ids: &[i64],
         probe: Vec<Cow<'_, Value>>,
-        memo: Option<&ProbePieceMemo<'_>>,
+        pass: &ProbePass<'_>,
     ) -> Option<usize> {
-        let prefix = self.encode_probe(request, &probe.into(), Some(BREAKPOINT_SENTINEL), memo)?;
+        let prefix = self.encode_probe(request, &probe.into(), Some(BREAKPOINT_SENTINEL), pass)?;
         let common = common_prefix_len(&prefix, ids);
         (common >= prefix.len().saturating_sub(1)).then_some(common)
     }
@@ -691,14 +744,14 @@ impl super::NativeTokenizer {
         request: &crate::request::Request,
         ids: &[i64],
         bp: &CacheBreakpoint,
-        memo: Option<&ProbePieceMemo<'_>>,
+        pass: &ProbePass<'_>,
     ) -> Option<usize> {
         let messages = &request.messages;
         splice_breakpoint_in_place(messages, bp, false)
-            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, pass))
             .or_else(|| {
                 splice_breakpoint_in_place(messages, bp, true)
-                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, pass))
             })
     }
 
@@ -715,10 +768,11 @@ impl super::NativeTokenizer {
         let (CacheBreakpoint::Message(msg_idx) | CacheBreakpoint::MessagePart { msg_idx, .. }) = *bp else {
             return None;
         };
-        let in_place = self.verify_in_place_breakpoint(request, ids, bp, None);
+        let pass = ProbePass::new(self.input, None);
+        let in_place = self.verify_in_place_breakpoint(request, ids, bp, &pass);
         let later = first_later_result(messages, msg_idx)
             .and_then(|at| splice_sentinel_at_start(messages, at))
-            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, None));
+            .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, &pass));
         [in_place, later].into_iter().flatten().min()
     }
 
@@ -752,7 +806,7 @@ impl super::NativeTokenizer {
         ids: &[i64],
         tools: &[Value],
         plan: &BreakpointPlan,
-        memo: Option<&ProbePieceMemo<'_>>,
+        pass: &ProbePass<'_>,
     ) -> BreakpointOutputs {
         let tool_msgs = plan
             .tasks
@@ -771,7 +825,7 @@ impl super::NativeTokenizer {
         let eval_later = |later_slot: usize, at: usize| -> Option<usize> {
             *outputs.later[later_slot].get_or_init(|| {
                 splice_sentinel_at_start(&request.messages, at)
-                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, memo))
+                    .and_then(|probe| self.verify_sentinel_probe(request, ids, probe, pass))
             })
         };
 
@@ -779,7 +833,7 @@ impl super::NativeTokenizer {
             ProbeTask::ToolBase { bp_slot, tool_idx } => {
                 let probe_msgs = tool_msgs.as_deref().expect("tool probe messages");
                 let chat = ProbeChat { tools: Some(&tools[..=tool_idx]), ..ProbeChat::of(probe_msgs) };
-                let res = self.encode_probe(request, &chat, None, memo);
+                let res = self.encode_probe(request, &chat, None, pass);
                 let _ = outputs.tool_base[bp_slot].set(res);
             }
             ProbeTask::ToolProbe { bp_slot, tool_idx } => {
@@ -794,29 +848,29 @@ impl super::NativeTokenizer {
                     }
                 }));
                 let chat = ProbeChat { tools: Some(&probe_tools), ..ProbeChat::of(probe_msgs) };
-                let res = self.encode_probe(request, &chat, None, memo);
+                let res = self.encode_probe(request, &chat, None, pass);
                 let _ = outputs.tool_probe[bp_slot].set(res);
             }
             ProbeTask::LastMessage { bp_slot } => {
                 let res = self
-                    .encode_probe(request, &ProbeChat::of(&request.messages), None, memo)
+                    .encode_probe(request, &ProbeChat::of(&request.messages), None, pass)
                     .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
                 let _ = outputs.direct_pos[bp_slot].set(res);
             }
             ProbeTask::ToolCallMessage { bp_slot, msg_idx, later_slot } => {
                 let direct = self
-                    .encode_probe(request, &ProbeChat::of(&request.messages[..=msg_idx]), None, memo)
+                    .encode_probe(request, &ProbeChat::of(&request.messages[..=msg_idx]), None, pass)
                     .and_then(|prefix| self.match_full_prefix_len(ids, &prefix));
                 if direct.is_some() {
                     let _ = outputs.direct_pos[bp_slot].set(direct);
                 } else {
-                    let in_place = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], memo);
+                    let in_place = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], pass);
                     let later = later_slot.and_then(|slot| eval_later(slot, plan.later_targets[slot]));
                     let _ = outputs.direct_pos[bp_slot].set([in_place, later].into_iter().flatten().min());
                 }
             }
             ProbeTask::InPlace { bp_slot } => {
-                let res = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], memo);
+                let res = self.verify_in_place_breakpoint(request, ids, &plan.unique_bps[bp_slot], pass);
                 let _ = outputs.in_place[bp_slot].set(res);
             }
             ProbeTask::Later { later_slot, at } => {
@@ -828,7 +882,7 @@ impl super::NativeTokenizer {
         // claiming. When the global cache is inactive (cold or multimodal), prime ProbePieceMemo
         // with the longest probe once so remaining probes reuse its tokenized pieces in parallel.
         let prime_hf_idx = if matches!(self.kind, super::Kind::Hf { content: Some(_), .. })
-            && memo.is_some()
+            && pass.memo.is_some()
             && self.chat_cache(request).is_none()
             && plan.tasks.len() > 1
         {
@@ -862,9 +916,10 @@ impl super::NativeTokenizer {
             return Vec::new();
         }
         let outer_workers = probe_worker_count(plan.tasks.len());
-        let memo_storage =
+        let memo =
             self.is_deterministic_tokenizer().then(|| ProbePieceMemo::new(self.chat_cache(request), outer_workers));
-        let outputs = self.execute_breakpoint_plan(request, ids, tools, &plan, memo_storage.as_ref());
+        let pass = ProbePass::new(self.input, memo);
+        let outputs = self.execute_breakpoint_plan(request, ids, tools, &plan, &pass);
         collect_breakpoint_offsets(ids, image_spans, &plan, &outputs)
     }
 }
@@ -876,7 +931,41 @@ mod tests {
     use proptest::prelude::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn overlapping_probes_leave_room_for_a_concurrent_prompt() {
+        static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(8 << 20, "test");
+        let pass = ProbePass::new(&INPUT, None);
+        let first = pass.claim(3 << 20).unwrap();
+        let second = pass.claim(1 << 20).unwrap();
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| pass.claim(3 << 20).is_some());
+            // An independent encoder can use the other half of the global budget throughout the pass.
+            let _other = INPUT.reserve(4 << 20).unwrap();
+            drop(first);
+            assert!(next.join().unwrap());
+            drop(second);
+        });
+        assert!(pass.claim((4 << 20) + 1).is_none());
+        drop(pass);
+        assert!(INPUT.reserve(8 << 20).is_ok());
+    }
+
     proptest! {
+        #[test]
+        fn a_pass_reserves_its_peak_not_the_sum(sizes in prop::collection::vec(0usize..=128, 1..40)) {
+            static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(256, "test");
+            let pass = ProbePass::new(&INPUT, None);
+            let mut peak = 0;
+            for size in sizes {
+                let _slot = pass.claim(size).unwrap();
+                peak = peak.max(size as u64);
+                prop_assert!(INPUT.reserve(256 - peak).is_ok());
+                prop_assert!(INPUT.reserve(257 - peak).is_err());
+            }
+            drop(pass);
+            prop_assert!(INPUT.reserve(256).is_ok());
+        }
+
         #[test]
         fn common_prefix_len_counts_the_equal_leading_ids(
             head in prop::collection::vec(0i64..3, 0..300),

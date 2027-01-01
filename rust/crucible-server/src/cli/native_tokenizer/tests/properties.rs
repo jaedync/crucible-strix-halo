@@ -148,6 +148,73 @@ fn nano_ids(req: &Request) -> Vec<i64> {
 }
 
 #[test]
+fn optional_hints_skip_a_busy_input_budget_after_the_prompt_fits() {
+    static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(8 << 20, "test");
+    let mut tok = load("qwen4_exp_text", &flash_added(), FLASH);
+    tok.input = &INPUT;
+    let req = chat("cache this", "hi", true);
+    let ids = tok.encode(&req).unwrap();
+    let (shared, history) = boundaries(&tok, &req, &ids);
+    assert!(shared > 0 && history > 0);
+    let held = INPUT.reserve(8 << 20).unwrap();
+    assert!(matches!(tok.encode(&req), Err(Fail::Api(e)) if e.status == 503));
+    assert_eq!(boundaries(&tok, &req, &ids), (0, 0));
+    drop(held);
+    assert_eq!(boundaries(&tok, &req, &ids), (shared, history));
+}
+
+#[test]
+fn optional_history_skips_a_history_only_eos_over_the_limit() {
+    let template = "{{ messages[1].content }}{% if not add_generation_prompt %}<|im_end|>{% endif %}";
+    let mut tok = load("qwen4_exp_text", &flash_added(), template);
+    tok.enable_piece_cache();
+    let text = "x".repeat((4 << 20) - 1);
+    let req = chat("", &text, false);
+    // A warm piece avoids allocating the full synthetic one-ID-per-byte encoding in the test.
+    tok.chat_cache(&req).unwrap().insert(&text, true, &[42]);
+    let ids = tok.encode(&req).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(matches!(tok.encode_chat_ids(&req, false, None), Err(Fail::Api(e)) if e.status == 413));
+    assert!(matches!(tok.cache_prefix_tokens(&req, &ids), Ok(Value::Int(0))));
+}
+
+#[test]
+fn restored_special_strings_count_against_the_input_budget() {
+    static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(64, "test");
+    let mut tok = load("qwen4_exp_text", &flash_added(), "{{ messages[1].content }}");
+    tok.input = &INPUT;
+    let req = chat("", &"<|im_end|>".repeat(10), false);
+    let (escaped, restore) = tok.render_prompt_parts(&req, true, None).unwrap();
+    assert_eq!(escaped.len(), 40);
+    assert_eq!(crucible_chat::content::restore_text(&escaped, &restore).unwrap().len(), 100);
+    assert!(matches!(tok.encode(&req), Err(Fail::Api(e)) if e.status == 503));
+    let pass = ProbePass::new(tok.input, None);
+    assert!(tok.encode_probe(&req, &ProbeChat::of(&req.messages), None, &pass).is_none());
+    assert!(matches!(tok.cache_prefix_tokens(&req, &[]), Ok(Value::Int(0))));
+}
+
+#[test]
+fn parallel_breakpoints_share_one_input_reservation() {
+    // Scale the shared ceiling down so ten overlapping byte-level encodings fit in a CPU test.
+    static INPUT: crate::service::ByteBudget = crate::service::ByteBudget::new(96 << 10, "test");
+    let mut tok = load("qwen4_exp_text", &flash_added(), "{{ messages[0].content }}");
+    tok.input = &INPUT;
+    tok.enable_piece_cache();
+    let mut req = chat(&"x".repeat(72 << 10), "go", false);
+    let ends: Vec<_> = (60..70).map(|n| n << 10).collect();
+    req.cache_breakpoints = ends
+        .iter()
+        .map(|&end| CacheBreakpoint::MessagePart { msg_idx: 0, part_idx: 0, text_byte_end: Some(end) })
+        .collect();
+    let ids = tok.encode(&req).unwrap();
+    let small = INPUT.reserve(8 << 10).unwrap();
+    let expected: Vec<_> = ends.into_iter().map(|n| n as i64).collect();
+    assert_eq!(tok.cache_breakpoint_tokens(&req, &ids).unwrap(), expected);
+    drop(small);
+    assert!(INPUT.reserve(96 << 10).is_ok());
+}
+
+#[test]
 fn history_only_suffix_does_not_invalidate_the_shared_prefix() {
     // Some templates close a non-generating history with EOS instead of opening an assistant turn.
     let template = concat!(

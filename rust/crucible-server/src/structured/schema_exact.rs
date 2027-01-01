@@ -105,6 +105,8 @@ pub const BUILTIN_FORMATS: [&str; 14] = [
 /// Pattern escapes that cannot name a quote, a backslash or a control character.
 const PATTERN_ESCAPES: &str = "dDwWsS.-^$|?*+()[]{}/,:;=!<>#&%'@`~_";
 const MAX_DEPTH: usize = 64;
+// Each child stores its full escaped pointer, including every ancestor name.
+const MAX_SCHEMA_PATH_BYTES: usize = 4 << 20;
 /// The work to compare the literals of a strict schema with its other keywords. The larger limit of a loose tool
 /// (MAX_SCHEMA_WORK) does not apply to a schema that becomes a grammar.
 const MAX_EXACT_WORK: i64 = 65536;
@@ -206,6 +208,7 @@ struct Walk<'a> {
     root: &'a Value,
     tool: bool,
     nodes: IndexMap<Path, &'a Value, ProcessTextState>,
+    path_bytes: usize,
     refs: Vec<(&'a str, Path)>,
     dead: HashMap<Path, Dead, ProcessTextState>,
     budget: WorkBudget,
@@ -251,6 +254,15 @@ impl<'a> Walk<'a> {
             return Err(
                 ApiError::new("The JSON schema is too deep for structured output.").with_code("constraint_depth")
             );
+        }
+        self.path_bytes = self.path_bytes.saturating_add(path.bytes());
+        if self.path_bytes > MAX_SCHEMA_PATH_BYTES {
+            return Err(super::grammar_limits::over(
+                "MAX_SCHEMA_PATH_BYTES",
+                MAX_SCHEMA_PATH_BYTES,
+                "schema",
+                "cumulative JSON pointer bytes",
+            ));
         }
         self.nodes.insert(path.clone(), schema);
         let Value::Dict(d) = schema else { return Ok(()) };
@@ -1002,6 +1014,7 @@ pub fn check_exact(schema: &Value, field: &str, tool: bool) -> Result<(), ApiErr
         root: schema,
         tool,
         nodes: IndexMap::default(),
+        path_bytes: 0,
         refs: vec![],
         dead: HashMap::default(),
         budget: WorkBudget::with_limits(MAX_SCHEMA_NODES, MAX_EXACT_WORK, "MAX_SCHEMA_NODES", "MAX_SCHEMA_WORK"),

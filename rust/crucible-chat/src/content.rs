@@ -118,18 +118,39 @@ fn is_high(c: char) -> bool {
     (c as u32) >= SENTINEL_FIRST
 }
 
-/// The text with its sentinels replaced by their strings, or None for a text with no sentinel of the table. Every key
-/// of the table is a sentinel.
+const SENTINEL_BYTES: usize = 4;
+
+fn replacements<'a>(text: &'a str, restore: &'a Restore) -> impl Iterator<Item = (usize, &'a str)> {
+    // UTF-8 writes U+100000 and above with the first byte 0xF4, which starts no other character.
+    text.bytes().enumerate().filter_map(move |(at, byte)| {
+        if byte != 0xf4 {
+            return None;
+        }
+        let original = restore.get(&text[at..].chars().next()?)?;
+        Some((at, original.as_str()))
+    })
+}
+
+/// Charge the restored strings before allocating them. A sentinel can also represent one short edge character.
+pub fn restored_len(text: &str, restore: &Restore) -> usize {
+    if restore.is_empty() {
+        return text.len();
+    }
+    replacements(text, restore)
+        .fold(text.len(), |len, (_, original)| (len - SENTINEL_BYTES).saturating_add(original.len()))
+}
+
+/// The text with its sentinels replaced by their strings, or None for a text with no sentinel of the table.
 pub fn restore_text(text: &str, restore: &Restore) -> Option<String> {
+    if restore.is_empty() {
+        return None;
+    }
     let mut out = String::new();
     let mut pos = 0;
-    // UTF-8 writes U+100000 and above with the first byte 0xF4, which starts no other character.
-    for (at, _) in text.bytes().enumerate().filter(|&(_, byte)| byte == 0xf4 && !restore.is_empty()) {
-        let Some(c) = text[at..].chars().next() else { continue };
-        let Some(original) = restore.get(&c) else { continue };
+    for (at, original) in replacements(text, restore) {
         out.push_str(&text[pos..at]);
         out.push_str(original);
-        pos = at + c.len_utf8();
+        pos = at + SENTINEL_BYTES;
     }
     (pos != 0).then(|| out + &text[pos..])
 }

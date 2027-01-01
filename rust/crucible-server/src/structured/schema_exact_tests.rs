@@ -11,6 +11,19 @@ const DEAD: &str = r#"{"type": "array", "minItems": 1, "items": {"type": "array"
 type Build = fn(&Value) -> Result<Option<Value>, ApiError>;
 const BOTH: [Build; 2] = [answer_request, tool_request];
 
+#[test]
+fn repeated_schema_paths_have_a_cumulative_byte_limit() {
+    let array = Value::Dict(crate::dict! {
+        "type" => "array", "items" => false, "prefixItems" => vec![Value::Bool(true); 512],
+    });
+    let mut names = Dict::new();
+    names.insert("a".repeat(32 * 1024), array);
+    let schema = Value::Dict(crate::dict! {"type" => "object", "properties" => Value::Dict(names)});
+    let error = answer_request(&schema).expect_err("path budget");
+    assert_eq!((error.status, error.code.as_deref()), (400, Some("constraint_limit")));
+    assert!(error.message.contains("MAX_SCHEMA_PATH_BYTES"), "{}", error.message);
+}
+
 fn defs() -> Value {
     v(r#"{"$defs": {"N": {"type": "integer"}}}"#)
 }

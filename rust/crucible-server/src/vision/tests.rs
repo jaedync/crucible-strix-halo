@@ -347,6 +347,36 @@ fn png_header_only_invalid_idat(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
+fn concurrent_decode_permits_refuse_before_load_and_release_on_failure() {
+    let memory = crate::service::ByteBudget::new(2 << 20, "image decode");
+    let held = memory.reserve(2 << 20).unwrap();
+    let bogus = png_header_only_invalid_idat(256, 256);
+    let decode = || {
+        let mut remaining = MAX_REQUEST_PNG_TEXT_BYTES;
+        decode_with_budget(&bogus, &VisionSettings::default(), 0, &mut remaining, &memory).unwrap_err()
+    };
+    let busy = std::thread::scope(|scope| scope.spawn(decode).join().unwrap());
+    assert_eq!(busy.status, 503);
+    assert_eq!(busy.headers, [("Retry-After".into(), "1".into())]);
+    drop(held);
+    assert_eq!(decode().message, DECODE_ERROR);
+    assert!(memory.reserve(2 << 20).is_ok());
+}
+
+#[test]
+fn strip_source_pixels_spend_the_shared_decode_budget_before_load() {
+    let settings = VisionSettings {
+        family: NEMOCHONK_VISION,
+        max_pixels: NEMOCHONK_VISION.max_pixels,
+        ..VisionSettings::default()
+    };
+    let png = png_header_only_invalid_idat(16_000, 100);
+    let mut remaining = 1024;
+    let error = decode_bytes_with_png_budget(&png, &settings, 56, &mut remaining).unwrap_err();
+    assert!(error.message.contains("source pixels"), "{}", error.message);
+}
+
+#[test]
 fn cumulative_decoded_rgb_cap_rejects_before_loading() {
     // Qwen: 2560x1440 = 3,600 tokens and 11,059,200 RGB bytes (~10.55 MiB).
     // 24 images = 86,400 tokens (~253.1 MiB) fits; the 25th (~263.7 MiB) must reject before load().
