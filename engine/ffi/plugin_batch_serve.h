@@ -466,9 +466,8 @@ class PluginBatchServe : public ServeBackend {
       Emit(FormatCommandErrorJson(e.what(), cmd.op == "open" && !Broken()));
     }
     end();
-    if (!Broken()) return std::nullopt;
-    ended_ = true;
-    return 1;
+    ended_ = ended_ || Broken();  // A shutdown stays one when its own reply failed.
+    return ended_ ? std::optional<int>(ExitStatus()) : std::nullopt;
   }
 
   int Finish() override {

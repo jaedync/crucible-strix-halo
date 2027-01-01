@@ -780,6 +780,25 @@ void TestCommandAfterShutdown(const Checkpoints& checkpoints) {
 
 // DeepSeek-V4.1 reads the request in place, so a bad request can come before the op. The reply is still that of an open.
 void TestRequestBeforeOp(const Checkpoints& checkpoints) {
+// A shutdown that runs out of memory either did not happen or ended the loop, and its own status says which.
+void TestShutdownOutOfMemory(const Checkpoints& checkpoints) {
+  int ended = 0;
+  for (long allocations = 0;; ++allocations) {
+    auto run = Start(Family::kInkling2, checkpoints.For(Family::kInkling2));
+    run->lines.reserve(8);
+    g_fail_in = allocations;
+    const auto exit = run->Send(R"({"op":"shutdown"})");
+    const bool failed = g_fail_in < 0;
+    g_fail_in = -1;
+    CHECK(!exit || exit == 0);
+    CHECK(Has(run->lines.back(), "\"batch_end\""));
+    ended += failed && exit;
+    CHECK(run->Send(R"({"op":"ping"})") == exit && run->lines.size() == (exit ? 0 : 1));
+    if (!failed) break;
+  }
+  CHECK(ended > 0);
+}
+
   auto run = Start(Family::kDeepseek, checkpoints.For(Family::kDeepseek));
   CHECK(!run->Send(R"({"request_id":1,"request":{"ids":[3],"nope":1},"op":"open"})") && run->lines.size() == 2);
   CHECK(Has(run->lines[0], "nope") && run->lines[0].ends_with(R"("recoverable":true})"));
@@ -1061,6 +1080,7 @@ int main() {
   TestDeepseekOpenOutOfMemory(checkpoints);
   TestOpenOutOfMemory(checkpoints);
   TestMaintenance(checkpoints);
+  TestShutdownOutOfMemory(checkpoints);
   TestNemoKeepsItsVerifier(checkpoints);
   std::puts("plugin_batch_serve_test: pass");
 }
