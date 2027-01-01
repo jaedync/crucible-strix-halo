@@ -2,13 +2,15 @@
 //! the vocabulary metadata. There is no model selection or server registration here.
 mod arguments;
 mod channels;
+mod delta;
 mod history;
 mod parser;
 mod profile;
 mod render;
 mod tags;
 
-pub use parser::{parse, Call, Delta, Output, Parser};
+pub use delta::{Call, Delta, Output};
+pub use parser::{parse, Parser};
 pub use profile::{Profile, Tokenizer, Version};
 pub use render::{render, MediaSource, Options, Prompt};
 

@@ -45,6 +45,8 @@ pub struct Prompt {
     pub initial_channel: Channel,
     pub stop_ids: Vec<u32>,
     pub media_order: Vec<MediaSource>,
+    /// The output parser needs both initial and in-history tool declarations.
+    pub active_tools: ToolRequest,
 }
 
 pub(super) fn invalid(s: &str) -> Error {
@@ -104,6 +106,9 @@ impl Writer<'_> {
         self.text(body)?;
         self.close("message")
     }
+    pub(super) fn extend_tools(&mut self, tools: &[Value]) {
+        self.prompt.active_tools.tools.extend_from_slice(tools);
+    }
     pub(super) fn declare(&mut self, tools: &Value, dynamic: bool) -> Result<()> {
         let heading = if dynamic { "Additional tools" } else { "Available tools" };
         self.control("tool-declare", &format!("{heading}:\n{}", json(tools, true)?))
@@ -131,13 +136,20 @@ impl Writer<'_> {
 pub fn render(tk: &Tokenizer, messages: &[Value], request: &ToolRequest, options: Options<'_>) -> Result<Prompt> {
     let effort = options.effort(tk.profile.version)?;
     let initial_channel = if effort.is_some() { Channel::Think } else { Channel::Response };
+    schema::json_value(&request.tool_choice, false, 0).map_err(|e| invalid(&e.to_string()))?;
+    let mut declared = super::arguments::Declarations::default();
+    declared.add(&request.tools).map_err(|e| invalid(&e.to_string()))?;
     let mut w = Writer {
         tk,
-        prompt: Prompt { initial_channel, ids: vec![], stop_ids: tk.profile.stop_ids.clone(), media_order: vec![] },
+        prompt: Prompt {
+            initial_channel,
+            ids: vec![],
+            stop_ids: tk.profile.stop_ids.clone(),
+            media_order: vec![],
+            active_tools: request.clone(),
+        },
     };
-    let mut declared = super::arguments::Declarations::default();
     if !request.tools.is_empty() {
-        declared.add(&request.tools).map_err(|e| invalid(&e.to_string()))?;
         w.declare(&Value::List(request.tools.clone()), false)?;
     }
     if let Some(level) = effort {

@@ -1,6 +1,7 @@
 use crate::tools::{malformed, ToolError, ToolResult};
 
 pub(super) enum Tag {
+    Unknown,
     Think,
     EndThink,
     Response,
@@ -47,11 +48,15 @@ pub(super) fn parse(close: bool, text: &str) -> ToolResult<Tag> {
             "call" => Tag::EndCall,
             "argument" => Tag::EndArgument,
             "json" => Tag::EndJson,
-            _ => return Err(invalid()),
+            _ => Tag::Unknown,
         });
     }
     let split = text.find(' ').unwrap_or(text.len());
     let (name, rest) = text.split_at(split);
+    // Unknown tags in a thought need not use the tool attribute grammar.
+    if !matches!(name, "argument" | "call" | "think" | "response" | "tools" | "json" | "message") {
+        return Ok(Tag::Unknown);
+    }
     let attrs = attributes(rest)?;
     match (name, attrs.as_slice()) {
         ("think", []) => Ok(Tag::Think),
@@ -66,6 +71,7 @@ pub(super) fn parse(close: bool, text: &str) -> ToolResult<Tag> {
             }
             Ok(Tag::Call { name: name.clone(), position })
         }
+        ("argument", [("key", key)]) => Ok(Tag::Argument { key: key.clone(), kind: "string".into() }),
         ("argument", [("key", key), ("type", kind)]) => Ok(Tag::Argument { key: key.clone(), kind: kind.clone() }),
         _ => Err(invalid()),
     }

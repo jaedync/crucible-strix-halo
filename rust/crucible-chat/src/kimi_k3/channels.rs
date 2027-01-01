@@ -1,7 +1,7 @@
 use super::arguments::{Declarations, Pending};
-use super::parser::Delta;
 use super::tags::{invalid, Tag};
 use super::Channel;
+use super::Delta;
 use crate::tools::{malformed, output::ToolRequest, schema::WorkBudget, ToolResult};
 
 // A prefilled thought may really be a response with a missing opener. No
@@ -23,7 +23,8 @@ enum Phase {
 
 pub(super) struct Channels {
     phase: Phase,
-    calls: Vec<super::parser::Call>,
+    pub(super) live: bool,
+    calls: Vec<super::Call>,
     budget: WorkBudget,
 }
 
@@ -34,14 +35,22 @@ impl Channels {
             Channel::Think => Phase::Prefilled(String::new()),
             Channel::Response => Phase::Response,
         };
-        Self { phase, calls: Vec::new(), budget: WorkBudget::new() }
+        Self { phase, live: false, calls: Vec::new(), budget: WorkBudget::new() }
     }
     pub fn stopped(&self) -> bool {
         matches!(self.phase, Phase::Stopped)
     }
     pub fn text(&mut self, s: &str, out: &mut Delta) -> ToolResult<()> {
         match &mut self.phase {
-            Phase::Prefilled(body) | Phase::Argument(_, _, _, body) | Phase::Json(_, body) => body.push_str(s),
+            Phase::Prefilled(body) => {
+                body.push_str(s);
+                if self.live {
+                    out.reasoning_content.push_str(s);
+                }
+            }
+            Phase::Argument(_, _, _, body) | Phase::Json(_, body) => body.push_str(s),
+            Phase::AfterResponse => (),
+            Phase::Idle | Phase::AfterThink if s.trim().is_empty() => (),
             Phase::Think => out.reasoning_content.push_str(s),
             Phase::Response => out.content.push_str(s),
             Phase::Idle | Phase::AfterThink => {
@@ -53,11 +62,17 @@ impl Channels {
         }
         Ok(())
     }
-    fn resolve(&mut self, answer: bool, out: &mut Delta) {
+    pub(super) fn resolve(&mut self, answer: bool, out: &mut Delta) {
         if let Phase::Prefilled(text) = &mut self.phase {
             if answer {
+                if self.live {
+                    // A streaming consumer can replace its provisional field.
+                    // Only a prefilled channel can produce this correction.
+                    out.replace_reasoning = true;
+                    out.reasoning_content.clear();
+                }
                 out.content.push_str(text);
-            } else {
+            } else if !self.live {
                 out.reasoning_content.push_str(text);
             }
         }
@@ -104,6 +119,9 @@ impl Channels {
         if matches!(tag, Tag::EndMessage) {
             return self.stop(out);
         }
+        if matches!(tag, Tag::Unknown) && matches!(self.phase, Think | Prefilled(_)) {
+            return Ok(());
+        }
         self.resolve(matches!(tag, Tag::EndResponse), out);
         let old = std::mem::replace(&mut self.phase, Stopped);
         self.phase = match (old, tag) {
@@ -133,8 +151,7 @@ impl Channels {
                 Call(call)
             }
             (Call(call), Tag::EndCall) => {
-                let value = call.finish(declared, &mut self.budget)?;
-                self.calls.push(super::parser::Call { index: self.calls.len(), value });
+                self.calls.push(call.finish(declared, &mut self.budget, self.calls.len())?);
                 Tools
             }
             _ => return Err(invalid()),

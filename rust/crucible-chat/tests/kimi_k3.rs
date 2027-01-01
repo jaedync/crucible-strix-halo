@@ -18,8 +18,8 @@ const E: u32 = 403;
 const MEDIA: u32 = 404;
 const EOS: u32 = 405;
 const CONFIG: &str = r#"{"added_tokens_decoder":{
-"400":{"content":"<|open|>","special":true},"401":{"content":"<|close|>","special":true},
-"402":{"content":"<|sep|>","special":true},"403":{"content":"<|end_of_msg|>","special":true},
+"400":{"content":"<|open|>","special":false},"401":{"content":"<|close|>","special":false},
+"402":{"content":"<|sep|>","special":false},"403":{"content":"<|end_of_msg|>","special":true},
 "404":{"content":"<|media_pad|>","special":true},"405":{"content":"[EOS]","special":true},
 "406":{"content":"<ordinary>","special":false}}}"#;
 fn spec() -> Profile {

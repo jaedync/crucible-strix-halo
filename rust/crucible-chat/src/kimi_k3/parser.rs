@@ -1,32 +1,6 @@
 use super::{arguments::Declarations, channels::Channels, tags, Channel, Tokenizer};
+use super::{Delta, Output};
 use crate::tools::{malformed, output::ToolRequest, ToolError, ToolResult};
-use crate::Value;
-
-#[derive(Debug)]
-pub struct Call {
-    /// Zero-based emission order. The API ID is inside value, not the XTML position.
-    pub index: usize,
-    pub value: Value,
-}
-#[derive(Debug, Default)]
-pub struct Delta {
-    pub reasoning_content: String,
-    pub content: String,
-    pub tool_calls: Vec<Call>,
-}
-impl Delta {
-    pub fn append(&mut self, other: Self) {
-        self.reasoning_content.push_str(&other.reasoning_content);
-        self.content.push_str(&other.content);
-        self.tool_calls.extend(other.tool_calls);
-    }
-}
-#[derive(Debug)]
-pub struct Output {
-    /// The final delta for streaming, or the entire reply for unary parsing.
-    pub delta: Delta,
-    pub finish_reason: String,
-}
 
 /// One generation. Each token contributes its original bytes, not a lossy decoded string.
 /// The byte limit includes tags and bounds all outstanding buffers, including ambiguous text.
@@ -41,6 +15,7 @@ pub struct Parser<'a> {
     utf8: Vec<u8>,
     tag: Option<(bool, Vec<u8>)>,
     terminal: bool,
+    error_prefix: Delta,
 }
 fn bad_token() -> ToolError {
     malformed("Invalid token ID or byte sequence.", "invalid_token")
@@ -63,14 +38,35 @@ impl<'a> Parser<'a> {
             utf8: Vec::new(),
             tag: None,
             terminal: false,
+            error_prefix: Delta::default(),
         })
+    }
+    /// Live clients get provisional reasoning immediately. Use Delta::append
+    /// to reconcile a skipped thought. For append-only clients use new instead.
+    pub fn streaming(
+        tk: &'a Tokenizer,
+        start: Channel,
+        request: &'a ToolRequest,
+        max_bytes: usize,
+    ) -> ToolResult<Self> {
+        let mut parser = Self::new(tk, start, request, max_bytes)?;
+        parser.channels.live = true;
+        Ok(parser)
+    }
+    /// A failed batch still owns its earlier text. Return that prefix once,
+    /// without releasing any calls from a malformed group.
+    pub fn take_error_prefix(&mut self) -> Delta {
+        std::mem::take(&mut self.error_prefix)
     }
     pub fn stopped(&self) -> bool {
         self.terminal || self.channels.stopped()
     }
     /// Keep the policy and profile but discard all per-generation state.
     pub fn reset(&mut self, start: Channel) {
+        let live = self.channels.live;
         self.channels = Channels::new(start);
+        self.channels.live = live;
+        self.error_prefix = Delta::default();
         self.used = 0;
         self.utf8.clear();
         self.tag = None;
@@ -82,6 +78,14 @@ impl<'a> Parser<'a> {
         self.terminal = true;
     }
 
+    fn fail(&mut self, mut prefix: Delta, error: ToolError) -> ToolResult<Delta> {
+        // A failure is not a response close. Keep any pending prefill private.
+        self.channels.resolve(false, &mut prefix);
+        self.cancel();
+        self.error_prefix = prefix;
+        Err(error)
+    }
+
     pub fn feed(&mut self, ids: &[u32]) -> ToolResult<Delta> {
         let mut out = Delta::default();
         for &id in ids {
@@ -89,8 +93,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if let Err(e) = self.piece(id, None, &mut out) {
-                self.cancel();
-                return Err(e);
+                return self.fail(out, e);
             }
         }
         Ok(out)
@@ -101,8 +104,7 @@ impl<'a> Parser<'a> {
         let mut out = Delta::default();
         if !self.stopped() && !bytes.is_empty() {
             if let Err(e) = self.piece(id, Some(bytes), &mut out) {
-                self.cancel();
-                return Err(e);
+                return self.fail(out, e);
             }
         }
         Ok(out)
@@ -123,7 +125,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         self.fragment = None;
-        if self.tk.special(id) {
+        if self.tk.control(id) {
             return self.control(id, out);
         }
         if let Some((_, body)) = &mut self.tag {
@@ -133,9 +135,7 @@ impl<'a> Parser<'a> {
         self.text(token, out)
     }
     fn control(&mut self, id: u32, out: &mut Delta) -> ToolResult<()> {
-        if !self.utf8.is_empty() {
-            return Err(bad_token());
-        }
+        self.flush_utf8(out)?;
         if let Some((close, body)) = self.tag.take() {
             if id != self.tk.sep {
                 return Err(tags::invalid());
@@ -159,30 +159,43 @@ impl<'a> Parser<'a> {
             }
         }
         self.utf8.extend_from_slice(bytes);
-        let valid = match std::str::from_utf8(&self.utf8) {
-            Ok(_) => self.utf8.len(),
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => return Err(bad_token()),
-        };
-        if valid != 0 {
-            let prefix = std::str::from_utf8(&self.utf8[..valid]).map_err(|_| bad_token())?;
-            self.channels.text(prefix, out)?;
-            self.utf8.drain(..valid);
+        // Lossy decoding must not replace a scalar split between token IDs.
+        // Only an incomplete suffix can change when the next bytes arrive.
+        let mut rest = self.utf8.as_slice();
+        while let Err(e) = std::str::from_utf8(rest) {
+            rest = &rest[e.valid_up_to()..];
+            let Some(n) = e.error_len() else {
+                let cut = self.utf8.len() - rest.len();
+                if cut > 0 {
+                    self.channels.text(&String::from_utf8_lossy(&self.utf8[..cut]), out)?;
+                    self.utf8.drain(..cut);
+                }
+                return Ok(());
+            };
+            rest = &rest[n..];
+        }
+        self.flush_utf8(out)
+    }
+    fn flush_utf8(&mut self, out: &mut Delta) -> ToolResult<()> {
+        if !self.utf8.is_empty() {
+            self.channels.text(&String::from_utf8_lossy(&self.utf8), out)?;
+            self.utf8.clear();
         }
         Ok(())
     }
     /// Append the returned delta once. Only this delta can contain calls.
-    /// A length stop retains closed calls but discards an unfinished tag,
-    /// code point or call. An ordinary stop rejects an incomplete call.
+    /// A length stop retains closed calls but discards an unfinished tag
+    /// or call. Replace incomplete UTF-8 at EOF, as in tokenizer::decode.
     pub fn finish(&mut self, reason: &str) -> ToolResult<Output> {
         if self.terminal {
             return Err(ToolError::Stopped);
         }
         self.terminal = true;
-        if reason != "length" && (self.fragment.is_some() || !self.utf8.is_empty() || self.tag.is_some()) {
+        if reason != "length" && (self.fragment.is_some() || self.tag.is_some()) {
             return Err(malformed("Incomplete token or XTML tag.", "incomplete_call"));
         }
         let mut delta = Delta::default();
+        self.flush_utf8(&mut delta)?;
         let finish_reason = self.channels.finish(self.request, reason, &mut delta)?;
         Ok(Output { delta, finish_reason })
     }

@@ -11,9 +11,14 @@ use std::collections::HashMap;
 // Match the server's maximum even when no grammar constrains sampling.
 const MAX_CALLS: usize = 128;
 
+struct Definition<'a> {
+    parameters: &'a Value,
+    strict: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Declarations<'a> {
-    schemas: HashMap<&'a str, &'a Value>,
+    schemas: HashMap<&'a str, Definition<'a>>,
     budget: WorkBudget,
 }
 impl<'a> Declarations<'a> {
@@ -35,7 +40,12 @@ impl<'a> Declarations<'a> {
             let parameters = function.get("parameters").unwrap_or(&EMPTY_DICT);
             self.budget.inspect(parameters)?;
             schema::check_schema(parameters, parameters, 0, &mut self.budget)?;
-            if self.schemas.insert(name, parameters).is_some() {
+            let strict = match function.get("strict") {
+                Some(Value::Bool(value)) => *value,
+                None | Some(Value::Null) => false,
+                _ => return Err(ToolError::Value("Expected a Boolean strict flag".into())),
+            };
+            if self.schemas.insert(name, Definition { parameters, strict }).is_some() {
                 return Err(ToolError::Value("Duplicate function name".into()));
             }
         }
@@ -114,8 +124,8 @@ impl Pending {
         self.whole = true;
         Ok(())
     }
-    pub fn finish(self, declared: &Declarations<'_>, budget: &mut WorkBudget) -> ToolResult<Value> {
-        let root = declared
+    pub fn finish(self, declared: &Declarations<'_>, budget: &mut WorkBudget, index: usize) -> ToolResult<super::Call> {
+        let definition = declared
             .schemas
             .get(self.name.as_str())
             .ok_or_else(|| malformed("Undeclared tool.", "unknown_function"))?;
@@ -123,9 +133,13 @@ impl Pending {
         // before the first observable delta or call ID exists.
         let value = Value::Dict(self.args);
         schema::json_value(&value, false, 0).map_err(|_| bad_value())?;
+        let root = definition.parameters;
+        let mut unchecked = Vec::new();
         if !schema::matches(&value, root, root, budget).map_err(|_| bad_value())? {
-            return Err(malformed("Arguments do not match the tool schema.", "schema_mismatch"));
+            let mut soft = (!definition.strict).then_some(&mut unchecked);
+            output::unchecked(&mut soft, "schema_mismatch", "Arguments do not match the tool schema.")?;
         }
-        output::call_value(new_call_id(), &self.name, value.as_dict().ok_or_else(bad_value)?)
+        let value = output::call_value(new_call_id(), &self.name, value.as_dict().ok_or_else(bad_value)?)?;
+        Ok(super::Call { index, value, unchecked })
     }
 }

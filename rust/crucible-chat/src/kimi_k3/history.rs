@@ -23,10 +23,13 @@ fn content(w: &mut Writer<'_>, msg: &Value, index: usize, assistant: bool) -> Re
     for (part_index, part) in parts.iter().enumerate() {
         match field(part, "type")? {
             "text" => run.push_str(field(part, "text")?),
-            "image_url" if !assistant => {
-                let image = part.get("image_url").ok_or_else(|| invalid("Missing image reference"))?;
-                if image.get("url").unwrap_or(image).as_str().is_none_or(str::is_empty) {
-                    return Err(invalid("Invalid image reference"));
+            // The server removes the URL after it decodes an image.
+            kind @ ("image_url" | "image") if matches!(field(msg, "role")?, "user" | "tool") => {
+                if kind == "image_url" {
+                    let image = part.get("image_url").ok_or_else(|| invalid("Missing image reference"))?;
+                    if image.get("url").unwrap_or(image).as_str().is_none_or(str::is_empty) {
+                        return Err(invalid("Invalid image reference"));
+                    }
                 }
                 w.text(&run)?;
                 run.clear();
@@ -148,6 +151,7 @@ pub(super) fn write<'a>(w: &mut Writer<'_>, messages: &'a [Value], declared: &mu
             let list = tools.as_list().ok_or_else(|| invalid("Expected tool declarations"))?;
             declared.add(list).map_err(|e| invalid(&e.to_string()))?;
             w.declare(tools, true)?;
+            w.extend_tools(list);
             if msg.get("content").is_none_or(Value::is_null) {
                 index += 1;
                 continue;

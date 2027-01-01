@@ -190,3 +190,7 @@ fn length_at_every_token_keeps_exactly_the_closed_calls() {
 
 #[path = "policy.rs"]
 mod cases;
+#[path = "compat.rs"]
+mod compat;
+#[path = "deltas.rs"]
+mod deltas;

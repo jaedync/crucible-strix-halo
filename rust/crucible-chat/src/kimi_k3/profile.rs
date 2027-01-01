@@ -117,18 +117,17 @@ impl Tokenizer {
         // Every rank is below the u32 vocabulary bound. Gaps are not added-token slots.
         let base_size = entries.values().max().copied().unwrap_or_default() + 1;
         let added = decoder(config, base_size, profile.vocab_size, &entries)?;
-        let special = |text: &str| {
-            added
-                .iter()
-                .find_map(|(&i, (s, flag))| (*flag && s == text).then_some(i))
-                .ok_or_else(|| invalid("Missing XTML special token"))
+        // Added-token special flags control decoding, not XTML syntax. The three
+        // delimiters have dedicated IDs even in profiles that mark them ordinary.
+        let marker = |text: &str| {
+            added.iter().find_map(|(&i, (s, _))| (s == text).then_some(i)).ok_or_else(|| invalid("Missing XTML marker"))
         };
-        let open = special("<|open|>")?;
-        let close = special("<|close|>")?;
-        let sep = special("<|sep|>")?;
-        let end = special("<|end_of_msg|>")?;
+        let open = marker("<|open|>")?;
+        let close = marker("<|close|>")?;
+        let sep = marker("<|sep|>")?;
+        let end = marker("<|end_of_msg|>")?;
         if let Some(id) = profile.media_id {
-            if id != special("<|media_pad|>")? {
+            if id != marker("<|media_pad|>")? {
                 return Err(invalid("Conflicting media mapping"));
             }
         }
@@ -170,7 +169,11 @@ impl Tokenizer {
         }
         Ok(out)
     }
-    pub(super) fn special(&self, id: u32) -> bool {
-        matches!(self.added.get(&id), Some((_, true)))
+    pub(super) fn control(&self, id: u32) -> bool {
+        id >= self.base_size
+            && ([self.open, self.close, self.sep].contains(&id)
+                || self.profile.stop_ids.contains(&id)
+                || self.profile.media_id == Some(id)
+                || matches!(self.added.get(&id), Some((_, true))))
     }
 }
