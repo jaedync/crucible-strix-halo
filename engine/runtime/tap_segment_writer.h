@@ -279,27 +279,23 @@ inline ScopedFd OpenDirNoFollow(const std::filesystem::path& path, bool create) 
   constexpr int kDirFlags = O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC;
   ScopedFd fd(::open("/", kDirFlags));
   if (!fd) ThrowErrno("open(/)");
-  ScopedFd parent;
-  bool made = false;
   for (const auto& part : abs) {
     const std::string s = part.string();
     if (s.empty() || s == "/" || s == ".") continue;
     if (s == "..") throw std::invalid_argument("Invalid parent traversal in path");
-    made = create && ::mkdirat(fd.fd, s.c_str(), 0700) == 0;
-    if (create && !made) {
+    if (create && ::mkdirat(fd.fd, s.c_str(), 0700) != 0) {
       if (errno != EEXIST) ThrowErrno("mkdirat");
       struct stat st {};
       if (::fstatat(fd.fd, s.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) ThrowErrno("fstatat");
       if (!S_ISDIR(st.st_mode)) throw std::invalid_argument("Expected a directory");
     }
-    // The name of a new folder survives a power loss only after an fsync of its parent.
-    if (made) SyncParentFolder(fd.fd);
+    // The name of a new folder survives a power loss only after an fsync of its parent. Another process can have made the
+    // folder, with a kill before its fsync.
+    if (create) SyncParentFolder(fd.fd);
     ScopedFd next(::openat(fd.fd, s.c_str(), kDirFlags));
     if (!next) ThrowErrno("openat(dir)");
-    parent = std::exchange(fd, std::move(next));
+    fd = std::move(next);
   }
-  // Another process can have made the last folder, with a kill before its fsync.
-  if (create && !made && parent) SyncParentFolder(parent.fd);
   return fd;
 }
 
@@ -325,10 +321,10 @@ inline uint64_t FileSize(int fd) {
   return static_cast<uint64_t>(st.st_size);
 }
 
-inline bool HasOneName(int fd) {
+inline bool HasName(int fd) {
   struct stat st {};
   if (::fstat(fd, &st) != 0) ThrowErrno("fstat");
-  return st.st_nlink == 1;
+  return st.st_nlink != 0;
 }
 
 inline void WriteAllAt(int fd, const uint8_t* data, size_t size, uint64_t offset) {
@@ -1034,6 +1030,7 @@ class TapSegmentWriter {
 
   // Drops the buffered records, truncates uncommitted tail bytes on the final committed segment, and removes an orphan
   // uncommitted segment and the staging file of a killed index publish. Then each record in CommittedEntries() is durable.
+  // A flush can throw after its index got its name. Its records are then committed: read CommittedEntries() before a retry.
   void Recover() {
     io_detail::ScopedFlock lock(dir_fd_.fd);
     active_seg_fd_.Close();
@@ -1239,7 +1236,7 @@ class TapSegmentWriter {
 
   void EnsureActiveSegmentLocked(uint32_t seg_num) {
     // Recover() of another writer removes a segment without committed records. The open file has no name after that.
-    if (active_seg_fd_ && active_seg_num_ == seg_num && io_detail::HasOneName(active_seg_fd_.fd)) return;
+    if (active_seg_fd_ && active_seg_num_ == seg_num && io_detail::HasName(active_seg_fd_.fd)) return;
     active_seg_fd_.Close();
     active_seg_fd_ = io_detail::OpenRegularAt(dir_fd_.fd, io_detail::SegmentFileName(seg_num), /*writable=*/true);
     active_seg_num_ = seg_num;
@@ -1353,7 +1350,7 @@ class TapSegmentWriter {
   // segment. Each case changes the name, the end or a header of the group.
   void VerifyBufferedEndLocked() const {
     const Tsv2IndexEntry& last = pending_.back().entry;
-    if (!io_detail::HasOneName(active_seg_fd_.fd) ||
+    if (!io_detail::HasName(active_seg_fd_.fd) ||
         io_detail::FileSize(active_seg_fd_.fd) != last.offset + last.size) {
       throw std::runtime_error("Buffered TSV2 records changed: another writer uses this store");
     }
@@ -1372,11 +1369,11 @@ class TapSegmentWriter {
     auto fd = io_detail::OpenRegularAt(dir_fd_.fd, io_detail::SegmentFileName(last.file_num), /*writable=*/true);
     const uint64_t size = io_detail::FileSize(fd.fd);
     if (size < end) throw std::runtime_error("Truncated committed record");
-    if (size > end) {
-      io_detail::FtruncateRetry(fd.fd, end);
-      io_detail::FdatasyncRetry(fd.fd);
-      ++stats_.fdatasync_calls;
-    }
+    if (size > end) io_detail::FtruncateRetry(fd.fd, end);
+    // An earlier cut of this tail can wait for its sync: a write cuts first and can fail, and a sync can fail. After a power loss
+    // the tail would be there again, and nobody cuts a segment that is not the last one.
+    io_detail::FdatasyncRetry(fd.fd);
+    ++stats_.fdatasync_calls;
   }
 
   void RemoveOrphanSegmentLocked(uint32_t seg_num) {

@@ -1,4 +1,5 @@
 """File boundaries for trace data, segments and replay artifacts (Linux)."""
+import errno
 import os
 import secrets
 import stat
@@ -8,20 +9,37 @@ from pathlib import Path
 from tools.leak_canary import CANARY_BYTES
 
 
+def _sync_names(fd):
+    try:
+        os.fsync(fd)
+    except OSError as error:
+        if error.errno != errno.EINVAL:  # a file system without an fsync for folders
+            raise
+
+
 @contextmanager
-def directory(path, *, create=False):
+def directory(path, *, create=False, sync_names=False):
+    """Open a folder without following links. The names of new folders become durable.
+
+    sync_names does this for each folder of the path: another process can have made one, with a kill
+    before its fsync.
+    """
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     root, *parts = Path(path).absolute().parts
     fd = os.open(root, flags)
     try:
         for part in parts:
+            made = False
             if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
+                    made = True
                 except FileExistsError:
                     # Another process can create the folder. Check its type in openat.
                     if not stat.S_ISDIR(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode):
                         raise ValueError("Expected a directory") from None
+            if made or sync_names:
+                _sync_names(fd)
             nxt = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt

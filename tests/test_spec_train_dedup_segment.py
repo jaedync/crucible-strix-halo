@@ -85,7 +85,7 @@ def test_recover_final_tail_respects_newer_commit(tmp_path, monkeypatch):
     stale.recover()
     assert stale.snapshot() == store.snapshot() and path.read_bytes() == committed
     stale.recover()
-    assert len(syncs) == 1
+    assert len(syncs) == 2  # an earlier cut of the tail can still wait for its sync
     path.write_bytes(committed[:-1])
     with pytest.raises(ValueError, match='Truncated'):
         stale.recover()
@@ -368,6 +368,51 @@ def test_interrupted_append_leaves_no_old_bytes_behind_new_header(tmp_path, monk
     with pytest.raises(TypeError, match='bytes-like'):
         store.append(turn(), np.zeros((1, 1, 1, 2, 20), dtype='<u2'), window=2)
     assert old[:8] not in (tmp_path / '00000000.tsv2').read_bytes()
+
+
+def test_rollover_makes_an_earlier_cut_durable(tmp_path, monkeypatch):
+    store = segment.Store(tmp_path, max_bytes=640)
+    full = tmp_path / '00000000.tsv2'
+    small, large = np.zeros((1, 1, 1, 2, 20), dtype='<u2'), np.zeros((1, 1, 1, 2, 50), dtype='<u2')
+    store.append(turn(), large, window=2)
+    durable = [full.stat().st_size]  # the size that a power loss leaves
+    sync = os.fdatasync
+
+    def watch(fd):
+        if os.path.samestat(os.fstat(fd), full.stat()):
+            durable.append(os.fstat(fd).st_size)
+        return sync(fd)
+
+    monkeypatch.setattr(os, 'fdatasync', watch)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, '_publish', lambda data: (_ for _ in ()).throw(OSError('publish')))
+        with pytest.raises(OSError, match='publish'):
+            store.append(turn(), small, window=2)
+    parts = segment._parts
+    with monkeypatch.context() as patch:
+        patch.setattr(segment, '_parts', lambda *args: (range(64), *parts(*args)[1:]))  # the write of a range fails
+        with pytest.raises(TypeError, match='bytes-like'):
+            store.append(turn(), small, window=2)
+    assert durable[-1] == 640 and full.stat().st_size == 384
+    store.append(turn(), large, window=2)
+    assert store.entries[-1].number == 1 and durable[-1] == 384
+
+
+def test_store_open_makes_folder_names_durable(tmp_path, monkeypatch):
+    synced = []
+    sync = os.fsync
+    monkeypatch.setattr(os, 'fsync', lambda fd: synced.append(os.readlink(f'/proc/self/fd/{fd}')) or sync(fd))
+    base = tmp_path.resolve()
+    folders = {str(base), str(base / 'new'), str(base / 'new/store')}
+    segment.Store(base / 'new/store')
+    assert folders <= set(synced)
+    # Another process made the folders and the index, and a kill came before its fsync.
+    synced.clear()
+    store = segment.Store(base / 'new/store')
+    assert folders <= set(synced)
+    synced.clear()
+    store.append(turn(), np.zeros((1, 1, 1, 2, 20), dtype='<u2'), window=2)
+    assert str(base) not in synced
 
 
 def test_unpublished_segment_is_replayed_at_same_offset(tmp_path, monkeypatch):

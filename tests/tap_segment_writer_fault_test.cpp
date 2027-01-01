@@ -249,6 +249,46 @@ void TestKilledWriteLeavesNoOldTail() {
   CHECK(Marks(tmp.path).empty());
 }
 
+void TestSealMakesEarlierCutDurable() {
+  TempDir tmp;
+  const fs::path full = tmp.path / "00000000.tsv2";
+  TapSegmentWriter writer(tmp.path, Group(1));
+  AppendMark(writer, 1, 50);
+  // The size that a power loss leaves: the one of the last fdatasync.
+  uint64_t durable = 384;
+  const auto watch = [&](const char* op, const std::string& file) {
+    if (std::string(op) == "fdatasync" && file.ends_with(full.filename().string())) durable = fs::file_size(full);
+    return 0;
+  };
+  // Record 2 has its bytes on the disk, and its publish fails. Then the next write cuts them and fails.
+  fault = [&](const char* op, const std::string& file) { return watch(op, file) + (std::string(op) == "renameat" ? EIO : 0); };
+  CHECK(Throws([&] { AppendMark(writer, 2); }, "renameat"));
+  CHECK(durable == 640);
+  fault = [&](const char* op, const std::string& file) { return watch(op, file) + (std::string(op) == "pwrite" ? ENOSPC : 0); };
+  TapSegmentWriter next(tmp.path, Group(1));
+  CHECK(Throws([&] { AppendMark(next, 3); }, "pwrite"));
+  CHECK(fs::file_size(full) == 384);
+  // The next record needs a new segment, so nobody cuts segment 0 after this.
+  fault = watch;
+  AppendMark(next, 4, 50);
+  CHECK((Marks(tmp.path) == List{1, 4}));
+  CHECK(durable == 384);
+
+  // The sync of a seal fails one time. The next Recover has nothing to cut, and still needs the sync.
+  TempDir again;
+  const fs::path last = again.path / "00000000.tsv2";
+  TapSegmentWriter one(again.path, Group(4)), two(again.path, Group(1));
+  AppendMark(two, 1);
+  AppendMark(one, 2);
+  fault = [](const char* op, const std::string&) { return std::string(op) == "fdatasync" ? EIO : 0; };
+  CHECK(Throws([&] { two.Recover(); }, "fdatasync"));
+  int syncs = 0;
+  fault = [&](const char* op, const std::string&) { return syncs += std::string(op) == "fdatasync", 0; };
+  two.Recover();
+  CHECK(syncs == 1 && fs::file_size(last) == 256);
+  fault = nullptr;
+}
+
 void TestFailedDataSyncNeedsRecover() {
   TempDir tmp;
   TapSegmentWriter writer(tmp.path, Group(4));
@@ -277,12 +317,39 @@ void TestFailedPublishDoesNotCommitLater() {
   };
   CHECK(Throws([&] { AppendMark(writer, 1); }, "pwrite"));
   fault = nullptr;
-  // The caller heard that record 1 failed. A retry must not give it two times.
+  // A retry without a look at the index can give record 1 two times.
   CHECK(Throws([&] { AppendMark(writer, 1); }, "Recover"));
   writer.Recover();
   AppendMark(writer, 1);
   CHECK(Marks(tmp.path) == List{1});
   CHECK(Files(tmp.path, ".pending-").empty());
+}
+
+void TestRecoverShowsGroupOfFailedSync() {
+  TempDir tmp;
+  TapSegmentWriter writer(tmp.path, Group(2));
+  AppendMark(writer, 1);
+  bool renamed = false;
+  fault = [&](const char* op, const std::string&) {
+    renamed |= std::string(op) == "renameat";
+    return renamed && std::string(op) == "fsync" ? EIO : 0;
+  };
+  CHECK(Throws([&] { AppendMark(writer, 2); }, "fsync"));
+  fault = nullptr;
+  // The index has its new name already. Recover makes it durable and shows the group, so the caller does not write it again.
+  writer.Recover();
+  CHECK(writer.CommittedEntries().size() == 2);
+  CHECK((Marks(tmp.path) == List{1, 2}));
+}
+
+void TestBackupLinkIsNotAnotherWriter() {
+  TempDir tmp, backup;
+  TapSegmentWriter writer(tmp.path, Group(4));
+  AppendMark(writer, 1);
+  fs::create_hard_link(tmp.path / "00000000.tsv2", backup.path / "00000000.tsv2");
+  AppendMark(writer, 2);
+  writer.Close();
+  CHECK((Marks(tmp.path) == List{1, 2}));
 }
 
 void TestFailedWriteKeepsBufferedRecords() {
@@ -341,6 +408,11 @@ void TestOpenSyncsFolders() {
   synced.clear();
   { TapSegmentWriter writer(base / "new" / "store"); }
   CHECK(synced.contains(base / "new") && synced.contains(base / "new" / "store"));
+  // A process was killed after it made a folder higher in the path.
+  fs::create_directory(base / "made");
+  synced.clear();
+  { TapSegmentWriter writer(base / "made" / "store"); }
+  CHECK(synced.contains(base) && synced.contains(base / "made"));
   // A parent on a file system without a directory fsync.
   fault = [&](const char* op, const std::string& file) { return std::string(op) == "fsync" && file == base ? EINVAL : 0; };
   { TapSegmentWriter writer(base / "other"); }
@@ -430,8 +502,11 @@ int main() {
       {"AppendOpensRemovedSegmentAgain", TestAppendOpensRemovedSegmentAgain},
       {"RolloverSealsAgainAtFlush", TestRolloverSealsAgainAtFlush},
       {"KilledWriteLeavesNoOldTail", TestKilledWriteLeavesNoOldTail},
+      {"SealMakesEarlierCutDurable", TestSealMakesEarlierCutDurable},
       {"FailedDataSyncNeedsRecover", TestFailedDataSyncNeedsRecover},
       {"FailedPublishDoesNotCommitLater", TestFailedPublishDoesNotCommitLater},
+      {"RecoverShowsGroupOfFailedSync", TestRecoverShowsGroupOfFailedSync},
+      {"BackupLinkIsNotAnotherWriter", TestBackupLinkIsNotAnotherWriter},
       {"FailedWriteKeepsBufferedRecords", TestFailedWriteKeepsBufferedRecords},
       {"KilledPublishLeavesNoStaging", TestKilledPublishLeavesNoStaging},
       {"OpenSyncsFolders", TestOpenSyncsFolders},
