@@ -1,7 +1,7 @@
 {
   "spec": "pluginShutdownPass.qnt",
   "quint": "0.33.1",
-  "syncCommit": "981e43dcd670d90fade5d73f5e226d5b8bdb05d1",
+  "syncCommit": "e8b64ac47d93d9894a3ee0427c11694db3eb62ef",
   "invariants": [
     "noUseAfterFree",
     "noDeadRequest",

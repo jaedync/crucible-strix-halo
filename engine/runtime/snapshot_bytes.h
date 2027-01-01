@@ -54,7 +54,7 @@ class SnapshotChunkPool {
         owner_failures_ = BackgroundDeviceFailures();
         stop_ = false;  // A new engine can use the pool without ever starting a reserve helper.
       }
-      if (CurrentFatalMode() == FatalMode::kExit) owner_failures_.reset();
+      if (CurrentFatalMode() == FatalMode::kExit) owner_failures_ = nullptr;
       pinned_limit_ = bytes;
       blocked_ = false;
     }
@@ -157,7 +157,7 @@ class SnapshotChunkPool {
   static SnapshotChunk Pin() { return Instance().PinChunk(); }
   void FreeChunk(SnapshotChunk chunk) noexcept {
     // Disk readers and writers have no C ABI scope. Use the owner's policy for their rollback and release.
-    std::shared_ptr<std::atomic_ulong> owner;
+    std::atomic_ulong* owner = nullptr;
     if (CurrentFatalMode() == FatalMode::kExit) {
       std::lock_guard lock(mutex_);
       owner = owner_failures_;
@@ -279,7 +279,7 @@ class SnapshotChunkPool {
   std::function<bool()> may_pin_;
   size_t reserve_ = 0;
   unsigned long helper_failures_ = 0;
-  std::shared_ptr<std::atomic_ulong> owner_failures_;
+  std::atomic_ulong* owner_failures_ = nullptr;
   bool stop_ = false, blocked_ = false, pinning_ = false, touch_pages_ = false;
 };
 
