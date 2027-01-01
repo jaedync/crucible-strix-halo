@@ -465,9 +465,16 @@ class Receiver {
           received_rows = next->snapshot->hist.size();
           std::lock_guard lock(mutex_);
           if (!ErasePromise(ticket, promise.generation)) throw std::runtime_error("PD credit cancelled");
-          seen_.emplace(ticket,next->expiry);
-          staged_.emplace(ticket,next);
-          base_=std::move(next);
+          // Claim reads seen_ as "already taken". A failed allocation must not leave a ticket there that no
+          // request can claim, so the staged state goes in first and comes out again when seen_ cannot grow.
+          const auto staged = staged_.emplace(ticket, next).first;
+          try {
+            seen_.emplace(ticket, next->expiry);
+          } catch (...) {
+            staged_.erase(staged);
+            throw;
+          }
+          base_ = std::move(next);
         });
         std::fprintf(stderr,"pd_received rows=%zu wire_ms=%.3f elapsed_ms=%.3f\n",
                      received_rows,stats.wire_ms,stats.elapsed_ms);

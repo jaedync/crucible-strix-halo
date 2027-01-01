@@ -10,8 +10,12 @@
 
 // ASan-safe std::malloc-forwarding OOM injector (same pattern as tail_incr_test.cpp).
 static thread_local long g_pd_fail_after = -1;
+// The same for one size only: the copy of a 64-character ticket.
+static thread_local long g_pd_fail_ticket_after = -1;
+constexpr size_t kTicketBytes = 65;
 [[gnu::noinline]] void* operator new(size_t bytes) {
   if (g_pd_fail_after >= 0 && g_pd_fail_after-- == 0) throw std::bad_alloc();
+  if (bytes == kTicketBytes && g_pd_fail_ticket_after >= 0 && g_pd_fail_ticket_after-- == 0) throw std::bad_alloc();
   if (void* p = std::malloc(bytes ? bytes : 1)) return p;
   throw std::bad_alloc();
 }
@@ -290,6 +294,40 @@ static void GeneratedReservations(pd::Receiver& receiver, size_t rows, size_t ch
   }
   receiver.Expire(now + 10min);
   assert(receiver.HeldBytes() == 0);
+}
+
+// The commit of a transfer adds its ticket to two indexes. An allocation that fails between them must leave neither:
+// the decoder then computes the prompt itself, in place of an error that says that the ticket was consumed.
+static void TestCommitOutOfMemory(pd::Config rx, pd::Config tx, const SequenceState& seq, size_t budget,
+                                  ServeRequest request, const ConversationSnapshot& source, size_t head,
+                                  const std::vector<float>& logits) {
+  const size_t rows = request.ids.size();
+  std::atomic<long> fail_at{0};
+  // The lookup runs on the receiver's thread, after the header and before the commit.
+  auto receiver = ListenForTest<pd::Receiver>(rx, seq, 4096, budget, rows, [&](std::span<const int>, const StateTenant&) {
+    g_pd_fail_ticket_after = fail_at;
+    return pd::BaseMatch{};
+  });
+  tx.port = rx.port;
+  int refused = 0;
+  for (bool delivered = false; !delivered; ++fail_at) {
+    assert(fail_at < 8);
+    request.pd_ticket.assign(64, char('0' + fail_at));
+    assert(receiver->ReserveTicket(request.pd_ticket, rows, false));
+    try {
+      pd::Publish(tx, request, source, head, 4096, 48, logits);
+      delivered = true;
+    } catch (const std::runtime_error&) {
+      ++refused;
+      // The sender can see the closed socket before the receiver drops the transfer.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (receiver->HeldBytes() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      assert(!receiver->HeldBytes());
+    }
+    assert(bool(receiver->Claim(request)) == delivered);
+  }
+  assert(refused >= 2);  // one for each index
 }
 
 static void TestExpiredTicketLocalPrefill(pd::Receiver& listener, ServeRequest request) {
@@ -1540,6 +1578,8 @@ int main() {
       assert(small->ReserveTicket(request.pd_ticket, n, false));
       assert(prior.expired());  // the sole idle delta base yielded its bytes
       small->Cancel(request.pd_ticket);
+
+      TestCommitOutOfMemory(rx, cfg, b, receive.bytes, request, *source, ConversationStateIO::HeadBytes(a), logits);
 
       // A claimed ticket is charged until the final reader leaves. The
       // receiver must not waste producer work when the next import cannot fit.
