@@ -1,4 +1,5 @@
 """Synthetic wire vectors and prefix, crash and prefetch invariants."""
+import errno
 import os
 import random
 import struct
@@ -413,6 +414,19 @@ def test_store_open_makes_folder_names_durable(tmp_path, monkeypatch):
     synced.clear()
     store.append(turn(), np.zeros((1, 1, 1, 2, 20), dtype='<u2'), window=2)
     assert str(base) not in synced
+    synced.clear()
+    store.recover()  # it shows the index of another process
+    assert synced == [str(base / 'new/store')]
+
+
+def test_store_opens_on_a_file_system_without_folder_fsync(tmp_path, monkeypatch):
+    segment.Store(tmp_path).append(turn(), np.zeros((1, 1, 1, 2, 20), dtype='<u2'), window=2)
+
+    def refuse(fd):
+        raise OSError(errno.EINVAL, 'Invalid argument')
+
+    monkeypatch.setattr(os, 'fsync', refuse)
+    assert segment.Store(tmp_path)[0].trace == turn()
 
 
 def test_unpublished_segment_is_replayed_at_same_offset(tmp_path, monkeypatch):

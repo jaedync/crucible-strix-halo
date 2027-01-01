@@ -34,7 +34,7 @@ from pathlib import Path
 import numpy as np
 
 from . import dct
-from .files import atomic, directory, exact, regular, reject_canary
+from .files import atomic, directory, exact, regular, reject_canary, sync_folder
 
 CAP = 4 << 30
 MAX_INDEX = 64 << 20
@@ -216,7 +216,7 @@ class Store:
                 self._publish(INDEX)
             else:
                 # The process that renamed this index can be killed before its fsync of the folder.
-                os.fsync(fd)
+                sync_folder(fd)
             self._refresh()
 
     def _refresh(self):
@@ -248,10 +248,12 @@ class Store:
         """Discard the final uncommitted tail without appending another record."""
         with directory(self.folder) as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            # A different writer can publish a new commit after this store opens.
+            # A different writer can publish a new commit after this store opens, with a
+            # kill before its fsync of the folder.
             self._refresh()
             if self.entries:
                 self._seal_previous()
+            sync_folder(fd)
 
     def _publish(self, data):
         with atomic(self.index) as stream:

@@ -350,6 +350,22 @@ void TestBackupLinkIsNotAnotherWriter() {
   AppendMark(writer, 2);
   writer.Close();
   CHECK((Marks(tmp.path) == List{1, 2}));
+
+  // The link of the backup stays when Recover of another writer removes the segment from the store.
+  TempDir other;
+  TapSegmentWriter one(other.path, Group(4)), two(other.path, Group(4));
+  AppendMark(one, 1);
+  fs::create_hard_link(other.path / "00000000.tsv2", backup.path / "removed.tsv2");
+  two.Recover();
+  CHECK(Throws([&] { one.Flush(); }, "Buffered TSV2 records changed"));
+  one.Recover();
+  AppendMark(one, 2);
+  fs::create_hard_link(other.path / "00000000.tsv2", backup.path / "replaced.tsv2");
+  two.Recover();
+  AppendMark(two, 2);  // the same record in another file of the same name
+  CHECK(Throws([&] { one.Flush(); }, "Buffered TSV2 records changed"));
+  two.Flush();
+  CHECK(Marks(other.path) == List{2});
 }
 
 void TestFailedWriteKeepsBufferedRecords() {

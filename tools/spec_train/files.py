@@ -9,7 +9,8 @@ from pathlib import Path
 from tools.leak_canary import CANARY_BYTES
 
 
-def _sync_names(fd):
+def sync_folder(fd):
+    """Make the names in a folder durable."""
     try:
         os.fsync(fd)
     except OSError as error:
@@ -39,7 +40,7 @@ def directory(path, *, create=False, sync_names=False):
                     if not stat.S_ISDIR(os.stat(part, dir_fd=fd, follow_symlinks=False).st_mode):
                         raise ValueError("Expected a directory") from None
             if made or sync_names:
-                _sync_names(fd)
+                sync_folder(fd)
             nxt = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt

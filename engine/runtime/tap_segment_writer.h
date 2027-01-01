@@ -321,12 +321,6 @@ inline uint64_t FileSize(int fd) {
   return static_cast<uint64_t>(st.st_size);
 }
 
-inline bool HasName(int fd) {
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) ThrowErrno("fstat");
-  return st.st_nlink != 0;
-}
-
 inline void WriteAllAt(int fd, const uint8_t* data, size_t size, uint64_t offset) {
   size_t done = 0;
   while (done < size) {
@@ -1234,9 +1228,17 @@ class TapSegmentWriter {
     return {number, end};
   }
 
+  // Recover() of another writer removes a segment without committed records, and a new file can take its name. The link count does
+  // not show this when a backup has a hard link to the old file.
+  bool ActiveSegmentIsInStoreLocked() const {
+    struct stat open_file {}, named_file {};
+    if (::fstat(active_seg_fd_.fd, &open_file) != 0) io_detail::ThrowErrno("fstat");
+    return tsv2_detail::ExistsAtNoFollow(dir_fd_.fd, io_detail::SegmentFileName(active_seg_num_), &named_file) &&
+           open_file.st_dev == named_file.st_dev && open_file.st_ino == named_file.st_ino;
+  }
+
   void EnsureActiveSegmentLocked(uint32_t seg_num) {
-    // Recover() of another writer removes a segment without committed records. The open file has no name after that.
-    if (active_seg_fd_ && active_seg_num_ == seg_num && io_detail::HasName(active_seg_fd_.fd)) return;
+    if (active_seg_fd_ && active_seg_num_ == seg_num && ActiveSegmentIsInStoreLocked()) return;
     active_seg_fd_.Close();
     active_seg_fd_ = io_detail::OpenRegularAt(dir_fd_.fd, io_detail::SegmentFileName(seg_num), /*writable=*/true);
     active_seg_num_ = seg_num;
@@ -1347,10 +1349,10 @@ class TapSegmentWriter {
   }
 
   // Another writer can take the lock between two calls. It writes from the start of the buffered group, or it removes their
-  // segment. Each case changes the name, the end or a header of the group.
+  // segment. Each case changes the file behind the name, its end or a header of the group.
   void VerifyBufferedEndLocked() const {
     const Tsv2IndexEntry& last = pending_.back().entry;
-    if (!io_detail::HasName(active_seg_fd_.fd) ||
+    if (!ActiveSegmentIsInStoreLocked() ||
         io_detail::FileSize(active_seg_fd_.fd) != last.offset + last.size) {
       throw std::runtime_error("Buffered TSV2 records changed: another writer uses this store");
     }
