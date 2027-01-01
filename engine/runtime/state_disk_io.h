@@ -124,7 +124,7 @@ std::string StateDisk<Snapshot>::WriteBlock(const Snapshot& snapshot, const Stat
   if (header.sums != entry.sums) return "digest";
   if (const int error = WriteAligned(file.Get(), BuildBlockHeader(header))) return StateIoReason(error);
   // Reserve tracking slot before rename so marking it published cannot throw after the file has its name.
-  const size_t slot = written.Prepare(name);
+  const size_t slot = written.Prepare(name, header.FileBytes());
   if (const int error = file.Publish(name)) return StateIoReason(error);
   written.MarkPublished(slot);
   Charge(header.FileBytes());
@@ -161,7 +161,7 @@ std::string StateDisk<Snapshot>::WriteStateFile(const Snapshot& snapshot, const 
   });
   if (!failed.empty()) return failed;
   const auto header = BuildStateHeader(options_.identity, meta, snapshot, options_.block_rows, entries, rest, sums);
-  const size_t slot = written.Prepare(meta.name);
+  const size_t slot = written.Prepare(meta.name, meta.file_bytes);
   int error = WriteAligned(file.Get(), header);
   if (!error) {
     error = file.Publish(meta.name);
@@ -309,7 +309,7 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
   }
   // The folders of other identities leave before any own state (TrimOthers), so their space counts as free here.
   // A write that a later check refuses can still remove them: no state of this process is lost (state_siblings.h).
-  TrimOthers(write_bytes, false);
+  TrimOthers(write_bytes, false, &meta);
   // The space of files that eviction would free counts toward the free space (files of earlier evictions leave first).
   Unlink();
   if (StateBytesAdd(options_.free_space(), EvictableBytes(write_bytes, meta)) <
@@ -329,9 +329,9 @@ std::string StateDisk<Snapshot>::AdmitWriteSpace(const StateMeta& meta, uint64_t
     PrintEvictions print{*this};  // before the lock, so it ends after it
     // Step 5. Pinned and bad blocks cannot leave, so the room must be there without them.
     std::lock_guard lock(mutex_);
-    const uint64_t others = siblings_->Bytes();
-    if (StateBytesOver(options_.budget, bytes_, others, write_bytes) &&
-        StateBytesOver(options_.budget, bytes_ - std::min(bytes_, Evictable(meta)), others, write_bytes))
+    const uint64_t others = siblings_->Bytes(), own = bytes_ - ReplacedBytes(meta);
+    if (StateBytesOver(options_.budget, own, others, write_bytes) &&
+        StateBytesOver(options_.budget, own - std::min(own, Evictable(meta)), others, write_bytes))
       return "result=refused reason=budget";
     if (!MakeRoom(write_bytes, &meta, &print.evicted)) return "result=refused reason=budget";
   }
@@ -362,6 +362,8 @@ bool StateDisk<Snapshot>::CommitWriteIndex(StateMeta& meta, const std::vector<St
   std::map<std::string, StateMeta> new_entry;
   new_entry.emplace(meta.name, meta);
   StateMeta& committed = new_entry.begin()->second;
+
+  const KeptList replaced = Replaced(meta);  // each of these files has the new bytes now
 
   // Pre-compute Prune candidates, ladder rungs, and victim iterators without mutating any existing StateMeta::rung.
   using IndexIt = typename std::map<std::string, StateMeta>::iterator;
@@ -395,6 +397,12 @@ bool StateDisk<Snapshot>::CommitWriteIndex(StateMeta& meta, const std::vector<St
 
   // Phase 2 (point of no return): every allocation succeeded above. Nothing below allocates or throws.
   written.Keep();
+  for (const auto& it : replaced) {
+    bytes_ -= it->second.file_bytes;
+    blocks_.erase(it);
+  }
+  unsized_.erase(committed.name);
+  for (const auto& name : committed.blocks) unsized_.erase(name);
   while (!new_blocks.empty()) {
     auto node = new_blocks.extract(new_blocks.begin());
     const uint64_t fb = node.mapped().file_bytes;

@@ -7,6 +7,7 @@
 #include "../engine/layers/persistent_gdn.h"
 
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -398,7 +399,8 @@ int main() {
     assert(PersistentGdnResidentBlocks(120, (32 << 10) + 1) == 60);
     assert(PersistentGdnResidentBlocks(168, 64 << 10) == 40);
     assert(PersistentGdnResidentBlocks(168, (128 << 10) + 1) == 0);
-    checks += 2;
+    for (const int registers : {257, INT_MAX}) assert(PersistentGdnResidentBlocks(registers, 0) == 0);  // no wave has so many
+    checks += 3;
   }
 
   std::cout << "persistent_decode: " << checks << " CPU checks PASS\n";

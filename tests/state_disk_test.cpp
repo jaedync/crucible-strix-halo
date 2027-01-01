@@ -1,4 +1,5 @@
 // NVMe tier for conversation states (engine/runtime/state_disk.h): format, index, writer, reader, budgets, privacy.
+#undef _FORTIFY_SOURCE  // this file defines pread, which the fortified headers define too
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -171,6 +172,9 @@ extern "C" int fstatat(int dir, const char* name, struct stat* out, int flags) n
   }
   return int(::syscall(SYS_newfstatat, dir, name, out, flags));
 }
+// A test with hundreds of writes and no power cut does not wait for the disk.
+std::atomic<bool> sync_skipped = false;
+extern "C" int fsync(int fd) { return sync_skipped ? 0 : int(::syscall(SYS_fsync, fd)); }
 extern "C" ssize_t pread(int fd, void* data, size_t bytes, off_t offset) {
   if (preads_left >= 0 && preads_left.fetch_sub(1) == 0) { ++preads_failed; errno = pread_fault; return -1; }
   return ::syscall(SYS_pread64, fd, data, bytes, offset);
@@ -3187,6 +3191,10 @@ struct TwoStateTier {
     assert(meta && StageWait(disk, *meta).state == StageState::Ready);
     Equal(*disk.Ready(prompt, Policy(), false, Any).snapshot, want);
   }
+  // The files that one unreadable file keeps: a shared block keeps both states and each block that they can list.
+  std::string KeptFiles(const fs::path& path) const {
+    return "state_disk rebuild kept_files=" + std::string(path == shared_block ? "5" : "2") + " reason=io errno=";
+  }
 };
 
 // An open error of a start (EACCES here, EMFILE or EIO in service) says nothing about the file, so no good file leaves.
@@ -3196,10 +3204,11 @@ void RebuildKeepsUnreadableFiles() {
   for (const auto& path : {tier.shared_block, tier.private_block, tier.longer_state}) {
     {
       ScopedChmod guard(path, 0000, 0600);
+      tier.logs.lines.clear();
       Disk disk(tier.options);
       assert(fs::exists(path) && DiskFileBytes(tier.dir) == tier.bytes && disk.Bytes() == tier.bytes);
-      assert(disk.Entries() == (path == tier.shared_block ? 0 : 1));
-      assert(tier.logs.Has("state_disk rebuild kept_files=") && tier.logs.Has(" reason=io errno=13"));
+      assert(disk.Entries() == (path == tier.shared_block ? 0 : 1) && disk.Blocks() == 3);
+      assert(tier.logs.Has(tier.KeptFiles(path) + "13") && tier.logs.Has(" blocks=3 bytes="));
     }
     Disk recovered(tier.options);
     assert(recovered.Entries() == 2 && recovered.Blocks() == 3 && recovered.Bytes() == tier.bytes);
@@ -3217,7 +3226,9 @@ void RebuildKeepsFilesAfterIoErrors() {
     for (const long fstats : {-1, 0, 1}) {
       fstats_left = fstats;
       stat_fault_name = path.filename();
+      tier.logs.lines.clear();
       { Disk disk(tier.options); assert(disk.Entries() == (path == tier.shared_block ? 0 : 1)); }
+      assert(tier.logs.Has(tier.KeptFiles(path) + (fstats ? "5" : "1")));  // the open reports EPERM
       assert(fstats_left == -1 && stat_fault_name.empty() == (fstats >= 0));
       stat_fault_name.clear();
       assert(DiskFileBytes(tier.dir) == tier.bytes);
@@ -3338,6 +3349,29 @@ void UnreadableFilesYieldToTheCap() {
   }
 }
 
+// A write that replaces unreadable blocks and needs more room than they have: the cap holds, so a block that it replaces is
+// not room twice. (The order of the names depends on the tokens.)
+void ReplacedFilesAreNotRoomTwice() {
+  if (::geteuid() == 0) return;
+  for (int salt = 1; salt <= 6; ++salt) {
+    TwoStateTier tier("unreadable-room", salt);
+    tier.options.budget = tier.bytes;
+    const auto between = tier.Snapshot(300);
+    {
+      std::optional<Disk> disk;
+      {
+        ScopedChmod guard(tier.shared_block, 0000, 0600);
+        disk.emplace(tier.options);
+      }
+      Spill(*disk, between);
+      assert(disk->Drain(kDrainS) && disk->Entries() == 1);
+      assert(disk->Bytes() <= tier.options.budget && disk->Bytes() == DiskFileBytes(tier.dir));
+      tier.Reads(*disk, *between);
+    }
+    fs::remove_all(tier.dir);
+  }
+}
+
 // A write of a state that the start could not read: a refusal keeps each file, and a success counts each file once.
 void UnreadableStateIsWrittenAgain() {
   if (::geteuid() == 0) return;
@@ -3364,6 +3398,83 @@ void UnreadableStateIsWrittenAgain() {
   Disk recovered(tier.options);
   assert(recovered.Entries() == 2 && recovered.Blocks() == 3 && recovered.Bytes() == tier.bytes);
   tier.Reads(recovered, *tier.longer);
+}
+
+// A write of a state that the start could not read fails at each point in turn: an I/O error at each chunk, then no memory at
+// each allocation. Every state of the disk is still there for the next start, also the one that shares its blocks, and no
+// other file leaves to make room for a file that only takes the place of one. The count matches the disk all the time.
+void FailedWriteKeepsUnreadableFiles() {
+  if (::geteuid() == 0) return;
+  const SpareAllocations spare;
+  TwoStateTier tier("unreadable-failed");
+  const fs::path other = OtherFolder(tier.options.root, '1', 4096, 3600) / (std::string(64, '1') + ".state");
+  tier.options.budget = tier.bytes + fs::file_size(other);
+  tier.options.io_threads = 1;
+  long chunks = -1, allocations = -1;
+  tier.options.io_fault = [&](const void*) { return chunks-- == 0 ? EIO : 0; };
+  tier.options.before_write = [&] { allocations_left = allocations; };
+  const auto names = TierNames(tier.dir);
+  const auto start = [&] {
+    ScopedChmod guard(tier.shared_block, 0000, 0600);
+    auto disk = std::make_unique<Disk>(tier.options);
+    assert(disk->Entries() == 0 && disk->Bytes() == DiskFileBytes(tier.dir));
+    return disk;
+  };
+  const auto write = [&](Disk& disk) {
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS));
+    allocations_left = -1;
+    assert(TierNames(tier.dir) == names && disk.Bytes() == DiskFileBytes(tier.dir) && fs::exists(other));
+    return disk.Entries() == 1;
+  };
+  const auto recover = [&] {
+    chunks = allocations = -1;
+    Disk disk(tier.options);
+    assert(disk.Entries() == 2 && disk.Blocks() == 3 && disk.Bytes() == tier.bytes);
+    tier.Reads(disk, *tier.longer);
+    const auto meta = disk.Best(tier.shorter->hist, Policy(), false, Any);
+    assert(meta && StageWait(disk, *meta).state == StageState::Ready);
+    Equal(*disk.Ready(tier.shorter->hist, Policy(), false, Any).snapshot, *tier.shorter);
+  };
+  for (long good = 0;; ++good) {
+    auto disk = start();
+    chunks = good;
+    const bool written = write(*disk);
+    assert(written == (good >= 4));  // 3 blocks, then the state file
+    disk.reset();
+    recover();
+    if (written) break;
+  }
+  {
+    const auto disk = start();
+    sync_skipped = true;
+    for (allocations = 0; !write(*disk);) ++allocations;
+    sync_skipped = false;
+    assert(allocations > 50 && disk->Blocks() == 3);
+  }
+  recover();
+  // The unreadable block was damaged too. The refused write replaced it with a good one, so the next start reads both states.
+  fs::resize_file(tier.shared_block, fs::file_size(tier.shared_block) + 4096);
+  tier.options.budget += 4096;
+  {
+    const auto disk = start();
+    chunks = 3;
+    assert(!write(*disk));
+  }
+  recover();
+  // Without metadata the file has no entry, but a refused write still leaves a file at its name.
+  stat_fault_name = tier.shared_block.filename();
+  {
+    Disk disk(tier.options);
+    stat_fault_name.clear();
+    chunks = 3;
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 0 && TierNames(tier.dir) == names);
+    chunks = -1;
+    Spill(disk, tier.longer);
+    assert(disk.Drain(kDrainS) && disk.Entries() == 1 && disk.Bytes() == DiskFileBytes(tier.dir));
+  }
+  recover();
 }
 
 // CRU-H9: OOM-countdown sweep across PrepareWriteBlocks (pins/held), WriteBlock, WriteStateFile (written tracking),
@@ -3865,6 +3976,8 @@ int main(int argc, char** argv) {
     else if (name == "RebuildKeepsUnreadableFiles") RebuildKeepsUnreadableFiles();
     else if (name == "RebuildKeepsFilesAfterIoErrors") RebuildKeepsFilesAfterIoErrors();
     else if (name == "UnreadableStateIsWrittenAgain") UnreadableStateIsWrittenAgain();
+    else if (name == "FailedWriteKeepsUnreadableFiles") FailedWriteKeepsUnreadableFiles();
+    else if (name == "ReplacedFilesAreNotRoomTwice") ReplacedFilesAreNotRoomTwice();
     else if (name == "RebuildWithoutMemoryKeepsFiles") RebuildWithoutMemoryKeepsFiles();
     else if (name == "UnreadableFilesYieldToTheCap") UnreadableFilesYieldToTheCap();
     else if (name == "ReadRefusesLinksAndPipes") ReadRefusesLinksAndPipes();
@@ -3906,6 +4019,8 @@ int main(int argc, char** argv) {
   RebuildWithoutMemoryKeepsFiles();
   UnreadableFilesYieldToTheCap();
   UnreadableStateIsWrittenAgain();
+  FailedWriteKeepsUnreadableFiles();
+  ReplacedFilesAreNotRoomTwice();
   ReadRefusesLinksAndPipes();
   WriteLedgerIsARegularFile();
   SpaceChecksSaturate();

@@ -66,105 +66,138 @@ size_t StateDisk<Snapshot>::PruneOtherIdentities() {
 // A state that lists a missing or other block, a block that no state lists, a damaged or foreign file and a
 // temporary file leave.
 // A file that this start cannot read (no free descriptor, an I/O error, no memory) can be good, so it stays for the next
-// start. The states that list it and the blocks that it can list stay too. Each of them is an entry of blocks_ with the key
-// kStateKept + name: a path of the same file that no state, read or write looks up. So its bytes count, and MakeRoom takes it
-// before a state that this process can use.
-inline constexpr char kStateKept[] = "./";
+// start. The states that list it and the blocks that it can list stay too. Each of them is an entry of blocks_ (kStateKept).
+// So its bytes count, and MakeRoom takes it before a state that this process can use.
 template<class Snapshot>
 typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
-  RebuildCounts counts;
+  FolderScan scan;
+  ListFolder(scan);
+  IndexBlocks(scan);
+  IndexStates(scan);
+  for (auto it = blocks_.begin(); it != blocks_.end();) {
+    if (it->second.refs) { bytes_ += it->second.file_bytes; ++it; continue; }
+    if (scan.kept_state) {  // the state can list this block
+      scan.kept.emplace(it->first, it->second.file_bytes);
+    } else {
+      ++scan.counts.orphans;
+      RemoveFile(it->first);
+    }
+    it = blocks_.erase(it);
+  }
+  for (const auto& [name, bytes] : scan.kept) blocks_[kStateKept + name].file_bytes = bytes, bytes_ += bytes;
+  // The rung marks live in memory only: each branch tip marks its rungs again before the start evicts.
+  if (options_.ladder)
+    for (const auto& [name, meta] : index_)
+      if (!meta.superseded) MarkRungs(meta, OlderOf(meta, false), false);
+  MakeRoom(0, nullptr);
+  if (scan.unread) {
+    const auto left = std::count_if(blocks_.begin(), blocks_.end(), [](const auto& it) { return it.first.starts_with(kStateKept); });
+    Log("state_disk rebuild kept_files=" + std::to_string(size_t(left) + unsized_.size()) +
+        " reason=" + StateIoReason(scan.unread));
+  }
+  return scan.counts;
+}
+
+// The files of the tier in dir_, with their metadata.
+template<class Snapshot>
+void StateDisk<Snapshot>::ListFolder(FolderScan& scan) {
   std::vector<std::string> names;
   if (const int error = StateFolderNames(dir_fd_.Get(), names))
     throw std::system_error(error, std::generic_category(), "cannot read the state directory");
-  struct StateFile { std::pair<time_t, long> modified; std::string name; uint64_t bytes; };
-  std::vector<StateFile> states;
-  std::vector<std::pair<std::pair<time_t, long>, std::string>> order;  // by modification time: seconds, ns
-  // The headers of a tier are thousands of small reads, so threads open and check the files. This thread then applies the
-  // results in the order of the names.
-  const auto read_all = [this](size_t count, const auto& read) {
-    const std::string failed = StateParallel(count, options_.io_threads, [&](size_t index, StateBounce&) -> std::string {
-      read(index);
-      return "";
-    });
-    if (!failed.empty()) throw std::runtime_error("cannot read the state directory: " + failed);
-  };
-  // Kept: the file is unreadable now, or it is a state with such a block.
-  enum class Header { Kept, Broken, Valid };
-  std::atomic<int> unread = 0;  // the errno of a file that is unreadable now
-  // `parse` throws the same exception for bad bytes and for a failed read, but only a failed read sets errno. (An interrupted
-  // read leaves EINTR and runs again.) The caller checked the kind and the owner of the file, so here EPERM is a failed fstat.
-  const auto read_header = [&](const std::string& name, const auto& parse) {
-    const StateFd fd = StateOpen(dir_fd_.Get(), name, O_RDONLY);
-    if (const int error = fd.Valid() ? 0 : errno) {
-      if (StateFileGone(error) && error != EPERM) return Header::Broken;
-      unread = error;
-      return Header::Kept;
-    }
-    errno = 0;
-    try {
-      parse(fd.Get());
-      return Header::Valid;
-    } catch (const std::bad_alloc&) {
-      unread = ENOMEM;
-      return Header::Kept;
-    } catch (const std::exception&) {
-      const int error = errno;
-      if (!error || error == EINTR) return Header::Broken;
-      unread = error;
-      return Header::Kept;
-    }
-  };
-  std::map<std::string, uint64_t> kept;  // name -> bytes (0: unknown)
-  bool kept_state = false;
-  struct Other { std::string name; bool block; uint64_t bytes; Header status = Header::Broken; BlockMeta meta{}; };
-  std::vector<Other> others;  // block files, and temporary files that leave
   struct stat info{};
   for (const auto& name : names) {
     // Only a regular file of this user is a file of the tier. A link, a pipe or a folder at such a name stays: the tier did
     // not make it, and its target can be a file of the user.
     if (!StateTierFileName(StateFolderKind::Slots, name)) continue;
+    const bool state = name.ends_with(".state");
     if (::fstatat(dir_fd_.Get(), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
       const int error = errno;
       if (StateFileGone(error)) continue;
-      unread = error;
-      kept.emplace(name, 0);  // it can be a file of the user, so it never gets an entry, and the tier never removes it
-      kept_state |= name.ends_with(".state");
+      scan.unread = error;
+      unsized_.insert(name);
+      scan.kept_state |= state;
       continue;
     }
     if (!S_ISREG(info.st_mode) || info.st_uid != ::geteuid()) continue;
-    const uint64_t bytes = uint64_t(info.st_size);
-    if (name.ends_with(".state")) {
-      states.push_back({{info.st_mtim.tv_sec, info.st_mtim.tv_nsec}, name, bytes});
-      continue;
-    }
-    others.push_back({name, name.ends_with(".block"), bytes});
+    const std::pair modified{info.st_mtim.tv_sec, info.st_mtim.tv_nsec};
+    (state ? scan.states : scan.others).push_back({name, uint64_t(info.st_size), modified});
   }
-  read_all(others.size(), [&](size_t index) {
-    Other& other = others[index];
-    if (!other.block) return;
-    other.status = read_header(other.name, [&](int fd) {
-      const auto header = OpenBlock(other.name, fd);
-      other.meta = BlockMeta{header.payload, header.FileBytes()};
+}
+
+// The headers of a tier are thousands of small reads, so threads open and check the files. The caller then applies the
+// results in the order of the names.
+template<class Snapshot>
+template<class ReadOne>
+void StateDisk<Snapshot>::ReadHeaders(size_t count, const ReadOne& read_one) const {
+  const std::string failed = StateParallel(count, options_.io_threads, [&](size_t index, StateBounce&) -> std::string {
+    read_one(index);
+    return "";
+  });
+  if (!failed.empty()) throw std::runtime_error("cannot read the state directory: " + failed);
+}
+
+// `parse` throws the same exception for bad bytes and for a failed read, but only a failed read sets errno. (An interrupted
+// read leaves EINTR and runs again.) ListFolder checked the kind and the owner of the file, so here EPERM is a failed fstat.
+template<class Snapshot>
+template<class Parse>
+typename StateDisk<Snapshot>::HeaderRead StateDisk<Snapshot>::ReadHeader(FolderScan& scan, const std::string& name,
+                                                                         const Parse& parse) const {
+  const StateFd fd = StateOpen(dir_fd_.Get(), name, O_RDONLY);
+  if (const int error = fd.Valid() ? 0 : errno) {
+    if (StateFileGone(error) && error != EPERM) return HeaderRead::Broken;
+    scan.unread = error;
+    return HeaderRead::Kept;
+  }
+  errno = 0;
+  try {
+    parse(fd.Get());
+    return HeaderRead::Valid;
+  } catch (const std::bad_alloc&) {
+    scan.unread = ENOMEM;
+    return HeaderRead::Kept;
+  } catch (const std::exception&) {
+    const int error = errno;
+    if (!error || error == EINTR) return HeaderRead::Broken;
+    scan.unread = error;
+    return HeaderRead::Kept;
+  }
+}
+
+// Every readable block gets an entry without references. The temporary files leave here too.
+template<class Snapshot>
+void StateDisk<Snapshot>::IndexBlocks(FolderScan& scan) {
+  struct Parsed { HeaderRead status = HeaderRead::Broken; BlockMeta meta{}; };
+  std::vector<Parsed> parsed(scan.others.size());
+  ReadHeaders(parsed.size(), [&](size_t index) {
+    const std::string& name = scan.others[index].name;
+    if (!name.ends_with(".block")) return;
+    parsed[index].status = ReadHeader(scan, name, [&](int fd) {
+      const auto header = OpenBlock(name, fd);
+      parsed[index].meta = BlockMeta{header.payload, header.FileBytes()};
     });
   });
-  for (const auto& other : others) {
-    if (other.status == Header::Kept) {
-      kept.emplace(other.name, other.bytes);
-      continue;
+  for (size_t index = 0; index < parsed.size(); ++index) {
+    const auto& file = scan.others[index];
+    if (parsed[index].status == HeaderRead::Kept) {
+      scan.kept.emplace(file.name, file.bytes);
+    } else if (parsed[index].status == HeaderRead::Valid) {
+      blocks_[file.name] = parsed[index].meta;
+    } else {
+      scan.counts.broken += file.name.ends_with(".block");
+      RemoveFile(file.name);
     }
-    if (other.status == Header::Valid) {
-      blocks_[other.name] = other.meta;
-      continue;
-    }
-    counts.broken += other.block;
-    RemoveFile(other.name);
   }
-  struct Parsed { Header status; StateMeta meta; std::vector<uint64_t> payloads; };  // payloads: the bytes of each listed block
-  std::vector<Parsed> parsed(states.size());
-  read_all(states.size(), [&](size_t index) {
-    const std::string& name = states[index].name;
+}
+
+// Every readable state with all its blocks goes into the index, and its blocks get their references.
+template<class Snapshot>
+void StateDisk<Snapshot>::IndexStates(FolderScan& scan) {
+  struct Parsed { HeaderRead status; StateMeta meta; std::vector<uint64_t> payloads; };  // payloads: the bytes of each listed block
+  std::vector<Parsed> parsed(scan.states.size());
+  ReadHeaders(parsed.size(), [&](size_t index) {
+    const std::string& name = scan.states[index].name;
     auto& result = parsed[index];
-    result.status = read_header(name, [&](int fd) {
+    result.status = ReadHeader(scan, name, [&](int fd) {
       const auto [bytes, size] = ReadFront(fd, true);
       auto header = ParseStateHeader(bytes.get(), size, false);
       if (header.identity != options_.identity || header.meta.file_bytes != FileSize(fd) ||
@@ -180,24 +213,25 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
       }
     });
   });
-  for (size_t index = 0; index < states.size(); ++index) {
-    const auto& [modified, name, file_bytes] = states[index];
+  std::vector<std::pair<std::pair<time_t, long>, std::string>> order;  // by modification time: seconds, ns
+  for (size_t index = 0; index < parsed.size(); ++index) {
+    const auto& [name, file_bytes, modified] = scan.states[index];
     auto& [status, meta, payloads] = parsed[index];
     // A missing or other block breaks the state, also when a different block is unreadable. (Without memory for the whole
     // header, `payloads` is the shorter list.)
-    for (size_t i = 0; status != Header::Broken && i < payloads.size(); ++i) {
+    for (size_t i = 0; status != HeaderRead::Broken && i < payloads.size(); ++i) {
       const auto found = blocks_.find(meta.blocks[i]);
-      if (kept.contains(meta.blocks[i])) status = Header::Kept;
-      else if (found == blocks_.end() || found->second.payload != payloads[i]) status = Header::Broken;
+      if (scan.kept.contains(meta.blocks[i]) || unsized_.contains(meta.blocks[i])) status = HeaderRead::Kept;
+      else if (found == blocks_.end() || found->second.payload != payloads[i]) status = HeaderRead::Broken;
     }
-    if (status == Header::Broken) {
-      ++counts.broken;
+    if (status == HeaderRead::Broken) {
+      ++scan.counts.broken;
       RemoveFile(name);
       continue;
     }
-    if (status == Header::Kept) {
-      kept.emplace(name, file_bytes);
-      kept_state = true;
+    if (status == HeaderRead::Kept) {
+      scan.kept.emplace(name, file_bytes);
+      scan.kept_state = true;
       continue;
     }
     for (const auto& block : meta.blocks) ++blocks_.at(block).refs;
@@ -205,30 +239,8 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
     Insert(std::move(meta));
     order.push_back({modified, name});
   }
-  for (auto it = blocks_.begin(); it != blocks_.end();) {
-    if (it->second.refs) { bytes_ += it->second.file_bytes; ++it; continue; }
-    if (kept_state) {  // the state can list this block
-      kept.emplace(it->first, it->second.file_bytes);
-    } else {
-      ++counts.orphans;
-      RemoveFile(it->first);
-    }
-    it = blocks_.erase(it);
-  }
-  for (const auto& [name, bytes] : kept)
-    if (bytes) blocks_[kStateKept + name].file_bytes = bytes, bytes_ += bytes;
   std::sort(order.begin(), order.end());
   for (const auto& [time, name] : order) index_[name].used = ++tick_;
-  // The rung marks live in memory only: each branch tip marks its rungs again before the start evicts.
-  if (options_.ladder)
-    for (const auto& [name, meta] : index_)
-      if (!meta.superseded) MarkRungs(meta, OlderOf(meta, false), false);
-  MakeRoom(0, nullptr);
-  if (unread) {
-    const auto left = std::count_if(blocks_.begin(), blocks_.end(), [](const auto& it) { return it.first.starts_with(kStateKept); });
-    Log("state_disk rebuild kept_files=" + std::to_string(left) + " reason=" + StateIoReason(unread));
-  }
-  return counts;
 }
 
 // Disk eviction: a state that a longer state of its own branch extends leaves first (it cannot be the best
@@ -236,25 +248,25 @@ typename StateDisk<Snapshot>::RebuildCounts StateDisk<Snapshot>::Rebuild() {
 // when no other state lists them and no read pins them. `incoming`: the state that needs the room (it counts as a
 // longer state, and as one more state file). The superseded marks are kept up to date on each insert and removal
 // (Insert, Remove), so a choice is one pass. Holds mutex_.
-// The files that Rebuild kept leave first: the ones that `incoming` writes again, then each one while there is no room.
+// The files that Rebuild kept leave first, except the ones that `incoming` replaces: their room is its room.
 template<class Snapshot>
 bool StateDisk<Snapshot>::MakeRoom(uint64_t need, const StateMeta* incoming, std::vector<StateEviction>* evicted) {
   // Their keys sort before the other block names, which are hexadecimal digits.
   const auto is_kept = [&](const auto& it) { return it != blocks_.end() && it->first.starts_with(kStateKept); };
-  if (incoming && is_kept(blocks_.begin())) {
-    DropIfUnused(kStateKept + incoming->name);
-    for (const auto& name : incoming->blocks) DropIfUnused(kStateKept + name);
-  }
+  const KeptList replaced = incoming ? Replaced(*incoming) : KeptList();
   size_t states = index_.size() + (incoming ? 1 : 0);
   for (auto it = blocks_.begin(); is_kept(it); ++it) states += it->first.ends_with(".state");
-  const auto bytes_over = [&] { return StateBytesOver(options_.budget, bytes_, siblings_->Bytes(), need); };
+  uint64_t room = 0;
+  for (const auto& it : replaced) states -= it->first.ends_with(".state"), room += it->second.file_bytes;
+  const auto bytes_over = [&] { return StateBytesOver(options_.budget, bytes_ - room, siblings_->Bytes(), need); };
   const auto over = [&] { return states > options_.max_states || bytes_over(); };
-  for (auto it = blocks_.begin(); is_kept(it) && over();) {
-    const std::string name = it++->first;
-    const bool state = name.ends_with(".state");
+  for (auto it = blocks_.cbegin(); is_kept(it) && over();) {
+    const auto entry = it++;
+    const bool state = entry->first.ends_with(".state");
     if (!state && !bytes_over()) continue;  // too many states, and this is a block
+    if (std::find(replaced.begin(), replaced.end(), entry) != replaced.end()) continue;
     states -= state;
-    DropIfUnused(name);
+    DropIfUnused(std::string(entry->first));
   }
   // The states that `incoming` extends: this one and its chain.
   const StateMeta* below = incoming && over() ? BelowLocked(*incoming) : nullptr;

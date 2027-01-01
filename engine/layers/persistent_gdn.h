@@ -5,9 +5,10 @@
 
 namespace crucible {
 constexpr int PersistentGdnResidentBlocks(int registers, std::size_t lds_bytes) {
-  // gfx1151 allocates wave32 registers in groups of 24. Ten waves per block
-  // can require three waves on any one of the four SIMDs.
-  constexpr int kGranule = 24;
+  // gfx1151 allocates wave32 registers in groups of 24, and a wave has at most
+  // 256. Ten waves per block can require three waves on any one of the four SIMDs.
+  constexpr int kGranule = 24, kMaxRegisters = 256;
+  if (registers > kMaxRegisters) return 0;
   const int vgpr = (registers + kGranule - 1) / kGranule * kGranule;
   const int waves = std::min(16, 1536 / std::max(kGranule, vgpr));
   const int by_lds = int((128 << 10) / std::max<std::size_t>(1, lds_bytes));
