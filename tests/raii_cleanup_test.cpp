@@ -368,6 +368,47 @@ void TestDiskWorkerCleanupTransfer() {
   ResetMocks();
 }
 
+// A thread_local with a destructor calls __cxa_thread_atexit, and glibc then keeps a plugin mapped after dlclose until that
+// thread ends (test_fatal_plugin_unload.py closes a real library). This definition replaces the one of libstdc++.
+std::atomic<int> g_thread_exit_hooks{0};
+extern "C" int __cxa_thread_atexit_impl(void (*)(void*), void*, void*) noexcept;
+extern "C" int __cxa_thread_atexit(void (*destroy)(void*), void* object, void* library) noexcept {
+  ++g_thread_exit_hooks;
+  return __cxa_thread_atexit_impl(destroy, object, library);
+}
+
+void TestOwnerCounters() {
+  using namespace crucible;
+  const int hooks = g_thread_exit_hooks;
+  std::atomic_ulong *first = nullptr, *second = nullptr;
+  std::thread([&] {
+    assert(RecordedDeviceFailures() == 0);
+    first = BackgroundDeviceFailures();
+    assert(BackgroundDeviceFailures() == first);
+    std::thread([&] {
+      second = BackgroundDeviceFailures();
+      first->fetch_add(1);
+      assert(second != first && RecordedDeviceFailures() == 0);  // each owner reads its own count
+    }).join();
+    assert(RecordedDeviceFailures() == 1);
+  }).join();
+  // Both owners ended. A late worker can still write, and a new owner starts at zero.
+  first->fetch_add(1);
+  second->fetch_add(1);
+  assert(*first == 2 && *second == 1);
+  bool again = false;
+  for (size_t owner = 0; owner < fatal_detail::background_counts.size(); ++owner) {
+    std::thread([&] {
+      auto* const count = BackgroundDeviceFailures();
+      again |= count == first;  // the counts are used in turn
+      assert(RecordedDeviceFailures() == 0);
+      count->fetch_add(1);
+      assert(RecordedDeviceFailures() == 1);
+    }).join();
+  }
+  assert(again && g_thread_exit_hooks == hooks);
+}
+
 void TestReserveCleanupTransfer() {
   ResetMocks();
   // A CLI owner must exit on collection, not on the worker that failed to free a chunk.
@@ -442,6 +483,7 @@ int main() {
   TestCliDeviceCheck();
   TestDeviceCheckAndSync();
   TestGraphCleanup();
+  TestOwnerCounters();
   TestReserveCleanupTransfer();
   TestDiskWorkerCleanupTransfer();
   TestNemochonkBufferHostResetAndDestruction();
