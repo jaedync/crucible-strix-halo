@@ -21,6 +21,7 @@
 #include "../runtime/constraint.h"
 #include "../runtime/constraint_helper.h"
 #include "../runtime/kv_pool_release.h"
+#include "../runtime/prefill_checkpoints.h"
 #include "../runtime/sampling.h"
 #include "../runtime/sampling_penalty.h"
 #include "../runtime/tenant.h"
@@ -183,7 +184,8 @@ bool ReadPolicyField(const std::string& key, st::Scanner& s, const RequestDialec
     const int tokens = ReadFieldInt(s, d, key);
     if (tokens < 0) RefuseField(d, FieldFault::kNegative, key);
     (key == "cache_prefix_tokens" ? r.cache_prefix_tokens : r.shared_prefix_tokens) = tokens;
-  } else if (key == "lookup") r.lookup = ReadFieldInt(s, d, key);
+  } else if (key == "cache_breakpoints") r.cache_breakpoints = ParseCacheBreakpoints(s);
+  else if (key == "lookup") r.lookup = ReadFieldInt(s, d, key);
   else if (key == "lookup_min") r.lookup_min = ReadFieldInt(s, d, key);
   else if (key == "mtp_prefix" || key == "draft_adapt" || key == "draft_detail") (void)ReadFieldInt(s, d, key);
   else if (key == "draft_q") (void)s.Real();

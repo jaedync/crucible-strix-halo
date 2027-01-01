@@ -925,10 +925,9 @@ inline OpenRequest ParseGlm5NextServeRequest(std::string_view json_obj, int voca
                                              std::vector<Glm5NextImageInput>& out_images) {
   out_images.clear();
   return ParsePluginOpenRequest(kGlm5NextServeCaps, json_obj, vocab, crucible::kMaxRuntimeMoeTopK,
-                                [&](const std::string& key, st::Scanner& s, OpenRequest& req) {
-                                  if (key == "images") out_images = ParseGlm5NextImages(s);
-                                  else if (key == "cache_breakpoints") req.cache_breakpoints = ParseCacheBreakpoints(s);
-                                  else return false;
+                                [&](const std::string& key, st::Scanner& s, auto&) {
+                                  if (key != "images") return false;
+                                  out_images = ParseGlm5NextImages(s);
                                   return true;
                                 });
 }
