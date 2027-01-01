@@ -20,7 +20,7 @@ int hipMemcpy(void* out, const void* in, size_t bytes, int) { return std::memcpy
 int hipStreamSynchronize(int) { return 0; }
 #define HIP_OK(expr) do { if ((expr) != 0) std::abort(); } while (0)
 #define HIP_OK_CLEANUP(expr) HIP_OK(expr)
-#include "engine/serve/batch_state_disk.h"
+#include <engine/serve/batch_state_disk.h>
 
 namespace {
 struct Snapshot {};

@@ -45,7 +45,7 @@
 #include <vector>
 // The replay reads Request, resident_ and checkpoints_. Every standard header that the session uses comes before this.
 #define private public
-#include "engine/serve/batch_session.h"
+#include <engine/serve/batch_session.h>
 #undef private
 
 namespace {
