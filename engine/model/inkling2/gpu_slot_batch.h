@@ -132,7 +132,6 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   const int q_dim = g.q_heads * g.head_dim;
   const int kv_dim = g.kv_heads * g.head_dim;
   const int r_dim = g.q_heads * g.d_rel;
-  const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
   if (dw.quant_embed) {
     InklingQuantEmbedNormKernel<<<n, 256, 0, stream>>>(
@@ -151,39 +150,14 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
   }
 
   const auto sched = g.BuildSchedule();
-  int n_blocks = 0, n_pre_blocks = 0, n_prev_blocks = 0;
+  int n_blocks = 0;
   for (const AppStep& step : sched) {
-    if (step.phys == g.loop_start && step.pass == 0) {
-      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_pre_blocks = n_blocks;
-      if (n_pre_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    } else if (step.is_restart) {
-      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
-      if (n_prev_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.prev_blocks, ws.blocks + size_t(n_pre_blocks + 1) * size_t(n) * size_t(d),
-                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      }
-      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_blocks = n_pre_blocks;
-      if (n_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
-
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int cache = step.cache_slot;
 
     // AttnRes + message gate + input norms (shared rows).
     InklingAttnPrepParams prep{};
-    prep.h_in = ws.h_cur;
-    prep.blocks = ws.blocks;
-    prep.prev_blocks = ws.prev_blocks;
-    prep.prev_h = ws.prev_h;
+    PrepareLoopInputs(g, step, ws, n, n_blocks, prep, stream);
     prep.attn_query = lw.attn_query;
     prep.msg_queries = step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
     prep.ctrl[0] = lw.ctrl_q;
@@ -192,14 +166,11 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
     prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
     prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
-    prep.block_write_dst = step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n) * size_t(d)) : nullptr;
     prep.msg_mlp_out = ws.msg_mlp;
     prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
-    prep.n_blocks = n_blocks;
-    prep.n_prev_blocks = n_prev_blocks;
     prep.n_tokens = n;
     prep.hidden = d;
     prep.rank = g.loop_gate_rank;
@@ -258,19 +229,17 @@ inline void EnqueueSlotBatch(const Inkling2DeviceWeights& dw, const std::vector<
         kv_k_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template K<Kv>();
         kv_v_ptrs.ptr[b] = slots[size_t(b)]->kv[size_t(cache)].template V<Kv>();
       }
-      InklingKvConvClipSlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+      const int query_heads = any_split ? 0 : g.q_heads;
+      const QueryClip query{ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+                            g.q_heads, g.d_rel, rel_ext, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha,
+                            ws.bias_table, ws.sinks, nullptr};
+      InklingKvConvClipSlotsKernel<Kv><<<dim3(g.kv_heads + query_heads, n), 256, 0, stream>>>(
           ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
           lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
           conv_k_ptrs, conv_v_ptrs, kv_k_ptrs, kv_v_ptrs,
           slot_meta, positions, n, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding, query);
       if (!any_split) {
-        InklingQRelClipSlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-            ws.q_lin, ws.rel_lin, ws.q_in,
-            lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-            slot_meta, positions, n, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-            lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-            ws.bias_table, ws.sinks);
         if constexpr (std::is_same_v<Kv, uint16_t>) {
           if (n > 1 && !crucible::NumericsExact() && Gqa3FlashShape(g)) {
             LaunchGatedSlotsGqa3(ws.q_lin, kv_k_ptrs, kv_v_ptrs, ws.bias_table, ws.sinks, ws.gate_lin,
@@ -667,7 +636,6 @@ inline void ForwardVerifySlotBatchOnDevice(
   const int r_dim = g.q_heads * g.d_rel;
   const int hist_len = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
   const bool exact = crucible::NumericsExact();
-  const size_t tok_vec_bytes = CheckedMul3(size_t(n), size_t(d), sizeof(float));
   const size_t final_smem = CheckedMulBytes(size_t(d), sizeof(float));
   const size_t gu_bytes = CheckedMul3(ws.expert_slots, size_t(2 * g.moe_inter), sizeof(float));
   const bool slot_flash = !exact && bf16_act_rounding && Gqa3FlashShape(g) && kv_rows <= kSplitVerifyMaxRows;
@@ -693,40 +661,15 @@ inline void ForwardVerifySlotBatchOnDevice(
   }
 
   const auto sched = g.BuildSchedule();
-  int n_blocks = 0, n_pre_blocks = 0, n_prev_blocks = 0;
+  int n_blocks = 0;
   const int d_blocks = (d + 255) / 256;
   for (const AppStep& step : sched) {
-    if (step.phys == g.loop_start && step.pass == 0) {
-      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_pre_blocks = n_blocks;
-      if (n_pre_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    } else if (step.is_restart) {
-      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
-      if (n_prev_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.prev_blocks, ws.blocks + size_t(n_pre_blocks + 1) * size_t(n) * size_t(d),
-                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      }
-      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_blocks = n_pre_blocks;
-      if (n_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
-
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int cache = step.cache_slot;
 
     // AttnPrep (N shared rows).
     InklingAttnPrepParams prep{};
-    prep.h_in = ws.h_cur;
-    prep.blocks = ws.blocks;
-    prep.prev_blocks = ws.prev_blocks;
-    prep.prev_h = ws.prev_h;
+    PrepareLoopInputs(g, step, ws, n, n_blocks, prep, stream);
     prep.attn_query = lw.attn_query;
     prep.msg_queries = step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
     prep.ctrl[0] = lw.ctrl_q;
@@ -735,14 +678,11 @@ inline void ForwardVerifySlotBatchOnDevice(
     prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
     prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
-    prep.block_write_dst = step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n) * size_t(d)) : nullptr;
     prep.msg_mlp_out = ws.msg_mlp;
     prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
-    prep.n_blocks = n_blocks;
-    prep.n_prev_blocks = n_prev_blocks;
     prep.n_tokens = n;
     prep.hidden = d;
     prep.rank = g.loop_gate_rank;
@@ -813,19 +753,16 @@ inline void ForwardVerifySlotBatchOnDevice(
         kv_k_dsts.ptr[b] = lw.is_full ? kv_k_ptrs.ptr[b] : stage_swa_k.ptr[b];
         kv_v_dsts.ptr[b] = lw.is_full ? kv_v_ptrs.ptr[b] : stage_swa_v.ptr[b];
       }
-      InklingKvConvClipVerifySlotsKernel<Kv><<<dim3(g.kv_heads, n), 256, 0, stream>>>(
+      const bool flash = slot_flash && rel_ext >= g.d_rel;
+      const QueryClip query{ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+                            g.q_heads, g.d_rel, rel_ext, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha,
+                            ws.bias_table, ws.sinks, flash ? ws.bias_table : nullptr};
+      InklingKvConvClipVerifySlotsKernel<Kv><<<dim3(g.kv_heads + g.q_heads, n), 256, 0, stream>>>(
           ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
           lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
           conv_k_ptrs, conv_v_ptrs, kv_k_dsts, kv_v_dsts, stage_conv_k, stage_conv_v,
           slot_meta, n_slots, kv_rows, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding);
-      const bool flash = slot_flash && rel_ext >= g.d_rel;
-      InklingQRelClipVerifySlotsKernel<<<dim3(g.q_heads, n), 256, 0, stream>>>(
-          ws.q_lin, ws.rel_lin, ws.q_in,
-          lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
-          slot_meta, n_slots, kv_rows, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
-          lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
-          ws.bias_table, ws.sinks, flash);
+          lw.is_full, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding, query);
       if (flash) {
         LaunchVerifySlotsFlash(ws.q_lin, kv_k_ptrs, kv_v_ptrs, stage_swa_k, stage_swa_v,
                                ws.bias_table, lw.rel_proj, ws.sinks, ws.gate_lin, slot_meta, n_slots,

@@ -351,18 +351,205 @@ __global__ void __launch_bounds__(128) InklingMsgGateDownMultiRankBf16Kernel(Ink
   }
 }
 
-// High-occupancy 4-wave split-rank BF16 message gate apply (128 B coalesced wave loads, off under CRUCIBLE_EXACT=1).
-template <int Rows, bool NT = true>
-__global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(InklingAttnPrepParams p) {
+// The Mini path uses one 256-thread half per vector. Each half keeps the original
+// nine elements per lane until the softmax weights are ready. The MLP reads its
+// message from the attention pass, without another residual mix.
+struct MiniGateMix {
+  float sq[4][8], dot[4][8], prob[4];
+};
+
+__device__ __forceinline__ void MixMiniGate(const InklingAttnPrepParams& p, int b, int t, bool message,
+                                            MiniGateMix& mix, float (&out)[9]) {
+  constexpr int d = kInkling2Mini.hidden;
+  const int tid = threadIdx.x & 255, lane = tid & 31;
+  const bool staged = message && p.mlp;
+  const int n = message ? 2 : p.n_blocks + 1;
+  const float* cur = message ? p.prev_h : p.h_in;
+  const float* blocks = message ? p.prev_blocks : p.blocks;
+  float values[4][9];
+  if (staged) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) out[k] = p.msg_mlp_out[t * d + tid + 256 * k];
+  } else {
+    const float* query = message ? p.msg_queries + b * d : p.attn_query + (p.is_full ? b * d : 0);
+    float q[9];
+#pragma unroll
+    for (int k = 0; k < 9; ++k) q[k] = query[tid + 256 * k];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      if (s < n) {
+        const float* x = (s == n - 1 ? cur : blocks + s * p.n_tokens * d) + t * d;
+        float sq = 0.0f, dot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+          const float v = x[tid + 256 * k];
+          values[s][k] = v;
+          // The split kernel contracts both products. Unrolling can split the square.
+          sq = fmaf(v, v, sq);
+          dot = fmaf(q[k], v, dot);
+        }
+        const float ws = crucible::WaveSum(sq), wd = crucible::WaveSum(dot);
+        if (!lane) {
+          mix.sq[s][tid >> 5] = ws;
+          mix.dot[s][tid >> 5] = wd;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  // Wave zero computes one score per lane. Broadcast scores in source order,
+  // not with a tree: both the eight-wave sums and the softmax are serial.
+  if (!staged && tid < 32) {
+    const int s = lane < n ? lane : 0;
+    float sq = 0.0f, dot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      sq += mix.sq[s][w];
+      dot += mix.dot[s][w];
+    }
+    const float inv = rsqrtf(sq / float(p.hidden) + p.eps);
+    const float score = dot * inv * rsqrtf(float(p.hidden));
+    float peak = __shfl(score, 0);
+#pragma unroll
+    for (int j = 1; j < 4; ++j) if (j < n) peak = fmaxf(peak, __shfl(score, j));
+    const float e = expf(score - peak);
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) if (j < n) sum += __shfl(e, j);
+    if (lane < n) mix.prob[lane] = (e * (1.0f / sum)) * inv;
+  }
+  __syncthreads();
+  if (staged) return;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 4; ++s) if (s < n) acc = fmaf(mix.prob[s], values[s][k], acc);
+    out[k] = acc;
+  }
+}
+
+// GateRowStride rounds the Mini row up by two words. The first padding word
+// counts completed apply tiles. Prep resets it before each use, also on replay.
+__device__ __forceinline__ unsigned* MiniGateDone(const InklingAttnPrepParams& p, int b) {
+  constexpr int d = kInkling2Mini.hidden, rank = kInkling2Mini.loop_gate_rank;
+  static_assert(d + 2 + rank < GateRowStride(d, rank));
+  return reinterpret_cast<unsigned*>(GateRow(p, b, 0) + d + 2 + rank);
+}
+
+// At one row, each group repeats the small mix to consume four ranks in LDS.
+// Only tile zero writes h, m and the boundary. At four rows, keep the
+// shared-weight down launch instead of rereading every weight for every row.
+template <bool Down>
+__global__ void __launch_bounds__(512) InklingMiniGatePrepKernel(InklingAttnPrepParams p) {
+  constexpr int d = kInkling2Mini.hidden, rank = kInkling2Mini.loop_gate_rank;
+  constexpr int tiles = Down ? rank / 4 : 1;
+  static_assert(d == 9 * 256 && rank == 64);
+  const int b = blockIdx.x / tiles, tile = blockIdx.x % tiles, t = blockIdx.y;
+  const int tid = threadIdx.x, part = tid >> 8, i = tid & 255;
+  __shared__ MiniGateMix mix[2];
+  __shared__ __align__(16) float vectors[Down ? 2 * d : 1];
+  __shared__ float inv[2], sums[16];
+  if (!b && !tile && !part && p.is_boundary && p.block_write_dst) {
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      const int j = t * d + i + k * 256;
+      p.block_write_dst[j] = p.h_in[j];
+    }
+  }
+  float v[9];
+  MixMiniGate(p, b, t, part || b == 3, mix[part], v);
+  if (b == 3) {
+    if (!part) {
+#pragma unroll
+      for (int k = 0; k < 9; ++k) p.msg_mlp_out[t * d + i + k * 256] = v[k];
+    }
+    return;
+  }
+  float* row = GateRow(p, b, t);
+  float* out = part ? row : p.out[b] + t * d;
+  float sq = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    // Keep the StageGate FMA even when the compiler unrolls this single accumulator.
+    sq = fmaf(v[k], v[k], sq);
+    if (!tile) out[i + 256 * k] = v[k];
+    if constexpr (Down) vectors[part * d + i + 256 * k] = v[k];
+  }
+  const float ws = crucible::WaveSum(sq);
+  if (!(i & 31)) mix[part].sq[0][i >> 5] = ws;
+  __syncthreads();
+  if (!i) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) total += mix[part].sq[0][w];
+    const float scale = rsqrtf(total / float(p.hidden) + p.eps);
+    if constexpr (Down) inv[part] = scale;
+    if (!tile) {
+      row[d + part] = scale;
+      if (!t && !part) *MiniGateDone(p, b) = 0;
+    }
+  }
+  if constexpr (Down) {
+    __syncthreads();
+    // Four independent 128-thread ranks. Keep the split-K lane, float4 term
+    // order and pairwise wave reduction of InklingMsgGateDownFastBf16Kernel.
+    const auto w = __builtin_amdgcn_make_buffer_rsrc(
+        const_cast<void*>(p.ctrl[b].down.data), short(0), rank * d * 4, 0x31004000);
+    const int r = tile * 4 + (tid >> 7);
+    const float sh = inv[0], sm = inv[1];
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+      const int j = (tid & 127) + 128 * k;
+      if (j >= d / 4) break;
+      const uint32_t offset = r * d * 4 + j * 8;
+      const auto wh = __builtin_amdgcn_raw_buffer_load_b64(w, offset, 0, 6);
+      const auto wm = __builtin_amdgcn_raw_buffer_load_b64(w, offset, d * 2, 6);
+      const float4 hv = reinterpret_cast<const float4*>(vectors)[j];
+      const float4 mv = reinterpret_cast<const float4*>(vectors + d)[j];
+      acc += (hv.x * sh) * UnpackBf16Half(wh[0], 0) + (mv.x * sm) * UnpackBf16Half(wm[0], 0) +
+             (hv.y * sh) * UnpackBf16Half(wh[0], 1) + (mv.y * sm) * UnpackBf16Half(wm[0], 1) +
+             (hv.z * sh) * UnpackBf16Half(wh[1], 0) + (mv.z * sm) * UnpackBf16Half(wm[1], 0) +
+             (hv.w * sh) * UnpackBf16Half(wh[1], 1) + (mv.w * sm) * UnpackBf16Half(wm[1], 1);
+    }
+    const float sum = crucible::WaveSum(acc);
+    if (!(tid & 31)) sums[tid >> 5] = sum;
+    __syncthreads();
+    if (tid < 4) {
+      const float* s = sums + 4 * tid;
+      row[d + 2 + tile * 4 + tid] = (s[0] + s[1]) + (s[2] + s[3]);
+    }
+  }
+}
+
+inline bool UseFusedMiniGate(const InklingAttnPrepParams& p) {
+  if (!p.has_msg || p.hidden != kInkling2Mini.hidden || p.rank != kInkling2Mini.loop_gate_rank ||
+      (p.n_tokens != 1 && p.n_tokens != 4) || p.n_blocks < 1 || p.n_blocks > 3 ||
+      (!p.mlp && (p.phys <= 0 || p.n_prev_blocks != 1)) || crucible::NumericsExact()) return false;
+  for (int b = 0; b < (p.mlp ? 1 : 3); ++b) {
+    const auto& c = p.ctrl[b];
+    if (c.down.type != PrepType::kBf16 || c.forget.type != PrepType::kBf16 || c.gain.type != PrepType::kBf16)
+      return false;
+  }
+  return true;
+}
+
+// Four waves split the rank for each group of 32 column pairs. The fused path
+// uses two such groups so that its final workgroup can run a 256-lane norm.
+template <int Rows, bool NT, bool Mini>
+__device__ __forceinline__ void ApplyGateFastBf16(const InklingAttnPrepParams& p) {
+  constexpr int pairs = Mini ? 64 : 32;
   const int tid = threadIdx.x;
-  const int wave = tid >> 5, lane = tid & 31;
-  const int i2 = blockIdx.x * 32 + lane;  // pair index (columns 2*i2, 2*i2 + 1)
-  const int b = blockIdx.y, first = blockIdx.z * Rows, d = p.hidden;
-  const int n_live = (first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
-  const int rank = p.rank;
+  const int wave = Mini ? ((tid >> 5) & 3) : (tid >> 5);
+  const int lane = (tid & 31) + (Mini ? (tid >> 7) * 32 : 0);
+  const int i2 = blockIdx.x * pairs + lane;
+  const int b = blockIdx.y, first = Mini ? 0 : blockIdx.z * Rows, d = Mini ? kInkling2Mini.hidden : p.hidden;
+  const int n_live = (Mini || first + Rows <= p.n_tokens) ? Rows : (p.n_tokens - first);
+  const int rank = Mini ? kInkling2Mini.loop_gate_rank : p.rank;
 
   __shared__ float s_z[Rows][64];
-  for (int k = tid; k < n_live * rank; k += 128) {
+  for (int k = tid; k < n_live * rank; k += 4 * pairs) {
     const int a = k / rank, rr = k - a * rank;
     s_z[a][rr] = GateRow(p, b, first + a)[d + 2 + rr];
   }
@@ -404,7 +591,7 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
   }
   // Reduce 4 rows in parallel across all 4 waves (1 barrier per 4 rows instead of 2 per row; bit-exact sum order).
   constexpr int kBatch = (Rows >= 4) ? 4 : Rows;
-  __shared__ float s_fg0[kBatch][4][32], s_fg1[kBatch][4][32], s_gm0[kBatch][4][32], s_gm1[kBatch][4][32];
+  __shared__ float s_fg0[kBatch][4][pairs], s_fg1[kBatch][4][pairs], s_gm0[kBatch][4][pairs], s_gm1[kBatch][4][pairs];
   for (int a0 = 0; a0 < n_live; a0 += kBatch) {
     if (a0 > 0) __syncthreads();
 #pragma unroll
@@ -432,6 +619,11 @@ __global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(Inkling
                         (1.0f - tanhf(f1)) * hv.y + tanhf(g1) * mv.y);
     }
   }
+}
+
+template <int Rows, bool NT = true>
+__global__ void __launch_bounds__(128) InklingMsgGateApplyFastBf16Kernel(InklingAttnPrepParams p) {
+  ApplyGateFastBf16<Rows, NT, false>(p);
 }
 
 template <int Rows>

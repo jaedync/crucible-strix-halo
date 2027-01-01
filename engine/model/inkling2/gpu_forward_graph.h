@@ -8,7 +8,7 @@
 //  - Logits leave the device outside the graph, into a fresh host vector.
 //    No graph node refers to host memory.
 //  - The cache key holds every device base address that the graph bakes in
-//    (state, workspace, verification staging, taps, position word). A graph
+//    (state, workspace, verification staging, taps, position and lookahead words). A graph
 //    replays only when the live objects own those exact allocations.
 //  - The weights object is bound at construction and must outlive this object.
 //  - The cache is bounded (LRU). Prefill (more than 8 tokens), the on_app
@@ -16,15 +16,132 @@
 #pragma once
 
 #include "forward_graph_cache.h"
+#include "../../exl3/row_policy.h"
 #include "../../gfx1151/graph.h"
 #include "../../gfx1151/hip_checks.h"
 #include "gpu_forward.h"
 
 #include <algorithm>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 namespace crucible::inkling2 {
+
+inline constexpr unsigned kInklingLookaheadSlab = 8u << 10;
+
+struct InklingLookaheadState {
+  unsigned progress, sink;
+};
+
+// Stripe each matrix by wave. No helper block depends on another block or on
+// concurrent execution of the graph. A stalled cursor ends the prefetch early.
+template <unsigned Slab = kInklingLookaheadSlab>
+__global__ void __launch_bounds__(256) InklingLookaheadKernel(
+    const InklingLookaheadSpan* __restrict__ spans, unsigned count, unsigned window, InklingLookaheadState* state) {
+  static_assert(Slab % 4096 == 0 && Slab >= 4096 && Slab <= (256u << 10));
+  const unsigned lane = threadIdx.x & 31;
+  const unsigned wave = blockIdx.x * 8 + __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const unsigned waves = gridDim.x * 8;
+  constexpr unsigned kMaxPolls = 4096;
+  unsigned current = 0, limit = window;
+  uint32_t acc = 0;
+  for (unsigned m = 0; m < count; ++m) {
+    const auto span = spans[m];
+    // Rotate the first wave so larger slabs do not leave the same waves idle on each short matrix.
+    const unsigned start = (span.first / Slab) % waves;
+    const unsigned rank = wave < start ? wave + waves - start : wave - start;
+    for (unsigned off = rank * Slab; off < span.bytes; off += waves * Slab) {
+      const unsigned left = span.bytes - off;
+      const unsigned bytes = left < Slab ? left : Slab;
+      unsigned polls = 0;
+      for (; polls < kMaxPolls; ++polls) {
+        unsigned p = 0;
+        if (lane == 0) p = __hip_atomic_load(&state->progress, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        p = __builtin_amdgcn_readfirstlane(p);
+        if (p >= count) {
+          current = count;
+          break;
+        }
+        if (p != current) {
+          current = p;
+          limit = spans[p].first + window;
+        }
+        if (current > m || span.first + off + bytes <= limit) break;
+        __builtin_amdgcn_s_sleep(8);
+      }
+      if (polls == kMaxPolls) current = count;
+      if (current > m) {
+        m = current - 1;  // Skip consumed matrices, or stop at the end of the table.
+        break;
+      }
+      const auto* data = reinterpret_cast<const uint4*>(span.tiles + off / sizeof(uint32_t));
+#pragma unroll 8
+      for (unsigned i = lane; i < bytes / sizeof(uint4); i += 32) {
+        const uint4 v = data[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+      }
+    }
+  }
+  // Keep every read observable without writing model data.
+  for (int mask = 16; mask; mask >>= 1) acc ^= __shfl_xor(acc, mask);
+  if (lane == 0) atomicXor(&state->sink, acc);
+}
+
+class InklingLookahead {
+ public:
+  InklingLookahead() = default;
+  InklingLookahead(const InklingLookahead&) = delete;
+  InklingLookahead& operator=(const InklingLookahead&) = delete;
+  ~InklingLookahead() {
+    if (stream_) {
+      HIP_OK_CLEANUP(hipStreamSynchronize(stream_));
+      HIP_OK_CLEANUP(hipStreamDestroy(stream_));
+    }
+    if (ready_) HIP_OK_CLEANUP(hipEventDestroy(ready_));
+    if (done_) HIP_OK_CLEANUP(hipEventDestroy(done_));
+  }
+
+  void Init(const Inkling2DeviceWeights& dw) {
+    blocks_ = RowPolicyInt("CRUCIBLE_LOOKAHEAD", 4, 0, 8);
+    if (!blocks_) return;
+    const auto& weights = dw.arena1_attn_head;
+    const auto spans = PlanInkling2Lookahead(dw.geom, dw.layers, weights.base, weights.offset);
+    if (spans.empty()) return;
+    window_ = unsigned(RowPolicyInt("CRUCIBLE_LOOKAHEAD_MIB", 8, 1, 32)) << 20;
+    count_ = unsigned(spans.size());
+    arena_ = DeviceArena(Align256(spans.size() * sizeof(spans[0])) + Align256(sizeof(*state_)));
+    spans_ = arena_.UploadVector(spans);
+    state_ = reinterpret_cast<InklingLookaheadState*>(arena_.AllocBytes(sizeof(*state_)));
+    HIP_OK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
+    HIP_OK(hipEventCreateWithFlags(&ready_, hipEventDisableTiming));
+    HIP_OK(hipEventCreateWithFlags(&done_, hipEventDisableTiming));
+  }
+  unsigned* Progress() const { return state_ ? &state_->progress : nullptr; }
+
+  // Launch only after capture succeeds. The caller's stream orders the reset and
+  // joins the helper before the next replay can reset the same progress word.
+  void Launch(hipGraphExec_t graph, hipStream_t stream) {
+    HIP_OK(hipMemsetAsync(state_, 0, sizeof(*state_), stream));
+    HIP_OK(hipEventRecord(ready_, stream));
+    HIP_OK(hipStreamWaitEvent(stream_, ready_, 0));
+    HipStreamSyncGuard guard(stream_);
+    InklingLookaheadKernel<<<blocks_, 256, 0, stream_>>>(spans_, count_, window_, state_);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipEventRecord(done_, stream_));
+    HIP_OK(hipGraphLaunch(graph, stream));
+    HIP_OK(hipStreamWaitEvent(stream, done_, 0));
+    guard.Dismiss();
+  }
+
+ private:
+  DeviceArena arena_;
+  const InklingLookaheadSpan* spans_ = nullptr;
+  InklingLookaheadState* state_ = nullptr;
+  unsigned blocks_ = 0, count_ = 0, window_ = 0;
+  hipStream_t stream_ = nullptr;
+  hipEvent_t ready_ = nullptr, done_ = nullptr;
+};
 
 class Inkling2ForwardGraphs {
  public:
@@ -63,19 +180,7 @@ class Inkling2ForwardGraphs {
     if (n_tokens == 0) return {};
     ws.pass_wait.Begin(false);
     const int pos0 = st.pos;
-    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
-
-    Cache::CachedGraph* entry = cache_.Find(key);
-    if (!entry) entry = &Capture(key, ws, stream, [&] {
-      EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
-                         tap_ws, verify, capture, abl);
-    });
-    std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
-    HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
-    HIP_OK(hipGraphLaunch(entry->handle, stream));
-    ws.h_cur = entry->extra.h_cur;
-    ws.h_next = entry->extra.h_next;
+    Replay(tokens, st, ws, bf16_act_rounding, stream, logits_mode, tap_ws, verify, capture, abl);
     return FinishForwardTokensGpu(dw, n_tokens, pos0, st, ws, stream, logits_mode, verify);
   }
 
@@ -97,18 +202,7 @@ class Inkling2ForwardGraphs {
     ValidateForwardTokensGpu(dw, tokens, st, ws, bf16_act_rounding, logits_mode, tap_ws, verify, capture);
     ws.pass_wait.Begin(false);
     const int pos0 = st.pos;
-    const ForwardGraphKey key = MakeKey(n_tokens, logits_mode, bf16_act_rounding, st, ws, tap_ws, verify, capture, abl);
-    Cache::CachedGraph* entry = cache_.Find(key);
-    if (!entry) entry = &Capture(key, ws, stream, [&] {
-      EnqueueForwardBody(dw, n_tokens, pos0, pos_dev_, st, ws, bf16_act_rounding, nullptr, stream, logits_mode, 0,
-                         tap_ws, verify, capture, abl);
-    });
-    std::copy_n(tokens.data(), size_t(n_tokens), host_tokens_.data());
-    HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), size_t(n_tokens) * sizeof(int), hipMemcpyHostToDevice, stream));
-    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), pos0, 1, stream));
-    HIP_OK(hipGraphLaunch(entry->handle, stream));
-    ws.h_cur = entry->extra.h_cur;
-    ws.h_next = entry->extra.h_next;
+    Replay(tokens, st, ws, bf16_act_rounding, stream, logits_mode, tap_ws, verify, capture, abl);
     if (verify) {
       verify->source = &st;
       verify->pos = pos0;
@@ -129,12 +223,47 @@ class Inkling2ForwardGraphs {
                             crucible::FamilyAblationPass abl = {});
 
   // Drops every graph. Call it before freeing or replacing a bound object.
-  void Clear() { cache_.Clear(); }
+  void Clear() {
+    cache_.Clear();
+    lookahead_.reset();
+  }
   const Cache::Stats& Stats() const { return cache_.stats(); }
   size_t Size() const { return cache_.size(); }
   size_t EagerFallbacks() const { return eager_; }
 
  private:
+  void Replay(const std::vector<int>& tokens, Inkling2DeviceState& st, Inkling2DeviceWorkspace& ws, bool bf16,
+              hipStream_t stream, ForwardLogitsMode mode, Inkling2MtpDeviceWorkspace* taps,
+              Inkling2VerifyStaging* verify, DFlashTapBuffer capture, crucible::FamilyAblationPass abl) {
+    const int n = int(tokens.size());
+    auto key = MakeKey(n, mode, bf16, st, ws, taps, verify, capture, abl);
+    unsigned* progress = nullptr;
+    if (n == 1 && !taps && !verify && !capture.geom &&
+        mode != ForwardLogitsMode::kSkipLogits && mode != ForwardLogitsMode::kLastRowOnly) {
+      if (!lookahead_) {
+        auto helper = std::make_unique<InklingLookahead>();
+        helper->Init(*dw_);
+        lookahead_ = std::move(helper);
+      }
+      progress = lookahead_->Progress();
+      key.lookahead_progress = reinterpret_cast<uintptr_t>(progress);
+    }
+    auto* entry = cache_.Find(key);
+    if (!entry) entry = &Capture(key, ws, stream, [&] {
+      EnqueueForwardBody(*dw_, n, st.pos, pos_dev_, st, ws, bf16, nullptr, stream, mode, 0, taps, verify, capture,
+                         abl, SerialRows{}, progress);
+    });
+    HipStreamSyncGuard guard(stream);
+    std::copy_n(tokens.data(), tokens.size(), host_tokens_.data());
+    HIP_OK(hipMemcpyAsync(ws.tokens, host_tokens_.data(), tokens.size() * sizeof(int), hipMemcpyHostToDevice, stream));
+    HIP_OK(hipMemsetD32Async(reinterpret_cast<hipDeviceptr_t>(pos_dev_), st.pos, 1, stream));
+    if (progress) lookahead_->Launch(entry->handle, stream);
+    else HIP_OK(hipGraphLaunch(entry->handle, stream));
+    guard.Dismiss();
+    ws.h_cur = entry->extra.h_cur;
+    ws.h_next = entry->extra.h_next;
+  }
+
   ForwardGraphKey MakeKey(int n_tokens, ForwardLogitsMode mode, bool bf16, const Inkling2DeviceState& st,
                           const Inkling2DeviceWorkspace& ws, const Inkling2MtpDeviceWorkspace* tap_ws,
                           const Inkling2VerifyStaging* verify, DFlashTapBuffer capture,
@@ -202,6 +331,7 @@ class Inkling2ForwardGraphs {
   int* pos_dev_ = nullptr;
   std::array<int, kMaxGraphForwardTokens> host_tokens_{};
   std::array<int, kMaxGraphForwardTokens> host_positions_{};
+  std::unique_ptr<InklingLookahead> lookahead_;  // Outlives every graph that publishes progress.
   Cache cache_;
   size_t eager_ = 0;
 };

@@ -624,6 +624,13 @@ static void TestEdgeGeometriesGpuParity() {
     g.loop_passes = 1;
     run_case("loop_passes=1", g);
   }
+  // The first block of the loop is the restart input, not a previous-pass message.
+  for (int blocks : {1, 3}) {
+    Inkling2Geometry g = kInkling2Tiny;
+    g.loop_end = g.loop_start + blocks * g.attn_res_block;
+    g.loop_passes = 4;
+    run_case(blocks == 1 ? "empty message history" : "two previous blocks", g);
+  }
   {
     Inkling2Geometry g = kInkling2Tiny;
     g.sconv_kernel = 1;
@@ -1268,6 +1275,41 @@ static void TestForwardGraphReplay() {
   }
   HIP_OK(hipStreamDestroy(stream));
   std::puts("PASS: forward graph replay matches eager bit for bit for shapes 1..8 (AR, chunk, verify)");
+}
+
+static void TestRouterFinish() {
+  constexpr int d = 2304, experts = 128, k = 8;
+  DeviceArena arena(4 << 20);
+  std::mt19937 rng(561);
+  std::vector<uint16_t> w(experts * d);
+  for (auto& value : w) value = uint16_t(0x3a00 + rng() % 256);
+  auto* weight = arena.UploadVector(w);
+  auto* counter = arena.UploadVector(std::vector<unsigned>{0});
+  auto* scores = reinterpret_cast<float*>(arena.AllocBytes(experts * sizeof(float)));
+  auto* fused = reinterpret_cast<float*>(arena.AllocBytes(experts * sizeof(float)));
+  auto* ids = reinterpret_cast<int*>(arena.AllocBytes(2 * k * sizeof(int)));
+  auto* weights = reinterpret_cast<float*>(arena.AllocBytes(2 * k * sizeof(float)));
+  for (int rep = 0; rep < 16; ++rep) {
+    std::vector<float> input(d), bias(experts);
+    for (auto& v : input) v = rep == 0 ? 0.f : float(int(rng() % 1024) - 512) / 127.f;
+    for (auto& v : bias) v = rep == 0 ? 0.f : float(rng() % 16) / 128.f;
+    if (rep == 3) bias[0] = NAN;
+    auto* x = arena.UploadVector(input);
+    auto* b = arena.UploadVector(bias);
+    InklingRouterScoresFastBf16Kernel<1><<<experts, 128>>>(x, weight, 1, d, experts, scores);
+    // An unspecified native count with alpha normalization selects the generic reference with denominator k.
+    InklingRouterTopKKernel<<<1, 32>>>(scores, b, experts, k, 8, ids, weights, 0, 1);
+    HIP_OK(hipMemset(fused, 0xff, experts * sizeof(float)));
+    InklingRouterScoresFastBf16Kernel<1, true, true><<<experts, 128>>>(
+        x, weight, 1, d, experts, fused, counter, b, ids + k, weights + k, 8);
+    HIP_OK(hipGetLastError());
+    int result[2 * k];
+    float got[2 * k];
+    HIP_OK(hipMemcpy(result, ids, sizeof(result), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(got, weights, sizeof(got), hipMemcpyDeviceToHost));
+    assert(std::memcmp(result, result + k, k * sizeof(int)) == 0);
+    assert(std::memcmp(got, got + k, k * sizeof(float)) == 0);
+  }
 }
 
 static void TestRouterOrdering() {
@@ -1967,6 +2009,7 @@ int main() {
   TestSlotBatchDecodeParity();
   TestAttentionPipeline();
   TestRouterOrdering();
+  TestRouterFinish();
   TestExpertGroups();
   TestVerifyPrefix();
   TestTreeCommit(false);

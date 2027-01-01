@@ -43,6 +43,58 @@ static void TestMiniExl3Plan() {
               double(plan.arena2_small_embed) / double(1ULL << 20));
 }
 
+static void TestStaticLookahead() {
+  // Model the device arena with addresses only. Its upload order differs from the consume order.
+  struct Matrix {
+    int in_dim, out_dim, k;
+    const uint32_t* tiles;
+    const uint16_t* suh;
+    const uint16_t* svh;
+    bool IsExl3() const { return k && tiles; }
+  };
+  struct Layer { Matrix wq, wk, wv, wo, gate_attn, wr; };
+  constexpr auto g = kInkling2Mini;
+  constexpr uintptr_t base = 0x100000;
+  size_t used = 0;
+  auto matrix = [&](int in, int out) {
+    const auto* tiles = reinterpret_cast<const uint32_t*>(base + used);
+    used += Exl3MatrixBytes(in, out, 6);
+    return Matrix{in, out, 6, tiles, reinterpret_cast<const uint16_t*>(base + used - 2 * (in + out)),
+                  reinterpret_cast<const uint16_t*>(base + used - 2 * out)};
+  };
+  std::vector<Layer> layers(g.layers);
+  for (auto& l : layers) {
+    l = {matrix(2304, 3072), matrix(2304, 1024), matrix(2304, 1024),
+         matrix(3072, 2304), matrix(2304, 3072), matrix(2304, 384)};
+  }
+  auto plan = [&] { return PlanInkling2Lookahead(g, layers, reinterpret_cast<const uint8_t*>(base), used); };
+  const auto spans = plan();
+  assert(spans.size() == 48 * 6);
+  size_t pos = 0, index = 0;
+  for (const auto& step : g.BuildSchedule()) {
+    const auto& l = layers[step.phys];
+    for (const auto* m : {&l.wq, &l.wk, &l.wv, &l.wr, &l.gate_attn, &l.wo}) {
+      const auto& span = spans[index++];
+      assert(span.tiles == m->tiles && span.first == pos);
+      assert(span.bytes == Exl3MatrixBytes(m->in_dim, m->out_dim, 6));
+      pos += span.bytes;
+    }
+  }
+  assert(pos == 48 * 20178688u);
+  for (int i : {18, 30}) {
+    assert(spans[6 * i].tiles == spans[6 * 6].tiles);
+    assert(spans[6 * i].first > spans[6 * (i - 1)].first);
+  }
+  --used;
+  assert(plan().empty());  // Last scale would leave the arena.
+  ++used;
+  layers[7].wo.svh = layers[7].wv.svh;
+  assert(plan().empty());  // The helper needs contiguous tiles and scales.
+  layers[7].wo = layers[6].wo;
+  layers[7].wq.tiles = nullptr;
+  assert(plan().empty());
+}
+
 static void TestTinyDensePlan() {
   const auto plan = PlanInkling2DenseArenas(kInkling2Tiny);
   assert(plan.arena0_moe_layers.size() == 8);
@@ -540,6 +592,7 @@ int main() {
   TestExl3ChunkRows();
   TestPhaseRouteCapacity();
   TestMiniExl3Plan();
+  TestStaticLookahead();
   TestTinyDensePlan();
   TestRepackExl3Tiles();
   TestRound1OverflowAndBoundsRegressions();

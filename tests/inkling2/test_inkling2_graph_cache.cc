@@ -106,6 +106,7 @@ int main() {
     assert(changed([](ForwardGraphKey& k) { k.kv_elem_bytes = 2; }));
     assert(changed([](ForwardGraphKey& k) { k.numerics_exact = true; }));
     assert(changed([](ForwardGraphKey& k) { k.pos_dev = 0x5004; }));
+    assert(changed([](ForwardGraphKey& k) { k.lookahead_progress = 0x5100; }));
     assert(changed([](ForwardGraphKey& k) { k.ablate = 0x6000; }));
     assert(changed([](ForwardGraphKey& k) { k.ablate_stock_mask = 1ull; }));
     assert(cache.stats().replays == 0);

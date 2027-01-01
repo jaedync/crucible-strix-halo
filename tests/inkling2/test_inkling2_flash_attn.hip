@@ -3,6 +3,7 @@
 //   2. Flash BF16 and FP16 attention match the FP32 scalar kernel (bias table from the same rel) for full and
 //      SWA layers, ring wraps, staged chunks, partial query tiles and tiles past the rel window.
 //   3. Host checks of the tile range, the distance slot and int64 KV row offsets.
+#include "../../engine/gfx1151/graph.h"
 #include "../../engine/model/inkling2/gpu_attention_flash.h"
 #include "../../engine/model/inkling2/gpu_forward.h"
 #include "../../engine/model/inkling2/gpu_message_gate.h"
@@ -210,9 +211,13 @@ static void TestRelOut() {
   SlotBatchMeta8 meta{};
   meta.pos[0] = pos0;
   HIP_OK(hipMemset(bias, 0xff, h_bias.size() * sizeof(float)));
-  InklingQRelClipVerifySlotsKernel<<<dim3(heads, n), 256>>>(slot_q, rel_lin, q_in, q_clip, rel_clip,
-      proj, sink_proj, meta, 1, n, heads, hd, dr, ext, hidden, true, 2.0f, 1.5f, 8192.0f, 0.1f, false,
-      bias, sinks_b, true);
+  HIP_OK(hipMemset(sinks_b, 0xff, sb.size() * sizeof(float)));
+  // A zero KV grid isolates the query groups of the joined slot kernel.
+  const QueryClip query{slot_q, rel_lin, q_in, q_clip, rel_clip, proj, sink_proj, heads, dr, ext,
+                        1.5f, 8192.0f, 0.1f, bias, sinks_b, bias};
+  InklingKvConvClipVerifySlotsKernel<float><<<dim3(heads, n), 256>>>(
+      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, {}, {}, {}, {}, {}, {},
+      meta, 1, n, 0, hd, hidden, 1, true, 2.0f, 1e-6f, false, query);
   HIP_OK(hipGetLastError());
   std::vector<float> compact(h_bias.size());
   HIP_OK(hipMemcpy(compact.data(), bias, compact.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -311,6 +316,16 @@ static void TestSplitKv() {
 }
 
 
+// A lane can contract its local square into the first add. The reference always broadcasts lane zero.
+__global__ void ReferenceRelativeClip(const float* rel, const float* scales, int width, float cap, float* output) {
+  __shared__ float sums[8];
+  const int i = threadIdx.x;
+  const int row = blockIdx.y * gridDim.x + blockIdx.x;
+  const float rv = i < width ? rel[row * width + i] * scales[blockIdx.x * width + i] : 0.0f;
+  const float sq = crucible::BlockSum<256>(i < width ? rv * rv : 0.0f, sums);
+  if (i < width) output[row * width + i] = rv * fminf(1.0f, cap / (sqrtf(sq) + 1e-6f));
+}
+
 static void TestSinkProjBitExact() {
   constexpr int q_heads = 24, hidden = 2304, hd = 128, d_rel = 16, rel_ext = 16;
   std::mt19937 rng(20261230u);
@@ -324,9 +339,14 @@ static void TestSinkProjBitExact() {
   const auto h_qin = mk(size_t(kMaxN) * hidden);
   const auto h_sw = mk(size_t(q_heads) * hidden);
   const auto h_q = mk(size_t(kMaxN) * q_heads * hd);
-  const auto h_rel = mk(size_t(kMaxN) * q_heads * d_rel);
+  auto h_rel = mk(size_t(kMaxN) * q_heads * d_rel);
   const auto h_qs = mk(size_t(q_heads) * hd);
-  const auto h_rs = mk(size_t(q_heads) * d_rel);
+  auto h_rs = mk(size_t(q_heads) * d_rel);
+  // The first two lanes get different sums when they contract their own squares.
+  std::fill_n(h_rel.begin(), d_rel, 0.0f);
+  std::fill_n(h_rs.begin(), d_rel, 1.0f);
+  h_rel[0] = 0.133f;
+  h_rel[1] = 0.251f;
   const auto h_rp = mk(size_t(d_rel) * rel_ext);
 
   float *d_qin = nullptr, *d_sw = nullptr, *d_q1 = nullptr, *d_q2 = nullptr, *dev_rel = nullptr;
@@ -356,16 +376,26 @@ static void TestSinkProjBitExact() {
     HIP_OK(hipMemcpy(d_q2, h_q.data(), size_t(n) * q_heads * hd * sizeof(float), hipMemcpyHostToDevice));
     InklingQRelClipKernel<SerialRows, true><<<dim3(q_heads, n), 256>>>(
         d_q1, dev_rel, d_qin, d_qs, d_rs, d_rp, d_sw, n, 128, nullptr, q_heads, hd, d_rel, rel_ext,
-        hidden, true, 1.0f, 1.0f, 128.0f, 0.1f, true, d_ro1, d_s1, d_ro1);
-    InklingQRelClipKernel<SerialRows, false><<<dim3(q_heads, n), 256>>>(
+        hidden, false, 1.0f, 0.01f, 128.0f, 0.1f, true, d_ro1, d_s1, d_ro1);
+    InklingQRelClipKernel<SerialRows, false><<<dim3(q_heads, n), kMaxHeadDim>>>(
         d_q2, dev_rel, d_qin, d_qs, d_rs, d_rp, d_sw, n, 128, nullptr, q_heads, hd, d_rel, rel_ext,
-        hidden, true, 1.0f, 1.0f, 128.0f, 0.1f, true, d_ro2, d_s2, d_ro2);
+        hidden, false, 1.0f, 0.01f, 128.0f, 0.1f, true, d_ro2, d_s2, d_ro2);
     LaunchInklingSinkProj(d_qin, d_sw, n, q_heads, hidden, d_s2, nullptr);
     HIP_OK(hipDeviceSynchronize());
     std::vector<uint32_t> s1(size_t(n) * q_heads), s2(size_t(n) * q_heads);
     HIP_OK(hipMemcpy(s1.data(), d_s1, s1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(s2.data(), d_s2, s2.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
     Require(s1 == s2, "InklingSinkProj 0-ULP mismatch");
+    auto same = [&](const float* x, const float* y, int width) {
+      std::vector<uint32_t> ref(size_t(n) * q_heads * width), actual(ref.size());
+      HIP_OK(hipMemcpy(ref.data(), x, ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(actual.data(), y, actual.size() * sizeof(float), hipMemcpyDeviceToHost));
+      return ref == actual;
+    };
+    Require(same(d_q1, d_q2, hd) && same(d_ro1, d_ro2, d_rel), "compact Q/Rel clip 0-ULP mismatch");
+    ReferenceRelativeClip<<<dim3(q_heads, n), 256>>>(dev_rel, d_rs, d_rel, 0.01f, d_ro1);
+    HIP_OK(hipGetLastError());
+    Require(same(d_ro1, d_ro2, d_rel), "relative norm differs from the 256-lane reference");
   }
   for (float* p : {d_qin, d_sw, d_q1, d_q2, dev_rel, d_qs, d_rs, d_rp, d_ro1, d_ro2, d_s1, d_s2}) HIP_OK(hipFree(p));
   std::printf("PASS: InklingSinkProj 0-ULP bit-exact parity (q=24, hidden=2304, n=1..131)\n");
@@ -501,7 +531,188 @@ static void TestMsgGateApplyBitExact() {
   std::printf("PASS: InklingMsgGateApplyFast 0-ULP bit-exact parity (d=2304, rank=2,61,63,64, n=1..20)\n");
 }
 
+static void TestFusedGateDispatch() {
+  InklingAttnPrepParams p{};
+  p.hidden = kInkling2Mini.hidden;
+  p.rank = kInkling2Mini.loop_gate_rank;
+  p.phys = 6;
+  p.n_blocks = p.n_prev_blocks = p.has_msg = 1;
+  for (auto& c : p.ctrl) c.down.type = c.gain.type = c.forget.type = PrepType::kBf16;
+  for (int n = 1; n <= 8; ++n) {
+    p.n_tokens = n;
+    const bool expected = (n == 1 || n == 4) && !crucible::NumericsExact();
+    Require(UseFusedMiniGate(p) == expected, "Mini gate dispatch");
+  }
+  p.n_tokens = 4;
+  p.n_prev_blocks = 0;
+  Require(!UseFusedMiniGate(p), "different source count must use the original gate");
+  p.n_prev_blocks = 1;
+  --p.rank;
+  Require(!UseFusedMiniGate(p), "different rank must use the original gate");
+  ++p.rank;
+  p.ctrl[2].forget.type = PrepType::kF16;
+  Require(!UseFusedMiniGate(p), "mixed weight type must use the original gate");
+  p.mlp = true;
+  p.n_prev_blocks = p.phys = 0;
+  Require(UseFusedMiniGate(p) == !crucible::NumericsExact(), "MLP uses only the first controller");
+  p.n_tokens = 9;
+  Require(!UseFusedMiniGate(p), "prefill gate fallback");
+  p.n_tokens = 1;
+  p.n_blocks = 4;
+  Require(!UseFusedMiniGate(p), "fifth source gate fallback");
+  p.n_blocks = 3;
+  p.has_msg = 0;
+  Require(!UseFusedMiniGate(p), "prep without a message must skip fusion");
+}
+
+// Compare before normalization. A change to the mix can survive many BF16
+// rounds before it changes a decoded token. Seed 10 exercises a three-source mix.
+static void TestMiniMix(InklingAttnPrepParams ref, InklingAttnPrepParams got) {
+  constexpr int d = kInkling2Mini.hidden;
+  std::vector<float> samples(17 * d);
+  DeviceArena arena(samples.size() * sizeof(float));
+  auto* data = reinterpret_cast<float*>(arena.AllocBytes(samples.size() * sizeof(float)));
+  std::vector<uint32_t> expected(4 * d), actual(4 * d);
+  for (int n : {1, 4}) {
+    for (int seed = 1; seed <= 32; ++seed) {
+      std::mt19937 rng(seed);
+      std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+      const float query_scale = seed % 8 ? float(seed % 8) : 0.01f;
+      for (int j = 0; j < (4 * n + 1) * d; ++j) {
+        const float scale = j < 3 * n * d ? 0.5f : j < 4 * n * d ? 1.0f : query_scale;
+        samples[j] = dist(rng) * scale;
+      }
+      HIP_OK(hipMemcpy(data, samples.data(), samples.size() * sizeof(float), hipMemcpyHostToDevice));
+      for (auto* p : {&ref, &got}) {
+        p->n_tokens = n;
+        p->n_blocks = seed % 3 + 1;
+        p->mlp = 1;
+        p->blocks = data;
+        p->h_in = data + 3 * n * d;
+        p->attn_query = data + 4 * n * d;
+      }
+      InklingAttnPrepKernel<<<n, 256, d * sizeof(float)>>>(ref);
+      if (n == 1) InklingMiniGatePrepKernel<true><<<16, 512>>>(got);
+      else InklingMiniGatePrepKernel<false><<<dim3(1, n), 512>>>(got);
+      HIP_OK(hipGetLastError());
+      HIP_OK(hipMemcpy(expected.data(), ref.out[0], n * d * sizeof(float), hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(actual.data(), got.out[0], n * d * sizeof(float), hipMemcpyDeviceToHost));
+      if (actual != expected) {
+        std::fprintf(stderr, "gate mix: seed=%d n=%d blocks=%d\n", seed, n, ref.n_blocks);
+        throw std::runtime_error("gate mix differs from the split kernel");
+      }
+    }
+  }
+}
+
+static void TestFusedGateBitExact() {
+  constexpr int d = kInkling2Mini.hidden, rank = kInkling2Mini.loop_gate_rank;
+  constexpr size_t row = GateRowStride(d, rank), max_size = 8 * d;
+  DeviceArena arena(12 << 20);
+  std::mt19937 rng(0x15831u);
+  std::uniform_real_distribution<float> dist(-0.7f, 0.7f);
+  auto floats = [&](size_t n) {
+    std::vector<float> data(n);
+    for (auto& v : data) v = dist(rng);
+    return arena.UploadVector(data);
+  };
+  auto weights = [&](size_t n) {
+    std::vector<uint16_t> data(n);
+    for (auto& v : data) v = crucible::EmbedF32ToBf16Rne(dist(rng) * 0.05f);
+    return DevicePrepMatrix{arena.UploadVector(data), PrepType::kBf16};
+  };
+  InklingAttnPrepParams ref{};
+  ref.hidden = d;
+  ref.rank = rank;
+  ref.has_msg = 1;
+  ref.eps = kInkling2Mini.rms_norm_eps;
+  ref.h_in = floats(max_size);
+  ref.blocks = floats(3 * max_size);
+  ref.prev_h = floats(max_size);
+  ref.prev_blocks = floats(max_size);
+  ref.attn_query = floats(3 * d);
+  ref.msg_queries = floats(4 * d);
+  for (int b = 0; b < 3; ++b) {
+    ref.ctrl[b] = {weights(2 * d * rank), weights(d * rank), weights(d * rank)};
+    ref.norm[b] = floats(d);
+  }
+  auto got = ref;
+  for (auto* p : {&ref, &got}) {
+    p->scratch = floats(3 * 8 * row);
+    p->block_write_dst = floats(max_size);
+    p->msg_mlp_out = floats(max_size);
+    for (auto& out : p->out) out = floats(max_size);
+  }
+  TestMiniMix(ref, got);
+  auto compare = [&](const float* a, const float* b, size_t count, const char* msg) {
+    std::vector<uint32_t> expected(count), result(count);
+    HIP_OK(hipMemcpy(expected.data(), a, count * sizeof(float), hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(result.data(), b, count * sizeof(float), hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < count; ++i) {
+      if (expected[i] == result[i]) continue;
+      std::fprintf(stderr, "%s[%zu], n=%d blocks=%d mlp=%d bf16=%d: expected %08x, got %08x\n",
+                   msg, i, ref.n_tokens, ref.n_blocks, ref.mlp, ref.bf16_act, expected[i], result[i]);
+      throw std::runtime_error(msg);
+    }
+  };
+  for (int n : {1, 4, 8}) for (int blocks : {1, 2, 3}) for (bool bf16 : {false, true}) {
+    for (bool mlp : {false, true}) {
+      for (auto* p : {&ref, &got}) {
+        p->n_tokens = n;
+        p->mlp = mlp;
+        p->n_blocks = blocks;
+        p->n_prev_blocks = mlp ? 0 : 1;
+        p->phys = mlp ? 0 : 6;
+        p->is_full = !mlp && blocks == 3;
+        p->is_boundary = !mlp && blocks == 1;
+        p->bf16_act = bf16;
+      }
+      const int gates = mlp ? 1 : 3;
+      InklingAttnPrepKernel<<<dim3(n, mlp ? 1 : 4), 256, (mlp ? 1 : 2) * d * sizeof(float)>>>(ref);
+      HIP_OK(hipGetLastError());
+      if (n == 1) LaunchMessageGate<1>(ref, gates, nullptr);
+      else if (n == 4) LaunchMessageGate<4>(ref, gates, nullptr);
+      else LaunchMessageGate<8>(ref, gates, nullptr);
+      InklingGateNormKernel<<<dim3(n, gates), 256>>>(ref);
+      HIP_OK(hipGetLastError());
+      if (blocks == 2 && bf16) {
+        // Poison the completion word between replays. A stale count would skip normalization.
+        hipStream_t stream = nullptr;
+        HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+        hipGraphExec_t exec = nullptr;
+        {
+          crucible::HipGraphCapture capture(stream);
+          LaunchInklingAttnPrep(got, stream);
+          HIP_OK(crucible::InstantiateGraph(&exec, capture.Finish()));
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+          HIP_OK(hipMemsetAsync(got.scratch, 0xff, 3 * n * row * sizeof(float), stream));
+          HIP_OK(hipGraphLaunch(exec, stream));
+          HIP_OK(hipStreamSynchronize(stream));
+          for (int b = 0; b < gates; ++b) compare(ref.out[b], got.out[b], n * d, "gate replay");
+        }
+        HIP_OK(hipGraphExecDestroy(exec));
+        HIP_OK(hipStreamDestroy(stream));
+      } else {
+        LaunchInklingAttnPrep(got, nullptr);
+      }
+      if (ref.is_boundary) compare(ref.block_write_dst, got.block_write_dst, n * d, "gate boundary");
+      compare(ref.msg_mlp_out, got.msg_mlp_out, n * d, "MLP message");
+      for (int b = 0; b < gates; ++b) {
+        for (int t = 0; t < n; ++t) {
+          const size_t offset = (b * n + t) * row;
+          compare(ref.scratch + offset, got.scratch + offset, d + 2 + rank, "gate message, inverses or down");
+        }
+        compare(ref.out[b], got.out[b], n * d, "gate output");
+      }
+    }
+  }
+  std::puts("PASS: Mini gate and split reference match bit for bit");
+}
+
 int main() {
+  TestFusedGateDispatch();
+  TestFusedGateBitExact();
   TestSinkProjBitExact();
   TestMsgGateDownMultiRankBitExact();
   TestMsgGateApplyBitExact();

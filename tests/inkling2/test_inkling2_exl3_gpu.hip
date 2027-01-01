@@ -114,6 +114,72 @@ void UseBlockExperts(std::map<std::string, RawTensor>& tensors, const ink::Inkli
   }
 }
 
+// A helper can run without the graph. It must skip consumed matrices, read each tail
+// once, and exit even if nothing publishes the next visit.
+void TestStaticLookahead() {
+  constexpr unsigned bytes = (1 << 20) + 256;
+  std::vector<uint32_t> words(bytes / sizeof(uint32_t));
+  std::mt19937 rng(401);
+  uint32_t all = 0;
+  for (auto& w : words) {
+    w = rng();
+    all ^= w;
+  }
+  ink::DeviceArena arena(bytes + 512);
+  const auto* tiles = arena.UploadVector(words);
+  const std::vector<ink::InklingLookaheadSpan> spans{
+      {tiles, 0, bytes}, {tiles, bytes, 256}, {tiles, bytes + 256, bytes}};
+  const auto* table = arena.UploadVector(spans);
+  auto* state = reinterpret_cast<ink::InklingLookaheadState*>(arena.AllocBytes(sizeof(ink::InklingLookaheadState)));
+  auto read = [&](unsigned progress, unsigned window) {
+    ink::InklingLookaheadState s{progress, 0};
+    HIP_OK(hipMemcpy(state, &s, sizeof(s), hipMemcpyHostToDevice));
+    ink::InklingLookaheadKernel<<<4, 256>>>(table, unsigned(spans.size()), window, state);
+    HIP_OK(hipGetLastError());
+    HIP_OK(hipMemcpy(&s, state, sizeof(s), hipMemcpyDeviceToHost));
+    assert(s.progress == progress);
+    return s.sink;
+  };
+  uint32_t head = 0;
+  for (int i = 0; i < 64; ++i) head ^= words[i];
+  assert(read(0, 4 << 20) == head);
+  assert(read(1, 4 << 20) == (head ^ all));
+  assert(read(2, 4 << 20) == all);
+  assert(read(3, 4 << 20) == 0);
+  assert(read(0, bytes) == all);
+}
+
+// The forward graph must advance through repeated physical layers after every reset.
+void TestLookaheadReplay(const ink::Inkling2DeviceWeights& dw, int token) {
+  ink::InklingLookahead helper;
+  helper.Init(dw);
+  if (!helper.Progress()) {
+    assert(crucible::RowPolicyInt("CRUCIBLE_LOOKAHEAD", 4, 0, 8) == 0);
+    return;
+  }
+  ink::Inkling2DeviceWorkspace ws(dw.geom, 1);
+  ink::Inkling2DeviceState state(dw.geom, 16);
+  HIP_OK(hipMemcpy(ws.tokens, &token, sizeof(token), hipMemcpyHostToDevice));
+  hipStream_t stream = nullptr;
+  HIP_OK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+  hipGraphExec_t exec = nullptr;
+  {
+    crucible::HipGraphCapture capture(stream);
+    ink::EnqueueForwardBody(dw, 1, 0, nullptr, state, ws, true, {}, stream, ink::ForwardLogitsMode::kAllRows, 0,
+                            nullptr, nullptr, {}, {}, ink::SerialRows{}, helper.Progress());
+    HIP_OK(crucible::InstantiateGraph(&exec, capture.Finish()));
+  }
+  for (int run = 0; run < 3; ++run) {
+    unsigned cursor = 0;
+    helper.Launch(exec, stream);
+    HIP_OK(hipMemcpyAsync(&cursor, helper.Progress(), sizeof(cursor), hipMemcpyDeviceToHost, stream));
+    HIP_OK(hipStreamSynchronize(stream));
+    assert(cursor == unsigned(dw.geom.LogicalApps()) * ink::kLookaheadMatrices);
+  }
+  HIP_OK(hipGraphExecDestroy(exec));
+  HIP_OK(hipStreamDestroy(stream));
+}
+
 void TestUpload(const fs::path& dir, bool hybrid) {
   auto g = ink::kInkling2Tiny;
   g.hidden = 128;
@@ -164,6 +230,8 @@ void TestUpload(const fs::path& dir, bool hybrid) {
   }
   assert(dw.arena1_attn_head.offset == dw.arena1_attn_head.capacity);
   assert(dw.arena2_small_embed.offset == dw.arena2_small_embed.capacity);
+  const auto& attn = dw.arena1_attn_head;
+  assert(ink::PlanInkling2Lookahead(g, dw.layers, attn.base, attn.offset).size() == size_t(g.LogicalApps()) * 6);
   // 4 + 4 + 2 + 1 checks all GEMV row counts against serial execution.
   const std::vector<int> prompt{7, 3, 6, 9, 1, 4, 7, 3, 5, 8, 2};
   ink::Inkling2DeviceWorkspace ws(g, int(prompt.size()));
@@ -173,6 +241,7 @@ void TestUpload(const fs::path& dir, bool hybrid) {
   std::vector<float> anchor(g.hidden);
   ink::DecodeQuantEmbedRowF32(view, 7, anchor.data());
   TestExl3Draft(dir, dw, ws, anchor);
+  TestLookaheadReplay(dw, prompt.front());
   for (bool bf16 : {false, true}) {
     ink::Inkling2DeviceState bulk(g, 16), serial(g, 16);
     auto all = ink::ForwardTokensGpu(dw, prompt, bulk, ws, bf16);
@@ -213,6 +282,27 @@ void TestUpload(const fs::path& dir, bool hybrid) {
         assert(a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
       }
       assert(eager.pos == chunked.pos && eager.pos == 15);
+      graphs.Clear();
+      ink::Inkling2DeviceState direct(g, 16);
+      // Fail after capture starts. The next capture must reuse the owner safely.
+      float* saved = ws.q_lin;
+      ws.q_lin = nullptr;
+      bool rejected = false;
+      try {
+        graphs.ForwardOnDevice(dw, {prompt[0]}, direct, ws, bf16, stream);
+      } catch (const std::invalid_argument&) {
+        rejected = true;
+      }
+      ws.q_lin = saved;
+      assert(rejected && direct.pos == 0 && graphs.Size() == 0);
+      std::vector<float> logits(g.unpadded_vocab);
+      for (size_t i = 0; i < 3; ++i) {
+        graphs.ForwardOnDevice(dw, {prompt[i]}, direct, ws, bf16, stream);
+        HIP_OK(hipMemcpyAsync(logits.data(), ws.logits, logits.size() * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_OK(hipStreamSynchronize(stream));
+        assert(std::memcmp(logits.data(), rows.data() + i * logits.size(), logits.size() * sizeof(float)) == 0);
+      }
+      graphs.Clear();
     }
     HIP_OK(hipStreamDestroy(stream));
   }
@@ -943,6 +1033,7 @@ void TestApexKernelsAndGpuSampler() {
 int main() {
   const auto dir = fs::temp_directory_path() / ("inkling2-exl3-" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) return 1;
+  TestStaticLookahead();
   TestUpload(dir, false);
   fs::create_directory(dir / "hybrid");
   TestUpload(dir / "hybrid", true);

@@ -5,6 +5,7 @@
 
 #include "../../layers/ablation_inplace_device.h"
 #include "dflash_geometry.h"
+#include "forward_graph_cache.h"
 #include "gpu_arena.h"
 #include "gpu_attention_flash.h"
 #include "gpu_kernels.h"
@@ -19,6 +20,41 @@
 #include <vector>
 
 namespace crucible::inkling2 {
+
+// Loop boundaries append to blocks. The prefix and the first loop input therefore stay intact.
+// Only the completed pass and its final residual need storage before the next pass overwrites them.
+__global__ void InklingSavePassKernel(const float* current, const float* blocks, size_t elements,
+                                      float* prev_h, float* prev_blocks) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elements) return;
+  if (blockIdx.y == 0) {
+    prev_h[i] = current[i];
+  } else {
+    const size_t j = size_t(blockIdx.y - 1) * elements + i;
+    prev_blocks[j] = blocks[j];
+  }
+}
+
+inline void PrepareLoopInputs(const Inkling2Geometry& g, const AppStep& step, const Inkling2DeviceWorkspace& ws,
+                              int rows, int& n_blocks, InklingAttnPrepParams& prep, hipStream_t stream) {
+  const size_t elements = size_t(rows) * g.hidden;
+  if (step.is_restart) {
+    n_blocks = g.PreLoopBlocks();
+    const int count = g.PrevPassBlocks();
+    const float* source = ws.blocks + size_t(n_blocks + 1) * elements;
+    InklingSavePassKernel<<<dim3((elements + 255) / 256, count + 1), 256, 0, stream>>>(
+        ws.h_cur, source, elements, ws.prev_h, ws.prev_blocks);
+    HIP_OK(hipGetLastError());
+  }
+  float* boundary = ws.blocks + size_t(n_blocks) * elements;
+  prep.h_in = step.is_restart ? boundary : ws.h_cur;
+  prep.block_write_dst = step.is_boundary && !step.is_restart ? boundary : nullptr;
+  prep.blocks = ws.blocks;
+  prep.prev_blocks = ws.prev_blocks;
+  prep.prev_h = ws.prev_h;
+  prep.n_blocks = n_blocks;
+  prep.n_prev_blocks = step.has_msg ? g.PrevPassBlocks() : 0;
+}
 
 inline constexpr size_t kMaxDeviceLdsBytes = 65536;
 inline constexpr size_t kPrepStaticLdsMargin = 2048;  // Covers static reductions and attention weights.
@@ -199,7 +235,7 @@ inline void EnqueueForwardBody(
     const std::function<void(int, const std::vector<float>&)>& on_app, hipStream_t stream,
     ForwardLogitsMode logits_mode, uint64_t on_app_mask, Inkling2MtpDeviceWorkspace* tap_ws,
     Inkling2VerifyStaging* verify, DFlashTapBuffer capture = {}, crucible::FamilyAblationPass abl = {},
-    Rows rows = {}) {
+    Rows rows = {}, unsigned* lookahead_progress = nullptr) {
   constexpr bool tree = std::is_same_v<Rows, BranchRows>;
   const auto g = dw.geom.WithRoute(st.route);
   const size_t final_smem = CheckedMulBytes(size_t(g.hidden), sizeof(float));
@@ -228,8 +264,6 @@ inline void EnqueueForwardBody(
   }
   const auto sched = g.BuildSchedule();
   int n_blocks = 0;
-  int n_pre_blocks = 0;
-  int n_prev_blocks = 0;
   const int hist_len = g.sconv_kernel > 1 ? (g.sconv_kernel - 1) : 0;
 
   // With history length equal to batch length this kernel stores every
@@ -240,45 +274,17 @@ inline void EnqueueForwardBody(
         input, dest, n_tokens, channels, verify ? n_tokens : hist_len);
   };
   for (const AppStep& step : sched) {
-    if (step.phys == g.loop_start && step.pass == 0) {
-      HIP_OK(hipMemcpyAsync(ws.pre_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_pre_blocks = n_blocks;
-      if (n_pre_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.pre_blocks, ws.blocks, size_t(n_pre_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    } else if (step.is_restart) {
-      n_prev_blocks = n_blocks - (n_pre_blocks + 1);
-      if (n_prev_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.prev_blocks,
-                              ws.blocks + size_t(n_pre_blocks + 1) * size_t(n_tokens) * size_t(d),
-                              size_t(n_prev_blocks) * tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      }
-      HIP_OK(hipMemcpyAsync(ws.prev_h, ws.h_cur, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      HIP_OK(hipMemcpyAsync(ws.h_cur, ws.pre_h, tok_vec_bytes, hipMemcpyDeviceToDevice, stream));
-      n_blocks = n_pre_blocks;
-      if (n_blocks > 0) {
-        HIP_OK(hipMemcpyAsync(ws.blocks, ws.pre_blocks, size_t(n_blocks) * tok_vec_bytes,
-                              hipMemcpyDeviceToDevice, stream));
-      }
-    }
-
     const DeviceLayerWeights& lw = dw.layers[size_t(step.phys)];
     const int slot = step.cache_slot;
+    const unsigned next_visit = unsigned(step.app + 1) * kLookaheadMatrices;
     if (pos_dev && !crucible::NumericsExact() && n_tokens >= 16) {
       throw std::logic_error("inkling2: prefill needs a host position");
     }
     const float* msg_q_ptr =
         step.has_msg ? (dw.message_query + size_t(step.loop_idx) * 4 * size_t(d)) : nullptr;
-    float* block_write_dst =
-        step.is_boundary ? (ws.blocks + size_t(n_blocks) * size_t(n_tokens) * size_t(d)) : nullptr;
-
     // 2. AttnPrep: AttnRes + MessageGate + Input RMSNorm + boundary save.
     InklingAttnPrepParams prep{};
-    prep.h_in = ws.h_cur;
-    prep.blocks = ws.blocks;
-    prep.prev_blocks = ws.prev_blocks;
-    prep.prev_h = ws.prev_h;
+    PrepareLoopInputs(g, step, ws, n_tokens, n_blocks, prep, stream);
     prep.attn_query = lw.attn_query;
     prep.msg_queries = msg_q_ptr;
     prep.ctrl[0] = lw.ctrl_q;
@@ -287,14 +293,11 @@ inline void EnqueueForwardBody(
     prep.norm[0] = lw.is_full ? lw.q_input_norm : lw.input_norm;
     prep.norm[1] = lw.is_full ? lw.k_input_norm : lw.input_norm;
     prep.norm[2] = lw.is_full ? lw.v_input_norm : lw.input_norm;
-    prep.block_write_dst = block_write_dst;
     prep.msg_mlp_out = ws.msg_mlp;
     prep.scratch = ws.prep_scratch;
     prep.out[0] = ws.q_in;
     prep.out[1] = ws.k_in;
     prep.out[2] = ws.v_in;
-    prep.n_blocks = n_blocks;
-    prep.n_prev_blocks = n_prev_blocks;
     prep.n_tokens = n_tokens;
     prep.hidden = d;
     prep.rank = g.loop_gate_rank;
@@ -348,21 +351,6 @@ inline void EnqueueForwardBody(
         chunk_k = reinterpret_cast<Kv*>(ws.expert_gu);
         chunk_v = chunk_k + size_t(n_tokens) * pitch;
       }
-      InklingKvConvClipKernel<Kv><<<dim3(g.kv_heads, n_tokens), 256, 0, stream>>>(
-          ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
-          lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
-          conv_slot.k, conv_slot.v,
-          stage_swa ? chunk_k : kv_k, stage_swa ? chunk_v : kv_v,
-          n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
-          kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.k) : nullptr,
-          (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch, rows, kv_slot.pages);
-      if (!verify && n_tokens > 1 && hist_len > 0) {
-        update_conv(ws.k_lin, conv_slot.k, kv_dim);
-        update_conv(ws.v_lin, conv_slot.v, kv_dim);
-      }
-      HIP_OK(hipGetLastError());
-
       // 5. Q + Rel clip + log-scale + rel_proj + sink_proj.
       const int rel_ext = lw.is_full ? g.rel_extent : g.sliding_window;
       const int splits = !tree && !exact && lw.is_full ? SplitCount(ws, n_tokens, pos0, verify != nullptr) : 0;
@@ -373,14 +361,41 @@ inline void EnqueueForwardBody(
                          ((lw.is_full && pos0 >= rel_ext) || n_tokens >= 64) &&
                          rel_ext >= g.d_rel &&
                          FlashAttentionEligible(g.head_dim, g.q_heads, g.kv_heads, g.d_rel, n_tokens);
+      const bool joined = !exact && n_tokens <= kMaxGraphForwardTokens;
+      auto write_kv = [&](auto query, int blocks) {
+        InklingKvConvClipKernel<Kv><<<dim3(blocks, n_tokens), 256, 0, stream>>>(
+            ws.k_lin, ws.v_lin, ws.k_in, ws.v_in,
+            lw.k_sconv_w, lw.k_sconv_dyn, lw.v_sconv_w, lw.v_sconv_dyn,
+            conv_slot.k, conv_slot.v,
+            stage_swa ? chunk_k : kv_k, stage_swa ? chunk_v : kv_v,
+            n_tokens, pos0, pos_dev, g.kv_heads, g.head_dim, d, g.sconv_kernel,
+            kv_slot.capacity, lw.is_full, stage_swa, g.qk_l2_clip, g.rms_norm_eps, bf16_act_rounding,
+            (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.k) : nullptr,
+            (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.v) : nullptr, pitch, rows, kv_slot.pages, query,
+            InklingLookaheadMark{lookahead_progress, next_visit - 1});
+      };
+      if (joined) {
+        const QueryClip query{ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
+                              g.q_heads, g.d_rel, rel_ext, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha,
+                              ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr};
+        write_kv(query, g.kv_heads + g.q_heads);
+      } else {
+        write_kv(nullptr, g.kv_heads);
+      }
+      if (!verify && n_tokens > 1 && hist_len > 0) {
+        update_conv(ws.k_lin, conv_slot.k, kv_dim);
+        update_conv(ws.v_lin, conv_slot.v, kv_dim);
+      }
+      HIP_OK(hipGetLastError());
+
       if (n_tokens >= 32) {
-        InklingQRelClipKernel<Rows, false><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
+        InklingQRelClipKernel<Rows, false><<<dim3(g.q_heads, n_tokens), kMaxHeadDim, 0, stream>>>(
             ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
             n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
             lw.is_full, g.qk_l2_clip, g.rel_l2_clip, g.log_scale_n_floor, g.log_scale_alpha, bf16_act_rounding,
             ws.bias_table, ws.sinks, (flash || splits) ? ws.bias_table : nullptr, rows);
         LaunchInklingSinkProj(ws.q_in, lw.sink_proj, n_tokens, g.q_heads, d, ws.sinks, stream);
-      } else {
+      } else if (!joined) {
         InklingQRelClipKernel<Rows, true><<<dim3(g.q_heads, n_tokens), 256, 0, stream>>>(
             ws.q_lin, ws.rel_lin, ws.q_in, lw.q_clip_s, lw.rel_clip_s, lw.rel_proj, lw.sink_proj,
             n_tokens, pos0, pos_dev, g.q_heads, g.head_dim, g.d_rel, rel_ext, d,
@@ -456,7 +471,8 @@ inline void EnqueueForwardBody(
     InklingPostAttnConvResidualKernel<<<dim3(d_blocks, n_tokens), 256, 0, stream>>>(
         ws.o_lin, lw.post_attn_conv, conv_slot.attn, ws.h_cur,
         n_tokens, d, g.sconv_kernel, step.is_boundary || post_attn, ws.residual,
-        (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr, rows);
+        (verify && hist_len > 0) ? verify->ConvRows(st, conv_slot.attn) : nullptr, rows,
+        InklingLookaheadMark{lookahead_progress, next_visit});
     if (post_attn) {
       abl.ApplyPostAttn(step.phys, step.app, n_tokens, ws.residual,
                         step.is_boundary ? nullptr : ws.h_cur, stream);
@@ -486,7 +502,7 @@ inline void EnqueueForwardBody(
     mlp.has_msg = step.has_msg;
     mlp.bf16_act = bf16_act_rounding;
     LaunchInklingAttnPrep(mlp, stream);
-    LaunchInklingRouter(mlp, lw, g, ws.top_k_idx, ws.top_k_w, stream);
+    LaunchInklingRouter(mlp, lw, g, ws.top_k_idx, ws.top_k_w, stream, ws.router_arrived);
 
     // 9. Routed MoE: gate_up -> softcapped SwiGLU -> down -> FP32 sum -> post-MLP ShortConv + residual.
     const size_t total_act = CheckedMul3(size_t(n_tokens), size_t(g.top_k), size_t(g.moe_inter));

@@ -84,6 +84,41 @@ inline size_t Exl3MatrixBytes(int in_dim, int out_dim, int k) {
   return CheckedAddBytes(trellis_b, CheckedAddBytes(suh_b, svh_b));
 }
 
+// The helper follows logical visits. Physical addresses go backwards at both loop restarts.
+inline constexpr unsigned kLookaheadMatrices = 6;
+struct InklingLookaheadSpan {
+  const uint32_t* tiles;
+  unsigned first, bytes;  // Logical byte offset and length, including the two FP16 scales.
+};
+
+// Only the contiguous EXL3 representation in the attention arena is eligible. Do not
+// prefetch other layouts, experts, or the head. Keep device offset arithmetic below 2 GiB.
+template <class Layer>
+inline std::vector<InklingLookaheadSpan> PlanInkling2Lookahead(
+    const Inkling2Geometry& g, const std::vector<Layer>& layers, const uint8_t* base, size_t used) {
+  if (!base || !g.IsValid() || layers.size() != size_t(g.layers) || g.LogicalApps() > kInkling2Mini.LogicalApps()) {
+    return {};
+  }
+  const auto begin = reinterpret_cast<uintptr_t>(base);
+  std::vector<InklingLookaheadSpan> spans;
+  spans.reserve(size_t(g.LogicalApps()) * kLookaheadMatrices);
+  unsigned first = 0;
+  for (const auto& step : g.BuildSchedule()) {
+    const auto& l = layers[size_t(step.phys)];
+    for (const auto* m : {&l.wq, &l.wk, &l.wv, &l.wr, &l.gate_attn, &l.wo}) {
+      if (!m->IsExl3()) return {};
+      const size_t bytes = Exl3MatrixBytes(m->in_dim, m->out_dim, m->k);
+      const auto p = reinterpret_cast<uintptr_t>(m->tiles);
+      if (bytes > std::numeric_limits<int>::max() - first || p % 16 || p < begin || bytes > used ||
+          p - begin > used - bytes || reinterpret_cast<uintptr_t>(m->svh) != p + bytes - 2u * m->out_dim ||
+          reinterpret_cast<uintptr_t>(m->suh) != p + bytes - 2u * m->out_dim - 2u * m->in_dim) return {};
+      spans.push_back({m->tiles, first, unsigned(bytes)});
+      first += unsigned(bytes);
+    }
+  }
+  return spans;
+}
+
 // Repacks row-major EXL3 safetensors trellis [A=I/16, B=O/16, 16*K] I16 into Crucible
 // column-block-major order [B, A, 8*K] U32 consumed by engine/exl3/exl3.h.
 inline void RepackExl3TrellisToCrucible(const uint8_t* src_bytes, int in_dim, int out_dim, int k,
