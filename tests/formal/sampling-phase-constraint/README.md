@@ -28,7 +28,7 @@ The specification has two parts that share no state:
 | `oneLegalSet` | `FillMask`, `Allows` and `Accept` refuse the same tokens. | `before-fix` (F1), `before-fix-call` (F2), `mutant-mask-hidden` |
 | `maskIsExact` | The mask holds the legal tokens of the reference and no other token. | `mutant-mask-stop`, `mutant-mask-think-end`, `mutant-ended-call`, `mutant-late-reopen` |
 | `draftsChangeNoToken` | Each row gives the token of a run without drafts. A dead end comes only from a state without a legal token. | `before-fix-text` (F1), `before-fix-call-end` (F2), `mutant-phase-of-pass`, `mutant-call-options`, `mutant-no-dead-end` |
-| `planIsCausal` | Row `r` of a plan has the mask after the drafts before `r`. A stop or a refused token is never an input. | `mutant-plan-stop` |
+| `planIsCausal` | Row `r` of a plan has the mask after the drafts before `r`. A stop or a refused token is never an input. | `mutant-plan-stop`, `mutant-plan-stop-text` |
 | `passFitsLimit` | A pass emits at most the tokens that remain. | `mutant-plan-room` |
 | `passHasOneRouter` | All drafts of a routed thought stay in the thought, also when the text before the pass holds the first part of a delimiter. | `mutant-route-split-delimiter`, `mutant-route-think-end` |
 | `freeRefusesNothing` | `Free` is true only in a state that refuses no token. | `mutant-free-text`, `mutant-free-control` |
@@ -45,8 +45,7 @@ All 36 checks in [fv.json](fv.json) give the expected result.
 | `before-fix-text` | first violation | | Violates `draftsChangeNoToken` (finding F1) |
 | `before-fix-call` | first violation | | Violates `oneLegalSet` (finding F2) |
 | `before-fix-call-end` | first violation | | Violates `draftsChangeNoToken` (finding F2) |
-| 28 `mutant-*` checks | first violation | | Each violates its property |
-| `survivor-plan-stop` | all | | Passes: the second stop test of `PlanConstraint` also ends the plan |
+| 29 `mutant-*` checks | first violation | | Each violates its property |
 | `survivor-limit-again` | all | | Passes: the first `LimitDrafts` already cuts each draft that ends the thought |
 | `survivor-plan-masks` | all | | Passes: the second `LimitDrafts` cuts nothing here, so the cut of the masks has no effect |
 

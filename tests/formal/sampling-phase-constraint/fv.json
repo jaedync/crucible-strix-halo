@@ -406,6 +406,19 @@
       }
     },
     {
+      "name": "mutant-plan-stop-text",
+      "mirrors": "engine/runtime/constraint_forced.h:66 without the stop tests. A thought that a draft opens again holds the stop token as text, and the grammar is not terminated",
+      "replace": [
+        {
+          "from": "    else if (token == EOS) { ...s, rows: rows, go: false }\n",
+          "to": ""
+        }
+      ],
+      "expect": {
+        "violates": "planIsCausal"
+      }
+    },
+    {
       "name": "mutant-plan-room",
       "mirrors": "engine/runtime/constraint_forced.h:62 without `restore.accepted == cap`",
       "replace": [
@@ -482,17 +495,6 @@
       "expect": {
         "violates": "optionsFollowConstraint"
       }
-    },
-    {
-      "name": "survivor-plan-stop",
-      "why": "PlanConstraint has two tests for the stop token. Without the first test, the grammar is terminated after the stop, and the second test ends the plan before the stop becomes an input.",
-      "replace": [
-        {
-          "from": "    else if (token == EOS) { ...s, rows: rows, go: false }\n",
-          "to": ""
-        }
-      ],
-      "expect": "pass"
     },
     {
       "name": "survivor-limit-again",
