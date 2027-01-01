@@ -85,6 +85,11 @@ The following permissive open-source projects informed clean-room ports, kernel 
 | [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) | MIT | Compatible `timings` draft-counter JSON fields and MIT reference DRY repetition penalty formula |
 | [`unslothai/unsloth`](https://github.com/unslothai/unsloth), [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold), [`scientist42-lab/strix-halo-silicon-atlas`](https://github.com/scientist42-lab/strix-halo-silicon-atlas), [`jhinpan/ROCmKernelWiki`](https://github.com/jhinpan/ROCmKernelWiki), and [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) | Apache-2.0 / MIT / CC0-1.0 | RDNA 3.5 cache/MALL measurements, kernel microarchitecture notes, and packed MoE/indexer scheduling references |
 
+The offline MXFP4 converter uses two Apache-2.0 format references:
+
+- [vLLM: packed weights and block scales](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/vllm/model_executor/layers/quantization/mxfp4.py#L232-L301) ([license](https://github.com/vllm-project/vllm/blob/3a5cc38a7b0b9ef7c17dc670ca186c3c651c1373/LICENSE)).
+- [SGLang: compressed tensor names](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/python/sglang/srt/models/kimi_k3.py#L4402-L4415) ([license](https://github.com/sgl-project/sglang/blob/5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769/LICENSE)).
+
 ## External build and Python dependencies
 
 These packages are installed separately, not copied into this repository.
