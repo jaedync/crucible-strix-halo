@@ -15,6 +15,7 @@
 #include "head_screen_api.h"
 #include "head_screen_confidence.h"
 #include "../gfx1151/common.h"
+#include "../gfx1151/hip_checks.h"
 
 #if !defined(MODULAR_BUILD) || defined(MODULAR_HEAD_SCREEN_TU)
 #include "../gfx1151/prefill_wmma.h"
@@ -830,6 +831,18 @@ void LaunchHeadScreenArgmax(const float* rescored, const int* chosen, int top_b,
 }
 #endif
 
+// Only a lack of memory lets the caller go on without the screen. Read that error here: the next launch check must not
+// find it.
+template <class T>
+void AllocateHeadScreen(T** out, size_t count) {
+  const auto status = hipMalloc(out, count * sizeof(T));
+  if (status == hipErrorOutOfMemory) {
+    (void)hipGetLastError();
+    throw std::bad_alloc();
+  }
+  CheckHipDevice(status, "head screen", "hipMalloc");
+}
+
 // Separate workspaces let Engine::Head and AsyncHead share the read-only weights across streams.
 struct HeadScreenWorkspace {
   int I = 0;
@@ -853,21 +866,18 @@ struct HeadScreenWorkspace {
     I = in_dim;
     O = out_dim;
     const size_t n_blocks = static_cast<size_t>(O / 128);
-    auto alloc = [&](auto** ptr, size_t count) {
-      if (hipMalloc(ptr, count * sizeof(**ptr)) != hipSuccess) {
-        Release();
-        throw std::bad_alloc();
-      }
-    };
-    alloc(&maxima, static_cast<size_t>(kHeadScreenMaxRows) * n_blocks);
-    alloc(&chosen, static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB);
-    alloc(&rescored, static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB * 128u);
-    alloc(&partial, static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB * kHeadScreenSplits * 128u);
-    alloc(&done, static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB);
-    alloc(&x_saved, static_cast<size_t>(kHeadScreenMaxRows) * static_cast<size_t>(I));
-    if (hipMemset(done, 0, static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB * sizeof(unsigned)) != hipSuccess) {
+    const size_t blocks = static_cast<size_t>(kHeadScreenMaxRows) * kHeadScreenMaxTopB;
+    try {
+      AllocateHeadScreen(&maxima, static_cast<size_t>(kHeadScreenMaxRows) * n_blocks);
+      AllocateHeadScreen(&chosen, blocks);
+      AllocateHeadScreen(&rescored, blocks * 128u);
+      AllocateHeadScreen(&partial, blocks * kHeadScreenSplits * 128u);
+      AllocateHeadScreen(&done, blocks);
+      AllocateHeadScreen(&x_saved, static_cast<size_t>(kHeadScreenMaxRows) * static_cast<size_t>(I));
+      CheckHipDevice(hipMemset(done, 0, blocks * sizeof(unsigned)), "head screen", "hipMemset");
+    } catch (...) {
       Release();
-      throw std::bad_alloc();
+      throw;
     }
   }
 
@@ -904,18 +914,17 @@ class HeadScreenWeights {
     CheckScales(suh_, I_, confidence);
     CheckScales(svh_, O_, confidence);
     const size_t groups = static_cast<size_t>(I_ / kHeadScreenGroupSize);
-    const size_t words_bytes = static_cast<size_t>(O_) * groups * sizeof(uint4);
-    const size_t scales_bytes = static_cast<size_t>(O_) * groups * sizeof(__half);
     const size_t error_bytes = HeadScreenErrorBytes(I_, O_, confidence);
-    if (hipMalloc(&words_t_, words_bytes) != hipSuccess || hipMalloc(&scales_t_, scales_bytes) != hipSuccess ||
-        (error_bytes && hipMalloc(&blk_mse_, error_bytes) != hipSuccess)) {
-      Release();
-      throw std::bad_alloc();
-    }
-    LaunchBuildHeadScreenQ2(K_, tiles_, svh_, I_, O_, front_s_, words_t_, scales_t_, nullptr, blk_mse_);
-    if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
-      Release();
-      throw std::runtime_error("GPU 2-bit head screen build failed");
+    try {
+      AllocateHeadScreen(&words_t_, static_cast<size_t>(O_) * groups);
+      AllocateHeadScreen(&scales_t_, static_cast<size_t>(O_) * groups);
+      if (error_bytes) AllocateHeadScreen(&blk_mse_, error_bytes / sizeof(float));
+      LaunchBuildHeadScreenQ2(K_, tiles_, svh_, I_, O_, front_s_, words_t_, scales_t_, nullptr, blk_mse_);
+      CheckHipDevice(hipGetLastError(), "head screen build", "launch");
+      CheckHipDevice(hipDeviceSynchronize(), "head screen build", "hipDeviceSynchronize");
+    } catch (...) {
+      Release();  // The destructor does not run after a throw from a constructor.
+      throw;
     }
   }
 
