@@ -22,6 +22,8 @@ TESTS = [
     ('lib', ['--lib'], 'listener::'),
     # The replay has its own backend, so the submission check of the real queue has its own tests.
     ('lib', ['--lib'], 'cancelled_submission_'),
+    # One thread at a time cannot put a deadline between the key check and the end of the body.
+    ('lib', ['--lib'], 'cut_connection::'),
     ('accept_fd_limit', ['--test', 'accept_fd_limit'], ''),
 ]
 WAKE = 'self.cv.notify_all();'
@@ -112,6 +114,16 @@ CHANGES = {
     'deaf-finish': (
         WAITING, 'self.check_client()?;\n        // A busy queue', 'self.check_client()?;',
         'if !ON { self.check_client()?; }'),
+    'cut-after-key-check': (
+        HANDLER, 'to make room.\n        self.refuse_cut()', 'self.refuse_cut()',
+        'if ON { Ok(()) } else { self.refuse_cut() }'),
+    'cut-after-read': (
+        HANDLER, 'Now it has no deadline.\n        self.refuse_cut()?;', 'self.refuse_cut()?;',
+        'if !ON { self.refuse_cut()?; }'),
+    'cut-before-health': (
+        HANDLER, 'self.refuse_cut()?; // This route needs no key.', 'self.refuse_cut()?;',
+        'if !ON { self.refuse_cut()?; }'),
+    'deaf-cut': (HANDLER, 'self.cut = self.wire.conn.cut();', 'self.wire', '!ON && self.wire'),
     'job-runs-on': (
         HANDLER, 'for job in &self.wire.jobs {\n            job.cancel();', 'job.cancel();',
         'if !ON { job.cancel(); }'),

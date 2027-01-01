@@ -1,7 +1,7 @@
 {
   "spec": "hy41PagedKv.qnt",
   "quint": "0.33.1",
-  "syncCommit": "4e58da3216b7807e3dccb2b838a585cb4f6f7c5b",
+  "syncCommit": "e87a96ba88124081c8f893d19b0d74e230e78375",
   "invariants": [
     "tenantIsolation",
     "pageConservation",

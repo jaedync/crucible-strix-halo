@@ -17,6 +17,7 @@ module httpListenerConn {
   pure val WAITERS_FIRST = true // the accept loop leaves a free slot to the line
   pure val ROOM_LOCKED = true // the look for a slot and the choice of a victim go under the lock of the slots
   pure val SEES_HALF_CLOSE = true // POLLRDHUP shows a close behind unread bytes
+  pure val CUT_STOPS = true // a connection that the server cut gets no route
 
   pure val CONNS = 1.to(N)
 
@@ -35,7 +36,7 @@ module httpListenerConn {
     reply: int, // the status line that the client can read
     claim: str, // before the fix: the entry is gone, and the shutdown is not done yet
     late: bool, // ghost: a shutdown came after the check that it belongs to
-    missed: bool, // ghost: a poll did not see a client that left
+    missed: bool, // ghost: a look at the client did not see that it left
     wronged: bool, // ghost: a waiter gave up with a slot of its own
     wasted: bool, // ghost: a waiter with a slot of its own took a victim
   }
@@ -77,7 +78,7 @@ module httpListenerConn {
   action sameRest = all { due' = due, items' = items }
   action become(c: int, x: Conn): bool = conns' = conns.set(c, x)
 
-  // conn.rs:549-580 (TcpConn::client_gone). A shutdown by the server shows as POLLHUP.
+  // conn.rs:554-585 (TcpConn::client_gone). A shutdown by the server shows as POLLHUP.
   pure def gone(x: Conn): bool = x.cut or (not(x.here) and (SEES_HALF_CLOSE or not(x.extra)))
 
   // listener.rs:295-298 (cut). The entry of x goes, and its socket with it: Unkeyed::add, Unkeyed::for_room,
@@ -243,7 +244,7 @@ module httpListenerConn {
     }
   }
 
-  // handler.rs:357-365 (Handler::authorize), listener.rs:380-382 (Unkeyed::keyed).
+  // handler.rs:360-370 (Handler::authorize), listener.rs:380-382 (Unkeyed::keyed).
   action auth(c: int, good: bool): bool = {
     val x = conns.get(c)
     all {
@@ -255,15 +256,17 @@ module httpListenerConn {
     }
   }
 
-  // handler.rs:555-593 (Handler::read_body), conn.rs:586-598 (read_body_budgeted), listener.rs:272-274
-  // (Deadlines::done). A short body gives a 400.
+  // handler.rs:574-614 (Handler::read_body), conn.rs:600-612 (read_body_budgeted), listener.rs:272-274
+  // (Deadlines::done). A short body gives a 400. handler.rs:372-378 (refuse_cut) looks at the socket after the key check,
+  // where the deadline stays, and again after the deadline went.
   action readBody(c: int): bool = {
     val x = conns.get(c)
     val y = { ...x, timer: false }
+    val refused = CUT_STOPS and x.cut
     all {
       x.pc == "body",
       x.sent == 2 or not(x.here) or x.cut,
-      become(c, if (x.sent == 2) { ...y, pc: "submit" } else over(y, 400)),
+      become(c, if (refused) over(x, 0) else if (x.sent == 2) { ...y, pc: "submit" } else over(y, 400)),
       samePool,
       sameRest,
     }
@@ -276,14 +279,14 @@ module httpListenerConn {
     val left = gone(x)
     all {
       x.pc == "submit",
-      become(c, if (left) over(x, 0) else { ...x, pc: "wait", job: "run" }),
+      become(c, if (left) over(x, 0) else { ...x, pc: "wait", job: "run", missed: not(x.here) or x.cut }),
       samePool,
       sameRest,
     }
   }
 
   // handler/waiting.rs:170-176 (Handler::idle), handler/waiting.rs:179-190 (check_client). The job stops in
-  // handler.rs:744-787 (do_post).
+  // handler.rs:765-808 (do_post).
   action poll(c: int): bool = {
     val x = conns.get(c)
     all {
@@ -371,7 +374,7 @@ module httpListenerConn {
     sameRest,
   }
 
-  // The client: send, more and hangUp. conn.rs:186-279 (read_head) and conn.rs:549-580 (client_gone) see it. Nothing
+  // The client: send, more and hangUp. conn.rs:186-279 (read_head) and conn.rs:554-585 (client_gone) see it. Nothing
   // reads a byte or a close before read_head, so an earlier one is the same as one in "head". Bytes for a socket that
   // the server shut down get a reset, and the handler never reads them.
   pure val READING = Set("head", "auth", "body")
@@ -490,7 +493,9 @@ module httpListenerConn {
   val validNeverCut = CONNS.forall(c => not(conns.get(c).late))
   /// No job runs for a connection that the server cut.
   val cutRunsNoJob = CONNS.forall(c => not(conns.get(c).cut and conns.get(c).job == "run"))
-  /// A poll sees a client that left, also behind unread bytes.
+  /// No route starts for a connection that the server cut.
+  val cutRunsNoRoute = CONNS.forall(c => not(conns.get(c).cut and COMPLETE.contains(conns.get(c).pc)))
+  /// The submit and each poll see a client that left, also behind unread bytes.
   val pollSeesClose = CONNS.forall(c => not(conns.get(c).missed))
   /// A connection with its key is no victim, and a complete request has no deadline.
   val checkedHasNoEntry = CONNS.forall(c => and {
@@ -522,7 +527,7 @@ module httpListenerConn {
   val witnessLaterWaits = not(line.length() == 2 and free == 1)
   val witnessAddressLimit = not(CONNS.exists(c => conns.get(c).cut and conns.get(c).timer and not(items.has(c))
     and conns.get(c).pc == "head" and not(some(x => x.evicted))))
-  val witnessCutThenChecked = not(some(x => x.pc == "submit" and x.cut))
+  val witnessCutThenChecked = not(some(x => x.pc == "end" and x.cut and x.address == 0))
   val witnessCutShort = not(some(x => x.pc == "end" and x.cut and x.job == "none" and x.timer))
   val witnessHiddenClose = not(some(x => x.pc == "wait" and not(x.here) and x.extra))
   val witnessPlainClose = not(some(x => x.pc == "wait" and not(x.here) and not(x.extra)))

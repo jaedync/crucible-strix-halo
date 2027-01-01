@@ -14,6 +14,7 @@ shuts down one connection that has no key yet.
   deadline.
 - A slot that becomes free goes to the oldest waiter, not to a later connection.
 - When a client closes its side, its job stops, also when unread bytes wait in front of the close.
+- A connection that the server shut down gets no route, and its slot is free at once.
 - When the process has no free file, the accept loop waits without a spin, writes a log line, and goes on later.
 
 A broken promise cuts a client with a good key, gives a 503 to a waiter that made its own room, keeps a batch slot busy for a
@@ -38,7 +39,7 @@ A connection goes through these segments. The names are the values of `pc`. Each
 | `begin` | `listener.rs`, `connection_with_permit` | Adds the entry in `Unkeyed` (and shuts down old ones of the same address) and the deadline. |
 | `head` | `listener.rs`, `handle_with`; `conn.rs`, `read_head` | Reads the head and starts the deadline of the body. |
 | `auth` | `handler.rs`, `authorize`; `listener.rs`, `Unkeyed::keyed` | Checks the key and removes the entry. |
-| `body` | `handler.rs`, `read_body`; `listener.rs`, `Deadlines::done` | Reads the body and removes the deadline. |
+| `body` | `handler.rs`, `read_body` and `refuse_cut`; `listener.rs`, `Deadlines::done` | Reads the body and removes the deadline. Ends without a route when the server shut down the connection. |
 | `submit` | `handler/waiting.rs`, `gone_in_submit`; `sched/batch_backend.rs`, `check_submission` | Looks at the client, then starts the job. The queue looks again when it takes the job. |
 | `wait` | `handler/waiting.rs`, `idle` and `check_client`; `conn.rs`, `client_gone` | Polls the client while the job runs. An event looks at the client again only when `POLL_SECONDS` passed. |
 | `end`, `release` | `listener.rs`, `SlotPermit::drop` | Removes the entries, then gives back the slot. |
@@ -53,8 +54,8 @@ These steps of the code are one action, because no other thread can see a differ
   both. The entry also gets old before or after both: `for_room` reads the clock one time.
 - `connection_with_permit` adds the entry and then the deadline. Nothing reads both.
 - `SlotPermit::drop` removes the deadline and then the entry. An eviction between them is the same as one before them.
-- The body is read and then the deadline is removed. A deadline between them is the same as one before the read, because Linux
-  lets a thread read the bytes that came before a shutdown.
+- The handler looks at the socket, reads the body, removes the deadline and looks again. A deadline between these steps is the same
+  as one before the first look: the second look sees it, and after it there is no deadline.
 - The client sends nothing before `head`, because nothing reads a byte before that.
 
 ## Properties
@@ -68,8 +69,9 @@ These steps of the code are one action, because no other thread can see a differ
 | `noVainEviction` | A waiter with a slot of its own shuts down no connection. | `evict-with-slot`, `split-check` |
 | `noLostWake` | No waiter sleeps while a free slot is its own. | `wake-one`, `leave-without-wake` |
 | `validNeverCut` | No shutdown comes after the key check or the complete request that it did not wait for. | `defect-claim-before-cut` |
-| `cutRunsNoJob` | No job runs for a connection that the server shut down. | `defect-claim-before-cut-job`, `submit-unchecked` |
-| `pollSeesClose` | A poll sees a client that left, also behind unread bytes. | `defect-hidden-close` |
+| `cutRunsNoJob` | No job runs for a connection that the server shut down. | `defect-claim-before-cut-job` |
+| `cutRunsNoRoute` | No route starts for a connection that the server shut down. | `defect-cut-runs-route` |
+| `pollSeesClose` | The submit and each poll see a client that left, also behind unread bytes. | `defect-hidden-close`, `submit-unchecked` |
 | `checkedHasNoEntry` | A connection with its key is no victim, and a complete request has no deadline. | `key-keeps-entry`, `read-keeps-deadline` |
 | `closedIsClean` | A connection that ended has no entry, and its job does not run. | `end-keeps-entry`, `end-keeps-deadline`, `job-runs-on` |
 | `noSpin`, `failureHasLine`, `oneLineEach` | In `acceptLoop.qnt`: a sleep between two failed calls, a log line for a failure, and one line in each interval. | `no-sleep`, `no-line`, `line-each-time` |
@@ -145,32 +147,45 @@ kept its job alive. `ff2554c` fixed this: `client_gone` asks `poll` for `POLLRDH
 Test: `the_wire_holds_the_only_close_flag`. `TcpConn` and `Wire` each had a `close_connection` field, and nothing read the one of
 `TcpConn`. `Wire` now has the only one, so the two cannot disagree.
 
+### Finding 7: a connection that the server shut down runs a route
+
+Check: `defect-cut-runs-route`. Tests: `a_connection_that_the_server_cut_runs_no_route`, `a_half_closed_client_keeps_its_reply`, and the
+replay.
+
+1. A connection without a key sends its whole request. A waiter shuts it down to make room, or its read deadline passes.
+2. The handler reads the bytes that came before the shutdown, and the key is good.
+3. The queue refuses a job for this connection. A route without a job, such as a release of the KV pool, runs. Its client gets no
+   reply, and the waiter gets the slot only after the route.
+
+Fix: the handler looks for `POLLHUP` after the key check and after the read of the body (`refuse_cut`). `GET /health` needs no key, so it
+has a look of its own. A client that closes only its own side gives no `POLLHUP`, so it keeps its reply.
+
 ## Bounds and results
 
-Quint 0.33.1 and TLC. All 30 checks of the two records ran on 2027-01-01 and gave the expected result.
+Quint 0.33.1 and TLC. All 31 checks of the two records ran on 2027-01-01 and gave the expected result.
 
 | Check | Scope | Distinct states | Depth |
 | --- | --- | --- | --- |
-| `code` | 3 connections, 1 slot, 2 places in the line | 10,273 | 23 |
-| `code-two-slots` | 3 connections, 2 slots, 1 place | 885,370 | 27 |
-| `code-four` | 4 connections, 1 slot, 2 places | 46,670 | 29 |
-| `code-wide` | 4 connections, 2 slots, 2 places | 6,970,339 | 33 |
-| `code-sleep` | `code`, and the sleep and wake-up of a waiter are steps | 17,805 | 23 |
+| `code` | 3 connections, 1 slot, 2 places in the line | 10,096 | 23 |
+| `code-two-slots` | 3 connections, 2 slots, 1 place | 866,482 | 27 |
+| `code-four` | 4 connections, 1 slot, 2 places | 45,881 | 29 |
+| `code-wide` | 4 connections, 2 slots, 2 places | 6,817,309 | 33 |
+| `code-sleep` | `code`, and the sleep and wake-up of a waiter are steps | 17,481 | 23 |
 | `code` of `acceptLoop` | 3 connections, 3 times without a file | 271 | 19 |
 
 `temporal.py` checks the three liveness properties, and breaks each one with an old or a changed model:
 
 | Check | Property | Result | Distinct states |
 | --- | --- | --- | --- |
-| `client-leaves` | `lostClientStops` | holds | 5,265 |
-| `defect-hidden-close` | `lostClientStops` | counterexample | 7,628 |
-| `waiter-evicts` | `evictorGetsSlot` | holds | 2,259 |
-| `defect-later-connection-first` | `evictorGetsSlot` | counterexample | 3,124 |
+| `client-leaves` | `lostClientStops` | holds | 5,178 |
+| `defect-hidden-close` | `lostClientStops` | counterexample | 2,224 |
+| `waiter-evicts` | `evictorGetsSlot` | holds | 2,220 |
+| `defect-later-connection-first` | `evictorGetsSlot` | counterexample | 1,958 |
 | `files-come-back` | `backlogEmpties` | holds | 271 |
 | `mutant-loop-ends` | `backlogEmpties` | counterexample | 184 |
 
-Two numbers changed between runs. `code` gave a depth of 23 and of 24. `defect-later-connection-first` gave 3,124 states in four runs and
-2,140 in one. The results were the same.
+Some numbers change between runs, because TLC stops at the first counterexample and its workers run at the same time. The results stay
+the same.
 
 The fairness rule covers the threads of the server. The client, the clock and the end of a job have none.
 
@@ -181,7 +196,7 @@ for each eviction. `witnessEvictorRefused` shows this case.
 ## Conformance
 
 `replay.rs` is the test `listener::model_replay::the_listener_follows_the_connection_model`. It runs 313 traces of `code-wide`: 300 random
-traces and 13 witnesses, with up to 90 steps each, and 6,344 steps in all that are not idle. Each connection is a loopback socket with its
+traces and 13 witnesses, with up to 90 steps each, and 6,154 steps in all that are not idle. Each connection is a loopback socket with its
 own thread, and runs the real `dispatch_accepted_with`, `connection_waiting`, `connection_with_permit` and `Handler`. The thread stops at
 the `step` calls in `listener.rs` (empty functions outside the tests) and at its calls into the key gate, the backend and the job. The
 trace says when the thread goes on. At the stop before a choice of a victim, the lock of the slots must be held. At the stop before the
@@ -199,7 +214,7 @@ At the end of a trace, each thread must end without a panic. Only a handler that
 
 The test fails if an action of the model is not in the traces. The 13 witnesses add the rare cases: an evictor that gets a slot and one
 that does not, a line that moves, a later connection that stays behind a waiter with a slot, the address limit, a cut before the job
-starts, a cut before the request is complete, a close with and without unread bytes, a client that leaves before its job starts, a reply
+starts, a cut handler that still has its deadline, a close with and without unread bytes, a client that leaves before its job starts, a reply
 to the last connection, a short body, and a request without a key. The unread bytes are in the buffer of the handler or in the socket.
 
 The replay has its own backend, with a copy of the rule of `check_submission`. It covers the question of the handler to the client
@@ -207,7 +222,7 @@ The replay has its own backend, with a copy of the rule of `check_submission`. I
 The two looks of the real queue have the tests `cancelled_submission_never_enters_the_local_queue` and
 `cancelled_submission_reports_a_disconnect_to_the_handler`.
 
-`code_mutants.py` makes 40 changes in a private copy of the server. Each change fails the replay or another test:
+`code_mutants.py` makes 44 changes in a private copy of the server. Each change fails the replay or another test:
 
 | Change | What fails |
 | --- | --- |
@@ -218,6 +233,8 @@ The two looks of the real queue have the tests `cancelled_submission_never_enter
 | `read-keeps-deadline`, `end-keeps-deadline`, `expired-entry-stays`, `head-keeps-first-deadline` | the replay: the deadlines |
 | `deadline-without-cut`, `victim-without-cut`, `address-limit-without-cut` | the replay: a socket that stays open |
 | `hidden-close`, `hidden-close-in-socket`, `deaf-wait`, `deaf-submit`, `deaf-finish` | the replay: a handler or a job that goes on after the client left |
+| `cut-after-key-check`, `deaf-cut` | the replay: a handler that goes on after the server shut down its connection |
+| `cut-after-read`, `cut-before-health` | `a_connection_that_the_server_cut_runs_no_route` |
 | `job-runs-on`, `panic-keeps-job` | the replay: a job that runs after its handler ended |
 | `late-panic` | the replay: a thread that ends with a panic |
 | `submit-unchecked`, `queue-unchecked` | the two tests of the real queue |
@@ -231,10 +248,10 @@ The two looks of the real queue have the tests `cancelled_submission_never_enter
 - **One request for each connection.** The model ends a connection after its reply. The `uma_cli_02` tests cover the deadline of a second
   request.
 - **A server without a key file.** It has no line and no eviction: a full server gives a 503. The `uma_cli_01` tests cover this.
-- **Routes without a job.** A cut connection that already sent its whole request can still run a route without a job, such as a cancel or a
-  release of the KV pool. Its client gets no reply, and the handler keeps its slot until the route ends.
-- **The serial backend.** The model has the batch scheduler. With `--serial`, the submit step does not look at the client, and a job that
-  the engine started runs to its end. Its handler stops at the next poll.
+- **Routes without a job.** The model and the replay have the chat route. `handler/tests/cut_connection.rs` sends ten requests for routes
+  without a job over a socket that the server cut.
+- **The serial backend.** The model has the batch scheduler. With `--serial`, the submit step looks at the client too, which
+  `sched/serial_tests.rs` tests. A job that the engine started runs to its end. Its handler stops at the next poll.
 - **The accept loop.** `acceptLoop.qnt` has no replay. `rust/crucible-server/tests/accept_fd_limit.rs` runs the real loop at a real limit
   of open files (`EMFILE`). A unit test gives all four errors and a different one to the code that selects the wait and the log line, with
   a clock that the test moves.

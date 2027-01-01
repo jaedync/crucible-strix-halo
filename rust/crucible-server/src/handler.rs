@@ -187,6 +187,8 @@ pub struct Handler<'s> {
     pub api_body: Value,
     /// The unkeyed pool: the key check passed (Handler.authorize calls unkeyed.keyed).
     pub on_keyed: Option<Box<dyn FnMut() + 's>>,
+    /// The server cut the connection before its route: no route, no reply and no error line.
+    cut: bool,
     /// The read deadline: the head and body are in (Handler.request_read).
     pub on_read: Option<Box<dyn FnMut() + 's>>,
     /// The last check of the client while events come.
@@ -225,6 +227,7 @@ impl<'s> Handler<'s> {
             body_consumed: 0,
             api_body: Value::Null,
             on_keyed: None,
+            cut: false,
             on_read: None,
             client_checked: monotonic(),
             choice_tokens: 0,
@@ -361,6 +364,16 @@ impl<'s> Handler<'s> {
                 f();
             }
         }
+        // The listener can have cut this connection to make room.
+        self.refuse_cut()
+    }
+
+    /// The whole request of a cut connection can be in the buffer. Run no route for it, so that its slot is free at once.
+    fn refuse_cut(&mut self) -> Result<(), ApiError> {
+        self.cut = self.wire.conn.cut();
+        if self.cut {
+            return Err(ApiError::status("The connection closed before its request started.", 408));
+        }
         Ok(())
     }
 
@@ -387,6 +400,10 @@ impl<'s> Handler<'s> {
     }
 
     fn send_api_error(&mut self, error: ApiError, started: bool) {
+        if self.cut {
+            self.wire.close_connection = true;
+            return;
+        }
         let request_id = self.wire.request_id();
         let crid = self.wire.client_request_id.clone();
         if error.status < 500 {
@@ -437,7 +454,9 @@ impl<'s> Handler<'s> {
         self.local_host()?;
         let full = self.req.path.clone();
         let (path, query) = full.split_once('?').unwrap_or((full.as_str(), ""));
-        if path != "/health" {
+        if path == "/health" {
+            self.refuse_cut()?; // This route needs no key.
+        } else {
             self.authorize()?;
         }
         self.reject_transfer_encoding()?;
@@ -586,6 +605,8 @@ impl<'s> Handler<'s> {
         };
         self.body_read = true;
         self.request_read();
+        // The read deadline can have cut this connection after the key check. Now it has no deadline.
+        self.refuse_cut()?;
         if raw.len() as u64 != length {
             return Err(ApiError::new("The request body is incomplete.").into());
         }
@@ -1380,7 +1401,8 @@ impl<'s> Handler<'s> {
         opts.shift_remove("thinking_dry");
         constraint_start(request, prompt_ids, &mut opts);
         let next = if service.backend.has_continue_job() {
-            service.backend.continue_job(&first, &continuation, &follow, &opts)?
+            let gone = &mut self.gone_in_submit();
+            service.backend.continue_job_checked(&first, &continuation, &follow, &opts, gone)?
         } else {
             first.cancel();
             service.backend.submit(&continuation, &follow, &opts)?

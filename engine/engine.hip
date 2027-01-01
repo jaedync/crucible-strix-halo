@@ -3210,6 +3210,8 @@ class Engine {
       head_screen_ = std::make_unique<crucible::HeadScreenWeights>(
           m_.head.tiles, m_.head.suh, m_.head.svh, m_.head.I, m_.head.O, m_.head.K, m_.head.front_s, confidence_ != nullptr);
       head_screen_ws_.Init(m_.head.I, m_.head.O);
+    } catch (const crucible::FatalError&) {
+      throw;  // A C ABI call: the device failed, so the caller must poison the session.
     } catch (const std::exception& e) {
       head_screen_.reset();
       head_screen_ws_.Release();

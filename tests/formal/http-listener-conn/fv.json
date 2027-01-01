@@ -1,7 +1,7 @@
 {
   "spec": "httpListenerConn.qnt",
   "quint": "0.33.1",
-  "syncCommit": "36873e59420b4c112fcdb5e4de05c50f05234fc3",
+  "syncCommit": "0306128d100d246ae1d62911a24fae85c11adcb8",
   "invariants": [
     "slotsBalance",
     "lineBalance",
@@ -11,6 +11,7 @@
     "noLostWake",
     "validNeverCut",
     "cutRunsNoJob",
+    "cutRunsNoRoute",
     "pollSeesClose",
     "checkedHasNoEntry",
     "closedIsClean"
@@ -22,7 +23,7 @@
     },
     {
       "path": "rust/crucible-server/src/conn.rs",
-      "what": "client_gone, read_head and receive_body of a TCP connection"
+      "what": "client_gone, cut, read_head and receive_body of a TCP connection"
     },
     {
       "path": "rust/crucible-server/src/wire.rs",
@@ -34,7 +35,7 @@
     },
     {
       "path": "rust/crucible-server/src/handler.rs",
-      "what": "authorize, read_body, request_read and the order of post_body"
+      "what": "authorize, refuse_cut, read_body, request_read and the order of post_body"
     },
     {
       "path": "rust/crucible-server/src/sched/batch_backend.rs",
@@ -161,6 +162,19 @@
       ],
       "expect": {
         "violates": "pollSeesClose"
+      }
+    },
+    {
+      "name": "defect-cut-runs-route",
+      "why": "The code before the fix: a connection that the server cut ran a route without a job.",
+      "replace": [
+        {
+          "from": "pure val CUT_STOPS = true",
+          "to": "pure val CUT_STOPS = false"
+        }
+      ],
+      "expect": {
+        "violates": "cutRunsNoRoute"
       }
     },
     {
@@ -380,7 +394,7 @@
         }
       ],
       "expect": {
-        "violates": "cutRunsNoJob"
+        "violates": "pollSeesClose"
       }
     },
     {

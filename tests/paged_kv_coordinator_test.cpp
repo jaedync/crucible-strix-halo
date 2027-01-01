@@ -67,6 +67,7 @@ struct Storage {
   std::map<int, Rows> overflow;
   bool oom = false;
   bool throw_on_bind = false;
+  bool throw_on_unbind = false;
   bool fail_next_extract = false;
   bool fail_next_free = false;
   bool device_lost = false;
@@ -86,6 +87,7 @@ struct Storage {
   void Synchronize() { synced = true; }
   void BindSlotPages(int slot, std::span<const int32_t> pages) {
     if (throw_on_bind && !pages.empty()) throw std::runtime_error("bind failed");
+    if (throw_on_unbind && pages.empty()) throw std::runtime_error("unbind failed");
     ++binds;
     bound[slot].assign(pages.begin(), pages.end());
   }
@@ -2035,6 +2037,61 @@ void TestAdmitAndBindOomRollsBackSequence() {
   }
 }
 
+// A step of the open rollback fails: the later steps still run, the caller gets the first error, and the fault counts as a
+// device failure, so the C layer poisons the session.
+void TestOpenRollbackRunsEachStep() {
+  const auto prompt = Tokens(65, 1);
+  const std::runtime_error first("restore failed");  // Made here: no allocation after the injection starts.
+  const auto reopen = [&](Kv<>& kv, auto&& restore) {
+    size_t matched = 64;
+    std::string error;
+    try {
+      (void)kv.AdmitAndBind(0, 2, 2, kLocalTenant, prompt, {}, matched, error, restore);
+      assert(!"restore must throw");
+    } catch (const std::runtime_error& e) {
+      assert(std::string_view(e.what()) == "restore failed");
+    }
+    g_fail_after = -1;
+  };
+  // release_fault: the release fails at its first allocation (the page is still cached then) or at the second one (the
+  // page has left the cache). Negative: the release works and the unbind of the slot fails.
+  for (const int release_fault : {0, 1, -1}) {
+    Storage storage = WithSegments(1);
+    Kv<> kv(storage, Config(8, 1, 1, 1));
+    assert(kv.Open(0, 1, prompt));
+    kv.CanonicalizeCompletedBlocks(0, 1, 1);
+    // The release of a page with a checkpoint allocates a record of it.
+    const uint64_t cid = kv.Checkpoints().NextGridId();
+    assert(kv.Pool().AttachGdpCheckpoint(1, 0, cid, kGridBytes));
+    assert(kv.Checkpoints().StoreGrid(cid, {}, kv.Pool().SequenceBlockNode(1, 0), 64));
+    kv.Checkpoints().InsertOffGrid({.last_full_key = kv.Pool().SequenceBlockKey(1, 0), .charge = 10});
+    kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+    assert(kv.Checkpoints().OffGridCount() == 1);
+
+    const FatalScope call(FatalMode::kThrow);
+    const auto failures = RecordedDeviceFailures();
+    reopen(kv, [&]() -> bool {
+      g_fail_after = release_fault;
+      storage.throw_on_unbind = release_fault < 0;
+      throw first;
+    });
+    assert(!kv.IsSequenceActive(2) && kv.SequenceAdmitOrder(2) == 0 && kv.WrittenTokens(2) == 0);
+    if (release_fault >= 0) assert(storage.bound[0].empty());
+    assert(kv.Checkpoints().OffGridCount() == (release_fault == 0 ? 1 : 0));  // The prune step ran.
+    assert(RecordedDeviceFailures() == failures + 1);
+  }
+  // A rollback without a fault counts nothing.
+  Storage storage = WithSegments(1);
+  Kv<> kv(storage, Config(8, 1, 1, 1));
+  assert(kv.Open(0, 1, prompt));
+  kv.CanonicalizeCompletedBlocks(0, 1, 1);
+  kv.ReleaseSequence(0, 1, /*keep_in_cache=*/true);
+  const auto failures = RecordedDeviceFailures();
+  reopen(kv, [&]() -> bool { throw first; });
+  assert(RecordedDeviceFailures() == failures && storage.bound[0].empty());
+  kv.Pool().CheckInvariants();
+}
+
 }  // namespace
 
 int main() {
@@ -2083,6 +2140,7 @@ int main() {
   TestPartialPrefixEvictionOpensPrivate();
   TestAdmissionWaitTotalDeadline();
   TestAdmitAndBindOomRollsBackSequence();
+  TestOpenRollbackRunsEachStep();
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     FuzzCoordinator<false>(seed);
     FuzzCoordinator<true>(seed);
