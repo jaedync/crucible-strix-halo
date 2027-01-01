@@ -340,9 +340,11 @@ bool EndsCleanly(const std::function<void()>& fn, unsigned timeout_sec = 60) {
 
 // Builds a sparse synthetic EXL3 checkpoint (with valid vision tower) whose payload tensors overlap a
 // shared zero region so disk usage stays tiny while passing ValidateCheckpoint and ValidateVision.
+// native_fp8 (Qwen4 build only) stores the text as BF16 linears and FP8 experts, and adds the BF16 tower linears of the
+// native release. The EXL3 tower is in the same file here, not in vision_k6.safetensors.
 struct SyntheticPack {
   fs::path root;
-  SyntheticPack() {
+  explicit SyntheticPack(bool native_fp8 = false) {
     const char* tmp_env = std::getenv("TMPDIR");
     std::string tmpl = std::string(tmp_env && *tmp_env ? tmp_env : "/tmp") + "/crucible-raii-pack-XXXXXX";
     CHECK(mkdtemp(tmpl.data()) != nullptr);
@@ -355,6 +357,7 @@ struct SyntheticPack {
     std::vector<std::string> names;
 
     auto elem_bytes = [](const std::string& dt) -> uint64_t {
+      if (dt == "F8_E4M3") return 1;
       if (dt == "F16" || dt == "BF16" || dt == "I16") return 2;
       if (dt == "F32" || dt == "I32") return 4;
       if (dt == "I64") return 8;
@@ -382,6 +385,15 @@ struct SyntheticPack {
       add(p + ".svh", "F16", {O});
       add_at(p + ".mul1", "I32", {}, 0);
     };
+    auto add_text = [&](const std::string& p, int I, int O, int K) {
+      if (native_fp8) add(p + ".weight", "BF16", {O, I});
+      else add_exl3(p, I, O, K);
+    };
+    auto add_expert = [&](const std::string& p, int I, int O) {
+      if (!native_fp8) return add_exl3(p, I, O, 3);
+      add(p + ".weight", "F8_E4M3", {O, I});
+      add(p + ".weight_scale_inv", "F32", {(O + 127) / 128, (I + 127) / 128});
+    };
     auto add_hc = [&](const std::string& p, bool inject) {
       add(p + ".hc_norm.weight", "F16", {kWide});
       add(p + ".input_mix_weight_down.weight", "F16", {kRank, kWide});
@@ -391,19 +403,19 @@ struct SyntheticPack {
     auto add_layer = [&](const std::string& p, bool qsa) {
       add_hc(p + ".attn_hyper_connection", true);
       if (qsa) {
-        add_exl3(p + ".self_attn.q_proj", kHidden, kQsaQWidth, 5);
-        add_exl3(p + ".self_attn.k_proj", kHidden, kQsaKvWidth, 5);
-        add_exl3(p + ".self_attn.v_proj", kHidden, kQsaKvWidth, 5);
-        add_exl3(p + ".self_attn.indexer.index_qk_proj", kHidden, kQsaIdxWidth, 4);
-        add_exl3(p + ".self_attn.o_proj", kQsaOutWidth, kHidden, 5);
+        add_text(p + ".self_attn.q_proj", kHidden, kQsaQWidth, 5);
+        add_text(p + ".self_attn.k_proj", kHidden, kQsaKvWidth, 5);
+        add_text(p + ".self_attn.v_proj", kHidden, kQsaKvWidth, 5);
+        add_text(p + ".self_attn.indexer.index_qk_proj", kHidden, kQsaIdxWidth, 4);
+        add_text(p + ".self_attn.o_proj", kQsaOutWidth, kHidden, 5);
         add(p + ".self_attn.q_norm.weight", "BF16", {kHeadDim});
         add(p + ".self_attn.k_norm.weight", "BF16", {kHeadDim});
         add(p + ".self_attn.indexer.q_layernorm.weight", "BF16", {kIdxDim});
         add(p + ".self_attn.indexer.k_layernorm.weight", "BF16", {kIdxDim});
       } else {
-        add_exl3(p + ".linear_attn.in_proj_qkv", kHidden, kGdnQkvWidth, 5);
-        add_exl3(p + ".linear_attn.in_proj_z", kHidden, kGdnValueWidth, 5);
-        add_exl3(p + ".linear_attn.out_proj", kGdnValueWidth, kHidden, 5);
+        add_text(p + ".linear_attn.in_proj_qkv", kHidden, kGdnQkvWidth, 5);
+        add_text(p + ".linear_attn.in_proj_z", kHidden, kGdnValueWidth, 5);
+        add_text(p + ".linear_attn.out_proj", kGdnValueWidth, kHidden, 5);
         add(p + ".linear_attn.in_proj_a.weight", "F16", {kGdnHeads, kHidden});
         add(p + ".linear_attn.in_proj_b.weight", "F16", {kGdnHeads, kHidden});
         add(p + ".linear_attn.conv1d.weight", "F16", {kGdnQkvWidth, 1, 4});
@@ -414,19 +426,19 @@ struct SyntheticPack {
       add_hc(p + ".mlp_hyper_connection", true);
       add(p + ".mlp.gate.weight", "F16", {kExperts, kHidden});
       add(p + ".mlp.shared_expert_gate.weight", "F16", {1, kHidden});
-      add_exl3(p + ".mlp.shared_expert.gate_proj", kHidden, kMoeInter, 5);
-      add_exl3(p + ".mlp.shared_expert.up_proj", kHidden, kMoeInter, 5);
-      add_exl3(p + ".mlp.shared_expert.down_proj", kMoeInter, kHidden, 5);
+      add_text(p + ".mlp.shared_expert.gate_proj", kHidden, kMoeInter, 5);
+      add_text(p + ".mlp.shared_expert.up_proj", kHidden, kMoeInter, 5);
+      add_text(p + ".mlp.shared_expert.down_proj", kMoeInter, kHidden, 5);
       for (int e = 0; e < kExperts; ++e) {
         const std::string ep = p + ".mlp.experts." + std::to_string(e);
-        add_exl3(ep + ".gate_proj", kHidden, kMoeInter, 3);
-        add_exl3(ep + ".up_proj", kHidden, kMoeInter, 3);
-        add_exl3(ep + ".down_proj", kMoeInter, kHidden, 3);
+        add_expert(ep + ".gate_proj", kHidden, kMoeInter);
+        add_expert(ep + ".up_proj", kHidden, kMoeInter);
+        add_expert(ep + ".down_proj", kMoeInter, kHidden);
       }
     };
 
     add("model.language_model.embed_tokens.weight", "BF16", {kVocab, kHidden});
-    add_exl3("lm_head", kHidden, kVocab, 5);
+    add_text("lm_head", kHidden, kVocab, 5);
     add_hc("model.language_model.hyper_connection_mixer", false);
     for (int l = 0; l < kLayers; ++l)
       add_layer("model.language_model.layers." + std::to_string(l), IsQsa(l));
@@ -446,8 +458,8 @@ struct SyntheticPack {
 
     add("mtp.pre_fc_norm_embedding.weight", "BF16", {kHidden});
     add("mtp.pre_fc_norm_hidden.weight", "F16", {kWide});
-    add_exl3("mtp.fc_embedding", kHidden, kHidden, 5);
-    add_exl3("mtp.fc_hidden", kHidden, kHidden, 5);
+    add_text("mtp.fc_embedding", kHidden, kHidden, 5);
+    add_text("mtp.fc_hidden", kHidden, kHidden, 5);
     add_hc("mtp.hyper_connection_mixer", false);
     add_layer("mtp.layers.0", true);
 
@@ -459,6 +471,9 @@ struct SyntheticPack {
     auto add_vlin = [&](const std::string& p, int I, int O) {
       add_exl3(p, I, O, 3);
       add(p + ".bias", "F16", {O});
+      // The release stores q, k and v as one attn.qkv.weight. The other linears share their names with the EXL3 tower.
+      const bool qkv = p.ends_with("q_proj") || p.ends_with("k_proj") || p.ends_with("v_proj");
+      if (native_fp8 && !qkv) add(p + ".weight", "BF16", {O, I});
     };
     for (int i = 0; i < 27; ++i) {
       const std::string B = V + "blocks." + std::to_string(i) + ".";
@@ -958,6 +973,51 @@ void TestLoaderRejectsUnreadableSidecarId(const SyntheticPack& pack) {
   }));
 }
 
+#ifdef QWEN4_MODEL_TARGET
+// 7. The encoder of a native FP8 checkpoint runs the EXL3 tower: every tower linear keeps its EXL3 view, and the
+// GEMM plans build. BF16 copies of the tower linears in the same checkpoint are not used.
+void TestNativeFp8CheckpointKeepsExl3Tower() {
+  const SyntheticPack pack(/*native_fp8=*/true);
+  CHECK(EndsCleanly([&] {
+    ResetFaults();
+    const FatalScope scope(FatalMode::kThrow);
+    std::vector<float> partial(1 << 20);
+    std::vector<__half> xh(1 << 20);
+    ImageInput image{};
+    image.height = 32;
+    image.width = 32;
+    {
+      VisionEncoder enc(pack.root.string(), partial.data(), partial.size(), xh.data(), xh.size());
+      // EncodeSlice builds the plans, then throws on rgb == nullptr before any kernel launch.
+      bool threw_rgb = false;
+      try {
+        enc.EncodeSlice(image, nullptr, nullptr, 0, nullptr);
+      } catch (const std::logic_error&) {
+        threw_rgb = true;
+      }
+      CHECK(threw_rgb && enc.PlanCount() == 2);
+    }
+    CHECK(LiveDevAllocs() == 0 && LiveHostAllocs() == 0 && LiveStreams() == 0 && g_double_frees.load() == 0);
+  }));
+  CHECK(EndsCleanly([&] {
+    ResetFaults();
+    const FatalScope scope(FatalMode::kThrow);
+    {
+      Loader loader(pack.root.string(), /*vision=*/true);
+      VisionW v;
+      loader.LoadVision(v);
+      const auto exl3 = [](const Lin& L) { return L.tiles && L.suh && L.svh && !L.bf16 && PrefillWidthSupported(L.K); };
+      for (const auto& b : v.blocks) {
+        CHECK(exl3(b.q) && exl3(b.k) && exl3(b.v));
+        CHECK(exl3(b.o) && exl3(b.fc1) && exl3(b.fc2));
+      }
+      CHECK(exl3(v.m1) && exl3(v.m2));
+    }
+    CHECK(LiveDevAllocs() == 0 && LiveHostAllocs() == 0 && LiveStreams() == 0 && g_double_frees.load() == 0);
+  }));
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -971,6 +1031,9 @@ int main() {
   TestVisionEncoderDestructorAndReserveOom(pack);
   TestLoaderSidecarSingleOpenRace(pack);
   TestLoaderRejectsUnreadableSidecarId(pack);
+#ifdef QWEN4_MODEL_TARGET
+  TestNativeFp8CheckpointKeepsExl3Tower();
+#endif
   std::puts("PASS: flashnext_loader_raii_gpu_test");
   return 0;
 }
