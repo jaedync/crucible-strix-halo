@@ -589,9 +589,31 @@ template<class F> void Refused(F run) {
   catch (const Failure& e) { assert(e.Status()==CRUCIBLE_E_REFUSED); }
 }
 void CheckOwnership() {
-  LoadConfig cfg{"fixture",96,16,0};
+  LoadConfig cfg;
+  cfg.checkpoint = "fixture";
+  cfg.context = 96;
+  cfg.prefill_rows = 16;
+  cfg.mtp_window = 0;
   using Engine = NemoEngine<Fake>;
-  try { Engine invalid(LoadConfig{"",96,16,0}); assert(false); }
+  struct FlashStub final : Fake {
+    FlashStub(int, bool, const std::string&, bool, const std::string&, const std::string&) { assert(false); }
+  };
+  for (bool path : {false, true}) {
+    auto invalid = cfg;
+    if (path) invalid.lora_dir = "adapter";
+    else invalid.lora_scale = 0.5f;
+    try { NemoEngine<FlashStub, true> bad(invalid); assert(false); }
+    catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_CONFIG); }
+  }
+  for (float scale : {0.f, -1.f, 0.5f, 65.f, std::numeric_limits<float>::infinity()}) {
+    auto invalid = cfg;
+    invalid.lora_scale = scale;
+    try { Engine bad(invalid); assert(false); }
+    catch (const Failure& e) { assert(e.Status() == CRUCIBLE_E_CONFIG); }
+  }
+  auto no_checkpoint = cfg;
+  no_checkpoint.checkpoint.clear();
+  try { Engine invalid(no_checkpoint); assert(false); }
   catch (const std::runtime_error&) {}
   {
     Engine first(cfg);
@@ -1491,7 +1513,7 @@ void CheckDecodeHotPathDoesNoHostProbes() {
     std::atomic<int> pressure_probes{0};
     session.SetHostPressureProbeForTest([&] {
       ++pressure_probes;
-      return HostPressureSample{64ULL << 30, 0.0, true};
+      return HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}};
     });
     auto& thermal = session.ThermalReaderForTest();
     thermal.SetHwmonRootForTest(hw);
@@ -1625,16 +1647,16 @@ void CheckExpandBeforeEvictingColdPages() {
     assert(session.KvPoolStatusJson().find("\"nvme_temp_c\":null") != std::string::npos);
     return std::pair{session.PagePool()->Stats().segment_expands, session.PagePool()->Stats().cold_evictions};
   };
-  const auto [roomy_expands, roomy_evictions] = run(HostPressureSample{64ULL << 30, 0.0, true});
+  const auto [roomy_expands, roomy_evictions] = run(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
   assert(roomy_expands >= 1);
   assert(roomy_evictions == 0);
   // At the host ceiling (available RAM below the reserve) cold pages are the only source.
-  const auto [tight_expands, tight_evictions] = run(HostPressureSample{4ULL << 30, 0.0, true});
+  const auto [tight_expands, tight_evictions] = run(HostPressureSample{4ULL << 30, 0.0, true, {}, false, {}});
   assert(tight_expands == 0);
   assert(tight_evictions >= 1);
   // Inside an LXC container MemAvailable shows the host total and misses GPU allocations. The
   // GTT counters near their total must stop the expansion.
-  HostPressureSample lxc{120ULL << 30, 0.0, true};
+  HostPressureSample lxc{120ULL << 30, 0.0, true, {}, false, {}};
   lxc.gpu = GpuMemCounters{/*gtt_used=*/99ULL << 30, /*gtt_total=*/100ULL << 30, /*vram_used=*/0, /*vram_total=*/0,
                            /*pool_bytes_at_sample=*/0};
   const auto [gtt_expands, gtt_evictions] = run(lxc);
@@ -1669,7 +1691,7 @@ void CheckExpandBeforeEvictingColdPages() {
     assert(g->vram_total == (512ULL << 20) && g->vram_used == (256ULL << 20));
     HostPressureReader reader;
     reader.SetDrmRootForTest(drm);
-    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true, {}, false, {}}; });
     assert(!reader.ReadFresh().gpu.has_value());
     reader.RefreshGpuMem(/*pool_bytes=*/10ULL << 30);
     const auto s = reader.ReadFresh();
@@ -1691,7 +1713,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   opts.kv_max_segments = 3;
   opts.idle_shrink_seconds = seconds;
   NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
   OpenRequest pin;
   pin.ids.assign(192, 11);
   pin.max_tokens = 2;
@@ -1718,7 +1740,7 @@ static void CheckIdleContraction(double seconds, bool cache) {
   }
   pin.ids.assign(1, 91);
   session.Open(4, pin);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{opts.reserve_bytes, 10.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{opts.reserve_bytes, 10.0, true, {}, false, {}});
   session.TickMaintenance();
   assert(pool.AllocatedSegments() == 2);
   assert(pool.Counts().active_unique_pages == 1);
@@ -1740,7 +1762,7 @@ static void CheckColdMaxIdle(double limit) {
   opts.idle_shrink_seconds = 45.0;
   opts.cold_max_idle_seconds = limit;
   NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
   OpenRequest pin;
   pin.ids.assign(192, 11);
   pin.max_tokens = 2;
@@ -1785,7 +1807,7 @@ static void CheckFailedMaintenancePoisons() {
   opts.kv_min_segments = 1;
   opts.kv_max_segments = 3;
   NemoSession session(model, 1024, true, 64, true, 2, {}, opts);
-  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+  session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
   OpenRequest request;
   request.ids.assign(192, 11);
   request.max_tokens = 2;
@@ -1818,7 +1840,7 @@ void CheckFourSessionsExpandWithoutEvicting() {
   opts.kv_max_segments = 32;
   opts.reserve_bytes = 8ULL << 30;
   NemoSession session(model, 4096, true, 4096, true, 4, {}, opts);
-  session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+  session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
   std::array<OpenRequest, 4> conv;
   for (int c = 0; c < 4; ++c) {
     conv[c].ids.resize(150);
@@ -2083,7 +2105,7 @@ void CheckOrphanPruneWaitsForPendingSpills() {
     opts.state_disk_write_delay_ms = 250;
     NemoSession session(model, 4096, true, 4096, true, 2, {}, opts);
     session.SetNvmeTempOverrideForTest(45.0);
-    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
     OpenRequest s;
     s.ids.resize(100);
     for (int i = 0; i < 100; ++i) s.ids[i] = 800 + i;
@@ -2130,7 +2152,7 @@ void CheckGpuCountersRefreshInBackground() {
   {
     HostPressureReader reader;
     reader.SetDrmRootForTest(drm);
-    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true}; });
+    reader.SetProbeHookForTest([] { return HostPressureSample{120ULL << 30, 0.0, true, {}, false, {}}; });
     reader.NotePoolBytes(kPool);
     reader.StartGpuSampler(std::chrono::milliseconds(1));
     assert(GpuMemHasRoomForSegment(reader.ReadFresh(), kPool, kSeg, kReserve));
@@ -2472,6 +2494,39 @@ static OpenRequest RoutedPrompt(int n, int k = 12) {
   r.phases.think_end_id = kThinkEnd;
   r.phases.think_moe_top_k = k;
   return r;
+}
+
+static void CheckLoraIsolation(bool paged) {
+  struct AdapterModel final : RoutedModel {
+    std::string fp;
+    std::string_view LoraRuntimeFingerprint() const override { return fp; }
+    std::string_view NativePrefillTag() const override { return "all"; }
+  } model;
+  model.paged = paged;
+  NemoSession session(model, 1024, false, paged ? 320 : 1, true);
+  auto r = RoutedPrompt(128);
+  const auto stock = NemoNativePrefillTenant(r.tenant, "all");
+  assert(NemoLoraTenant(stock, {}) == stock);
+  // Simulate restarts with a different adapter, scale, and inactive adapter,
+  // while deliberately retaining every resident page and host checkpoint.
+  const std::array fingerprints{std::string{}, std::string(64, 'a'), std::string(64, 'b'), std::string(64, 'c')};
+  for (const auto& fp : fingerprints) {
+    model.fp = fp;
+    for (bool ablate : {false, true}) {
+      r.ablate = ablate;
+      assert(CheckRouteTurn(session, model, r) == 0);
+      assert(CheckRouteTurn(session, model, r) == 128);
+    }
+  }
+  for (const auto& fp : fingerprints) {
+    model.fp = fp;
+    for (bool ablate : {false, true}) {
+      r.ablate = ablate;
+      assert(CheckRouteTurn(session, model, r) == 128);
+    }
+  }
+  r.tenant[0] = 1;
+  assert(CheckRouteTurn(session, model, r) == 0);
 }
 
 static void CheckRouteIsolation(bool paged) {
@@ -2924,7 +2979,7 @@ static void CheckSpillRestart() {
     }
     HotPathPagedMock model;
     NemoSession restart(model, 1024, true, 256, true, 2, {}, opts);
-    assert(restart.Open(3, r).front().cached_tokens == expected);
+    assert(restart.Open(3, r).front().cached_tokens == uint64_t(expected));
     assert(restart.SpillStore()->PagesReloadedTotal() == size_t(expected / 64));
     assert(!expected || RanksGridAt(restart.CheckpointsForTest(), 128));
     restart.Close(3);
@@ -2976,11 +3031,11 @@ static void CheckGridAtChunkEnd(int resume) {
     prefix.ids.resize(resume);
     RunTurn(session, 10, prefix);
   }
-  assert(session.Open(1, r).front().cached_tokens == resume);
+  assert(session.Open(1, r).front().cached_tokens == uint64_t(resume));
   session.PrefillBatch({1});
   session.PrefillBatch({1});
   r.ids.back() = 20;
-  assert(session.Open(2, r).front().cached_tokens == int(r.ids.size() / 64 * 64));
+  assert(session.Open(2, r).front().cached_tokens == r.ids.size() / 64 * 64);
   session.Close(2);
 }
 
@@ -3079,11 +3134,11 @@ static void CheckFullPoolReload() {
                                         crucible::kNemoGdpCheckpointBytes);
     OpenRequest pin = r;
     pin.ids.assign(256, 11);
-    session.SetHostPressureOverrideForTest(HostPressureSample{0, 0.0, true});
+    session.SetHostPressureOverrideForTest(HostPressureSample{0, 0.0, true, {}, false, {}});
     session.Open(1, pin);
     const auto& pool = *session.PagePool();
     assert(pool.Counts().free_pages == 0 && pool.Counts().cold_cached_pages == 0 && pool.CanExpandSegment());
-    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
     assert(session.Open(2, r).front().cached_tokens == 128);
     assert(session.SpillStore()->PagesReloadedTotal() == 2);
     crucible::spill_test::CheckResidentCounters(session.KvPoolStatusJson(), pool);
@@ -4323,7 +4378,7 @@ struct ForkRig {
     model.CheckOpened(r, cached);
     model.seen[model.selected].clear();
     model.check_draft[model.selected] = setup.draft && (setup.resume || setup.cache_mib) && r.cache_control != "bypass";
-    streams[id] = {.request = r, .slot = model.selected, .cached = cached};
+    streams[id] = {.request = r, .slot = model.selected, .cached = cached, .tokens = {}, .logits = {}};
     session.PagePool()->CheckInvariants();
     assert(session.PagePool()->ActiveSequenceCount() == sequences + 1);
     return cached;
@@ -4522,7 +4577,7 @@ static void CheckForkPool() {
     setup.paged.kv_max_segments = 6;
     setup.paged.reserve_bytes = 1ULL << 30;
     ForkRig rig(setup);
-    rig.session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+    rig.session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
     auto big = ForkPrompt(900, 40, 3);
     big.ids[0] = 9;
     big.cache_control = "bypass";
@@ -4888,6 +4943,7 @@ int main(int argc,char** argv) {
   }
   CheckRoutedRestart();
   for (bool paged : {false, true}) {
+    CheckLoraIsolation(paged);
     CheckRouteIsolation(paged);
     CheckReplayParity(paged);
     for (bool rebase : {false, true}) CheckRouteTail(paged, rebase);
@@ -6356,7 +6412,7 @@ int main(int argc,char** argv) {
       opts.kv_max_segments = 4;
       opts.reserve_bytes = 8ULL << 30;
       NemoSession session(m, 1024, true, 64, true, 4, {}, opts);
-      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.12, true});
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.12, true, {}, false, {}});
       assert(session.PagePool()->AllocatedSegments() == 1);
       assert(session.PagePool()->TotalPages() == 4);
 
@@ -6388,7 +6444,7 @@ int main(int argc,char** argv) {
       const int copies_before = m.copy_calls;
       const int syncs_before = m.sync_calls;
       const uint32_t segs_before = session.PagePool()->AllocatedSegments();
-      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{4ULL << 30, 15.5, true});
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{4ULL << 30, 15.5, true, {}, false, {}});
       session.TickMaintenance();
       assert(session.PagePool()->AllocatedSegments() < segs_before);
       assert(m.free_calls >= 1);
@@ -6398,7 +6454,7 @@ int main(int argc,char** argv) {
       session.Close(2);
 
       // Three active pages exceed the two-page idle threshold. Start the idle interval on release.
-      session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true});
+      session.SetHostPressureOverrideForTest(HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
       session.Open(3, r1);
       session.Open(4, r2);
       session.Close(3);
@@ -6538,7 +6594,7 @@ int main(int argc,char** argv) {
       opts.reserve_bytes = 8ULL << 30;
       NemoSession session(m, 2048, true, 64, true, 4, {}, opts);
       session.SetHostPressureProbeForTest([&]() {
-        return crucible::nemochonk::HostPressureSample{fake_avail, 0.0, true};
+        return crucible::nemochonk::HostPressureSample{fake_avail, 0.0, true, {}, false, {}};
       });
 
       // Request needing 10 pages -> must expand ONLY 1 segment (1 -> 2), NOT blow past 8 GiB reserve!
@@ -6584,7 +6640,7 @@ int main(int argc,char** argv) {
       opts.kv_max_segments = 4;
       opts.reserve_bytes = 1ULL << 30;
       NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
-      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
 
       OpenRequest r;
       r.ids.assign(256, 33);  // 4 pages (fills seg 0, triggers low-water expand attempt for seg 1 -> OOM!)
@@ -6609,7 +6665,7 @@ int main(int argc,char** argv) {
       opts.kv_max_segments = 4;
       opts.reserve_bytes = 1ULL << 30;
       NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
-      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
       OpenRequest r;
       r.ids.assign(320, 55);  // 5 pages -> expands to 2 segments
       r.max_tokens = 2;
@@ -6644,7 +6700,7 @@ int main(int argc,char** argv) {
       opts.kv_max_segments = 4;
       opts.reserve_bytes = 1ULL << 30;
       NemoSession session(m, 1024, true, 4096, true, 2, {}, opts);
-      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+      session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
       OpenRequest r;
       r.ids.assign(650, 57);
       r.max_tokens = 2;
@@ -6681,7 +6737,7 @@ int main(int argc,char** argv) {
       opts.state_disk_write_gib_per_day = 10;
       {
         NemoSession session(m, 1024, true, 64, true, 2, {}, opts);
-        session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true});
+        session.SetHostPressureOverrideForTest(crucible::nemochonk::HostPressureSample{64ULL << 30, 0.0, true, {}, false, {}});
         session.SetNvmeTempOverrideForTest(45.0);
         OpenRequest r;
         r.ids.assign(320, 66);  // 5 pages -> expands to 2+ segments
@@ -6746,7 +6802,7 @@ int main(int argc,char** argv) {
     int probes = 0;
     session.SetHostPressureProbeForTest([&]() {
       ++probes;
-      return HostPressureSample{4ULL << 30, 0.0, true};  // Below reserve -> ceiling backoff
+      return HostPressureSample{4ULL << 30, 0.0, true, {}, false, {}};  // Below reserve -> ceiling backoff
     });
     // Slot 1 uses 6 pages (384 tok) -> free=2, cold=0; 8 >= 6 + 2 -> 0 probes so far.
     OpenRequest r1;

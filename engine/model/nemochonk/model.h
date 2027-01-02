@@ -1,4 +1,5 @@
 #pragma once
+#include "nemochonk_lora.h"
 #include "schema.h"
 #include "tree.h"
 #include <functional>
@@ -190,6 +191,13 @@ class Model {
   }
   virtual bool AblateRequestMode() const { return false; }
   virtual void SetAblate(bool) {}
+  virtual void LoadLora(const std::string& /*dir*/, float /*scale*/ = 1.0f) {
+    throw NemoLoraError("NemoChonk: --lora is not supported by this model");
+  }
+  virtual bool HasLora() const { return false; }
+  virtual NemoLoraInfo LoraInfo() const { return {}; }
+  // Part of every identity of cached state. Empty without an active module, where the results are the stock results.
+  virtual std::string_view LoraRuntimeFingerprint() const { return {}; }
   virtual bool HasRouterBias() const { return false; }
   virtual std::string_view RouterBiasSha256() const { return {}; }
   virtual std::string_view NativePrefillTag() const { return {}; }

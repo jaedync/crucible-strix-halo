@@ -63,6 +63,8 @@ struct LoadConfig {
   std::string dflash_dir;
   bool dflash_tree = false;
   std::string mtp_file, vision_tower;
+  std::string lora_dir{};
+  float lora_scale = 1.0f;
 };
 
 struct EngineInfo {
@@ -74,6 +76,9 @@ struct EngineInfo {
   bool route_dump = false;
   bool has_dflash = false;
   int max_spec = 0;
+  std::string lora_sha256{};
+  int lora_rank = 0, lora_active_modules = 0, lora_registered_modules = 0;
+  float lora_scale = 1.0f;
 };
 
 struct SessionConfig {

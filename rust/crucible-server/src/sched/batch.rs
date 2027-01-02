@@ -779,6 +779,29 @@ impl Batch {
         }
     }
 
+    pub(super) fn bind_lora(job: &SchedJob, lora: &crate::traits::LoraIdentity) {
+        if lora.active_modules > 0 {
+            // Same framing as nemo_lora_detail::RuntimeDigest. A batch already
+            // has one fixed family, so this also separates legacy adapters.
+            use sha2::{Digest, Sha256};
+            let digest = crate::cli::http_fetch::hex_digest(&lora.sha256);
+            let hash = Sha256::new()
+                .chain_update(b"crucible_nemochonk_peft_lora_runtime_v1")
+                .chain_update(digest.as_bytes())
+                .chain_update(lora.scale.to_le_bytes())
+                .finalize();
+            let fp = crate::cli::http_fetch::hex_digest(&hash);
+            job.turn_set("startup_lora", Value::Str(fp));
+        }
+    }
+
+    pub(super) fn startup_lora(job: &SchedJob) -> Option<String> {
+        match job.turn_get("startup_lora") {
+            Some(Value::Str(fp)) => Some(fp),
+            _ => None,
+        }
+    }
+
     pub fn job_session_key(job: &SchedJob) -> u64 {
         // FNV-1a with domain tags, length framing, and SplitMix64 finalization over tenant,
         // mode overrides, and the first 64 tokens (image-aware when images are present).
@@ -823,6 +846,9 @@ impl Batch {
         }
         if fields.get("exact").is_some_and(Value::truthy) {
             Self::fnv_mix(&mut h, &[10, 1]);
+        }
+        if let Some(fp) = Self::startup_lora(job) {
+            Self::fnv_mix_len_bytes(&mut h, 11, fp.as_bytes());
         }
         Self::fnv_mix(&mut h, &[0]);
         let mut hashed_tokens = 0usize;

@@ -147,9 +147,12 @@ fn validate_parsed_preflight(
         Some(window),
         exact,
     )?;
-    let lora = if let Some(raw) = parsed.str("lora") {
+    // Nano prices the adapter in its own preflight, after distinguishing Flash.
+    let lora = if caps.uses_nano_lora() {
+        None
+    } else if let Some(raw) = parsed.str("lora") {
         uma_fit::lora::validate_path(&raw)?;
-        Some(uma_fit::lora::inspect(Path::new(&resolve_cli_path(&raw)?), family)?)
+        Some(uma_fit::lora::inspect(Path::new(&resolve_cli_path(&raw)?), family, 1.0)?)
     } else {
         None
     };
@@ -587,10 +590,14 @@ pub(super) fn prepare_for_backend(
         super::argv::drop_stream_hints(&mut out);
     }
     if family.startup_policy().setup == StartupSetup::Dfly
-        || ["mtp", "vision_tower", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora"]
+        || ["mtp", "vision_tower", "engram_dir", "kv_pages_per_segment", "kv_pool_tokens", "kv_tier", "lora", "lora_scale"]
             .iter().any(|key| !parsed.get(key).is_none())
     {
         crate::cli::run::validate_family_flags(family, &parsed)?;
+        if let Some(raw) = parsed.str("lora").filter(|_| caps.uses_nano_lora() && !nemochonk::is_flash(&ckpt)) {
+            uma_fit::lora::validate_path(&raw)?;
+            parsed.set("lora", crate::cli::argparse::Arg::Str(resolve_cli_path(&raw)?));
+        }
         for key in ["mtp", "vision_tower", "engram_dir"] {
             if let Some(raw) = parsed.str(key) {
                 parsed.set(key, crate::cli::argparse::Arg::Str(resolve_cli_path(&raw)?));

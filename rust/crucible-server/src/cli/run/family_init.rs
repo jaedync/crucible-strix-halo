@@ -41,8 +41,19 @@ pub(in crate::cli) fn validate_family_flags(family: FamilyId, args: &Args) -> Re
             return Err(format!("{} DFlash requires the batch plugin. Remove --serial.", family.display_name()));
         }
     }
-    if args.get("lora").str().is_some() && !caps.supports_lora {
-        return Err("--lora is only supported for Flash-Next and Qwen4 MoE checkpoints".into());
+    if args.get("lora").str().is_some() && caps.lora_format.is_none() {
+        return Err("--lora is only supported for NemoChonk Nano, Flash-Next and Qwen4 MoE checkpoints".into());
+    }
+    if let Some(scale) = args.get("lora_scale").float() {
+        if args.get("lora").is_none() {
+            return Err("--lora-scale requires --lora".into());
+        }
+        if !scale.is_finite() || scale as f32 <= 0.0 || scale > 64.0 {
+            return Err("--lora-scale must be a finite positive FP32 value at most 64".into());
+        }
+        if !caps.uses_nano_lora() && scale != 1.0 {
+            return Err("A non-default --lora-scale requires NemoChonk Nano".into());
+        }
     }
     if (args.str("ablate").is_some() || args.str("ablate_mode").is_some()) && !caps.supports_ablate {
         return Err(format!("--ablate is not supported for {} checkpoints", family.display_name()));
@@ -366,6 +377,9 @@ pub(super) fn hy4_start<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
     // Parse family-specific config.json before applying engine/name defaults.
     let native_positions = family_id.read_max_positions(&ckpt).map_err(|msg| m.error(&msg))?;
     validate_family_flags(family_id, args).map_err(|msg| m.error(&msg))?;
+    if args.str("lora").is_some() && !(caps.uses_nano_lora() && crate::cli::nemochonk::is_flash(&ckpt)) {
+        super::config::resolve_lora_path(m, args)?;
+    }
     args.normalize_streams(family_id, m.s.env_os("CRUCIBLE_LOOP_ADAPTER").is_some()).map_err(|msg| m.error(msg))?;
     let path_text = |p: PathBuf| normalize_path(&p.to_string_lossy());
     if args.get("engine").is_none() {

@@ -15,6 +15,8 @@
 #include "../serve/serve_limits.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -94,6 +96,17 @@ Settings ParseArgs(const ServeConfig& config) {
       const int on = ServeNumber<int>(value);
       if (on != 0 && on != 1) throw std::runtime_error("--vision must be 0 or 1");
       load.vision = on != 0;
+    } else if (flag == "--lora") {
+      if (value.empty() || value.starts_with("--") || value.size() > 4096 ||
+          value == ".." || value.starts_with("../") || value.ends_with("/..") || value.find("/../") != value.npos ||
+          std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+        throw std::runtime_error("--lora requires a directory path");
+      load.lora_dir = value;
+    } else if (flag == "--lora-scale") {
+      const double scale = ServeNumber<double>(value);
+      if (!std::isfinite(scale) || scale <= 0 || scale > 64 || static_cast<float>(scale) <= 0)
+        throw std::runtime_error("--lora-scale must be finite and in (0,64] in FP32");
+      load.lora_scale = static_cast<float>(scale);
     } else if (flag == "--draft-overlay") {
       if (value.empty()) throw std::runtime_error("--draft-overlay cannot be empty");
       load.draft_overlay = value;
@@ -125,6 +138,8 @@ Settings ParseArgs(const ServeConfig& config) {
       throw std::runtime_error("unsupported serve flag: " + flag);
     }
   }
+  if (seen.contains("--lora-scale") && load.lora_dir.empty())
+    throw std::runtime_error("--lora-scale requires --lora");
   if (!seen.contains("--streams")) throw std::runtime_error("batch-v1 requires --streams");
   try {
     CheckPrefillCheckpointInterval(session.prefill_checkpoint_interval, NumericsExact());
@@ -168,7 +183,16 @@ std::string NemoReady(const EngineInfo& info, const SessionInfo& session, bool p
                               : R"("prefill_interleave":false)";
   const auto model = R"("vocab":)" + std::to_string(info.vocab) + R"(,"eos":)" + std::to_string(info.eos) +
                      R"(,"layers":)" + std::to_string(info.layers);
-  return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model +
+  std::string lora;
+  if (!info.lora_sha256.empty()) {
+    lora = R"(,"lora_sha256":)" + JsonQuote(info.lora_sha256) +
+           R"(,"lora_rank":)" + std::to_string(info.lora_rank) +
+           R"(,"lora_registered_modules":)" + std::to_string(info.lora_registered_modules) +
+           R"(,"lora_active_modules":)" + std::to_string(info.lora_active_modules) +
+           R"(,"lora_scale":)" + JsonNumber(info.lora_scale, std::chars_format::general,
+                                           std::numeric_limits<float>::max_digits10);
+  }
+  return R"({"event":"ready","protocol":"batch-v1","family":"nemochonk",)" + model + lora +
          R"(,"context":)" + context + R"(,"streams":)" + std::to_string(session.slots) + R"(,"slot_contexts":[)" + contexts +
          R"(],"prefill_rows":)" + rows + R"(,"ping":true,"kv_pool":true,)" +
          (paged ? R"("kv_pool_release":true,"cache_breakpoints":true,)" : "") +

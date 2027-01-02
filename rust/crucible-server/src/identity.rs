@@ -287,6 +287,7 @@ fn build_response_dict(service: &Service, load_seconds: Option<f64>, mut runtime
         if let Some(lora) = ei.lora {
             model.insert("lora_sha256".into(), Value::Str(hex_lower(&lora.sha256)));
             model.insert("lora_rank".into(), Value::Int(lora.rank));
+            model.insert("lora_scale".into(), Value::Float(f64::from(lora.scale)));
             model.insert("lora_registered_modules".into(), Value::Int(lora.registered_modules));
             model.insert("lora_active_modules".into(), Value::Int(lora.active_modules));
         }

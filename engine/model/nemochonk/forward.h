@@ -19,6 +19,7 @@
 #include "kernels/head_screen.h"
 #include "kernels/routed_grouped_decode.h"
 #include "kernels/native_wide.h"
+#include "kernels/lora.h"
 #endif
 
 namespace crucible::nemochonk {
@@ -473,8 +474,8 @@ class Network final : public Model {
   const NativeOverlayBytes& NativeOverlay() const noexcept { return w_.NativeBytes(); }
 #endif
   bool SupportsPagedKv() const override { return true; }
-  static std::string FormatSpillIdentityKey(const trunk::SpillIdentityParts& p) {
-    return trunk::FormatSpillIdentityKey(p);
+  static std::string FormatSpillIdentityKey(const trunk::SpillIdentityParts& p, std::string_view lora_fp = {}) {
+    return trunk::FormatSpillIdentityKey(p, lora_fp);
   }
   std::string SpillIdentityKey(bool draft) const override {
     return FormatSpillIdentityKey({checkpoint_root_, exact_, draft, ablation_active_, ablate_request_mode_,
@@ -484,8 +485,13 @@ class Network final : public Model {
 #else
         {}, {},
 #endif
-        w_.DraftOverlaySha256()});
+        w_.DraftOverlaySha256()}, LoraRuntimeFingerprint());
   }
+  // Load an adapter once, before the first pass: resident KV of the stock model does not fit an adapted model.
+  void LoadLora(const std::string& dir, float scale = 1.0f) override { lora_.Load(dir, scale, kChunk); }
+  bool HasLora() const override { return lora_.Info().loaded(); }
+  NemoLoraInfo LoraInfo() const override { return lora_.Info(); }
+  std::string_view LoraRuntimeFingerprint() const override { return lora_.Info().runtime_fp; }
   uint32_t ConfigureKvPool(uint32_t requested_pages, int slots, bool resume) override {
     Require(requested_pages > 0 && slots >= 1 && slots <= kMaxSlots, "invalid KV pool config");
     Require(!kv_slab_.Allocated(), "KV pool already configured");
@@ -883,6 +889,7 @@ class Network final : public Model {
       ~RestoreDumpTokens() { slot = prev; }
     } dump_tok_guard{dump_tokens_, dump_tokens_};
     if (route_dump_.Enabled()) dump_tokens_ = tokens;
+    const auto lora_scope = lora_.Begin();
     int m = int(tokens.size());
 #ifdef __HIPCC__
     mid_ckpt_.valid = false;
@@ -951,6 +958,7 @@ class Network final : public Model {
       if (capture::Complete()) return;  // Two-sublayer pilot. No readout or commit.
 #endif
       const auto& l = plan_.layers[i];
+      lora_.Enter(i);
       bool input_panel=false;
 #ifdef __HIPCC__
       if (skipped && i+1==kPattern.size()) {
@@ -972,16 +980,17 @@ class Network final : public Model {
         const auto* next=l.shortcut.read ? &plan_.layers[i+1].experts : nullptr;
         update_fmt=kernels::native_wide::BufFormat::kFp32;
         switch (kPattern[i]) {
-          case 'M': DecodeGdp(l.recurrent,m,l.index,next); break;
+          case 'M': DecodeGdp(l.recurrent,m,l.index,next); lora_.Add(LoraTarget::kO,a_->heads,a_->update,m); break;
           case '*': Attention(l.attention,m,pos,l.index,next); break;
           case '-':
             FinishDense(l.dense,m,i);
             break;
           case 'E': DecodeMixture(l.experts,m,i); break;
         }
+        lora_.Leave(m);
         continue;
       }
-      const bool allow_bf16 = !exact_ && !pass_ && m > gpu::kMaxVerify && LayerAblate(i).rank == 0;
+      const bool allow_bf16 = !exact_ && !pass_ && m > gpu::kMaxVerify && LayerAblate(i).rank == 0 && !lora_.Any();
       auto* fmt_out = allow_bf16 ? &update_fmt : nullptr;
       update_fmt = kernels::native_wide::BufFormat::kFp32;
 #else
@@ -1011,6 +1020,7 @@ class Network final : public Model {
         case 'E': Mixture(l.experts,m,false,shortcut_panel); break;
 #endif
       }
+      lora_.Leave(m);
 #ifdef __HIPCC__
       if (!exact_ && !pass_ && !verifying_ && !fork_.Branched() && m > gpu::kMaxVerify &&
           Pause().run && NemoInterleaveAfterLayer(int(i), Pause().every)) {
@@ -1286,6 +1296,7 @@ class Network final : public Model {
   void NativeAttention(const AttentionWeights&, int, int, int, kernels::native_wide::WideOutLayout = {}, kernels::native_wide::BufFormat* = nullptr);
   void NativeDense(const DenseWeights&, int, bool = false, uint16_t* = nullptr, bool = false, uint16_t* = nullptr, bool = false, kernels::native_wide::BufFormat* = nullptr);
   void NativeMixture(const ExpertWeights&, int, bool, bool = false, kernels::native_wide::BufFormat* = nullptr);
+  void DenseLora(const DenseWeights&, int);
   void FallbackRecurrentChunked(const RecurrentWeights&, int, int, bool);
   void FallbackAttentionChunked(const AttentionWeights&, int, int, int);
   void NativeHead(const float*, int, bool);
@@ -1361,6 +1372,7 @@ class Network final : public Model {
     gpu::Materialize(s.live.Data(), s.saved.Data(), s.gdp_map);
     s.gdp_map.Reset();
   }
+  void AttentionOutput(const AttentionWeights&,int,int,const ExpertWeights*);
   void FinishDense(const DenseWeights&,int,size_t);
   void DecodeGdp(const RecurrentWeights&,int,int,const ExpertWeights*);
   template<int Bits=5,bool Draft=false> void DecodeMixture(const ExpertWeights&,int,size_t layer=0);
@@ -1676,6 +1688,7 @@ class Network final : public Model {
     capture::Input(a_->heads,m,1536);
 #endif
     Bf(a_->update,a_->heads,w.out,m,kWidth,1536);
+    lora_.Add(LoraTarget::kO,a_->heads,a_->update,m);
   }
   void Keys(const AttentionWeights& w, const float* prepared, int m) {
     Mx(a_->k,prepared,w.k,m);
@@ -1709,8 +1722,12 @@ class Network final : public Model {
           trunk::Project(*w.q.sidecar,a_->gpu.prepared,a_->q,m,4096,a_->k,a_->v,true,stream);
         },project);
       } else project();
+      lora_.AddQkv(a_->x,a_->q,a_->k,a_->v,m);
+      lora_.AddNextDown(a_->shortcut,a_->down,m);
       const int context=pass_ ? pass_->attention[layer].context : pos+m;
-      if (context<=kernels::kDsaTopK && !(dflash_wide_verify_ && dflash_wide_fork_.Branched())) {
+      // The fused attention leaves MX-prepared heads. An adapter on the output projection needs the heads before that.
+      if (context<=kernels::kDsaTopK && !lora_.On(LoraTarget::kO) &&
+          !(dflash_wide_verify_ && dflash_wide_fork_.Branched())) {
         gpu::CacheRows cache{slot_->kv[layer].Row(pos),pass_ ? DevicePass()->attention[layer].rows : nullptr};
         auto attend=[&]<bool Draft>() {
           if constexpr (!Draft) {
@@ -1783,6 +1800,7 @@ class Network final : public Model {
         Mx(a_->q,prepared,w.q,m);
         Keys(w,prepared,m);
       }
+      lora_.AddQkv(a_->x,a_->q,a_->k,a_->v,m);
     }
     // Before eviction, every visible position participates. Store index
     // keys for later queries, but omit queries and scores that cannot filter.
@@ -1808,38 +1826,11 @@ class Network final : public Model {
           slot_->host_page_ids.data(),slot_->kv[layer]);
 #endif
 #ifdef __HIPCC__
-    if (!next && !exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
-      HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
-      return;
-    }
-    if (w.out.sidecar && TrunkPanels(m)) {
-      auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
-      HIP_OK(kernels::g64::ProjectTrunk<true>(*w.out.sidecar,a_->heads,a_->update,m,packed,Tiles(),kWidth));
-      return;
-    }
+    AttentionOutput(w,m,layer,next);
+#else
+    Mx(a_->update,Prepare(a_->heads,m*4096),w.out,m);
 #endif
-    const auto* input=Prepare(a_->heads,m*4096);
-#ifdef __HIPCC__
-    if (next) {
-      if (layer!=kDsa && DynamicRouted(m)) {
-        const auto plan=MakeFusedPlan(m);
-        const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
-        return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
-          gpu::ProjectRoutedW1<6>(next->table,a_->indices,RoutedScratch(),plan.Slots(),
-                                  a_->down,a_->expert_mid,wo,input,m);
-        });
-      }
-      const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
-      return sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
-        if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
-        return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
-      });
-    }
-#endif
-#ifdef NEMOCHONK_TRUNK_CAPTURE
-    capture::Input(input,m,4096);
-#endif
-    Mx(a_->update,input,w.out,m);
+    lora_.Add(LoraTarget::kO,a_->heads,a_->update,m);
   }
   void Dense(const DenseWeights& w, int m
 #ifdef __HIPCC__
@@ -1847,6 +1838,7 @@ class Network final : public Model {
 #endif
   ) {
 #ifdef __HIPCC__
+    if (lora_.Dense()) return DenseLora(w, m);
     if (UseNativeMx8(m)) return NativeDense(w, m, false, nullptr, false, nullptr, input_panel, out_fmt);
     if (!exact_ && pass_ && m>=8 && w.w1.q8.bits==5 && w.w2.q8.bits==5) {
       // The shared W1 at eight rows still fits the two-column path better.
@@ -1900,8 +1892,11 @@ class Network final : public Model {
 #endif
     Mx(a_->update,a_->gpu.prepared,w.w2,m);
 #else
+    lora_.Add(LoraTarget::kW1,a_->x,a_->mid,m);
     Ops::Activate(a_->mid,count);
+    lora_.W2In<false>(a_->mid,m);
     Mx(a_->update,a_->mid,w.w2,m);
+    lora_.W2Out(a_->update,m);
 #endif
   }
   void Mixture(const ExpertWeights& w, int m, bool draft, [[maybe_unused]] bool shortcut_panel=false
@@ -1922,6 +1917,7 @@ class Network final : public Model {
       Bf(a_->routing,a_->shortcut,w.gate,m,kExperts,kWidth,false);
       Bf(a_->down,a_->shortcut,w.down,m,kLatent,kWidth,false);
     }
+    lora_.Add<false>(LoraTarget::kDown,a_->shortcut,a_->down,m);
     auto table = w.table;
 #ifdef __HIPCC__
     if (!draft && (DynamicRouted(m) || (!exact_ && m * kTop > workspace_layout::kRoutedSlots))) RoutedMixture(w,m);
@@ -1956,6 +1952,7 @@ class Network final : public Model {
     Norm(a_->mixture,a_->mixture,w.norm,m,kLatent);
 #endif
     Bf(a_->routed,a_->mixture,w.up,m,kWidth,kLatent);
+    lora_.Add(LoraTarget::kUp,a_->mixture,a_->routed,m);
     Dense(w.shared,m);
     // Target wide writes add the branches in FP32. The draft has no wide writer.
 #ifdef __HIPCC__
@@ -2151,9 +2148,11 @@ class Network final : public Model {
 #ifdef __HIPCC__
   const bool exact_ = NumericsExact();
   const bool reuse_reply_ = NemoReuseReplyFromEnv();
+  NemoLoraRun<Buffer, kernels::lora::Exec> lora_;
 #else
   static constexpr bool exact_ = true;
   static constexpr bool reuse_reply_ = false;
+  NemoLoraRun<Buffer, LoraHostExec> lora_;
 #endif
   std::string checkpoint_root_;
   std::string ablation_sha256_;

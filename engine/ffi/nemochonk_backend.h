@@ -920,7 +920,8 @@ class NemoSession final : public ffi::SessionBackend {
     return end ? PromptRoute{thinking, 0, end} : PromptRoute{thinking, n, n};
   }
   StateTenant CacheTenant(const ffi::OpenRequest& r) const {
-    return NemoNativePrefillTenant(r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant, model_.NativePrefillTag());
+    const auto tenant = r.ablate ? crucible::AblatedTenant(r.tenant) : r.tenant;
+    return NemoLoraTenant(NemoNativePrefillTenant(tenant, model_.NativePrefillTag()), model_.LoraRuntimeFingerprint());
   }
   // The tenant of every page and state that depends on a row of this route. It covers the ablation,
   // any active thinking router bias sidecar digest, and the owner of the request too, because it
@@ -2356,6 +2357,9 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
           return LoadTekkenConstraintVocab(ckpt + "/tekken.json", kVocab, kEos, {kToolCalls, kArgs});
         })),
         network_(Create(cfg,draft_)) {
+    if constexpr (!Flash) {
+      if (!cfg.lora_dir.empty()) network_.LoadLora(cfg.lora_dir, cfg.lora_scale);
+    }
     if (!cfg.dflash_dir.empty()) {
       if (!cfg.draft_overlay.empty())
         throw ffi::Failure(CRUCIBLE_E_CONFIG,"NemoChonk: --dflash cannot be combined with --draft-overlay");
@@ -2363,9 +2367,11 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
     }
   }
   ffi::EngineInfo Info() const override {
+    const auto lora = network_.LoraInfo();
     return {kVocab,context_,kPrefillGrid,2,Flash ? 92 : 72,Flash ? flash::kDim : kWidth,false,network_.AblateRequestMode(),
             network_.HasVision(),network_.HasRouterBias(),network_.RouteDumpEnabled(),
-            network_.HasDFlash(),Flash ? (draft_ ? 3 : 0) : network_.DFlashMaxSpec()};
+            network_.HasDFlash(),Flash ? (draft_ ? 3 : 0) : network_.DFlashMaxSpec(),
+            lora.sha256, lora.rank, lora.active_modules, lora.registered_modules, lora.scale};
   }
   std::unique_ptr<ffi::SessionBackend> CreateSession(const ffi::SessionConfig& cfg) override {
     if (created_) throw ffi::Failure(CRUCIBLE_E_BUSY,"reload the engine before creating another session");
@@ -2412,18 +2418,13 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
   }
   int LogitRows() const override { return network_.LogitRows(); }
   void CopyLogits(int first, int rows, float* dst) override {
-    for (int r=0; r<rows; ++r) {
-      auto row = network_.Logits(first+r);
-      std::copy(row.begin(),row.end(),dst+r*kVocab);
-    }
+    for (int r = 0; r < rows; ++r) std::ranges::copy(network_.Logits(first + r), dst + r * kVocab);
   }
  private:
   static bool Draft(const ffi::LoadConfig& cfg) {
-    if constexpr (Flash) {
-      return cfg.mtp_window != 0 && (!cfg.mtp_file.empty() ||
-          std::filesystem::is_regular_file(cfg.checkpoint+"/model-mtp.safetensors"));
-    }
-    return cfg.dflash_dir.empty() && cfg.mtp_window != 0;
+    if (!cfg.mtp_window) return false;
+    if constexpr (!Flash) return cfg.dflash_dir.empty();
+    return !cfg.mtp_file.empty() || std::filesystem::is_regular_file(cfg.checkpoint+"/model-mtp.safetensors");
   }
   static Network Create(const ffi::LoadConfig& cfg, bool draft) {
     if constexpr (Flash) {
@@ -2433,7 +2434,22 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
     }
   }
   static int Admit(const ffi::LoadConfig& cfg) {
-    if constexpr (!Flash) return AdmitContext(cfg.context,cfg.host_reserve_mib,cfg.vision,cfg.dflash_dir);
+    if constexpr (!Flash) {
+      if (!std::isfinite(cfg.lora_scale) || cfg.lora_scale <= 0 || cfg.lora_scale > 64 ||
+          (cfg.lora_dir.empty() && cfg.lora_scale != 1.0f))
+        throw ffi::Failure(CRUCIBLE_E_CONFIG, "--lora-scale requires --lora and a finite value in (0,64]");
+      [[maybe_unused]] const auto lora_bytes =
+          cfg.lora_dir.empty() ? 0 : InspectNemoLora(cfg.lora_dir, cfg.lora_scale).estimated_bytes;
+#ifdef __HIPCC__
+      uint64_t need = Reservation(cfg.context, NumericsExact(), cfg.vision) + lora_bytes;
+      if (!cfg.dflash_dir.empty()) need += NemoDFlashReservationBytes(cfg.dflash_dir, 1);
+      if (!FitsNano(need, AvailableHostMemoryForStart().value_or(0), cfg.host_reserve_mib))
+        throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
+#endif
+      return cfg.context;
+    }
+    if (!cfg.lora_dir.empty() || cfg.lora_scale != 1.0f)
+      throw ffi::Failure(CRUCIBLE_E_CONFIG, "NemoChonk Flash does not support --lora or --lora-scale");
     CheckFlashProfile();
     if (!cfg.dflash_dir.empty() || !cfg.draft_overlay.empty() || (!cfg.mtp_file.empty() && !cfg.mtp_window))
       throw ffi::Failure(CRUCIBLE_E_CONFIG,"Flash requires a native MTP sidecar without draft overlays");
@@ -2445,20 +2461,7 @@ template<class Network, bool Flash = false> class NemoEngine final : public ffi:
 #endif
     return cfg.context;
   }
-  static int AdmitContext(int context, [[maybe_unused]] int reserve_mib, [[maybe_unused]] bool vision,
-                          [[maybe_unused]] const std::string& dflash_dir = {}) {
-#ifdef __HIPCC__
-    // Check the process claim first. A duplicate load must report BUSY even if memory is low.
-    uint64_t need = Reservation(context, NumericsExact(), vision);
-    if (!dflash_dir.empty()) {
-      need += NemoDFlashReservationBytes(dflash_dir, 1);
-    }
-    if (!FitsNano(need,AvailableHostMemoryForStart().value_or(0),reserve_mib))
-      throw ffi::Failure(CRUCIBLE_E_REFUSED,"NemoChonk needs more free host memory for this context");
-#endif
-    return context;
-  }
-  NemoClaim claim_;  // Release only after all device buffers are free.
+  NemoClaim claim_;  // Claim before admission (BUSY takes precedence), release after all device buffers are free.
   bool created_ = false;
   int context_, reserve_mib_;
   bool draft_;

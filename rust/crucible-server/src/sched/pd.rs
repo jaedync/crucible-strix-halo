@@ -942,19 +942,31 @@ impl Router {
         self.config.as_ref()?.streams
     }
 
+    #[cfg(test)]
     pub(super) fn from_options(
         options: &mut Vec<String>,
         worker: &Arc<super::sync::Event>,
+    ) -> io::Result<Option<Box<Self>>> {
+        Self::from_options_for_model(options, worker, false)
+    }
+
+    pub(super) fn from_options_for_model(
+        options: &mut Vec<String>,
+        worker: &Arc<super::sync::Event>,
+        nano: bool,
     ) -> io::Result<Option<Box<Self>>> {
         let Some(config) = parse_options(options, false)? else { return Ok(None) };
         config.admission.worker.get_or_init(|| worker.clone());
         let mtp = config.mtp;
         let mut router = Box::new(Self { config: Some(config), ..Self::default() });
-        router.configure_mtp(mtp, options);
+        router.configure_mtp(mtp, options, nano);
         Ok(Some(router))
     }
-    pub(super) fn configure_mtp(&mut self, flag: bool, options: &[String]) {
-        self.mtp = flag && !options.iter().any(|s| matches!(s.as_str(), "--dflash" | "--draft-blocks" | "--lora"));
+    fn configure_mtp(&mut self, flag: bool, options: &[String], nano: bool) {
+        self.mtp = flag && !options.iter().any(|s| {
+            let flag = s.split_once('=').map_or(s.as_str(), |(name, _)| name);
+            matches!(flag, "--dflash" | "--draft-blocks") || (!nano && flag == "--lora")
+        });
         self.mtp_rows = router_mtp_rows(self.mtp, options);
     }
 
@@ -2878,10 +2890,14 @@ open(sys.argv[0]+".received","w").write(str(fds))
         let mut r = Request::new("chat", "pd", 128, 7);
         assert!(!eligible(&r, router.mtp, false));
         for head in ["--dflash", "--draft-blocks", "--lora"] {
-            router.configure_mtp(true, &[head.into()]);
+            router.configure_mtp(true, &[head.into()], false);
             assert!(!eligible(&r, router.mtp, false));
         }
-        router.configure_mtp(true, &[]);
+        router.configure_mtp(true, &["--lora".into(), "adapter".into()], true);
+        assert!(eligible(&r, router.mtp, false));
+        router.configure_mtp(true, &["--lora=adapter".into(), "--dflash".into()], true);
+        assert!(!eligible(&r, router.mtp, false));
+        router.configure_mtp(true, &[], false);
         assert!(eligible(&r, router.mtp, false));
         r.max_tokens = 1;
         assert!(!eligible(&r, router.mtp, false));
@@ -3529,7 +3545,7 @@ open(sys.argv[0]+".received","w").write(str(fds))
     #[test]
     fn mtp_window_exceeded_routes_locally_and_producer_refuses_without_poisoning() {
         let mut router = Router::default();
-        router.configure_mtp(true, &["--ctx".into(), "262144".into(), "--mtp-window".into(), "4096".into()]);
+        router.configure_mtp(true, &["--ctx".into(), "262144".into(), "--mtp-window".into(), "4096".into()], false);
         assert_eq!(router.mtp_rows, Some(37_120));
 
         let mut req = Request::new("chat", "pd", 128, 7);

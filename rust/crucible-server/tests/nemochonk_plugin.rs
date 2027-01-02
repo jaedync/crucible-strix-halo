@@ -671,6 +671,42 @@ fn batch_v1_serves_mixed_lengths_on_eight_slots() {
 }
 
 #[test]
+fn flash_rejects_lora_before_inspecting_adapter_or_loading_weights() {
+    let root = Scratch::new("flash-lora");
+    let pattern = crucible_chat::nemochonk::FLASH_PATTERN;
+    let cfg = format!(r#"{{"model_type":"mistral_large5","hidden_size":5632,"vocab_size":262144,
+        "hybrid_layer_pattern":"{pattern}","quantization_config":{{"quant_method":"exl3"}}}}"#);
+    fs::write(root.0.join("config.json"), cfg).unwrap();
+    fs::write(root.0.join("tekken.json"), "{}").unwrap();
+    assert!(crucible_chat::nemochonk::is_flash(&root.0));
+    for extra in [vec!["--lora=missing"], vec!["--lora=missing", "--lora-scale=1"], vec!["--lora-scale=0.5"]] {
+        let mut argv = vec!["crucible".into(), root.0.display().to_string(), "--offline".into(), "--no-auto-fit".into()];
+        argv.extend(extra.iter().map(ToString::to_string));
+        let err = zero_config::prepare_serve_with(&argv, None, &host(128, 120), &Default::default(), &Default::default())
+            .unwrap_err();
+        assert!(err.contains("--lora") && (err.contains("Flash") || err.contains("requires --lora")), "{err}");
+    }
+}
+
+#[test]
+fn nano_lora_ready_preserves_scale_rank_and_zero_active_metadata() {
+    let mut cfg = EngineConfig { context: 4096, stop_ids: vec![2], ..EngineConfig::default() };
+    let mut check = ReadyCheck { streams: 1, expected_contexts: vec![4096], ..ReadyCheck::default() };
+    for active in [0, 29] {
+        let sha = "ab".repeat(32);
+        let ready = format!(r#"{{"event":"ready","protocol":"batch-v1","streams":1,"context":4096,
+            "prefill_rows":16,"slot_contexts":[4096],"lora_sha256":"{sha}","lora_rank":64,
+            "lora_scale":0.125,"lora_registered_modules":29,"lora_active_modules":{active},"ablate_request":1,
+            "model":{{"arch":"nemochonk","vocab":262144,"eos":2,"layers":72,"hidden":3072}}}}"#);
+        check.validate(&mut cfg, &pyjson::loads(&ready).unwrap()).unwrap();
+        let lora = cfg.lora.as_ref().unwrap();
+        assert_eq!((lora.sha256, lora.rank, lora.scale), ([0xab; 32], 64, 0.125));
+        assert_eq!((lora.active_modules, lora.registered_modules), (active, 29));
+        assert!(cfg.ablate_request);
+    }
+}
+
+#[test]
 fn batch_v1_zero_prefill_selects_the_nano_grid() {
     let mut config = EngineConfig { context: 4096, stop_ids: vec![2], ..EngineConfig::default() };
     let mut check =

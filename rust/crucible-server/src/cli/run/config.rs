@@ -360,6 +360,11 @@ fn validate_addon_paths<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<
             return Err(m.error("--dflash must be an existing directory"));
         }
     }
+    Ok(())
+}
+
+// Nano performs memory admission before the general sidecar checks.
+pub(super) fn resolve_lora_path<S: Startup>(m: &mut Main<S>, args: &mut Args) -> Result<(), Flow> {
     if let Some(lora_raw) = args.str("lora") {
         uma_fit::lora::validate_path(&lora_raw).map_err(|msg| m.error(msg))?;
         let expanded = m.expanduser(&lora_raw).map_err(Flow::Raise)?;

@@ -116,6 +116,8 @@ inline void Network::SaveMidPassAnchor(int m) {
 inline int Network::UnreadFinalRows(int m) const {
   if (!prefill_ || !final_rows_ || exact_ || pass_ || verifying_ || fork_.Branched()) return 0;
   if (!UseNativeMx8(m) || !UseNativeBf16(m)) return 0;
+  // An adapter on one of the last two layers takes the ordinary path for all rows.
+  if (lora_.At(kPattern.size() - 2) || lora_.At(kPattern.size() - 1)) return 0;
   return final_rows::Skipped(m, final_rows_, native_prefill_.mx8_tile_min, mid_ckpt_.row);
 }
 
@@ -283,22 +285,25 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
     float* mx = kPattern[i] == '*' ? a_->gpu.prepared : y;
     float* mid = kPattern[i] == 'E' ? a_->expert_mid : nullptr;
     const int mid_slots = kPattern[i] == 'E' && DynamicRouted(m) ? MakeFusedPlan(m).Slots() : 0;
-    gpu::WideDecode(a_->streams, {r.read, r.norm, y}, second, write, wide_[i - 1], mx, mid, m, mid_slots);
+    // The MX preparation of a dense or MoE input replaces a_->x. Keep the raw rows for an adapter on W1.
+    float* raw = lora_.On(LoraTarget::kW1) ? lora_.RawX() : y;
+    gpu::WideDecode(a_->streams, {r.read, r.norm, raw}, second, write, wide_[i - 1], mx, mid, m, mid_slots);
     return {};
   }
   if (!exact_ && i) {
     const bool bf16_ok = (update_fmt == nw::BufFormat::kBf16) && !pass_ && m > gpu::kMaxVerify &&
                          write.ablate.rank == 0;
     const bool panel_ok = final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min);
-    const bool gdp_panel = allow_panel &&
+    // An adapter reads raw FP32 rows, and its layer writes an FP32 update.
+    const bool gdp_panel = allow_panel && !lora_.NextDown() &&
                            final_rows::UseGdpWidePanel(m, bf16_ok, panel_ok, UseNativeBf16(m), UsePanels(m)) &&
                            i < kPattern.size() && kPattern[i] == 'M' &&
                            (!plan_.layers[i].recurrent.sidecar.q || TrunkPanels(m) || UseNativeBf16(m));
     const bool prep_panel = bf16_ok && allow_panel && panel_ok && i < kPattern.size() &&
-                            (kPattern[i] == 'E' || kPattern[i] == '-') && !shortcut.read &&
+                            (kPattern[i] == 'E' || kPattern[i] == '-') && !shortcut.read && !lora_.Dense() &&
                             UseNativeMx8(m);
     const bool dsa_panel = bf16_ok && allow_panel && panel_ok && i < kPattern.size() &&
-                           kPattern[i] == '*' && shortcut.read != nullptr &&
+                           kPattern[i] == '*' && shortcut.read != nullptr && !lora_.Any() && !lora_.NextDown() &&
                            UseNativeMx8(m) && UseNativeBf16(m) &&
                            (plan_.layers[i].attention.ik.lossless.words != nullptr ||
                             plan_.layers[i].attention.ik.q8.values != nullptr) &&
@@ -330,7 +335,7 @@ inline kernels::native_wide::WideOutLayout Network::NativeWide(
       // does not write them. The update must stay in place until then: layer i writes to the other half if its update
       // is BF16, and over both halves if it is FP32.
       const bool hold = held && mixer && !e_bf16 && i + 1 < kPattern.size() && kPattern[i + 1] == 'M' &&
-                        UseNativeBf16(m) && LayerAblate(i).rank == 0;
+                        UseNativeBf16(m) && LayerAblate(i).rank == 0 && !lora_.Any();
       if (hold) {
         HIP_OK(nw::ApplyWideHoldPanel(nullptr, m, a_->packed_streams, {r.read, r.norm, y}, u_bf16, wide_[i - 1]));
         *held = {u_bf16, wide_[i - 1]};
@@ -464,6 +469,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
       RunNativeGdpScan(w, io, m, layer, false, /*panel_out=*/false);
       gpu::ProjectLossless(&a_->gpu, w.out.lossless, a_->heads, a_->update, m, kWidth, 1536);
       Ops::Round(a_->update, m * kWidth);
+      lora_.Add(LoraTarget::kO, a_->heads, a_->update, m);
       return;
     }
     const kernels::g64::Matrix w_decay{w.logits.values, w.logits.scales, 24, kWidth, false, 8};
@@ -479,6 +485,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
                               true, a_->k, a_->v, a_->gate, a_->beta};
     RunNativeGdpScan(w, io, m, layer, false, /*panel_out=*/false);
     HIP_OK(kernels::g64::Project<true>(w.native_out, a_->heads, a_->update, m, prefill_, DecodeProjection(m)));
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update, m);
     return;
   }
 
@@ -486,6 +493,7 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
   if (has_huff && !input_panel && skipped == 0 &&
       final_rows::UseHuffmanBrief(m, std::min(64, native_prefill_.mx8_tile_min - 1))) {
     NativeRecurrentBrief(w, m, layer, compact, out_fmt);
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update, m);
     return;
   }
 
@@ -600,6 +608,14 @@ inline void Network::NativeRecurrent(const RecurrentWeights& w, int m, int layer
       HIP_OK(kernels::g64::MultiplyPanel<true>(wo_in, wo_tile, a_->update, kWidth, 1536, emit));
     }
   }
+  if (lora_.On(LoraTarget::kO)) {
+    // This scan writes the heads only as BF16 panels. The FP32 heads buffer is free, so unpack the rows there.
+    static_assert(Workspace::P::kHeadsBytes >= size_t(kChunk) * kLoraGdpHeads * sizeof(uint16_t));
+    Require(!skipped, "a skipped prompt row has a LoRA module");
+    auto* rows = reinterpret_cast<uint16_t*>(a_->heads);
+    HIP_OK(kernels::native_huffman_brief::UnpackPanelToRowMajorBf16<kLoraGdpHeads>(out_packed, rows, m));
+    lora_.Add(LoraTarget::kO, rows, a_->update, m);
+  }
 }
 
 inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, int layer,
@@ -686,6 +702,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
       }
     }
   }
+  lora_.AddQkv(a_->x, a_->q, a_->k, a_->v, m);
 
   const bool huff_brief = final_rows::UseHuffmanBrief(m, std::min(64, native_prefill_.mx8_tile_min - 1));
   if (use_bf16 && (w.ik.lossless.words || w.ik.q8.values)) {
@@ -807,7 +824,8 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
 
   const bool native_attend = !exact_ && prefill_ && layer != kDsa && !fork_.Branched();
   const bool dsa_panel =
-      native_attend && use_mx8 && final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min);
+      native_attend && use_mx8 && final_rows::UseNativePanelPath(m, native_prefill_.mx8_tile_min) &&
+      !lora_.On(LoraTarget::kO);  // The panel holds MX-prepared heads.
   const bool overlap_wo = use_mx8 && m >= native_prefill_.mx8_tile_min &&
                           ((native_prefill_.overlap_mask & 2u) != 0) && !prof;
   uint16_t* wo_tile = Tiles() + native_prefill_detail::kDsaWoTileOffset;
@@ -827,6 +845,7 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
     } else {
       HIP_OK(np::ProjectMx8Tiles(w.out.mx, packed, a_->update, m, wo_tile, true));
     }
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update, m);
     return;
   }
 
@@ -889,14 +908,17 @@ inline void Network::NativeAttention(const AttentionWeights& w, int m, int pos, 
         HIP_OK(kernels::Mx8Project<true>(w.out.mx, Prepare(a_->heads, step * 4096),
                                          a_->update + size_t(base) * kWidth, step, kWidth, true, nullptr));
       }
+      lora_.Add(LoraTarget::kO, a_->heads, a_->update + size_t(base) * kWidth, step);
       continue;
     }
     if (w.out.sidecar && TrunkPanels(step)) {
       HIP_OK(kernels::g64::ProjectTrunk<true>(*w.out.sidecar, a_->heads, a_->update + size_t(base) * kWidth,
                                               step, packed, Tiles(), kWidth));
+      lora_.Add(LoraTarget::kO, a_->heads, a_->update + size_t(base) * kWidth, step);
       continue;
     }
     Mx(a_->update + size_t(base) * kWidth, Prepare(a_->heads, step * 4096), w.out, step);
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update + size_t(base) * kWidth, step);
   }
 }
 
@@ -969,6 +991,66 @@ inline void Network::NativeDense(const DenseWeights& w, int m, bool w1_pre, uint
   kernels::linear::InputKernel<true><<<count / 256, 256>>>(a_->mid, a_->gpu.prepared, count, true);
   HIP_OK(hipGetLastError());
   HIP_OK(kernels::Mx8Project<true>(w.w2.mx, a_->gpu.prepared, a_->update, m, kWidth, true, nullptr));
+}
+
+// Dense and shared layers with an adapter on W1 or W2. The stock pairs keep only the activated W1 result, and some only
+// in BF16 panels. This path keeps the W1 result in FP32, so it works in chunks that fit a_->mid. Each projection uses
+// the kernels of the stock path for the same pass.
+inline void Network::DenseLora(const DenseWeights& w, int m) {
+  namespace np = kernels::native_prefill;
+  namespace g = kernels::g64;
+  const bool native = UseNativeMx8(m);
+  const bool tiles = native && m >= native_prefill_.mx8_tile_min;
+  const bool trunk = !native && w.w1.sidecar && w.w2.sidecar && TrunkPanels(m);
+  const bool panels = !native && !w.w1.sidecar && !w.w2.sidecar && UsePanels(m);
+  if (native) Require(w.w1.mx.values && w.w2.mx.values, "native dense/shared MXFP8 weights not loaded");
+  auto* packed = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+  // The expanded W1 and W2 of a shared layer fit side by side. Those of a dense layer do not.
+  const size_t w1_words = size_t(w.w1.n) * kWidth;
+  const bool both = 2 * w1_words <= kTileWords;
+  uint16_t* const w2_tile = both ? Tiles() + w1_words : Tiles();
+  const auto rows = [&](const Scaled& weight, const float* prepared, float* y, int step) {
+    if (!native) return Mx(y, prepared, weight, step);
+    if (m > 8 && kernels::brief::DenseFits(m, kWidth)) HIP_OK(np::ProjectMx8Short(weight.mx, prepared, y, step));
+    else HIP_OK(kernels::Mx8Project<true>(weight.mx, prepared, y, step, weight.n, true, nullptr));
+  };
+  const int step_max = Workspace::P::kRecFp32Chunk;
+  static_assert(size_t(Workspace::P::kRecFp32Chunk) * kDenseWidth * sizeof(float) <= Workspace::P::kMidBytes);
+  static_assert(size_t(Workspace::P::kRecFp32Chunk) * kDenseWidth * sizeof(uint16_t) <= Workspace::P::kPreparedBytes);
+  for (int base = 0; base < m; base += step_max) {
+    const int step = std::min(step_max, m - base);
+    const float* x = a_->x + size_t(base) * kWidth;
+    float* y = a_->update + size_t(base) * kWidth;
+    if (tiles) {
+      HIP_OK((g::PackInput<kWidth, true>(x, packed, step)));
+      HIP_OK(np::ProjectMx8Tiles(w.w1.mx, packed, a_->mid, step, Tiles(), both && base));
+    } else if (trunk) {
+      HIP_OK(g::ProjectTrunk<true>(*w.w1.sidecar, x, a_->mid, step, packed, Tiles(), w.w1.n));
+    } else if (panels) {
+      HIP_OK(g::ProjectPanel<true>(w.w1.q8, x, a_->mid, step, packed, Tiles()));
+    } else {
+      rows(w.w1, Prepare(x, step * kWidth), a_->mid, step);
+    }
+    lora_.Add(LoraTarget::kW1, x, a_->mid, step);
+    lora_.W2In<true>(a_->mid, step, exact_ ? nullptr : a_->gpu.dense_activation);
+    if (tiles) {
+      if (w.w1.n == kInner) HIP_OK((g::PackInput<kInner, true, true>(a_->mid, packed, step)));
+      else HIP_OK((g::PackInput<kDenseWidth, true, true>(a_->mid, packed, step)));
+      HIP_OK(np::ProjectMx8Tiles(w.w2.mx, packed, y, step, w2_tile, both && base));
+    } else if (trunk) {
+      HIP_OK(g::ProjectTrunk<true>(*w.w2.sidecar, a_->mid, y, step, packed, Tiles(), kWidth, nullptr, nullptr,
+                                   a_->gpu.dense_activation));
+    } else if (panels) {
+      HIP_OK((g::ProjectPanel<true, true>(w.w2.q8, a_->mid, y, step, packed, Tiles())));
+    } else {
+      const int count = step * w.w1.n;
+      Require(size_t(count) * sizeof(float) <= sizeof(a_->gpu.prepared), "W2 input exceeds gpu.prepared");
+      kernels::linear::InputKernel<true><<<count / 256, 256>>>(a_->mid, a_->gpu.prepared, count, !w_.RawBf16());
+      HIP_OK(hipGetLastError());
+      rows(w.w2, a_->gpu.prepared, y, step);
+    }
+    lora_.W2Out(y, step);
+  }
 }
 
 inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_panel, bool input_panel,
@@ -1049,13 +1131,15 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
     Bf(a_->routing, a_->shortcut, w.gate, m, kExperts, kWidth, false);
     Bf(a_->down, a_->shortcut, w.down, m, kLatent, kWidth, false);
   }
+  Require(!shortcut_panel || !lora_.On(LoraTarget::kDown), "a LoRA module needs FP32 shortcut rows");
+  lora_.Add<false>(LoraTarget::kDown, a_->shortcut, a_->down, m);
 
   const bool dyn = DynamicRouted(m);
   const bool fast_bf16_experts = prefill_ && !exact_ && !dyn && use_bf16 && m > 8;
   const bool need_routed = dyn || (!fast_bf16_experts && !exact_ && m * kTop > workspace_layout::kRoutedSlots);
   const bool ov_up = use_bf16 && m > 8 && !huff_brief && ((native_prefill_.overlap_mask & 4u) != 0) && !prof && !need_routed;
   const bool ov_sh = use_mx8 && m >= native_prefill_.mx8_tile_min &&
-                     ((native_prefill_.overlap_mask & 8u) != 0) && !prof && !need_routed;
+                     ((native_prefill_.overlap_mask & 8u) != 0) && !prof && !need_routed && !lora_.Dense();
   uint16_t* up_tile = Tiles() + native_prefill_detail::kMoeUpTileOffset;
   uint16_t* w1_tile = Tiles() + native_prefill_detail::kMoeW1TileOffset;
   uint16_t* w2_tile = Tiles() + native_prefill_detail::kMoeW2TileOffset;
@@ -1151,8 +1235,21 @@ inline void Network::NativeMixture(const ExpertWeights& w, int m, bool shortcut_
   } else {
     Bf(a_->routed, a_->mixture, w.up, m, kWidth, kLatent);
   }
+  if (lora_.On(LoraTarget::kUp)) {
+    if (use_bf16 && fast_bf16_experts) {
+      // The mixture is a BF16 panel at the end of gpu.prepared. Its rows fit in front of it.
+      static_assert(Workspace::P::kOffMixture - Workspace::P::kOffPrepared >=
+                    size_t(kChunk) * kLatent * sizeof(uint16_t));
+      auto* rows = reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+      HIP_OK(kernels::native_huffman_brief::UnpackPanelToRowMajorBf16<kLatent>(
+          reinterpret_cast<const uint16_t*>(a_->mixture), rows, m));
+      lora_.Add(LoraTarget::kUp, rows, a_->routed, m);
+    } else {
+      lora_.Add(LoraTarget::kUp, a_->mixture, a_->routed, m);
+    }
+  }
 
-  if (use_mx8) {
+  if (use_mx8 && !lora_.Dense()) {
     NativeDense(w.shared, m, ov_sh, ov_sh ? w1_tile : nullptr, ov_sh, ov_sh ? w2_tile : nullptr,
                 input_panel, both_bf16 ? out_fmt : nullptr);
   } else {
@@ -1306,6 +1403,7 @@ inline void Network::FallbackRecurrentChunked(const RecurrentWeights& w, int m, 
     else if (step >= kernels::gdp_detail::kScanTile) HIP_OK(kernels::LaunchGdpParallel(nullptr, step, w.params, io, state));
     else HIP_OK(kernels::LaunchGdpPrefill(nullptr, step, w.params, io, state));
     Bf(a_->update + size_t(base) * kWidth, a_->heads, w.out, step, kWidth, 1536);
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update + size_t(base) * kWidth, step);
   }
 }
 
@@ -1343,6 +1441,7 @@ inline void Network::FallbackAttentionChunked(const AttentionWeights& w, int m, 
       Bf(a_->ik, x_in, w.ik, step, 128);
       Norm(a_->ik, a_->ik, w.k_norm, step, 128, w.k_bias);
     }
+    lora_.AddQkv(x_in, a_->q, a_->k, a_->v, step);
     if (pos + base + step > dsa_detail::topk) {
       Norm(a_->temp, x_in, w.q_norm, step, kWidth, w.q_bias);
       Mx(a_->iq, Prepare(a_->temp, step * kWidth), w.iq, step);
@@ -1358,6 +1457,7 @@ inline void Network::FallbackAttentionChunked(const AttentionWeights& w, int m, 
     } else {
       Mx(a_->update + size_t(base) * kWidth, Prepare(a_->heads, step * 4096), w.out, step);
     }
+    lora_.Add(LoraTarget::kO, a_->heads, a_->update + size_t(base) * kWidth, step);
   }
 }
 }  // namespace crucible::nemochonk

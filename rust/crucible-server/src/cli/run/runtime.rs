@@ -55,7 +55,7 @@ fn check_non_nano_uma_fit<S: Startup>(
 ) -> Result<(), Flow> {
     // A missing host memory probe disables sizing, not adapter validation.
     let lora = args.str("lora")
-        .map(|path| uma_fit::lora::inspect(&m.fs(&path), family.model))
+        .map(|path| uma_fit::lora::inspect(&m.fs(&path), family.model, 1.0))
         .transpose()
         .map_err(|msg| m.error(&msg))?;
     let Some(host) = m.s.host_memory() else { return Ok(()) };
@@ -293,6 +293,10 @@ pub(super) fn build_engine_options<S: Startup>(
     }
     if let Some(l) = args.str("lora") {
         engine_options.extend(["--lora".into(), l]);
+        if caps.uses_nano_lora() {
+            let scale = args.get("lora_scale").float().unwrap_or(1.0) as f32;
+            engine_options.extend(["--lora-scale".into(), scale.to_string()]);
+        }
     }
     if let Some(p) = args.str("draft_overlay") {
         engine_options.extend(["--draft-overlay".into(), p]);

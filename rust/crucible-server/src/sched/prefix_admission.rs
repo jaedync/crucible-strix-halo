@@ -61,6 +61,7 @@ fn text(job: &SchedJob) -> Option<Ids<'_>> {
 pub(super) fn common_rows(a: &SchedJob, b: &SchedJob, limit: usize, grid: usize) -> usize {
     // Each Batch has one loaded model, numerics mode, grid and cache. Compare the per-turn state here.
     if a.spec() != b.spec()
+        || Batch::startup_lora(a) != Batch::startup_lora(b)
         || a.thinking_routes() != b.thinking_routes()
         || ["tenant", "mtp_prefix", "model", "exact", "ablate", "rope", "lora_ids", "steer_ids", "loop_passes"]
             .iter()
@@ -256,6 +257,35 @@ mod tests {
     use super::*;
     use crate::pyval::ints;
     use proptest::prelude::*;
+
+    #[test]
+    fn startup_lora_isolates_sessions_and_prefixes_without_changing_the_wire() {
+        let make = |byte: u8, scale: f32, active: i64, ablate: i64| {
+            let job = SchedJob::new(crate::dict! {"ids" => ints(&[1, 2, 3, 4, 5]), "ablate" => ablate});
+            Batch::bind_lora(&job, &crate::traits::LoraIdentity {
+                sha256: [byte; 32], scale, rank: 8, registered_modules: 1, active_modules: active,
+            });
+            assert!(!job.payload.fields.contains_key("startup_lora"));
+            job
+        };
+        let stock = SchedJob::new(crate::dict! {"ids" => ints(&[1, 2, 3, 4, 5]), "ablate" => 0_i64});
+        let inactive = make(1, 0.5, 0, 0);
+        assert_eq!(Batch::job_session_key(&stock), Batch::job_session_key(&inactive));
+        assert_eq!(common_rows(&stock, &inactive, 4, 1), 4);
+        // Host RuntimeDigest for the lowercase hex digest of [0xaa; 32].
+        assert_eq!(
+            Batch::startup_lora(&make(0xaa, 0.625, 1, 0)).as_deref(),
+            Some("bf316acb59d4b70add748869dd380f2ed092fc17606fb3f3874b309b71ee17ed"),
+        );
+        let a = make(1, 1.0, 1, 0);
+        let same = make(1, 1.0, 1, 0);
+        assert_eq!(Batch::job_session_key(&a), Batch::job_session_key(&same));
+        assert_eq!(common_rows(&a, &same, 4, 1), 4);
+        for other in [stock, inactive, make(2, 1.0, 1, 0), make(1, 1.0_f32.next_up(), 1, 0), make(1, 1.0, 1, 1)] {
+            assert_ne!(Batch::job_session_key(&a), Batch::job_session_key(&other));
+            assert_eq!(common_rows(&a, &other, 4, 1), 0);
+        }
+    }
 
     #[test]
     fn incompatible_turns_never_wait_for_a_prefix() {

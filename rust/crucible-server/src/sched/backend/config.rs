@@ -176,7 +176,7 @@ fn ready_lora(ready: &Value) -> SchedResult<Option<LoraIdentity>> {
     let [sha, rank, registered, active] = fields.map(|key| ready.get(key));
     let bad = || SchedError::protocol("The engine did not return valid LoRA metadata.");
     match (sha, rank, registered, active) {
-        (None, None, None, None) => Ok(None),
+        (None, None, None, None) if ready.get("lora_scale").is_none() => Ok(None),
         (Some(Value::Str(sha)), Some(Value::Int(rank)), Some(Value::Int(registered)), Some(Value::Int(active)))
             if sha.len() == 64
                 && sha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -188,7 +188,18 @@ fn ready_lora(ready: &Value) -> SchedResult<Option<LoraIdentity>> {
             for (i, byte) in sha256.iter_mut().enumerate() {
                 *byte = u8::from_str_radix(&sha[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
             }
-            Ok(Some(LoraIdentity { sha256, rank: *rank, registered_modules: *registered, active_modules: *active }))
+            let scale = match ready.get("lora_scale") {
+                None => 1.0, // Legacy engines have a fixed multiplier.
+                Some(Value::Float(f)) => *f,
+                Some(Value::Int(n)) => *n as f64,
+                _ => return Err(bad()),
+            };
+            if !scale.is_finite() || scale > 64.0 || scale as f32 <= 0.0 {
+                return Err(bad());
+            }
+            Ok(Some(LoraIdentity {
+                sha256, scale: scale as f32, rank: *rank, registered_modules: *registered, active_modules: *active,
+            }))
         }
         _ => Err(bad()),
     }

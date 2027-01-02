@@ -368,6 +368,9 @@ impl Search {
 }
 
 fn check_flash_options(args: &Args) -> Result<(), String> {
+    if !args.get("lora").is_none() || !args.get("lora_scale").is_none() {
+        return Err("NemoChonk Flash does not support --lora or --lora-scale".into());
+    }
     for key in ["ablate", "ablate_mode", "dflash", "draft_overlay", "draft_overlay_sha256", "trunk"] {
         if args.str(key).is_some() {
             return Err(format!("--{} is for NemoChonk Nano, not Flash", key.replace('_', "-")));

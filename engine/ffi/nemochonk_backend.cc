@@ -23,6 +23,8 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     // not redirect a Nano checkpoint to the Flash loader.
     if (std::filesystem::is_regular_file(cfg.checkpoint+"/model.safetensors.index.json") &&
         !std::filesystem::is_regular_file(cfg.checkpoint+"/consolidated.safetensors.index.json")) {
+      if (!cfg.lora_dir.empty() || cfg.lora_scale != 1.0f)
+        throw Failure(CRUCIBLE_E_CONFIG, "NemoChonk Flash does not support --lora or --lora-scale");
 #ifdef __HIPCC__
       using Flash = nemochonk::flash::Decoder<nemochonk::flash::Gpu,nemochonk::flash::GpuExecution>;
 #else
@@ -33,6 +35,10 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& cfg) {
     if (!cfg.mtp_file.empty() || !cfg.vision_tower.empty())
       throw Failure(CRUCIBLE_E_CONFIG,"--mtp and --vision-tower require NemoChonk Flash");
     return std::make_unique<nemochonk::NemoEngine<nemochonk::Network>>(cfg);
+  } catch (const nemochonk::NemoLoraCapacityError& e) {
+    throw Failure(CRUCIBLE_E_REFUSED, e.what());
+  } catch (const nemochonk::NemoLoraError& e) {
+    throw Failure(CRUCIBLE_E_CONFIG, e.what());
   } catch (const nemochonk::NemoCapacityError& e) {
     throw Failure(CRUCIBLE_E_REFUSED,e.what());
   } catch (const nemochonk::NemoAblationError& e) {

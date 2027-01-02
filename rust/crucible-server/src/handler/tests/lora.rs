@@ -43,6 +43,11 @@ fn lora_ready_scalars_reach_identity_in_both_modes_without_paths() {
             "lora_registered_modules":190,"lora_active_modules":{active},"lora_path":"/private/adapter",
             "model":{{"arch":"qwen4_moe","vocab":248320,"eos":248044,"layers":40,"hidden":2048}}}}"#
         );
+        let ready = if batch {
+            ready.replace("\"lora_rank\":32", "\"lora_rank\":32,\"lora_scale\":0.625")
+        } else {
+            ready
+        };
         let launcher = Some(vec![
             "/bin/sh".into(),
             "-c".into(),
@@ -50,7 +55,10 @@ fn lora_ready_scalars_reach_identity_in_both_modes_without_paths() {
             "engine".into(),
             ready.replace('\n', ""),
         ]);
-        let engine_options = vec!["--lora".into(), "/private/adapter".into()];
+        let mut engine_options = vec!["--lora".into(), "/private/adapter".into()];
+        if batch {
+            engine_options.extend(["--lora-scale".into(), "0.625".into()]);
+        }
         let body = if batch {
             let b = BatchedEngineBackend::start(BatchOptions {
                 streams: 1,
@@ -73,6 +81,8 @@ fn lora_ready_scalars_reach_identity_in_both_modes_without_paths() {
         let model = response.get("model").unwrap();
         assert_eq!(model.get("lora_sha256").and_then(Value::as_str), Some(sha.as_str()));
         assert!(matches!(model.get("lora_rank"), Some(Value::Int(32))));
+        let scale = if batch { 0.625 } else { 1.0 };
+        assert_eq!(crate::pyval::as_f64(model.get("lora_scale")), Some(scale));
         assert!(matches!(model.get("lora_registered_modules"), Some(Value::Int(190))));
         assert!(matches!(model.get("lora_active_modules"), Some(Value::Int(n)) if *n == active));
     }
@@ -88,6 +98,15 @@ fn lora_ready_rejects_partial_or_invalid_metadata() {
         "lora_registered_modules":1,"lora_active_modules":1}}"#,
         "f".repeat(64)
     );
+    let scale = |raw: &str| good.replace("\"lora_rank\"", &format!("\"lora_scale\":{raw},\"lora_rank\""));
+    for raw in ["null", "true", "\"1\"", "-1", "0", "1e-99", "64.01", "1e100"] {
+        assert!(validate_ready_base(&mut cfg, &json(&scale(raw))).is_err(), "{raw}");
+    }
+    assert!(validate_ready_base(&mut cfg, &json(r#"{"event":"ready","context":32768,"lora_scale":1}"#)).is_err());
+    for raw in ["64", "0.25", "1e-35"] {
+        validate_ready_base(&mut cfg, &json(&scale(raw))).unwrap();
+        assert_eq!(cfg.lora.as_ref().unwrap().scale, raw.parse::<f32>().unwrap());
+    }
     for bad in [
         good.replace(&"f".repeat(64), "/private/adapter"),
         good.replace(&"f".repeat(64), &"g".repeat(64)),
