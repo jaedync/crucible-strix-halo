@@ -1,4 +1,4 @@
-//! CLI wiring and fail-closed validation tests for `--lora <path>` (Issue #50).
+//! CLI wiring and fail-closed validation tests for startup LoRA adapters.
 use crucible_server::cli::argparse::Arg;
 use crucible_server::cli::native::NativeStartup;
 use crucible_server::cli::options::parser;
@@ -132,6 +132,11 @@ fn parser_and_zero_config_accept_lora_option() {
 
     let args_none = p.parse_args(&["/ckpt".into()]).expect("parsed ok");
     assert!(matches!(args_none.get("lora"), Some(Arg::None)));
+    assert!(matches!(args_none.get("lora_scale"), Some(Arg::None)));
+    let argv = ["crucible", "--lora-scale", "0.75", "--lora=/adapter", "/ckpt"].map(String::from);
+    assert_eq!(scan_serve_argv(&argv).1, Some(4));
+    let scaled = p.parse_args(&argv[1..]).unwrap();
+    assert_eq!(scaled.get("lora_scale").and_then(Arg::float), Some(0.75));
 
     // zero_config::scan_serve_argv must treat `--lora` as taking a value, never as the checkpoint.
     let argv: Vec<String> = ["crucible", "--lora", "/adapters/fix", "/ckpt"].iter().map(|s| s.to_string()).collect();
@@ -143,6 +148,51 @@ fn parser_and_zero_config_accept_lora_option() {
     let (filtered_eq, ckpt_idx_eq, _) = scan_serve_argv(&argv_eq);
     assert_eq!(ckpt_idx_eq, Some(2));
     assert_eq!(filtered_eq[2], "/ckpt");
+}
+
+#[test]
+fn lora_scale_requires_a_nano_adapter_except_for_unit_scale() {
+    let s = Scratch::new("scale");
+    let ckpt = s.0.join("nano");
+    fs::create_dir_all(&ckpt).unwrap();
+    fs::write(ckpt.join("params.json"), r#"{"dim":3072,"n_layers":72,"vocab_size":262144,"gdp":{"num_householder":3},
+        "moe":{"num_experts":512},"converted":{"PackMxfp4RoutedExperts":true}}"#).unwrap();
+    fs::write(ckpt.join("tekken.json"), "{}").unwrap();
+    let lora_dir = s.0.join("adapter");
+    adapter(&lora_dir, "layers.32.self_attn.q_proj", 3072, 4096);
+    let host = HostMemory {
+        mem_total_kb: Some(128 << 20), mem_available_kb: Some(32 << 20),
+        hard_cap_kb: None, kfd_gfx: vec![], class: MemoryClass::Full128G,
+    };
+    let prepare = |scale: &str, lora: bool| {
+        let mut argv = vec!["crucible".into(), ckpt.display().to_string(), "--offline".into(),
+            "--no-auto-fit".into(), "--no-auto-mtp".into(), format!("--lora-scale={scale}")];
+        if lora {
+            argv.push(format!("--lora={}", lora_dir.display()));
+        }
+        prepare_serve_with(&argv, None, &host, &Default::default(), &Default::default())
+    };
+    assert!(prepare("1", false).unwrap_err().contains("requires --lora"));
+    for scale in ["0", "-0", "-0.1", "NaN", "inf", "-inf", "1e400", "1e-100", "64.000001"] {
+        let err = prepare(scale, true).unwrap_err();
+        assert!(err.contains("--lora-scale"), "{scale}: {err}");
+    }
+    // A low memory limit makes successful header validation observable without model weights.
+    for scale in ["1e-35", "0.625", "1", "64"] {
+        let err = prepare(scale, true).unwrap_err();
+        assert!(err.contains("UMA memory fit refused"), "{scale}: {err}");
+    }
+    fs::remove_file(ckpt.join("params.json")).unwrap();
+    for (cfg, input, output) in [
+        (r#"{"model_type":"qwen4_exp"}"#, 6144, 2560),
+        (r#"{"model_type":"qwen4_moe","hidden_size":2048}"#, 4096, 2048),
+    ] {
+        fs::write(ckpt.join("config.json"), cfg).unwrap();
+        adapter(&lora_dir, "model.layers.3.self_attn.o_proj", input, output);
+        let err = prepare("0.5", true).unwrap_err();
+        assert!(err.contains("--lora-scale") && err.contains("Nano"), "{err}");
+        prepare("1", true).unwrap();
+    }
 }
 
 #[test]
@@ -266,6 +316,7 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
             "--no-update-check".into(),
             "--lora".into(),
             lora_dir.to_str().unwrap().into(),
+            "--lora-scale=1".into(),
         ];
         if let Some(f) = extra_flag {
             argv.push(f.into());
@@ -276,6 +327,7 @@ fn cli_forwards_lora_argument_to_engine_in_batched_and_serial_modes() {
 
         let recorded = fs::read_to_string(&log_file).expect("fake engine must have run and written argv");
         let lines: Vec<&str> = recorded.lines().collect();
+        assert!(!lines.contains(&"--lora-scale"));
         let pos = lines.iter().position(|&x| x == "--lora").expect("engine argv must include --lora");
         assert_eq!(lines.get(pos + 1).copied(), Some(lora_dir.to_str().unwrap()));
     }

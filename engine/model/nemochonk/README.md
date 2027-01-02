@@ -81,6 +81,23 @@ A session supports 1 to 16 slots (`kMaxSlots = 16`).
 All slots share one unified paged KV pool (`UnifiedKvSlab`), while each slot owns its GDP state, rollback bank, anchor, and page table.
 The target packs up to 32 decode rows and groups expert routes on the GPU without host synchronization.
 
+## PEFT LoRA adapters
+
+Pass `--lora DIR` (`DIR` or `DIR/peft`) to load a BF16 PEFT LoRA or rsLoRA adapter on NemoChonk Nano (`nemochonk_lora.h`).
+Set `--lora-scale` in `(0, 64]` (default `1`) to scale adapter strength.
+NemoChonk Flash refuses `--lora` and `--lora-scale`.
+
+| Sublayer kind | Supported target names (10 unique) |
+| --- | --- |
+| DSA (`*`) | `self_attn.q_proj`, `self_attn.k_proj`, `self_attn.v_proj`, `self_attn.o_proj` |
+| GDP (`M`) | `self_attn.o_proj` |
+| MoE (`E`) | `ffn.shared_w1`, `ffn.shared_w2`, `ffn.routed_expert_down_proj`, `ffn.routed_expert_up_proj` |
+| Dense FFN (`-`) | `ffn.w1`, `ffn.w2` |
+
+LoRA deltas add before wide-residual ablation, so `--lora` composes with `--ablate`.
+Active adapters hash their SHA-256 and scale into `StateTenant` and spill keys to isolate caches.
+All-zero adapters keep stock cache identity.
+
 ## Checks
 
 Build `nemochonk_gpu_tests` for device unit checks.

@@ -202,7 +202,7 @@ struct SpillIdentityParts {
   std::string_view draft_overlay_sha;
 };
 
-inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p) {
+inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p, std::string_view lora_fp = {}) {
   std::string key = "nemochonk-kv-v3|ckpt=" + std::string(p.ckpt) +
                     "|exact=" + (p.exact ? "1" : "0") +
                     "|draft=" + (p.draft ? "1" : "0") + "|ablate=";
@@ -213,6 +213,7 @@ inline std::string FormatSpillIdentityKey(const SpillIdentityParts& p) {
   if (!p.trunk_digest.empty()) key += "|trunk=front-v1:" + std::string(p.trunk_digest);
   if (!p.native_tag.empty()) key += "|native_prefill=" + std::string(p.native_tag);
   if (p.draft && !p.draft_overlay_sha.empty()) key += "|draft_overlay=" + std::string(p.draft_overlay_sha);
+  if (!lora_fp.empty()) key += "|peft_lora=" + std::string(lora_fp);
   return key;
 }
 

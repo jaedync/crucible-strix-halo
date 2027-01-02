@@ -306,6 +306,22 @@ int main() {
     const auto k_fp32 = trunk::FormatSpillIdentityKey(
         {"/ckpt", false, false, false, false, {}, false, {}, true, "abc", trunk::NativePrefillTag(trunk::NativePrefill::kAllFp32Gdp), {}});
     assert(k_off.starts_with("nemochonk-kv-v3|"));
+    const auto key = [](std::string_view fp, bool ablate, bool request, std::string_view native) {
+      return trunk::FormatSpillIdentityKey(
+          {"/ckpt", false, false, ablate, request, "sidecar", false, {}, true, "abc", native, {}}, fp);
+    };
+    const std::string adapter(64, 'a'), rescaled(64, 'b'), other(64, 'c');
+    assert(key({}, false, false, {}) == k_off);
+    assert(key(adapter, false, false, {}) == k_off + "|peft_lora=" + adapter);
+    assert(key(adapter, false, false, "all") == k_all + "|peft_lora=" + adapter);
+    assert(key(adapter, true, false, {}) != key(adapter, true, true, {}));
+    for (const bool ablate : {false, true}) {
+      const auto active = key(adapter, ablate, false, {});
+      assert(active != key({}, ablate, false, {}));
+      assert(active != key(rescaled, ablate, false, {}));
+      assert(active != key(other, ablate, false, {}));
+      assert(active != key(adapter, !ablate, false, {}));
+    }
     assert(k_off.find("|native_prefill=") == std::string::npos);
     assert(k_all.find("|native_prefill=all") != std::string::npos);
     assert(k_mx8.find("|native_prefill=mx8") != std::string::npos);

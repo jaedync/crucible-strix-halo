@@ -407,7 +407,7 @@ pub fn unified_kv_pool_pages(
 ) -> Result<u64, String> {
     let pages = (ctx.max(0) as u64).div_ceil(PAGE_TOKENS);
     let segments = pages.div_ceil(PAGES_PER_SEGMENT);
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None, native_overlay: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: segments, dflash: None, lora_bytes: 0, native_overlay: None };
     let (need, available) = fit.check(streams, mode)?;
     Ok((available - need.total() + need.kv) / PAGE_BUDGET_BYTES)
 }
@@ -424,7 +424,7 @@ pub fn admit_layout_for(
     cache_mib: i64,
     mode: AdmissionMode,
 ) -> Result<u64, String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, lora_bytes: 0, native_overlay: None };
     fit.check(streams, mode).map(|(need, _)| need.device())
 }
 
@@ -436,6 +436,7 @@ struct Admission<'a> {
     cache_mib: i64,
     min_segments: u64,
     dflash: Option<DFlashBudget>,
+    lora_bytes: u64,
     native_overlay: Option<u64>,
 }
 
@@ -450,12 +451,13 @@ impl Admission<'_> {
             Some(v) => v,
             None => native_prefill_overlay_bytes(mode.exact)?,
         };
-        let base = resident_bytes_for_with_overlay(ctx, mode.exact, mode.vision, native_overlay)?;
+        let base = resident_bytes_for_with_overlay(ctx, mode.exact, mode.vision, native_overlay)? + self.lora_bytes;
         let df_weights = self.dflash.map_or(0, |d| d.weights_bytes);
         let weights = if mode.exact { TEXT_AND_MTP } else { PACKED_TEXT_AND_MTP }
             + native_overlay
             + if mode.vision { VISION_WEIGHTS } else { 0 }
-            + df_weights;
+            + df_weights
+            + self.lora_bytes;
         // The base includes one context. Count any higher floor in the pool, not against available RAM.
         let context = ctx as u64 * (DSA_ROWS + 4);
         let floor = self.min_segments * PAGES_PER_SEGMENT * PAGE_BUDGET_BYTES;
@@ -592,7 +594,7 @@ pub fn auto_fit_streams(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(i64, u64, bool, bool), String> {
-    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None }.select(None, mode)
+    Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, lora_bytes: 0, native_overlay: None }.select(None, mode)
 }
 
 /// Apply the same allocation checks to the zero-config CLI and direct server starts.
@@ -687,6 +689,13 @@ fn preflight_with_trunk_env(
             return Err(format!("--{} requires a NemoChonk Flash checkpoint, not Nano", key.replace('_', "-")));
         }
     }
+    let lora_bytes = match args.str("lora") {
+        Some(path) => {
+            let scale = args.get("lora_scale").float().unwrap_or(1.0) as f32;
+            super::uma_fit::lora::inspect(Path::new(&path), FAMILY, scale)?.nano_bytes()
+        }
+        None => 0,
+    };
     let dflash = if let Some(raw) = args.str("dflash") {
         if args.str("draft_overlay").is_some() {
             return Err("NemoChonk cannot combine --dflash with --draft-overlay.".into());
@@ -713,7 +722,7 @@ fn preflight_with_trunk_env(
     let effective_trunk = cli_trunk.as_deref().map(std::ffi::OsStr::new).or(trunk_env);
     let native_overlay = Some(parse_native_prefill_overlay(effective_trunk, exact_mode()?)?);
     let fit = Admission {
-        host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, native_overlay,
+        host, ctx, resume, reserve_mib: reserve, cache_mib: cache, min_segments, dflash, lora_bytes, native_overlay,
     };
     let (streams, device, vision, vision_degraded) = fit.select(args.int("streams"), mode)?;
     check_snapshot(root)?;
@@ -729,7 +738,7 @@ pub fn admit_for_vision_mode(
     cache_mib: i64,
     mode: super::options::VisionMode,
 ) -> Result<(u64, bool, bool), String> {
-    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, native_overlay: None };
+    let fit = Admission { host, ctx, resume, reserve_mib, cache_mib, min_segments: 0, dflash: None, lora_bytes: 0, native_overlay: None };
     let (_, device, vision, degraded) = fit.select(Some(streams), mode)?;
     Ok((device, vision, degraded))
 }
@@ -809,7 +818,7 @@ mod tests {
             cache_mib in 0i64..=12288, min_segments in 0u64..=256,
         ) {
             let host = host_gib(total, free);
-            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None, native_overlay: None };
+            let fit = Admission { host: &host, ctx, resume, reserve_mib, cache_mib, min_segments, dflash: None, lora_bytes: 0, native_overlay: None };
             let exact = exact_mode().unwrap();
             let floor = if min_segments == 0 { 1 } else { min_segments };
             let minimum = (ctx as u64).div_ceil(65_536).max(floor) * 1024 * 412_160;
@@ -842,7 +851,7 @@ mod tests {
     #[test]
     fn default_floor_prices_one_segment_for_one_short_context() {
         let host = host_gib(128, 120);
-        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
+        let one = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, lora_bytes: 0, native_overlay: None };
         let two = Admission { min_segments: 2, ..one };
         let default = Admission { min_segments: 0, ..one };
         let bytes = |plan: Admission<'_>| plan.select(Some(1), VisionMode::Off).unwrap().1;
@@ -852,12 +861,33 @@ mod tests {
     }
 
     #[test]
+    fn lora_reservation_is_shared_by_all_slots_and_charged_at_the_admission_boundary() {
+        let host = host_gib(128, 120);
+        let lora_bytes = 2 * 7_389_184 + 4 * 64 * 16_384 + 192 * 1024;
+        let base = Admission {
+            host: &host, ctx: 65_536, resume: true, reserve_mib: 4096, cache_mib: 1024, min_segments: 1,
+            dflash: None, lora_bytes: 0, native_overlay: Some(0),
+        };
+        let adapted = Admission { lora_bytes, ..base };
+        for exact in [true, false] {
+            let mode = AdmissionMode { exact, vision: false };
+            for streams in [1, 8, 16] {
+                let stock = base.check(streams, mode).unwrap().0.total();
+                assert_eq!(adapted.check(streams, mode).unwrap().0.total(), stock + lora_bytes);
+                let tight = HostMemory { hard_cap_kb: Some(stock.div_ceil(1024)), ..host.clone() };
+                assert!(Admission { host: &tight, ..base }.check(streams, mode).is_ok());
+                assert!(Admission { host: &tight, ..adapted }.check(streams, mode).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn startup_requires_room_for_the_last_partial_segment() {
         let mut host = host_gib(128, 120);
         let context = 65_537;
         let raw = admit_layout(&host, context, 1, false, 1024, 0).unwrap();
         host.mem_available_kb = Some((raw + 1024 * MIB).div_ceil(1024));
-        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, native_overlay: None };
+        let fit = Admission { host: &host, ctx: context, resume: false, reserve_mib: 1024, cache_mib: 0, min_segments: 1, dflash: None, lora_bytes: 0, native_overlay: None };
         assert!(fit.select(Some(1), VisionMode::Off).is_err());
     }
 
@@ -1041,7 +1071,7 @@ mod tests {
     fn small_cache_still_allocates_the_incoming_gdp_checkpoint() {
         let host = host_gib(128, 120);
         let admission = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096,
-            cache_mib: 1, min_segments: 2, dflash: None, native_overlay: None };
+            cache_mib: 1, min_segments: 2, dflash: None, lora_bytes: 0, native_overlay: None };
         let (need, _) = admission.check(1, AdmissionMode { exact: false, vision: false }).unwrap();
         assert!(need.cache >= 5 * 31_666_176);
     }
@@ -1102,7 +1132,7 @@ mod tests {
         // UMA delta matches weights + workspace + streams * kv_bytes_per_slot exactly.
         let host = host_gib(128, 120);
         let mode = AdmissionMode { exact: false, vision: false };
-        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None, native_overlay: None };
+        let base_adm = Admission { host: &host, ctx: 65_536, resume: false, reserve_mib: 4096, cache_mib: 0, min_segments: 2, dflash: None, lora_bytes: 0, native_overlay: None };
         let df_adm = Admission { dflash: Some(b_sh0wie), ..base_adm };
         let (need_base, _) = base_adm.check(4, mode).unwrap();
         let (need_df, _) = df_adm.check(4, mode).unwrap();
@@ -1224,7 +1254,7 @@ mod tests {
         let h128 = host_gib(128, 120);
         let base_adm = Admission {
             host: &h128, ctx: MAX_CONTEXT, resume: false, reserve_mib: 8192, cache_mib: 0,
-            min_segments: 0, dflash: None, native_overlay: Some(0),
+            min_segments: 0, dflash: None, lora_bytes: 0, native_overlay: Some(0),
         };
         let ov_adm = Admission { native_overlay: Some(NATIVE_PREFILL_ALL_OVERLAY), ..base_adm };
         let mode = AdmissionMode { exact: false, vision: false };

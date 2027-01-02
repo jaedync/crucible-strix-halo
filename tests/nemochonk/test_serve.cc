@@ -265,8 +265,16 @@ class Engine final : public EngineBackend {
       return {262144,mock.load.context,16,2,92,5632,false,false,true,false,false,false,
               mock.load.mtp_file.empty() ? 0 : 3};
     const bool df = !mock.load.dflash_dir.empty();
-    return {262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
-            mock.router_bias, mock.route_dump, df, df ? 15 : 0};
+    EngineInfo info{262144, mock.load.context, 16, 2, 72, 3072, false, mock.ablate_request, mock.load.vision,
+                    mock.router_bias, mock.route_dump, df, df ? 15 : 0};
+    if (!mock.load.lora_dir.empty()) {
+      info.lora_sha256 = std::string(64, 'a');
+      info.lora_rank = 64;
+      info.lora_registered_modules = 29;
+      info.lora_active_modules = mock.load.lora_dir == "zero" ? 0 : 27;
+      info.lora_scale = mock.load.lora_scale;
+    }
+    return info;
   }
   std::unique_ptr<SessionBackend> CreateSession(const SessionConfig& config) override {
     mock.config = config;
@@ -375,6 +383,24 @@ void Startup() {
   CHECK(mock.load.host_reserve_mib == mock.config.host_reserve_mib);
 }
 
+void LoraStartup() {
+  Test stock;
+  for (const auto& [name, value] : stock.lines.front()) CHECK(!name.starts_with("lora_"));
+  Test zero({"--streams", "1", "--lora", "zero"});
+  CHECK(mock.load.lora_scale == 1.0f && zero.lines[0].at("lora_scale") == "1");
+  CHECK(zero.lines[0].at("lora_active_modules") == "0");
+  for (const std::string scale : {"0.625", "64", "1.00000012", "1e-35"}) {
+    Test t({"--streams", "1", "--lora-scale", scale, "--lora", "/private/adapter"}, true);
+    CHECK(mock.load.lora_dir == "/private/adapter" && mock.load.lora_scale == std::stof(scale));
+    const auto& ready = t.lines.front();
+    CHECK(ready.at("lora_sha256") == "\"" + std::string(64, 'a') + "\"");
+    CHECK(ready.at("lora_rank") == "64" && ready.at("lora_registered_modules") == "29");
+    CHECK(ready.at("lora_active_modules") == "27" && ready.at("ablate_request") == "1");
+    CHECK(std::stof(ready.at("lora_scale")) == mock.load.lora_scale);
+    CHECK(t.first.find("/private/") == std::string::npos);
+  }
+}
+
 void StartupErrors() {
   auto fail = [](std::vector<std::string> args, int status, int code) {
     std::vector<Object> lines;
@@ -405,13 +431,22 @@ void StartupErrors() {
            {"--streams", "1", "--state-disk-max-temp-c", "-1"},
            {"--streams", "1", "--state-disk-write-gib-per-day", "unlimited!"},
            {"--streams", "1", "--fit", "yes"}, {"--streams", "1", "--streams", "1"}, {"--streams", "1", "--bad"},
+           {"--streams", "1", "--lora"}, {"--streams", "1", "--lora", ""},
+           {"--streams", "1", "--lora", "bad/../adapter"}, {"--streams", "1", "--lora", "--dflash-tree"},
+           {"--streams", "1", "--lora", "bad\npath"}, {"--streams", "1", "--lora-scale", "1"},
+           {"--streams", "1", "--lora", "a", "--lora", "b"},
+           {"--streams", "1", "--lora", "a", "--lora-scale", "1", "--lora-scale", "2"},
            {"--streams", "1", "--dflash-tree"}, {"--streams", "1", "--dflash", ""},
            {"--streams", "1", "--dflash", "/tmp/df", "--draft-overlay", "/tmp/ov"},
            {"--streams", "1", "--dflash", "/tmp/df", "--no-mtp"},
            {"--streams", "1", "--dflash", "/tmp/df", "--mtp-window", "0"}}) {
     fail(args, CRUCIBLE_E_INVALID_ARGUMENT, 2);
   }
+  for (const auto* scale : {"", "nan", "inf", "-inf", "0", "-0", "-2", "64.000001", "1e99", "1e-99", "2x"})
+    fail({"--streams", "1", "--lora", "a", "--lora-scale", scale}, CRUCIBLE_E_INVALID_ARGUMENT, 2);
   CHECK(mock.loads == 0);
+  mock.load_failure = CRUCIBLE_E_CONFIG;
+  fail({"--streams", "1", "--lora", "invalid"}, CRUCIBLE_E_CONFIG, 2);
   mock.load_failure = CRUCIBLE_E_ENGINE;
   fail({"--streams", "1"}, CRUCIBLE_E_ENGINE, 1);
   mock.load_failure = 0;
@@ -1023,6 +1058,7 @@ std::unique_ptr<EngineBackend> LoadEngineBackend(const LoadConfig& config) {
 
 int main() {
   Startup();
+  LoraStartup();
   StartupErrors();
   RustRequest();
   ChunksAndCancellation();

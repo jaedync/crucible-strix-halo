@@ -265,17 +265,17 @@ fn lines(family: FamilyId) -> String {
 }
 
 const GOLDEN: &[(&str, &str)] = &[
-    ("NemoChonk", "a370775ed754347e"),
-    ("DeepseekV41", "ca633fc6dceedfaf"),
-    ("Glm", "2fb320e2ce7ee94a"),
-    ("Inkling", "805e585507456ffd"),
-    ("MuseGlimmer", "4c9a4c1fa056d90a"),
-    ("Hy4Flash", "4b07a6821c39ca41"),
-    ("Hy4", "ca3f5fbab8c5c196"),
-    ("Qwen4Dense", "0eea6a222747ff13"),
-    ("Qwen4Moe", "ab4ca02d319c0e37"),
-    ("FlashNext", "5d7b946b02fdffa4"),
-    ("Unknown", "a9b864c5dde4b97a"),
+    ("NemoChonk", "35f05ddb239046a6"),
+    ("DeepseekV41", "bda660871e080511"),
+    ("Glm", "fb5ab3b79eaff0e4"),
+    ("Inkling", "c59baf7f84a9b7dc"),
+    ("MuseGlimmer", "0fd48d1440040f40"),
+    ("Hy4Flash", "6c4b968703bf5391"),
+    ("Hy4", "b39e8fbca52eecbf"),
+    ("Qwen4Dense", "0b4c9bea5f277a8a"),
+    ("Qwen4Moe", "73f6f7ecf6b290a1"),
+    ("FlashNext", "df0317a5368670d9"),
+    ("Unknown", "0cc1144d6b98fd4d"),
 ];
 
 #[test]

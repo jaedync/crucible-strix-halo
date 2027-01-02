@@ -1,5 +1,5 @@
 //! The options of the model: the checkpoint, the engine files, the context, the experts and the weight overlays.
-use super::{strings, to_int, to_path};
+use super::{strings, to_float, to_int, to_path};
 use crate::cli::argparse::{Action, Arg, Kind};
 
 /// The checkpoint, the release checks and the engine files.
@@ -242,7 +242,19 @@ pub(super) fn overlay_actions() -> Vec<Action> {
             default: Arg::None,
             default_is_str: false,
             metavar: Some("DIR".into()),
-            help: Some("Load a PEFT LoRA adapter for transformer layers or lm_head on Qwen4 MoE or Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR or DIR/peft.".into()),
+            help: Some("Load a PEFT LoRA adapter for NemoChonk Nano, Qwen4 MoE or Flash-Next. Put adapter_config.json and adapter_model.safetensors in DIR or DIR/peft.".into()),
+            required: false,
+        },
+        Action {
+            option_strings: vec!["--lora-scale".into()],
+            dest: "lora_scale".into(),
+            kind: Kind::Store,
+            convert: Some(to_float),
+            choices: None,
+            default: Arg::None,
+            default_is_str: false,
+            metavar: Some("FLOAT".into()),
+            help: Some("Multiply the NemoChonk Nano adapter strength by a finite FP32 value in (0,64] (default 1). Requires --lora.".into()),
             required: false,
         },
         Action {

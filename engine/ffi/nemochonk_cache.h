@@ -9,6 +9,17 @@
 #include <list>
 
 namespace crucible::nemochonk {
+// An inactive adapter has exactly the stock state identity.
+inline StateTenant NemoLoraTenant(const StateTenant& tenant, std::string_view runtime_fp) {
+  if (runtime_fp.empty()) return tenant;
+  static constexpr char kPrefix[] = "crucible-nemochonk-peft-lora-tenant-v1|";
+  Sha256 sha;
+  sha.Update(reinterpret_cast<const uint8_t*>(kPrefix), sizeof(kPrefix) - 1);
+  sha.Update(reinterpret_cast<const uint8_t*>(runtime_fp.data()), runtime_fp.size());
+  sha.Update(tenant.data(), tenant.size());
+  return sha.Digest();
+}
+
 inline StateTenant NemoNativePrefillTenant(const StateTenant& tenant, std::string_view tag) {
   if (tag.empty()) return tenant;
   static constexpr char kPrefix[] = "crucible-nemochonk-native-prefill-v1|";

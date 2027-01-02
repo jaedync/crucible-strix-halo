@@ -3,7 +3,7 @@
 //! thread (_work) that runs Batch (batch.rs).
 use super::admission::Reservation;
 use super::backend::{
-    build_job, check_lookup, engine_environment, enqueue, family_markers, family_stop_ids, os_environ, repo_root,
+    check_lookup, engine_environment, enqueue, family_markers, family_stop_ids, os_environ, repo_root,
     validate_ready_base, with_private_runtime, EngineConfig, Environ, PixelStore, Shared, SubmitOptions,
     MAX_CONVERSATION_CACHE_MIB,
 };
@@ -352,6 +352,26 @@ pub struct ReadyCheck {
 }
 
 impl BatchOptions {
+    fn confirm_lora(&self, config: &EngineConfig) -> SchedResult<()> {
+        let requested = self.engine_options.iter().any(|v| v == "--lora" || v.starts_with("--lora="));
+        let mut scale = 1.0_f32;
+        for (i, arg) in self.engine_options.iter().enumerate() {
+            let raw = if arg == "--lora-scale" {
+                self.engine_options.get(i + 1).map(String::as_str)
+            } else if let Some(value) = arg.strip_prefix("--lora-scale=") {
+                Some(value)
+            } else {
+                continue;
+            };
+            scale = raw.and_then(|s| s.parse::<f32>().ok()).filter(|v| requested && *v > 0.0 && *v <= 64.0)
+                .ok_or_else(|| SchedError::value("Invalid --lora-scale or missing --lora."))?;
+        }
+        if config.lora.as_ref().map(|l| l.scale) != requested.then_some(scale) {
+            return Err(SchedError::protocol("The engine did not confirm the requested LoRA adapter and scale."));
+        }
+        Ok(())
+    }
+
     fn confirm_vision(&self, config: &mut EngineConfig, ready: &Value) -> SchedResult<()> {
         let enabled = self.engine_options.windows(2).rev().find(|args| args[0] == "--vision");
         if enabled.is_none_or(|args| args[1] != "1") {
@@ -428,6 +448,7 @@ impl ReadyCheck {
                 _ => false,
             };
             if !nano
+                || (self.nemochonk_flash && config.lora.is_some())
                 || !config.model_reported
                 || !valid_rows
                 || self.short_streams != 0
@@ -527,6 +548,19 @@ impl Closer {
         self.link.join_reader(10.0);
         shutdown_result
     }
+}
+
+fn serve_environment(environ: &Environ, checkpoint: &Path) -> Environ {
+    let (environment, removed) = engine_environment(environ, Some(checkpoint));
+    let environment = with_private_runtime(&environment, &repo_root(environ));
+    if !removed.is_empty() {
+        // The names only: a value can be a path that names a user.
+        eprintln!(
+            "crucible: serve ignores {} (not on the serve allow-list of engine switches)",
+            removed.join(", ")
+        );
+    }
+    environment
 }
 
 fn calibrated_host(env: &Environ, ready: &Value) -> Option<(Dict, f64, bool)> {
@@ -638,7 +672,9 @@ impl BatchedEngineBackend {
             ..EngineConfig::default()
         };
         let mut shared = Shared::new(config, clock, sink);
-        shared.pd = super::pd::Router::from_options(&mut plan.engine_options, &shared.work_ready)?;
+        let nano = plan.engine_options.iter().any(|arg| arg == "--lora" || arg.starts_with("--lora="))
+            && crate::cli::nemochonk::is_nano(checkpoint);
+        shared.pd = super::pd::Router::from_options_for_model(&mut plan.engine_options, &shared.work_ready, nano)?;
         if let Some(pixels) = &options.pixels {
             shared.pixels = pixels.clone();
         }
@@ -651,15 +687,7 @@ impl BatchedEngineBackend {
             options.context.to_string(),
         ];
         arguments.extend(plan.engine_options.iter().cloned());
-        let (environment, removed) = engine_environment(&environ, Some(checkpoint));
-        let environment = with_private_runtime(&environment, &repo_root(&environ));
-        if !removed.is_empty() {
-            // The names only: a value can be a path that names a user.
-            eprintln!(
-                "crucible: serve ignores {} (not on the serve allow-list of engine switches)",
-                removed.join(", ")
-            );
-        }
+        let environment = serve_environment(&environ, checkpoint);
         let argv = match &options.launcher {
             Some(prefix) => prefix.iter().cloned().chain(arguments.iter().skip(1).cloned()).collect(),
             None => arguments.clone(),
@@ -683,6 +711,7 @@ impl BatchedEngineBackend {
             .and_then(|ready| {
                 let mut config = shared.config_mut();
                 check.validate(&mut config, &ready)?;
+                options.confirm_lora(&config)?;
                 options.confirm_vision(&mut config, &ready)?;
                 if shared.pd.is_some() {
                     super::pd::validate_model(&config)?;
@@ -870,6 +899,21 @@ pub fn batch_submit(
     options: &SubmitOptions,
 ) -> SchedResult<Arc<SchedJob>> {
     batch_submit_checked(shared, ids, request, options, &mut || false)
+}
+
+// Keep startup identity in scheduler metadata only. Request fields go to the
+// engine, which independently derives its tenant from the loaded weights.
+fn build_job(
+    shared: &Shared,
+    ids: &[i64],
+    request: &Request,
+    options: &SubmitOptions,
+) -> SchedResult<Arc<SchedJob>> {
+    let job = super::backend::build_job(shared, ids, request, options)?;
+    if let Some(lora) = &shared.config().lora {
+        Batch::bind_lora(&job, lora);
+    }
+    Ok(job)
 }
 
 /// BatchedEngineBackend.continue_with on the shared state.
@@ -1209,6 +1253,42 @@ impl Backend for BatchedEngineBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lora_ready_must_match_the_requested_adapter_and_exact_scale() {
+        let options = BatchOptions {
+            engine_options: ["--lora", "adapter", "--lora-scale", "0.75"].map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let mut cfg = EngineConfig::default();
+        assert!(options.confirm_lora(&cfg).is_err());
+        cfg.lora = Some(crate::traits::LoraIdentity {
+            sha256: [12; 32], scale: 0.75, rank: 32, registered_modules: 4, active_modules: 3,
+        });
+        assert!(options.confirm_lora(&cfg).is_ok());
+        assert!(BatchOptions::default().confirm_lora(&cfg).is_err());
+        cfg.lora.as_mut().unwrap().scale = 0.75_f32.next_up();
+        assert!(options.confirm_lora(&cfg).is_err());
+    }
+
+    #[test]
+    fn lora_startup_binding_reaches_all_batch_choices() {
+        let shared = crate::sched::testkit::scripted().batch.shared;
+        shared.config_mut().lora = Some(crate::traits::LoraIdentity {
+            sha256: [3; 32], scale: 0.25, rank: 4, registered_modules: 2, active_modules: 1,
+        });
+        let request = Request::new("chat", "crucible", 8, 0);
+        let opts = SubmitOptions::new();
+        let ids = [1, 2, 3];
+        let single = batch_submit(&shared, &ids, &request, &opts).unwrap();
+        let jobs = batch_submit_choices(&shared, &ids, &[request.clone(), request], &opts, &mut || false).unwrap();
+        assert!(Batch::startup_lora(&single).is_some());
+        for job in jobs {
+            assert_eq!(Batch::startup_lora(&job), Batch::startup_lora(&single));
+            assert_eq!(Batch::job_session_key(&job), Batch::job_session_key(&single));
+            assert!(!job.payload.fields.contains_key("startup_lora"));
+        }
+    }
 
     #[test]
     fn batched_request_borrows_unless_it_changes_the_draft_policy() {

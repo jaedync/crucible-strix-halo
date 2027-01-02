@@ -84,6 +84,7 @@ pub struct Load {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoraIdentity {
     pub sha256: [u8; 32],
+    pub scale: f32,
     pub rank: i64,
     pub registered_modules: i64,
     pub active_modules: i64,

@@ -309,6 +309,14 @@ pub struct CatalogPolicy {
     pub has_nvme_engram: bool,
 }
 
+/// PEFT adapter geometry and startup policy. NemoChonk Flash cannot use the Nano adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoraFormat {
+    Qwen4Moe,
+    FlashNext,
+    NemoChonkNano,
+}
+
 /// Verified per-family startup, memory, cache, and CLI capability metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct FamilyCapabilities {
@@ -331,7 +339,7 @@ pub struct FamilyCapabilities {
     pub supports_dflash: bool,
     pub dflash_batch_only: bool,
     pub dflash_tree_max_streams: i64,
-    pub supports_lora: bool,
+    pub lora_format: Option<LoraFormat>,
     pub supports_draft_overlay: bool,
     pub supports_ablate: bool,
     pub supports_startup_moe_override: bool,
@@ -385,7 +393,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 8,
-        supports_lora: false,
+        lora_format: Some(LoraFormat::NemoChonkNano),
         supports_draft_overlay: true,
         supports_ablate: true,
         supports_startup_moe_override: false,
@@ -431,7 +439,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: true,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -477,7 +485,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
@@ -523,7 +531,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 1,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
@@ -569,7 +577,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: true,
         dflash_batch_only: true,
         dflash_tree_max_streams: 8,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -615,7 +623,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -661,7 +669,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -707,7 +715,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -753,7 +761,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: true,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: true,
+        lora_format: Some(LoraFormat::Qwen4Moe),
         supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
@@ -799,7 +807,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: true,
+        lora_format: Some(LoraFormat::FlashNext),
         supports_draft_overlay: false,
         supports_ablate: true,
         supports_startup_moe_override: true,
@@ -850,7 +858,7 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         supports_dflash: false,
         dflash_batch_only: false,
         dflash_tree_max_streams: 0,
-        supports_lora: false,
+        lora_format: None,
         supports_draft_overlay: false,
         supports_ablate: false,
         supports_startup_moe_override: false,
@@ -880,6 +888,13 @@ pub const FAMILY_CAPABILITIES: [FamilyCapabilities; 11] = [
         vision_template: VisionTemplate::FlashNext,
     },
 ];
+
+impl FamilyCapabilities {
+    /// Nano resolves the adapter in its own preflight and forwards the scale to the engine.
+    pub(super) const fn uses_nano_lora(&self) -> bool {
+        matches!(self.lora_format, Some(LoraFormat::NemoChonkNano))
+    }
+}
 
 impl FamilyId {
     /// All variants in canonical precedence order.

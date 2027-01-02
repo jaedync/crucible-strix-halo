@@ -90,7 +90,7 @@ fn lora_header_read_stops_before_payload_and_expands_f16() {
     let size = bytes.len() as u64 + 1_001_472;
     bytes.extend_from_slice(b"payload");
     let mut input = bytes.as_slice();
-    let fit = lora::from_reader(CONFIG, &mut input, size, true).unwrap();
+    let fit = lora::from_reader(CONFIG, &mut input, size, FamilyId::Qwen4Moe, 1.0).unwrap();
     assert_eq!(input, b"payload");
     let device = 8192 + 248_320 * 2 * 4;
     let host = device + 2048 * 2 * 4;
@@ -104,13 +104,13 @@ fn lora_header_read_stops_before_payload_and_expands_f16() {
 fn lora_preflight_checks_config_and_complete_non_overlapping_pairs() {
     let check = |config: &str, header: &str| {
         let bytes = tensor_file(header);
-        lora::from_reader(config, bytes.as_slice(), bytes.len() as u64 + 1_001_472, true)
+        lora::from_reader(config, bytes.as_slice(), bytes.len() as u64 + 1_001_472, FamilyId::Qwen4Moe, 1.0)
     };
     let rslora = CONFIG.replace(":2,", r#":2,"use_rslora":true,"rank_pattern":{},"layers_to_transform":null,"#);
     let f32_a = HEAD.replace("BF16", "F32").replace("8192", "16384").replace("1001472", "1009664");
     let file = tensor_file(&f32_a);
     let size = file.len() as u64 + 1_009_664;
-    let fit = lora::from_reader(&rslora, file.as_slice(), size, true).unwrap();
+    let fit = lora::from_reader(&rslora, file.as_slice(), size, FamilyId::Qwen4Moe, 1.0).unwrap();
     assert_eq!(fit.lora_estimate_bytes(true, 32), 2 * (16384 + 248_320 * 2 * 4) + 32 * 2 * 4);
     for bad in [
         CONFIG.replace("LORA", "IA3"),
@@ -145,7 +145,7 @@ fn lora_preflight_checks_config_and_complete_non_overlapping_pairs() {
         assert!(check(CONFIG, &bad).is_err(), "{bad}");
     }
     for (prefix, size) in [(u64::MAX, 32), (0, 32), (64, 32), (17 << 20, 20 << 20), (16, (512 << 20) + 1)] {
-        assert!(lora::from_reader(CONFIG, prefix.to_le_bytes().as_slice(), size, true).is_err());
+        assert!(lora::from_reader(CONFIG, prefix.to_le_bytes().as_slice(), size, FamilyId::Qwen4Moe, 1.0).is_err());
     }
 }
 
@@ -188,7 +188,13 @@ fn lora_all_targets_match_compile_geometry_and_share_scratch() {
         let header = format!("{{{}}}", tensors.join(","));
         let check = |config: &str, text: &str| {
             let bytes = tensor_file(text);
-            lora::from_reader(config, bytes.as_slice(), bytes.len() as u64 + offset, qwen4)
+            lora::from_reader(
+                config,
+                bytes.as_slice(),
+                bytes.len() as u64 + offset,
+                if qwen4 { FamilyId::Qwen4Moe } else { FamilyId::FlashNext },
+                1.0,
+            )
         };
         let fit = check(CONFIG, &header).unwrap();
         let native = 2 * offset + inputs * 2 * 4 + 32 * 2 * heads * 4 + 512 * 2 * 4;
@@ -201,5 +207,140 @@ fn lora_all_targets_match_compile_geometry_and_share_scratch() {
         for layer in ["00", "-1", "3", "48"] {
             assert!(check(CONFIG, &header.replace("layers.0.", &format!("layers.{layer}."))).is_err());
         }
+    }
+}
+
+fn nano_header(pairs: &[(i64, &str, u64, u64, u64)]) -> (String, String, u64) {
+    let mut tensors = Vec::new();
+    let mut ranks = Vec::new();
+    let mut offset = 0;
+    for &(block, module, rank, input, output) in pairs {
+        let stem = format!("layers.{block}.{module}");
+        if rank != 64 {
+            ranks.push(format!(r#""{stem}":{rank}"#));
+        }
+        for (side, rows, cols) in [("A", rank, input), ("B", output, rank)] {
+            let end = offset + rows * cols * 2;
+            tensors.push(format!(
+                r#""base_model.model.{stem}.lora_{side}.weight":{{"dtype":"BF16","shape":[{rows},{cols}],"data_offsets":[{offset},{end}]}}"#
+            ));
+            offset = end;
+        }
+    }
+    let targets: std::collections::BTreeSet<_> = pairs.iter().map(|p| p.1).collect();
+    let targets = targets.into_iter().map(|name| format!(r#""{name}""#)).collect::<Vec<_>>().join(",");
+    let config = format!(
+        r#"{{"peft_type":"LORA","r":64,"lora_alpha":8,"use_rslora":true,"target_modules":[{targets}],"rank_pattern":{{{}}}}}"#,
+        ranks.join(",")
+    );
+    (config, format!("{{{}}}", tensors.join(",")), offset)
+}
+
+fn nano_fit(config: &str, header: &str, payload: u64) -> Result<u64, &'static str> {
+    let bytes = tensor_file(header);
+    lora::from_reader(config, bytes.as_slice(), bytes.len() as u64 + payload, FamilyId::NemoChonk, 1.0)
+        .map(|fit| fit.nano_bytes())
+}
+
+#[test]
+fn lora_nano_mixed_rank_adapter_matches_all_29_pairs_and_uma_peak() {
+    let mut pairs = vec![];
+    for block in [32, 33, 34, 36, 37] {
+        pairs.extend([
+            (block, "ffn.shared_w1", 8, 3072, 4096),
+            (block, "ffn.shared_w2", 64, 4096, 3072),
+            (block, "ffn.routed_expert_down_proj", 8, 3072, 768),
+            (block, "ffn.routed_expert_up_proj", 8, 768, 3072),
+        ]);
+    }
+    for block in [32, 36] {
+        pairs.push((block, "self_attn.q_proj", 8, 3072, 4096));
+        pairs.push((block, "self_attn.v_proj", 8, 3072, 256));
+    }
+    for block in [33, 34, 35, 37] {
+        pairs.push((block, "self_attn.o_proj", 8, 1536, 3072));
+    }
+    pairs.push((38, "ffn.w2", 32, 12288, 3072));
+    assert_eq!(pairs.len(), 29);
+    let (cfg, header, payload) = nano_header(&pairs);
+    let cfg = cfg.replace(r#""rank_pattern""#, r#""alpha_pattern":{"layers.38.ffn.w2":6.0},"rank_pattern""#);
+    assert_eq!(payload, 7_389_184);
+    let expected = payload * 2 + 4 * 64 * 16_384 + 192 * 1024;
+    assert_eq!(nano_fit(&cfg, &header, payload), Ok(expected));
+    for (block, mixer) in [(32, 57), (33, 59), (34, 61), (35, 63), (36, 64), (37, 66), (38, 68)] {
+        assert_eq!(lora::nano_sublayer(block, "self_attn.o_proj").unwrap().0, mixer);
+    }
+    assert_eq!(lora::nano_sublayer(35, "ffn.shared_w1"), None);
+    assert_eq!(lora::nano_sublayer(38, "ffn.w2"), Some((69, b'-')));
+    let canonical = cfg.replace("layers.38.ffn.w2", "model.language_model.layers.38.ffn.w2");
+    let prefixed = header.replace("model.layers.", "model.model.language_model.layers.");
+    assert_eq!(nano_fit(&canonical, &prefixed, payload), Ok(expected));
+    assert_eq!(nano_fit(&cfg.replace("layers.38.ffn.w2", "ffn.w2"), &header, payload), Ok(expected));
+    for bad in [
+        cfg.replace(":6.0", ":0.0"),
+        cfg.replace(":6.0", ":1e-100"),
+        cfg.replace(":6.0", ":true"),
+        cfg.replace(":32}", ":33}"),
+        cfg.replace(
+            r#""layers.32.ffn.shared_w1":8"#,
+            r#""layers.32.ffn.shared_w1":8,"model.layers.32.ffn.shared_w1":8"#,
+        ),
+        cfg.replace("layers.38.ffn.w2", "layers.39.ffn.w2"),
+        cfg.replace("layers.38.ffn.w2", ".*ffn.w2"),
+        cfg.replace(r#""ffn.w2""#, r#""ffn.w1""#),
+        cfg.replace(r#""ffn.w2""#, r#""ffn.w2","ffn.w1""#),
+        cfg.replace(r#""layers.38.ffn.w2":6.0"#, r#""layers.38.ffn.w2":6.0,"w2":6.0"#),
+        cfg.replace("layers.32.ffn.shared_w1", "layers.35.ffn.shared_w1"),
+    ] {
+        assert!(nano_fit(&bad, &header, payload).is_err(), "{bad}");
+    }
+    for bad in [
+        header.replace("BF16", "F16"),
+        header.replacen("model.layers.", "model.language_model.layers.", 1),
+        header.replace("layers.32.", "layers.032."),
+        header.replace("layers.32.", "layers.40."),
+        header.replace("self_attn.q_proj", "self_attn.o_proj"),
+        header.replace("layers.35.self_attn", "layers.32.self_attn"),
+        header.replace("ffn.w2", "ffn.w1"),
+        header.replace("ffn.shared_w1", "ffn.gate"),
+        header.replace("layers.38.ffn.w2.lora_A", "layers.38.ffn.w2.lora_B.default"),
+    ] {
+        assert!(nano_fit(&cfg, &bad, payload).is_err());
+    }
+}
+
+#[test]
+fn lora_nano_checks_effective_scale_and_only_reserves_raw_input_for_w1() {
+    let (cfg, header, payload) = nano_header(&[(32, "self_attn.q_proj", 8, 3072, 4096)]);
+    let bytes = tensor_file(&header);
+    let inspect = |cfg: &str, scale| {
+        lora::from_reader(cfg, bytes.as_slice(), bytes.len() as u64 + payload, FamilyId::NemoChonk, scale)
+            .map(|fit| fit.nano_bytes())
+    };
+    assert_eq!(inspect(&cfg, 64.0), Ok(2 * payload + 4 * 8 * 16_384));
+    let huge = cfg.replace(r#""lora_alpha":8"#, r#""lora_alpha":1e38"#);
+    assert!(inspect(&huge, 1.0).is_ok());
+    assert!(inspect(&huge, 64.0).is_err());
+    assert!(inspect(&cfg, f32::from_bits(1)).is_err());
+}
+
+#[test]
+fn lora_nano_uses_registered_max_rank_and_rejects_wrong_sublayers() {
+    let (cfg, header, bytes) = nano_header(&[
+        (32, "self_attn.k_proj", 4, 3072, 256),
+        (32, "self_attn.o_proj", 16, 4096, 3072),
+        (38, "ffn.w1", 8, 3072, 12288),
+    ]);
+    assert_eq!(nano_fit(&cfg, &header, bytes), Ok(2 * bytes + 4 * 16 * 16_384 + 192 * 1024));
+    for (layer, module, input, output) in [
+        (35, "ffn.shared_w2", 4096, 3072),
+        (33, "self_attn.k_proj", 3072, 256),
+        (32, "self_attn.o_proj", 1536, 3072),
+        (38, "ffn.shared_w1", 3072, 4096),
+        (36, "ffn.w1", 3072, 12288),
+        (72, "self_attn.q_proj", 3072, 4096),
+    ] {
+        let (cfg, header, bytes) = nano_header(&[(layer, module, 64, input, output)]);
+        assert!(nano_fit(&cfg, &header, bytes).is_err());
     }
 }

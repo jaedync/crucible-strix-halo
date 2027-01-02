@@ -2,6 +2,42 @@
 #pragma once
 
 namespace crucible::nemochonk {
+// The output projection of an attention layer. The heads are FP32 rows, and they stay unchanged for an adapter.
+// In fused decode the routed W1 of the next layer shares the grid.
+inline void Network::AttentionOutput(const AttentionWeights& w,int m,int layer,const ExpertWeights* next) {
+  if (!next && !exact_ && pass_ && m>=8 && w.out.q8.bits==6) {
+    HIP_OK((kernels::g64::PreparedBatch<6,false>(w.out.q8,a_->heads,a_->update,m,a_->gpu.prepared)));
+    return;
+  }
+  if (w.out.sidecar && TrunkPanels(m)) {
+    auto* packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+    HIP_OK(kernels::g64::ProjectTrunk<true>(*w.out.sidecar,a_->heads,a_->update,m,packed,Tiles(),kWidth));
+    return;
+  }
+  const auto* input=Prepare(a_->heads,m*4096);
+  if (next) {
+    if (layer!=kDsa && DynamicRouted(m)) {
+      const auto plan=MakeFusedPlan(m);
+      const gpu::Projection wo=w.out.sidecar ? gpu::Projection{} : gpu::Projection{w.out.q8,a_->update};
+      sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
+        gpu::ProjectRoutedW1<6>(next->table,a_->indices,RoutedScratch(),plan.Slots(),
+                                a_->down,a_->expert_mid,wo,input,m);
+      });
+      return;
+    }
+    const gpu::ExpertGrid grid{next->table,a_->indices,a_->down,a_->expert_mid,&a_->gpu};
+    sidecar_.WithProjection(w.out.sidecar,input,a_->update,m,[&] {
+      if (layer==kDsa) return gpu::ProjectExperts<4,false>(grid,{w.out.q8,a_->update},input,m);
+      return gpu::ProjectExperts<6,false>(grid,{w.out.q8,a_->update},input,m);
+    });
+    return;
+  }
+#ifdef NEMOCHONK_TRUNK_CAPTURE
+  capture::Input(input,m,4096);
+#endif
+  Mx(a_->update,input,w.out,m);
+}
+
 // Each dense layer feeds a GDP reader or the final readout. Neither
 // needs an MX input, so the last W2 block can write the next row directly.
 inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
@@ -19,6 +55,22 @@ inline void Network::FinishDense(const DenseWeights& w,int m,size_t layer) {
   }
   gpu::WideFinish finish{a_->streams,{first.read,first.norm,last ? a_->hidden : a_->x},second,wide_[layer],
                          &a_->gpu.output_done,nullptr,LayerAblate(layer)};
+  if (lora_.Dense()) {
+    static_assert(kLoraDecodeRows==gpu::kFusedRows);
+    // The fused W1 keeps only its activated result. An adapter needs the value before and after the activation.
+    const int count=m*kDenseWidth;
+    Mx(a_->mid,a_->x,w.w1,m);
+    lora_.Add(LoraTarget::kW1,lora_.RawX(),a_->mid,m);
+    lora_.W2In<true>(a_->mid,m,exact_ ? nullptr : a_->gpu.dense_activation);
+    kernels::linear::InputKernel<true><<<count/256,256>>>(a_->mid,a_->gpu.prepared,count,true);
+    HIP_OK(hipGetLastError());
+    Mx(a_->update,a_->gpu.prepared,w.w2,m);
+    lora_.W2Out(a_->update,m);
+    if (!last && m>6 && !w.w1.sidecar) finish.packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
+    gpu::FinishWide<false>(a_->update,nullptr,m,finish);
+    HIP_OK(hipGetLastError());
+    return;
+  }
   if (w.w1.sidecar) {
     // Both projections use FP32 rows, including the second decode panel.
     sidecar_.Run([&](hipStream_t stream) {
@@ -56,6 +108,7 @@ inline void Network::DecodeGdp(const RecurrentWeights& w,int m,int layer,const E
   } else if (w.sidecar.q) {
     sidecar_.Run([&](hipStream_t stream) { w.sidecar.ProjectInto(a_->x,a_->expert_mid,m,true,stream); },project);
   } else project();
+  lora_.AddNextDown(a_->shortcut,a_->down,m);
   kernels::GdpRows io{a_->expert_mid,a_->beta,a_->heads,kernels::kGdpInput,kernels::kGdpLogits,
                       kernels::kGdpOutput,true};
   const kernels::GdpState live_base{reinterpret_cast<float*>(slot_->live.Data()),nullptr};
@@ -142,6 +195,13 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
   if constexpr (!Draft) {
     if (RouteDumpActive()) DumpGpuIndices(w.moe_index,m,DynamicRouted(m));
   }
+  // The mix kernel replaces the shared W1 result with its activation, so the adapter runs before it.
+  const auto adapt_shared=[&] {
+    if constexpr (!Draft) {
+      lora_.Add(LoraTarget::kW1,lora_.RawX(),shared,m);
+      lora_.W2In<true>(shared,m,exact_ ? nullptr : a_->gpu.dense_activation);
+    }
+  };
   if (!Draft && DynamicRouted(m)) {
     // Routed W1 already ran during the preceding w.out and WideDecode prepared expert_mid.
     static_assert(gpu::kFusedRows<=kernels::routed::kSharedRows);
@@ -151,12 +211,14 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
       gpu::ProjectRoutedW2<Bits>(w.table,a_->indices,RoutedScratch(),plan.Slots(),
                                  a_->expert_mid,a_->gpu.expert_out,sh,a_->x,packed,m,&a_->gpu);
     });
+    adapt_shared();
     HIP_OK(kernels::routed::LaunchMixNorm(plan,a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,shared,packed));
   } else {
     sidecar_.WithProjection(w.shared.w1.sidecar,a_->x,shared,m,[&] {
       gpu::ProjectExperts<Bits,true>({w.table,a_->indices,a_->expert_mid,a_->gpu.expert_out,&a_->gpu},
                                     {w.shared.w1.q8,shared},a_->x,m);
     });
+    adapt_shared();
     gpu::MixAndNormalize(a_->mixture,a_->gpu.expert_out,a_->weights,w.norm,m,shared,packed);
   }
   if constexpr (Draft) {
@@ -177,6 +239,18 @@ template<int Bits,bool Draft> inline void Network::DecodeMixture(const ExpertWei
       else sidecar_.WithProjection(w.shared.w2.sidecar,shared,a_->update,m,[&] {
         gpu::ProjectPair<Bits>(nullptr,{},a_->mixture,{w.up.q8,a_->routed},m);
       });
+      lora_.W2Out(a_->update,m);
+      lora_.Add(LoraTarget::kUp,a_->mixture,a_->routed,m);
+      gpu::FinishWide<true>(a_->update,a_->routed,m,finish);
+      HIP_OK(hipGetLastError());
+      return;
+    }
+    if (lora_.On(LoraTarget::kW2) || lora_.On(LoraTarget::kUp)) {
+      // The two halves of ProjectWide, with the adapter between them.
+      gpu::ProjectPair<Bits>(packed ? a_->mid : shared,{w.shared.w2.q8,a_->update},a_->mixture,{w.up.q8,a_->routed},m);
+      lora_.W2Out(a_->update,m);
+      lora_.Add(LoraTarget::kUp,a_->mixture,a_->routed,m);
+      if (m>6) finish.packed=reinterpret_cast<uint16_t*>(a_->gpu.prepared);
       gpu::FinishWide<true>(a_->update,a_->routed,m,finish);
       HIP_OK(hipGetLastError());
       return;
